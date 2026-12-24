@@ -4,10 +4,19 @@
 
 #include <string.h>
 
-/* Query frame: states, and what the single query under way has done. */
+/* The query frame: its states, and what the single query in progress has done. */
 enum : uint8_t { Q_ENTER = 0, Q_NEXT, Q_CLAUSE };
-enum : uint32_t { Q_RETURNED = 1, Q_UPDATED = 2, Q_UNION = 4, Q_UNION_ALL = 8, Q_ENDABLE = 16, Q_FINISHED = 32,
-                 Q_EXCEPT = 64, Q_INTERSECT = 128, Q_CONJUNCTION = Q_EXCEPT | Q_INTERSECT };
+enum : uint32_t {
+    Q_RETURNED = 1,
+    Q_UPDATED = 2,
+    Q_UNION = 4,
+    Q_UNION_ALL = 8,
+    Q_ENDABLE = 16,
+    Q_FINISHED = 32,
+    Q_EXCEPT = 64,
+    Q_INTERSECT = 128,
+    Q_CONJUNCTION = Q_EXCEPT | Q_INTERSECT
+};
 
 /* Projection frame states, in order. */
 enum : uint8_t { P_ENTER = 0, P_ITEM, P_SORT, P_SKIP, P_LIMIT, P_BUILT, P_WHERE, P_WHERE_KEPT };
@@ -54,7 +63,7 @@ static cn_status columns(struct cy_bind *bind, uint32_t first, uint32_t count, p
 
 /* Queries */
 
-/* The end of one single query: it must RETURN unless it may end otherwise; its plan and names wait for UNION. */
+/* The end of one single query: it must RETURN unless it may end otherwise. Its plan and names wait for UNION. */
 static cn_status branch_end(struct cy_bind *bind, struct cy_bind_frame *frame)
 {
     plan_ref plan = 0;
@@ -71,7 +80,8 @@ static cn_status branch_end(struct cy_bind *bind, struct cy_bind_frame *frame)
     return CN_OK;
 }
 
-/* Each branch's names must be the first's; *maps gets per branch the list of its columns in the first's name order. */
+/* The names of each branch must be those of the first. *maps gets, for each branch, the list of its columns in the name
+ * order of the first. */
 cn_status cy_union_maps(struct cy_bind *bind, plan_ref branch_names, uint64_t n_branches, uint64_t pos, plan_ref *maps)
 {
     plan_ref first_names = 0;
@@ -105,11 +115,11 @@ cn_status cy_union_maps(struct cy_bind *bind, plan_ref branch_names, uint64_t n_
     return CN_OK;
 }
 
-/* The Union maps the output columns to each branch's by name. */
+/* The Union maps the output columns to those of each branch by name. */
 static cn_status union_plan(struct cy_bind *bind, const struct cy_bind_frame *frame, uint64_t n_branches, plan_ref *out)
 {
     plan_ref union_node = 0, branch = 0;
-    struct plan_set_op record = {.by_name = PLAN_UNION_BY_NAME};
+    struct plan_set_op record = {0};
     CN_TRY(cy_union_maps(bind, frame->keep[1], n_branches, frame->node.offset, &record.columns));
     CN_TRY(cy_get(bind, frame->keep[0], 0, &branch));
     CN_TRY(cy_node(bind, PLAN_OP_UNION, branch, &record, sizeof record, &union_node));
@@ -122,7 +132,7 @@ static cn_status union_plan(struct cy_bind *bind, const struct cy_bind_frame *fr
     return CN_OK;
 }
 
-/* The finished query: one branch or their Union, under Result at the top. */
+/* The finished query: one branch, or the Union of several, under a Result at the top. */
 static cn_status query_finish(struct cy_bind *bind, struct cy_bind_frame *frame)
 {
     plan_ref plan = 0, names = 0;
@@ -154,7 +164,7 @@ static cn_status query_union(struct cy_bind *bind, struct cy_bind_frame *frame, 
     uint32_t kind = (node->flags & CY_FLAG_ALL) ? Q_UNION_ALL : Q_UNION;
     if ((frame->extra & (Q_UNION | Q_UNION_ALL)) & ~kind)
         return composition(bind, node->offset, "UNION and UNION ALL cannot be mixed");
-    /* GQL's EXCEPT and INTERSECT: one kind of conjunction between every two branches. */
+    /* GQL's EXCEPT and INTERSECT: every two consecutive branches are joined by the same kind of conjunction. */
     uint32_t conjunction = node->op == CY_GQL_EXCEPT ? Q_EXCEPT : node->op == CY_GQL_INTERSECT ? Q_INTERSECT : 0;
     if ((frame->extra & (Q_UNION | Q_UNION_ALL)) && (frame->extra & Q_CONJUNCTION) != conjunction)
         return composition(bind, node->offset, "one composite query takes one kind of conjunction");
@@ -208,7 +218,7 @@ cn_status cy_query_step(struct cy_bind *bind)
 
 /* Projections */
 
-/* The variables of the current part, sorted by name, as items of *. */
+/* The variables of the current part, sorted by name, as the items of *. */
 static cn_status star_items(struct cy_bind *bind, struct cy_proj *proj)
 {
     uint64_t count = 0;
@@ -231,6 +241,7 @@ static cn_status star_items(struct cy_bind *bind, struct cy_proj *proj)
         last = best_name;
         CN_TRY(cy_append(bind, &proj->items, 0));
         CN_TRY(cy_append(bind, &proj->star, best));
+        CN_TRY(cy_append(bind, &proj->named, 0));
         CN_TRY(cy_append(bind, &proj->names, best_name));
     }
     return CN_OK;
@@ -244,7 +255,7 @@ static cn_status item_name(struct cy_bind *bind, const struct lang_ast *item, pl
         CN_TRY(cy_ast(bind, alias, &node));
         return cy_name(bind, &node, 0, name);
     }
-    // The trailing blanks are found from the end, a piece at a time, so the item may be of any length.
+    // The trailing blanks are found from the end, one piece at a time, so the item can be of any length.
     uint64_t len = item->len;
     for (bool blank = true; blank && len > 0;) {
         uint8_t piece[256];
@@ -258,7 +269,7 @@ static cn_status item_name(struct cy_bind *bind, const struct lang_ast *item, pl
             if (blank) len--;
         }
     }
-    return cy_name_src(bind, item->offset, len, 0, name);
+    return cy_name_src(bind, item->offset, len, name);
 }
 
 static cn_status proj_part(struct cy_bind *bind, struct cy_proj *proj, plan_ref ref, bool *star)
@@ -291,18 +302,27 @@ static cn_status proj_part(struct cy_bind *bind, struct cy_proj *proj, plan_ref 
     CN_TRY(item_name(bind, &node, alias, &name));
     CN_TRY(cy_append(bind, &proj->items, expr));
     CN_TRY(cy_append(bind, &proj->star, 0));
+    CN_TRY(cy_append(bind, &proj->named, node.flags & CY_FLAG_GQL_GROUP));
     return cy_append(bind, &proj->names, name);
 }
 
-/* Grouping keys are the items without aggregates; a variable or a property of one is a simple key. */
-static cn_status proj_classify(struct cy_bind *bind, struct cy_proj *proj)
+/* Grouping keys are the items that GROUP BY names, without one those that do not have aggregates; a variable, or a
+ * property of one, is a simple key. */
+static cn_status proj_classify(struct cy_bind *bind, const struct lang_ast *clause, struct cy_proj *proj)
 {
+    const bool grouped = (clause->flags & CY_FLAG_GQL_GROUP) != 0;
     for (uint64_t i = 0; i < proj->n_items; i++) {
         plan_ref expr = 0;
+        uint64_t named = 0;
         struct lang_ast node, subject;
         bool aggregate = false;
         CN_TRY(cy_get(bind, proj->items, i, &expr));
         CN_TRY(cy_has_aggregate(bind, expr, &aggregate));
+        CN_TRY(cy_get(bind, proj->named, i, &named));
+        if (grouped && (expr == 0 || (aggregate && named != 0)))
+            return cy_fail(bind, CN_ERR_SEMANTIC, CY_DETAIL_INVALID_AGGREGATION, clause->offset,
+                           "GROUP BY takes neither * nor an item with an aggregate");
+        const bool key = grouped ? named != 0 : !aggregate;
         CN_TRY(cy_ast(bind, expr, &node));
         subject = (struct lang_ast){0};
         if (node.kind == LANG_AST_PROPERTY) {
@@ -312,9 +332,9 @@ static cn_status proj_classify(struct cy_bind *bind, struct cy_proj *proj)
         }
         bool simple = expr == 0 || node.kind == LANG_AST_VARIABLE || subject.kind == LANG_AST_VARIABLE;
         uint64_t kind = 0;
-        if (!aggregate) kind = CY_ITEM_KEY | (simple ? CY_ITEM_SIMPLE : 0) | ((uint64_t)proj->n_keys++ << 8);
-        if (aggregate) CN_TRY(cy_count_subqueries(bind, expr, true, &proj->n_extra));
-        proj->aggregating |= aggregate ? 1 : 0;
+        if (key) kind = CY_ITEM_KEY | (simple ? CY_ITEM_SIMPLE : 0) | ((uint64_t)proj->n_keys++ << 8);
+        if (!key) CN_TRY(cy_count_subqueries(bind, expr, true, &proj->n_extra));
+        proj->aggregating |= aggregate || grouped ? 1 : 0;
         CN_TRY(cy_append(bind, &proj->kinds, kind));
     }
     proj->n_keys += proj->n_extra;
@@ -342,7 +362,7 @@ static cn_status proj_open(struct cy_bind *bind, struct cy_bind_frame *frame)
     if (repeat)
         return cy_fail(bind, CN_ERR_SEMANTIC, CY_DETAIL_COLUMN_NAME_CONFLICT, frame->node.offset,
                        "two columns have the same name");
-    CN_TRY(proj_classify(bind, &proj));
+    CN_TRY(proj_classify(bind, &frame->node, &proj));
     if (proj.aggregating && (frame->node.flags & CY_FLAG_GQL_NO_AGG))
         return cy_fail(bind, CN_ERR_SEMANTIC, CY_DETAIL_INVALID_AGGREGATION, frame->node.offset,
                        "FILTER and LET take no aggregate");
@@ -352,8 +372,8 @@ static cn_status proj_open(struct cy_bind *bind, struct cy_bind_frame *frame)
     return CN_OK;
 }
 
-/* Whether the projection keeps its input columns until ORDER BY and WITH's WHERE are done, so both still see the
- * variables of before. */
+/* Whether the projection keeps its input columns until ORDER BY and the WHERE of WITH are done, so that both still see
+ * the earlier variables. */
 static bool keeps_input(struct cy_bind *bind, const struct cy_proj *proj)
 {
     uint64_t n_sorts = 0;
@@ -383,7 +403,7 @@ static cn_status order_scope(struct cy_bind *bind, const struct cy_proj *proj)
     return CN_OK;
 }
 
-/* SKIP and LIMIT take a non-negative integer constant. */
+/* SKIP and LIMIT accept a non-negative integer constant. */
 static cn_status const_check(struct cy_bind *bind, plan_ref expr)
 {
     struct lang_ast node, operand;
@@ -425,7 +445,7 @@ static cn_status proj_build(struct cy_bind *bind, const struct cy_bind_frame *fr
             if (kind & CY_ITEM_KEY) CN_TRY(cy_column(bind, base + (uint32_t)(kind >> 8), &expr));
             CN_TRY(cy_append(bind, &items, expr));
         }
-        // A comprehension that runs subqueries inline takes one key for all of them; a null key groups nothing.
+        // A comprehension that runs subqueries inline takes one key for all of them. A null key groups nothing.
         uint64_t used = 0;
         CN_TRY(plan_list_count(bind->arena, proj->extra_keys, &used));
         for (uint64_t extra = 0; extra < proj->n_extra; extra++) {
@@ -449,8 +469,9 @@ static cn_status proj_build(struct cy_bind *bind, const struct cy_bind_frame *fr
         }
         CN_TRY(cy_source(bind, &source));
         if (base > 0 && proj->n_keys == 0) {
-            /* Without a grouping key every outer row gets one row, also over no input, where an Aggregate keyed on
-             * the outer row's columns would give none: a keyless one runs under an Apply that puts them in front. */
+            /* Without a grouping key, every outer row gets one row, even over no input, where an Aggregate keyed on the
+             * columns of the outer row would give none. So a keyless Aggregate runs under an Apply that puts those
+             * columns in front. */
             struct plan_aggregate alone = {.functions = proj->aggs};
             plan_ref outer = 0, inner = 0;
             CN_TRY(cy_node(bind, PLAN_OP_AGGREGATE, source, &alone, sizeof alone, &inner));
@@ -477,7 +498,7 @@ static cn_status proj_build(struct cy_bind *bind, const struct cy_bind_frame *fr
     }
     if (n_sorts > 0) {
         struct plan_sort sort = {.keys = proj->keys};
-        // Subqueries in ORDER BY run on the projected rows, after the item columns; the drop removes them.
+        // Subqueries in ORDER BY run on the projected rows, after the item columns. The drop removes their columns.
         CN_TRY(cy_place(bind));
         CN_TRY(cy_node(bind, PLAN_OP_SORT, bind->ctx.plan, &sort, sizeof sort, &bind->ctx.plan));
     }
@@ -501,7 +522,7 @@ static cn_status proj_drop(struct cy_bind *bind, const struct cy_proj *proj)
     return cy_project(bind, items, false, keep + n_items);
 }
 
-/* After WITH only its items are variables, in a new part. */
+/* After WITH, only its items are variables, in a new part. */
 static cn_status proj_new_part(struct cy_bind *bind, const struct cy_proj *proj)
 {
     CN_TRY(bind_scope_pop(bind->binder));
@@ -521,7 +542,7 @@ static cn_status proj_new_part(struct cy_bind *bind, const struct cy_proj *proj)
     return CN_OK;
 }
 
-/* Binds what the state asks for next; a * variable needs no frame. */
+/* Binds what the state asks for next. A * variable needs no frame. */
 static cn_status proj_items(struct cy_bind *bind, struct cy_bind_frame *frame, struct cy_proj *proj, bool *pushed)
 {
     *pushed = false;
@@ -574,7 +595,7 @@ static cn_status proj_sorts(struct cy_bind *bind, const struct cy_bind_frame *fr
     return bind_scope_pop(bind->binder);
 }
 
-/* Takes the value the last state asked for. */
+/* Takes the value that the last state asked for. */
 static cn_status proj_absorb(struct cy_bind *bind, struct cy_bind_frame *frame, struct cy_proj *proj)
 {
     struct cy_val got = bind->value;
@@ -600,7 +621,7 @@ static cn_status proj_absorb(struct cy_bind *bind, struct cy_bind_frame *frame, 
     }
 }
 
-/* SKIP or LIMIT when written: pushes its expression in constant mode. */
+/* SKIP or LIMIT, when written: pushes its expression in constant mode. */
 static cn_status proj_const(struct cy_bind *bind, plan_ref expr, bool *pushed)
 {
     *pushed = expr != 0;
@@ -652,7 +673,7 @@ static cn_status proj_finish(struct cy_bind *bind, struct cy_bind_frame *frame, 
     return proj_where(bind, frame, proj, P_WHERE);
 }
 
-/* WITH's WHERE filters after LIMIT; kept input columns go once it is bound. */
+/* The WHERE of WITH filters after LIMIT. The input columns that were kept are dropped once it is bound. */
 static cn_status proj_filter(struct cy_bind *bind, const struct cy_bind_frame *frame)
 {
     struct cy_proj proj;

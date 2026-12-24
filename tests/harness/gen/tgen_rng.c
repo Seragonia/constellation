@@ -16,7 +16,7 @@ uint64_t tgen_rng_next(tgen_rng *rng)
 
 uint64_t tgen_rng_below(tgen_rng *rng, uint64_t bound)
 {
-    // Draws below this threshold would favour small residues; rejecting them makes every residue equally likely.
+    // Draws below this threshold would favour small residues. Rejecting them makes every residue equally likely.
     uint64_t threshold = (0u - bound) % bound;
     for (;;) {
         uint64_t draw = tgen_rng_next(rng);

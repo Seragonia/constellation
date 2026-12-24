@@ -17,4 +17,11 @@ enum : uint8_t { IO_ARROW_ROW = 1, IO_ARROW_REJECT, IO_ARROW_ERROR, IO_ARROW_END
 enum : uint8_t { IO_ARROW_INLINE = 1, IO_ARROW_LONG };
 enum : uint32_t { IO_ARROW_MAGIC_BYTES = 8, IO_ARROW_REASON_MAX = 240, IO_ARROW_NAME_MAX = 1024 };
 
+/* Shared by the two Arrow readers. The duration encoding of the parts, nanos carried into seconds; its 29 bytes. */
+void io_arrow_duration(uint8_t *dst, uint32_t *len, int64_t months, int64_t days, int64_t seconds, int64_t nanos);
+/* An IEEE half-precision float. */
+double io_arrow_half(uint16_t h);
+/* A 32- to 256-bit two's complement integer as decimal digits. */
+uint32_t io_arrow_digits(const uint8_t *bytes, uint32_t width, char *out, bool *negative);
+
 #endif

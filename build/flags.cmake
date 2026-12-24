@@ -24,6 +24,13 @@ if(WIN32)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
   endif()
 else()
+  # -std=c23 hides POSIX on glibc; this shows it with the GNU additions (getdents64, renameat2, statx, O_PATH).
+  # macOS shows its extensions by default.
+  list(APPEND CN_WARN -D_GNU_SOURCE)
+  # The adapters' shared library links the static libraries, so every object is position independent.
+  set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+  # The C math functions live in libm, last on every link line so static libraries find them.
+  set(CMAKE_C_STANDARD_LIBRARIES "-lm")
   set(CN_LINK "")
 endif()
 
@@ -36,13 +43,16 @@ elseif(CMAKE_BUILD_TYPE STREQUAL "Release")
     list(APPEND CN_MODE_C -Xclang -cfguard)
     set(CN_MODE_L -Wl,/guard:cf)
   else()
-    list(APPEND CN_MODE_C -fPIC -D_FORTIFY_SOURCE=2)
+    list(APPEND CN_MODE_C -D_FORTIFY_SOURCE=2)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
       list(APPEND CN_MODE_C -fcf-protection=full)
     elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
       list(APPEND CN_MODE_C -mbranch-protection=standard)
     endif()
-    set(CN_MODE_L -Wl,-z,relro,-z,now,-z,noexecstack)
+    # Mach-O binds at load and maps no executable stack by default; its linker has no -z options.
+    if(NOT APPLE)
+      set(CN_MODE_L -Wl,-z,relro,-z,now,-z,noexecstack)
+    endif()
   endif()
   # -DCN_PROFILE=ON: the release code with frame pointers and symbols, for a sampling profiler.
   if(CN_PROFILE)

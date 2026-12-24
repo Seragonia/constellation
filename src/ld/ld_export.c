@@ -1,10 +1,11 @@
-/* The COPY (query) TO and COPY GRAPH TO operators. FileWrite (and ParquetWrite, the same operator over the rows of a
- * ParquetTranspose and a Sort, for Parquet and Arrow IPC) gives the query's columns to the writer of the format, to a
- * file under the write grant or to a host sink; a CSV pair's relationships go to a second target. A host sink takes
- * its bytes on the host thread, a slab per handoff, which the writer cannot wait for in the middle of a value: the
- * writer fills a temp stream, and when the input ends the operator hands each stream to its host, then finishes the
- * sinks. ParquetTranspose cuts the rows into row groups and gives each non-null cell as a row (group, column, row,
- * value), and each group's size as (group, -1, rows, null), so that the Sort above makes them column-major. */
+/* The COPY (query) TO and COPY GRAPH TO operators. FileWrite gives the columns of the query to the writer of the
+ * format, which writes to a file under the write grant or to a host sink. ParquetWrite is the same operator over the
+ * rows of a ParquetTranspose and a Sort, for Parquet and Arrow IPC. The relationships of a CSV pair go to a second
+ * target. A host sink takes its bytes on the host thread, one slab per handoff, and the writer cannot wait for that in
+ * the middle of a value. So the writer fills a temp stream, and when the input ends the operator hands each stream to
+ * its host and then finishes the sinks. ParquetTranspose cuts the rows into row groups. It gives each non-null cell as
+ * a row (group, column, row, value) and the size of each group as (group, -1, rows, null), so that the Sort above makes
+ * them column-major. */
 #include <stdio.h>
 #include <string.h>
 
@@ -22,21 +23,35 @@ struct export_word {
 };
 
 static const struct export_word export_formats[] = {
-    {"csv", IO_FMT_CSV},       {"tsv", IO_FMT_TSV},     {"edges", IO_FMT_EDGES},   {"jsonl", IO_FMT_JSONL},
-    {"json", IO_FMT_JSON},     {"parquet", IO_FMT_PARQUET}, {"ntriples", IO_FMT_NTRIPLES}, {"nquads", IO_FMT_NQUADS},
-    {"turtle", IO_FMT_TURTLE}, {"trig", IO_FMT_TRIG},   {"arrow_c", IO_FMT_ARROW_C}, {"arrow_stream", IO_FMT_ARROW_STREAM},
-    {"arrow_file", IO_FMT_ARROW_FILE}, {"graphml", IO_FMT_GRAPHML}, {"rdfxml", IO_FMT_RDFXML}, {"jsonld", IO_FMT_JSONLD},
+    {"csv", IO_FMT_CSV},
+    {"tsv", IO_FMT_TSV},
+    {"edges", IO_FMT_EDGES},
+    {"jsonl", IO_FMT_JSONL},
+    {"json", IO_FMT_JSON},
+    {"parquet", IO_FMT_PARQUET},
+    {"ntriples", IO_FMT_NTRIPLES},
+    {"nquads", IO_FMT_NQUADS},
+    {"turtle", IO_FMT_TURTLE},
+    {"trig", IO_FMT_TRIG},
+    {"arrow_c", IO_FMT_ARROW_C},
+    {"arrow_stream", IO_FMT_ARROW_STREAM},
+    {"arrow_file", IO_FMT_ARROW_FILE},
+    {"graphml", IO_FMT_GRAPHML},
+    {"rdfxml", IO_FMT_RDFXML},
+    {"jsonld", IO_FMT_JSONLD},
 };
 static const struct export_word export_codecs[] = {
     {"none", IO_CODEC_NONE}, {"gzip", IO_CODEC_GZIP}, {"snappy", IO_CODEC_SNAPPY}};
 
-/* A target: the writer's sink, which is the file, or the spool of a host sink. */
+/* A target: the writer's sink, which is the file or the spool of a host sink. */
 struct export_out {
     struct io_file file;
     struct io_sink sink;
+    struct io_sink path_sink; /* the file's own, finished once every target has its bytes */
     struct io_sink host;
     struct tmp_stream spool;
-    bool to_host, spool_open;
+    cn_slice path;
+    bool to_host, spool_open, written;
 };
 
 struct export_state {
@@ -56,6 +71,7 @@ struct export_state {
     uint32_t piece_len;
     uint32_t text_used;
     uint8_t format;
+    bool format_named;
     uint8_t stage;
     uint8_t n_out, out_at; /* the targets, and the one being drained or finished */
     bool writer_open, reader_open;
@@ -93,7 +109,7 @@ static bool slice_is(cn_slice s, const char *word)
     return s.len == n && memcmp(s.ptr, word, n) == 0;
 }
 
-/* len bytes of the text area, which keeps them for the whole write. */
+/* Takes len bytes of the text area, which keeps them for the whole write. */
 static cn_status text_take(struct export_state *st, uint64_t len, uint8_t **out)
 {
     if (len > EXPORT_TEXT_BYTES - st->text_used)
@@ -136,7 +152,8 @@ static cn_status text_of(struct export_state *st, const val_ref *value, bool key
 
 static bool is_string(const val_ref *value)
 {
-    if (value->tag == FMT_TAG_LOB_REF) return ((const lob_loc *)(const void *)value->u.raw)->lob.inner_tag == FMT_TAG_STRING;
+    if (value->tag == FMT_TAG_LOB_REF)
+        return ((const lob_loc *)(const void *)value->u.raw)->lob.inner_tag == FMT_TAG_STRING;
     return value->tag == FMT_TAG_STRING;
 }
 
@@ -167,9 +184,11 @@ static cn_status option_char(struct export_state *st, cn_slice key, const val_re
 static cn_status option_key(struct export_state *st, cn_slice key, const val_ref *value)
 {
     struct io_options *options = &st->options;
-    if (slice_is(key, "format"))
+    if (slice_is(key, "format")) {
+        st->format_named = true;
         return option_word(st, key, value, export_formats, sizeof export_formats / sizeof export_formats[0],
                            &st->format);
+    }
     if (slice_is(key, "outer_codec"))
         return option_word(st, key, value, export_codecs, sizeof export_codecs / sizeof export_codecs[0],
                            &options->outer_codec);
@@ -208,8 +227,9 @@ static cn_status options_read(struct export_state *st, plan_ref expr)
     struct exec_expr program;
     val_ref map = {.tag = FMT_TAG_NULL};
     CN_TRY(expr_eval(st, expr, &program, &map));
-    cn_status status = ld_value_tag(&map) == FMT_TAG_MAP ? val_items_open(&st->items, &map, st->ctx->run.pool)
-                                              : export_fail(st, CN_ERR_ARGUMENT, "COPY TO takes a map of options");
+    cn_status status = ld_value_tag(&map) == FMT_TAG_MAP
+                           ? val_items_open(&st->items, &map, st->ctx->run.pool)
+                           : export_fail(st, CN_ERR_ARGUMENT, "COPY TO takes a map of options");
     while (status == CN_OK) {
         val_ref key_value, value;
         status = val_items_next(&st->items, &key_value, &value);
@@ -225,7 +245,7 @@ static cn_status options_read(struct export_state *st, plan_ref expr)
     return status;
 }
 
-/* The spool: what the writer gives a host sink, until the input ends. */
+/* The spool: what the writer gives a host sink, held until the input ends. */
 static cn_status spool_write(void *ctx, const uint8_t *src, uint32_t n)
 {
     return n == 0 ? CN_OK : tmp_stream_append(ctx, (cn_slice){src, n});
@@ -239,6 +259,19 @@ static cn_status spool_finish(void *ctx, bool commit)
 struct io_sink ld_spool_sink(struct tmp_stream *spool)
 {
     return (struct io_sink){.write = spool_write, .finish = spool_finish, .ctx = spool};
+}
+
+static cn_status path_write(void *ctx, const uint8_t *src, uint32_t n)
+{
+    const struct export_out *out = ctx;
+    return out->path_sink.write(out->path_sink.ctx, src, n);
+}
+
+static cn_status path_finish(void *ctx, bool commit)
+{
+    struct export_out *out = ctx;
+    out->written = commit;
+    return commit ? CN_OK : out->path_sink.finish(out->path_sink.ctx, false);
 }
 
 /* The target: a parameter bound to a host sink, else a path. */
@@ -258,16 +291,17 @@ static cn_status target_open(struct export_state *st, plan_ref expr, struct expo
     struct exec_expr program;
     val_ref value = {.tag = FMT_TAG_NULL};
     CN_TRY(expr_eval(st, expr, &program, &value));
-    cn_slice path = {nullptr, 0};
-    cn_status status = is_string(&value) ? text_of(st, &value, false, false, &path)
+    cn_status status = is_string(&value) ? text_of(st, &value, false, false, &out->path)
                                          : export_fail(st, CN_ERR_ARGUMENT,
                                                        "COPY TO takes a path or a parameter bound to a host sink");
     exec_expr_close(&program);
     CN_TRY(status);
-    return io_sink_open_path(st->ctx, path, &out->file, &out->sink);
+    if (!st->format_named) CN_TRY(io_path_format_check(st->ctx, out->path));
+    out->sink = (struct io_sink){.write = path_write, .finish = path_finish, .ctx = out};
+    return io_sink_open_path(st->ctx, out->path, &out->file, &out->path_sink);
 }
 
-/* Column i of the input: its name from the query, and its one type when the plan knows it, else any. */
+/* Column i of the input: its name from the query and, when the plan knows it, its single type; otherwise any type. */
 static cn_status export_column(void *ctx, uint64_t index, struct io_column *out)
 {
     struct export_state *st = ctx;
@@ -319,7 +353,7 @@ static cn_status export_start(exec_op *oper, struct export_state *st)
     CN_TRY(exec_node_get(st->ctx, oper->node, &node));
     CN_TRY(exec_object_get(st->ctx, node.params, &rec, sizeof rec));
     child_ref = oper->node;
-    // The query is the child, or under a ParquetWrite the child of the ParquetTranspose under the Sort.
+    // The query is the child or, under a ParquetWrite, the child of the ParquetTranspose under the Sort.
     for (uint32_t depth = oper->kind == PLAN_OP_PARQUET_WRITE ? 3 : 1; depth > 0; depth--) {
         CN_TRY(exec_node_get(st->ctx, child_ref, &child));
         CN_TRY(plan_list_get(st->ctx->arena, child.children, 0, &child_ref));
@@ -350,13 +384,15 @@ static cn_status export_start(exec_op *oper, struct export_state *st)
     uint64_t n_cols = 0;
     if (rec.names != 0) CN_TRY(plan_list_count(st->ctx->arena, rec.names, &n_cols));
     st->schema = (struct io_schema){.n_columns = n_cols, .column = export_column, .ctx = st};
-    // The writer checks the columns before its first byte; a sink taken first gets its finish(false) then.
+    // The writer checks the columns before its first byte. If it refuses them, a sink that was taken first gets its
+    // finish(false) then.
+    static const char two_targets[] = "COPY GRAPH writes the nodes and the relationships to two targets";
     if (rec.relationships != 0) {
         struct plan_expr first, second;
         CN_TRY(exec_object_get(st->ctx, rec.target, &first, sizeof first));
         CN_TRY(exec_object_get(st->ctx, rec.relationships, &second, sizeof second));
         if (first.kind == PLAN_EXPR_PARAM && second.kind == PLAN_EXPR_PARAM && first.arg == second.arg)
-            return export_fail(st, CN_ERR_ARGUMENT, "COPY GRAPH writes the nodes and the relationships to two targets");
+            return export_fail(st, CN_ERR_ARGUMENT, two_targets);
     }
     CN_TRY(target_open(st, rec.target, &st->out[0]));
     st->writer_open = true;
@@ -364,6 +400,10 @@ static cn_status export_start(exec_op *oper, struct export_state *st)
     if (rec.relationships == 0) return CN_OK;
     CN_TRY(target_open(st, rec.relationships, &st->out[1]));
     io_writer_pair(&st->writer, &st->out[1].sink);
+    // One path for both would publish the nodes, then fail on the relationships.
+    const cn_slice nodes = st->out[0].path, rels = st->out[1].path;
+    if (nodes.len != 0 && nodes.len == rels.len && memcmp(nodes.ptr, rels.ptr, nodes.len) == 0)
+        return export_fail(st, CN_ERR_ARGUMENT, two_targets);
     return CN_OK;
 }
 
@@ -377,37 +417,48 @@ static cn_status export_push(exec_op *oper, struct exec_batch *input)
     return io_writer_push(&st->writer, input);
 }
 
-/* Each spool to its host a slab at a time: each write waits for the host thread and is then called again. */
+cn_status ld_spool_send(struct tmp_stream *spool, const struct io_sink *host, struct tmp_reader *reader, bool *open,
+                        const mem_slab *piece, uint32_t *piece_len)
+{
+    if (!*open) {
+        CN_TRY(tmp_reader_open(spool, reader));
+        *open = true;
+    }
+    for (;;) {
+        if (*piece_len == 0) {
+            const cn_status status = tmp_stream_read(reader, piece->ptr, MEM_SLAB_BYTES, piece_len);
+            if (status == CN_EOF) break;
+            CN_TRY(status);
+        }
+        CN_TRY(host->write(host->ctx, piece->ptr, *piece_len));
+        *piece_len = 0;
+    }
+    tmp_reader_close(reader);
+    *open = false;
+    return CN_OK;
+}
+
 static cn_status export_drain(exec_op *oper, struct export_state *st)
 {
     if (st->piece.ptr == nullptr) CN_TRY(exec_op_slab(oper, &st->piece));
     for (; st->out_at < st->n_out; st->out_at++) {
         struct export_out *out = &st->out[st->out_at];
         if (!out->to_host) continue;
-        if (!st->reader_open) {
-            CN_TRY(tmp_reader_open(&out->spool, &st->spool_reader));
-            st->reader_open = true;
-        }
-        for (;;) {
-            if (st->piece_len == 0) {
-                const cn_status status =
-                    tmp_stream_read(&st->spool_reader, st->piece.ptr, MEM_SLAB_BYTES, &st->piece_len);
-                if (status == CN_EOF) break;
-                CN_TRY(status);
-            }
-            CN_TRY(out->host.write(out->host.ctx, st->piece.ptr, st->piece_len));
-            st->piece_len = 0;
-        }
-        tmp_reader_close(&st->spool_reader);
-        st->reader_open = false;
+        CN_TRY(ld_spool_send(&out->spool, &out->host, &st->spool_reader, &st->reader_open, &st->piece, &st->piece_len));
     }
     st->out_at = 0;
     return CN_OK;
 }
 
-/* The host sinks finished only once every one has all its bytes. */
-static cn_status export_finish_hosts(struct export_state *st)
+/* A target finishes only once every one has all its bytes: a host sink that fails leaves no file. */
+static cn_status export_finish_targets(struct export_state *st)
 {
+    for (uint32_t i = 0; i < st->n_out; i++) {
+        struct export_out *out = &st->out[i];
+        if (!out->written) continue;
+        out->written = false;
+        CN_TRY(out->path_sink.finish(out->path_sink.ctx, true));
+    }
     for (; st->out_at < st->n_out; st->out_at++)
         if (st->out[st->out_at].to_host) CN_TRY(st->out[st->out_at].host.finish(st->out[st->out_at].host.ctx, true));
     return CN_OK;
@@ -437,14 +488,14 @@ static cn_status export_run(exec_op *oper, struct export_state *st)
             st->rows = io_writer_rows(&st->writer);
             st->writer_open = false;
             CN_TRY(io_writer_close(&st->writer, true));
-            st->stage = st->out[0].to_host || st->out[1].to_host ? EX_DRAIN : EX_EMIT;
+            st->stage = st->out[0].to_host || st->out[1].to_host ? EX_DRAIN : EX_FINISH;
             break;
         case EX_DRAIN:
             CN_TRY(export_drain(oper, st));
             st->stage = EX_FINISH;
             break;
         case EX_FINISH:
-            CN_TRY(export_finish_hosts(st));
+            CN_TRY(export_finish_targets(st));
             st->stage = EX_EMIT;
             break;
         case EX_EMIT: return export_emit(oper, st);
@@ -470,8 +521,8 @@ static cn_status export_open(exec_op *oper, struct exec_ctx *ctx)
     return CN_OK;
 }
 
-/* A writer still open was not finished: its sink discards what it got. A host sink's finish(false) comes from the
- * host thread when the statement ends (20-c-api.md). */
+/* A writer that is still open was not finished, so its sink discards what it got. A host sink gets its finish(false)
+ * from the host thread when the statement ends (20-c-api.md). */
 static void export_close(exec_op *oper)
 {
     struct export_priv *priv = (struct export_priv *)(void *)oper->priv;
@@ -481,8 +532,10 @@ static void export_close(exec_op *oper)
     if (st->null_lob.tag == FMT_TAG_LOB_REF)
         lob_drop_temp(&st->ctx->run, (const lob_loc *)(const void *)st->null_lob.u.raw);
     if (st->reader_open) tmp_reader_close(&st->spool_reader);
-    for (uint32_t i = 0; i < 2; i++)
+    for (uint32_t i = 0; i < 2; i++) {
         if (st->out[i].spool_open) tmp_stream_drop(&st->out[i].spool);
+        if (st->out[i].written) (void)st->out[i].path_sink.finish(st->out[i].path_sink.ctx, false);
+    }
     if (st->piece.ptr != nullptr) exec_op_slab_put(oper, st->piece);
     exec_op_slab_put(oper, priv->state);
     priv->state = (mem_slab){0};
@@ -531,7 +584,7 @@ static cn_status transpose_row(exec_op *oper, int64_t group, int64_t col, uint64
     return exec_row_end_or_emit(oper, out);
 }
 
-/* The group's size row; the next group starts. */
+/* group's size row, the next group starts. */
 static cn_status transpose_header(exec_op *oper, struct transpose_state *st)
 {
     const val_ref null = {.tag = FMT_TAG_NULL};
@@ -613,18 +666,18 @@ static void transpose_close(exec_op *oper)
 
 cn_status ld_export_register(void)
 {
-    static const exec_vtab vtab = {export_open,  export_push,    export_finish_op, exec_no_park,
-                                   exec_no_park, exec_no_shrink, export_close};
-    static const exec_vtab transpose_vtab = {transpose_open, transpose_push, transpose_finish, transpose_park,
-                                             exec_no_park,   exec_no_shrink, transpose_close};
-    // A text writer holds the state, its buffer, the codec's output and the spool's tail, and for a whole graph or JSON
-    // its own state; Parquet's adds its own state, the page codec's output and the values, packed page and footer
-    // streams; Arrow's its own state and its body, validity, values and offsets streams. A transpose holds its output
-    // and its columns' notes.
+    static const exec_vtab vtab = {export_open,  export_push,  export_finish_op,
+                                   exec_no_park, exec_no_park, export_close};
+    static const exec_vtab transpose_vtab = {transpose_open, transpose_push, transpose_finish,
+                                             transpose_park, exec_no_park,   transpose_close};
+    // A text writer holds the state, its buffer, the output of the codec and the tail of the spool and, for a whole
+    // graph or JSON, its own state. The Parquet writer adds its own state, the output of the page codec, and the
+    // values, packed page and footer streams. The Arrow writer adds its own state and its body, validity, values and
+    // offsets streams. A transpose holds its output and the notes of its columns.
     const struct exec_op_decl text = {.min_slabs = 5, .want_slabs = 5, .flags = EXEC_OP_WRITES | EXEC_OP_BLOCKING};
     const struct exec_op_decl parquet = {.min_slabs = 8, .want_slabs = 8, .flags = EXEC_OP_WRITES | EXEC_OP_BLOCKING};
-    const struct exec_op_decl transpose = {.min_slabs = 2, .want_slabs = 2,
-                                           .flags = EXEC_OP_KEEPS_ORDER | EXEC_OP_PARK_INPUT};
+    const struct exec_op_decl transpose = {
+        .min_slabs = 2, .want_slabs = 2, .flags = EXEC_OP_KEEPS_ORDER | EXEC_OP_PARK_INPUT};
     CN_TRY(exec_op_register(PLAN_OP_FILE_WRITE, &vtab, &text));
     CN_TRY(exec_op_register(PLAN_OP_PARQUET_WRITE, &vtab, &parquet));
     return exec_op_register(PLAN_OP_PARQUET_TRANSPOSE, &transpose_vtab, &transpose);

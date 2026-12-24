@@ -1,5 +1,5 @@
-/* Exact counts against scans, property sets, the index-maintenance contract and writes resumed after a pending
- * freeze, over a real delta and transaction manager with a commit that stands in for ckpt's. */
+/* Exact counts against scans, property sets, the index-maintenance contract and writes resumed after a pending freeze,
+ * over a real delta and transaction manager with a commit that stands in for ckpt's. */
 #include <stdio.h>
 #include <string.h>
 
@@ -22,11 +22,11 @@ static cn_status test_commit(struct ckpt *ckpt, struct txn *txn, struct sch_wait
 /* A body runs in one turn, so it waits for the interning task, on another worker, by spinning. */
 static void spin(const struct sch_wait_desc *wait)
 {
-    while (atomic_load_explicit(wait->word, memory_order_acquire) == wait->value) SwitchToThread();
+    while (atomic_load_explicit(wait->word, memory_order_acquire) == wait->value) cn_test_yield();
 }
 
-/* A freezer marks the gate pending first (sch_gate_freeze), and every edit begin then returns CN_WAIT until it
- * leaves. The test raises the mark itself while no edit is open, which is where a real freezer would take the gate. */
+/* A freezer marks the gate pending first (sch_gate_freeze), and every edit begin then returns CN_WAIT until it leaves.
+ * The test raises the mark itself while no edit is open, which is where a real freezer would take the gate. */
 static uint32_t freeze_hits;
 
 static void freeze_raise(void)
@@ -256,7 +256,7 @@ static bool setup(void)
         names.set[mask] = set_id(txn, FMT_NAME_LABEL_SET, ids, n);
         ok = names.set[mask] != 0;
     }
-    // Every property set the scenario reaches exists already, so no write there waits for interning.
+    // Every property set that the scenario reaches exists already, so no write there waits for interning.
     names.pset_p = set_id(txn, FMT_NAME_PROP_SET, &names.p, 1);
     names.pset_q = set_id(txn, FMT_NAME_PROP_SET, &names.q, 1);
     names.pset_pq = set_id(txn, FMT_NAME_PROP_SET, (const uint64_t[]){names.p, names.q}, 2);
@@ -279,7 +279,7 @@ static uint32_t n_log, n_drops, inst_no, freeze_install, change_no, freeze_after
 static uint64_t spill_bytes;
 static bool resuming;
 
-/* The index's statement state: a stream it fills as a token stream would. */
+/* The statement state of the index: a stream that it fills as a token stream would. */
 struct idx_state {
     struct tmp_stream stream;
     bool open;
@@ -292,8 +292,8 @@ static cn_status idx_prepare(struct txn *, const struct cat_index *, const val_r
     return CN_OK;
 }
 
-/* Entries keyed by value, then owner: a change deletes the old one and puts the new one, each its own install. */
-// cppcheck-suppress constParameterCallback ; the index ops type fixes it
+/* Entries keyed by value, then by owner: a change deletes the old entry and puts the new one, each in its own
+ * install. */
 static cn_status idx_change(struct txn *txn, const struct cat_index *def, const struct store_owner *owner,
                             uint64_t prop, const val_ref *old_v, const val_ref *new_v, struct store_index_stmt *stmt,
                             const struct run_ctx *, struct store_wstate *wst, struct sch_wait_desc *wait,
@@ -431,7 +431,7 @@ static void quad_of(uint32_t quad, uint64_t spog[4])
     spog[3] = graphs[quad / 12];
 }
 
-/* The counts checked, in this order: nodes per label and in all, relationships per type and in all, quads in all,
+/* The counts checked, in this order: nodes per label and in all, relationships per type and in all, and quads in all,
  * per predicate and per named graph. */
 static void subjects(uint8_t stats[SUBJECTS], uint64_t first[SUBJECTS], uint64_t second[SUBJECTS])
 {
@@ -495,7 +495,7 @@ static void count_quad(void *ctx, cn_slice key)
     counts[11] += graph == 31;
 }
 
-/* The statistics, the scans and the model agree at txn's view. */
+/* The statistics, the scans and the model agree at the view of txn. */
 static bool counts_agree(struct txn *txn, const struct model *model)
 {
     int64_t want[SUBJECTS], scanned[SUBJECTS] = {0};
@@ -522,7 +522,7 @@ static void drop_rel(struct model *model, uint32_t idx)
     model->rel[idx] = model->rel[--model->n_rels];
 }
 
-/* One random write on txn, mirrored in m. */
+/* One random write on txn, mirrored in model. */
 static bool random_write(struct txn *txn, struct model *model, uint64_t *rng)
 {
     const uint64_t roll = bt_test_rand(rng), pick = bt_test_rand(rng), aux = bt_test_rand(rng);
@@ -736,7 +736,7 @@ struct owned {
     uint32_t n;
 };
 
-/* Rows whose key ends with the owner's id: KS_NPROP, KS_EPROP and KS_KEY all end so. */
+/* Rows whose key ends with the id of the owner. The keys of KS_NPROP, KS_EPROP and KS_KEY all end so. */
 static void count_owned(void *ctx, cn_slice key)
 {
     struct owned *own = ctx;
@@ -769,7 +769,8 @@ static uint32_t pmeta_rows(struct txn *txn, uint64_t node)
 static cn_status check_old(void *, struct store_update *rows, uint32_t n)
 {
     if (n != 2 || rows[0].value.tag != FMT_TAG_INTEGER || rows[0].value.u.i != 7 ||
-        rows[1].value.tag != FMT_TAG_INTEGER || rows[1].value.u.i != 1) return CN_ERR_INTERNAL;
+        rows[1].value.tag != FMT_TAG_INTEGER || rows[1].value.u.i != 1)
+        return CN_ERR_INTERNAL;
     rows[0].value = (val_ref){.tag = FMT_TAG_FLOAT, .u.f = 2.5};
     rows[1].value.u.i += 2;
     return CN_OK;
@@ -853,7 +854,7 @@ static void prop_body(void *, uint32_t, int *failed)
     CN_CHECK(store_detach_edges(txn, &detach, &wait, G, &group, 2) == CN_OK);
     CN_CHECK(!group.complete && group.n == 79 && stat(txn, STAT_RELS, 0, 0) == 2);
     CN_CHECK(props_equal(txn, &rowner, &rref));
-    // The delete takes every property, index and meta-property entry of the node, and its relationship's.
+    // The delete takes every property, index and meta-property entry of the node, and those of its relationship.
     CN_CHECK(node_delete(txn, node, true) == CN_OK);
     struct seen_props seen = {0};
     CN_CHECK(stat(txn, STAT_RELS, 0, 0) == 0);
@@ -884,7 +885,7 @@ CN_TEST(u_model_prop_set)
 
 /* ---- the scenario that waits ---- */
 
-/* What one run leaves: everything a run with waits must repeat exactly. */
+/* What one run leaves: everything that a run with waits must repeat exactly. */
 struct result {
     uint64_t redo_hash, redo_n, delta_hash, delta_n;
     int64_t stats[9];
@@ -908,7 +909,7 @@ static void hash_u64(uint64_t *hash, uint64_t val)
     hash_bytes(hash, bytes, 8);
 }
 
-/* The stand-in commit, reading the sealed redo list as the leader would before publishing. */
+/* The stand-in commit, which reads the sealed redo list as the leader would before publishing. */
 static bool commit_redo(struct txn *txn, uint64_t *hash, uint64_t *n)
 {
     static struct txn_redo_iter iter;
@@ -949,7 +950,7 @@ static bool commit_redo(struct txn *txn, uint64_t *hash, uint64_t *n)
     return true;
 }
 
-/* Every delta entry, versions and tombstones included, in key order. */
+/* Each delta entry, including versions and tombstones, in key order. */
 static bool delta_hash(struct txn *txn, uint64_t *hash, uint64_t *n)
 {
     static bt_cursor cur;
@@ -990,7 +991,7 @@ static void count_entry(void *ctx, cn_slice key)
     hash[1]++;
 }
 
-/* The recording index's visible entries of index def: the last value of the key, and how many. */
+/* The visible entries of index def in the recording index: the last value of the key, and how many there are. */
 struct entries_seen {
     uint64_t n, value, owner;
 };
@@ -1026,8 +1027,8 @@ static val_ref int_of(int64_t val)
     return (val_ref){.tag = FMT_TAG_INTEGER, .u.i = val};
 }
 
-/* Every write call once, with an index on the property: entries, changes, label coverage moving both ways, a
- * relationship's index, quads, a named graph, and deletes that reach the index before their installs. */
+/* Every write call once, with an index on the property: entries, changes, label coverage moving both ways, the index of
+ * a relationship, quads, a named graph, and deletes that reach the index before their installs. */
 static void scenario_body(void *, uint32_t, int *failed)
 {
     CN_CHECK(setup());
@@ -1107,7 +1108,7 @@ static bool run_scenario(uint32_t at_call, uint32_t at_install, uint32_t after_c
     return ok;
 }
 
-/* The exact changes the scenario makes, in order, as a run without waits sees them. */
+/* The exact changes that the scenario makes, in order, as a run without waits sees them. */
 static bool log_expected(const struct result *got)
 {
     const uint64_t node_a = got->log[0].owner, node_b = got->log[3].owner, rel = got->log[4].owner,
@@ -1141,8 +1142,8 @@ CN_TEST(u_store_wait_resume)
         if (freeze_hits != 1 || !same_result(&res, &base)) printf("  freeze before call %u\n", k);
         CN_CHECK(freeze_hits == 1 && same_result(&res, &base));
     }
-    // A freeze that comes right after an index change meets the edits that follow inside the same call: a delete's
-    // installs after its index changes, the next coverage change of a label change.
+    // A freeze that comes right after an index change meets the edits that follow inside the same call: the installs of
+    // a delete after its index changes, or the next coverage change of a label change.
     for (uint32_t k = 1; k <= changes; k++) {
         CN_CHECK(run_scenario(0, 0, k));
         if (freeze_hits != 1 || !same_result(&res, &base)) printf("  freeze after index change %u\n", k);
@@ -1179,8 +1180,8 @@ static void contract_body(void *, uint32_t, int *failed)
     CN_CHECK(seen.n == 1 && seen.value == 12 && seen.owner == node_x);
     txn_rollback(view);
 
-    // A failed statement: its entries vanish with it, and stmt_drop gives back every extent the index took. The first
-    // change takes the transaction's own redo extent, so only the second one's spill is the index's.
+    // A failed statement: its entries vanish with it, and stmt_drop gives back every extent that the index took. The
+    // first change takes the transaction's own redo extent, so only the spill of the second one is the index's.
     txn = begin_stmt();
     CN_CHECK(txn != nullptr && store_index_register(txn, &fixture.b.ctx, IDX_KIND, &node_def) == CN_OK);
     CN_CHECK(prop_set(txn, &owner_x, names.p, &val_d) == CN_OK);
@@ -1203,12 +1204,12 @@ static void contract_body(void *, uint32_t, int *failed)
 
 CN_TEST(u_model_index_contract)
 {
-    // Every change reaches the index once, label-only coverage moves and deletes included (log_expected).
+    // Every change reaches the index once, including label-only coverage moves and deletes (log_expected).
     CN_CHECK(run_scenario(0, 0, 0) && freeze_hits == 0 && log_expected(&res));
     base = res;
     const uint32_t installs = res_installs;
     CN_CHECK(installs == 13);
-    // on_change meets the freeze at each of its installs, after its append: resumed with prep->done, it makes each
+    // on_change meets the freeze at each of its installs, after its append. Resumed with prep->done, it makes each
     // install and append once.
     for (uint32_t k = 1; k <= installs; k++) {
         CN_CHECK(run_scenario(0, k, 0));

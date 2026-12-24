@@ -1,13 +1,11 @@
 /* Helpers for the log tests, on the real OS and on os_sim: a scheduler over a memory runtime, bodies run as worker
- * tasks, a database file holding a log run, transactions written through a batch, and the scan read back. */
+ * tasks, a database file that holds a log run, transactions written through a batch, and the scan that reads them
+ * back. */
 #ifndef CN_LOG_TEST_H
 #define CN_LOG_TEST_H
 
 #include "cn_test.h"
 #include "log_internal.h"
-
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
 
 enum : uint32_t { LOG_TEST_TASKS_MAX = 32, LOG_TEST_BLOCKS = 1024, LOG_TEST_SLABS = 4 };
 
@@ -19,7 +17,7 @@ struct log_test {
     uint8_t *scan_block;
     uint8_t *scratch;
     os_file *file;
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     struct fmt_root root;
     struct log log;
 };
@@ -29,7 +27,7 @@ static inline uint64_t log_test_fixed_bytes(uint32_t, uint32_t n_workers, uint32
     return (2ull << 20) + (2ull * n_workers + 4) * MEM_SLAB_BYTES;
 }
 
-/* A root naming epoch log_epoch of a log run of log_blocks blocks, after commit ckpt_csn. */
+/* A root that names epoch log_epoch of a log run of log_blocks blocks, after commit ckpt_csn. */
 static inline struct fmt_root log_test_root(uint64_t log_epoch, uint32_t log_blocks, uint64_t ckpt_csn)
 {
     struct fmt_root root = {.log_epoch = log_epoch, .log_blocks = log_blocks, .ckpt_csn = ckpt_csn};
@@ -62,17 +60,17 @@ static inline void log_test_stop(struct log_test *test)
     if (test->memory != nullptr) os_mem_release(test->memory, (uint64_t)LOG_TEST_SLABS * MEM_SLAB_BYTES);
 }
 
-/* A new database file whose size covers the root's log run; the log is opened on it. */
+/* A new database file whose size covers the root's log run. The log is opened on it. */
 static inline cn_status log_test_create(struct log_test *test, const char *name, struct fmt_root root)
 {
 #ifdef LOG_TEST_SIM
     // A name that carries its volume ("D:\\x") lands there.
-    snprintf(test->path, MAX_PATH, "%s%s.db", strchr(name, ':') != nullptr ? "" : "C:\\", name);
+    snprintf(test->path, CN_TEST_PATH, "%s%s.db", strchr(name, ':') != nullptr ? "" : "C:\\", name);
 #else
-    char cwd[MAX_PATH];
-    GetCurrentDirectoryA(MAX_PATH, cwd);
-    snprintf(test->path, MAX_PATH, "%s\\log_%s_%lu.db", cwd, name, GetCurrentProcessId());
-    DeleteFileA(test->path);
+    char cwd[CN_TEST_PATH];
+    cn_test_cwd(cwd, sizeof cwd);
+    snprintf(test->path, CN_TEST_PATH, "%s/log_%s_%lu.db", cwd, name, cn_test_pid());
+    cn_test_remove(test->path);
 #endif
     test->root = root;
     CN_TRY(os_file_open(test->path, OS_READ | OS_WRITE | OS_CREATE_NEW | OS_DIRECT, &test->file, nullptr));
@@ -96,7 +94,7 @@ static inline void log_test_close(struct log_test *test)
     if (test->file != nullptr) os_file_close(test->file);
     test->file = nullptr;
 #ifndef LOG_TEST_SIM
-    DeleteFileA(test->path);
+    cn_test_remove(test->path);
 #endif
 }
 
@@ -117,7 +115,7 @@ static enum sch_turn_result log_test_turn(void *state, struct sch_wait_desc *, c
     return SCH_DONE;
 }
 
-/* Runs body as n_tasks worker tasks, given their index, and returns once all ended; false if any failed. */
+/* Runs body as n_tasks worker tasks, each given its index, and returns once all have ended. False if any failed. */
 static inline bool log_test_run(struct log_test *test, uint32_t n_tasks, log_test_body *body, void *arg)
 {
     struct log_test_call calls[LOG_TEST_TASKS_MAX];
@@ -146,13 +144,13 @@ static inline cn_status log_test_io(struct log_test *test, uint8_t direction, ui
     return req.status == CN_OK && req.done_len != FMT_PAGE_SIZE ? CN_ERR_IO : req.status;
 }
 
-/* The byte at offset of value number value_id. */
+/* The byte at offset value number value_id. */
 static inline uint8_t log_test_value_byte(uint64_t value_id, uint64_t offset)
 {
     return (uint8_t)(value_id * 31 + offset * 7 + (offset >> 8));
 }
 
-/* One transaction appended to a batch: its records, checksum and change count. */
+/* One transaction appended to a batch. It contains its records, its checksum and its change count. */
 struct log_test_txn {
     struct log_batch *batch;
     uint64_t txn_id;
@@ -183,7 +181,7 @@ static inline void log_test_begin_txn(struct log_test_txn *txn, struct log_batch
     log_test_put_record(txn, &(struct fmt_log_record){.type = FMT_REC_TXN_BEGIN, .txn_id = txn_id, .nonce = ~txn_id});
 }
 
-/* A PUT whose value is value_len bytes of value_id's pattern, sent in pieces of piece bytes. */
+/* A PUT whose value consists of value_len bytes of value_id's pattern, split into pieces of piece bytes. */
 static inline void log_test_put_value(struct log_test_txn *txn, cn_slice key, uint64_t value_id, uint64_t value_len,
                                       uint32_t piece)
 {
@@ -216,7 +214,7 @@ static inline cn_status log_test_commit_txn(struct log_test_txn *txn, uint64_t c
     return txn->status;
 }
 
-/* The test's standard key for record number n: keyspace 0x0102 then n as 8 bytes, key_len bytes in all. */
+/* The test's standard key for record number n: keyspace 0x0102, then n as 8 bytes, key_len bytes in all. */
 static inline cn_slice log_test_key(uint8_t *buf, uint64_t n, uint32_t key_len)
 {
     CN_ASSERT(key_len >= 10 && key_len <= FMT_KEY_MAX);
@@ -227,7 +225,7 @@ static inline cn_slice log_test_key(uint8_t *buf, uint64_t n, uint32_t key_len)
     return (cn_slice){buf, key_len};
 }
 
-/* The shape of the test workload's transaction number txn_number: a few records, sometimes a long key, a value that
+/* The shape of transaction number txn_number of the test workload: a few records, sometimes a long key, a value that
  * crosses many blocks, an ADD and a SEQ. */
 struct log_test_shape {
     uint32_t puts;
@@ -283,7 +281,7 @@ static inline cn_status log_test_write_txn(struct log_batch *batch, uint64_t txn
     return log_test_commit_txn(&txn, csn);
 }
 
-/* Writes transactions [first, first + count) as one batch, csns from csn. */
+/* Writes transactions [first, first + count) as one batch, with csns from csn. */
 static inline cn_status log_test_write_batch(struct log *log, uint64_t first, uint32_t count, uint64_t csn,
                                              uint32_t piece)
 {
@@ -302,7 +300,7 @@ static inline cn_status log_test_write_batch(struct log *log, uint64_t first, ui
     return log_batch_write_sync(&batch);
 }
 
-/* Reads every record of the scan's next transaction back and checks it is transaction txn_number with its csn. */
+/* Reads back every record of the scan's next transaction and checks that it is transaction txn_number with its csn. */
 static inline bool log_test_read_txn(struct log_scan *scan, uint64_t txn_number, uint64_t csn)
 {
     struct log_txn_view view;
@@ -318,7 +316,7 @@ static inline bool log_test_read_txn(struct log_scan *scan, uint64_t txn_number,
         if (log_scan_next_record(scan, &head, &value) != CN_OK || head.type != FMT_REC_PUT ||
             head.key.len != want.len || memcmp(head.key.ptr, want.ptr, want.len) != 0 || value.len != shape.value_len)
             return false;
-        // Odd strides and offsets, so pieces start and end inside blocks.
+        // Odd strides and offsets, so that pieces start and end inside blocks.
         for (uint64_t at = 0; at < value.len;) {
             uint32_t n = 0;
             if (value.read_at(&value, at, chunk, 2499, &n) != CN_OK || n == 0) return false;

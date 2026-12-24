@@ -195,7 +195,7 @@ class GraphSON(unittest.TestCase):
         self.assertEqual([eid for eid, _, _, v, _ in graph.edges if v == 3], [9, 11, 12])
         ids = {vertex[0]: 100 + vertex[0] for vertex in graph.vertices}
         statements = list(gremlin.load_statements(graph, ids))
-        # 6 vertices, then one statement per label: the 4 created edges, the 2 knows edges
+        # 6 vertices, then one statement per label: the 4 created edges, then the 2 knows edges
         self.assertEqual(len(statements), 8)
         self.assertTrue(statements[0][0].endswith("RETURN id(n)"))
         self.assertEqual(len(statements[6][1]["rows"]), 4)

@@ -1,4 +1,4 @@
-/* LZ4: raw blocks (Parquet LZ4_RAW), Hadoop framing (Parquet LZ4) and the LZ4 frame format (Arrow IPC), streaming
+/* LZ4: raw blocks (Parquet LZ4_RAW), Hadoop framing (Parquet LZ4) and the LZ4 frame format (Arrow IPC), all streaming
  * over io_hist. */
 #include "io_internal.h"
 
@@ -24,16 +24,6 @@ enum : uint8_t {
 };
 enum : uint32_t { LZ4_MAGIC = 0x184D2204u, LZ4_WINDOW = 65535 };
 
-static uint32_t rd32le(const uint8_t *bytes)
-{
-    return (uint32_t)bytes[0] | (uint32_t)bytes[1] << 8 | (uint32_t)bytes[2] << 16 | (uint32_t)bytes[3] << 24;
-}
-
-static uint32_t rd32be(const uint8_t *bytes)
-{
-    return (uint32_t)bytes[0] << 24 | (uint32_t)bytes[1] << 16 | (uint32_t)bytes[2] << 8 | (uint32_t)bytes[3];
-}
-
 void io_lz4_open(struct io_codec_state *codec)
 {
     struct io_lz4_dec *dec = &codec->u.lz4;
@@ -43,7 +33,7 @@ void io_lz4_open(struct io_codec_state *codec)
     dec->field_need = codec->codec == IO_CODEC_LZ4_HADOOP ? 8 : 4;
 }
 
-/* The decoding step's cursor over this call's input and output. */
+/* The decoding step's cursor over the input and output of this call. */
 struct lz4_step {
     struct io_codec_state *codec;
     struct io_lz4_dec *dec;
@@ -91,7 +81,7 @@ static void field_next(struct io_lz4_dec *dec, uint8_t need)
     dec->field_need = need;
 }
 
-/* Output produced by the block counts against its room and the frame checksum. */
+/* Counts output produced by the block against its room, and adds it to the frame checksum. */
 static cn_status step_emit(struct lz4_step *step, uint32_t n)
 {
     step->out += n;
@@ -118,7 +108,7 @@ static cn_status step_extend(struct lz4_step *step, uint64_t *length, bool *comp
     return CN_OK;
 }
 
-/* The end of a block's stored bytes, at a sequence boundary or in the middle of one. */
+/* The end of a block's stored bytes, at a sequence boundary or in the middle of a sequence. */
 static cn_status block_end(struct lz4_step *step)
 {
     struct io_lz4_dec *dec = step->dec;
@@ -204,7 +194,7 @@ static cn_status step_sequence(struct lz4_step *step, bool *progress)
     return CN_OK;
 }
 
-/* Frame header after the magic: FLG, BD, optional content size and dictionary id, header checksum. */
+/* The frame header after the magic: FLG, BD, the optional content size and dictionary id, and the header checksum. */
 static cn_status frame_descriptor(struct lz4_step *step)
 {
     struct io_lz4_dec *dec = step->dec;
@@ -259,8 +249,8 @@ static cn_status block_size(struct lz4_step *step)
 {
     struct io_lz4_dec *dec = step->dec;
     if (step->codec->codec == IO_CODEC_LZ4_HADOOP) {
-        uint32_t decoded = rd32be(dec->field);
-        uint32_t stored = rd32be(dec->field + 4);
+        uint32_t decoded = base_be32(dec->field);
+        uint32_t stored = base_be32(dec->field + 4);
         dec->room_left = decoded;
         dec->block_left = stored;
         dec->reach_start = step->codec->produced;
@@ -270,7 +260,7 @@ static cn_status block_size(struct lz4_step *step)
         if (stored == 0) return io_codec_corrupt(step->codec, "lz4 Hadoop block is empty");
         return CN_OK;
     }
-    uint32_t word = rd32le(dec->field);
+    uint32_t word = base_le32(dec->field);
     if (word == 0) {
         if (dec->flags & FLG_CONTENT_SUM) {
             dec->phase = PHASE_CONTENT_SUM;
@@ -292,7 +282,7 @@ static cn_status block_size(struct lz4_step *step)
     return CN_OK;
 }
 
-/* One step of whatever phase is current; progress false means it waits for input or output room. */
+/* One step of the current phase; progress is false when it waits for input or output room. */
 static cn_status lz4_phase(struct lz4_step *step, bool *progress)
 {
     struct io_lz4_dec *dec = step->dec;
@@ -335,7 +325,7 @@ static cn_status lz4_phase(struct lz4_step *step, bool *progress)
     }
     switch (dec->phase) {
     case PHASE_MAGIC: {
-        uint32_t magic = rd32le(dec->field);
+        uint32_t magic = base_le32(dec->field);
         if ((magic & 0xFFFFFFF0u) == 0x184D2A50u) {
             dec->phase = PHASE_SKIP_SIZE;
             field_next(dec, 4);
@@ -351,17 +341,17 @@ static cn_status lz4_phase(struct lz4_step *step, bool *progress)
     case PHASE_FRAME_REST: return frame_rest(step);
     case PHASE_BLOCK_SIZE: return block_size(step);
     case PHASE_BLOCK_SUM:
-        if (rd32le(dec->field) != io_xxh32_final(&dec->block_xxh))
+        if (base_le32(dec->field) != io_xxh32_final(&dec->block_xxh))
             return io_codec_corrupt(step->codec, "lz4 block checksum mismatch");
         dec->phase = PHASE_BLOCK_SIZE;
         field_next(dec, 4);
         return CN_OK;
     case PHASE_CONTENT_SUM:
-        if (rd32le(dec->field) != io_xxh32_final(&dec->content_xxh))
+        if (base_le32(dec->field) != io_xxh32_final(&dec->content_xxh))
             return io_codec_corrupt(step->codec, "lz4 content checksum mismatch");
         return frame_end(step);
     default:
-        dec->skip_left = rd32le(dec->field);
+        dec->skip_left = base_le32(dec->field);
         dec->phase = PHASE_SKIP;
         return CN_OK;
     }

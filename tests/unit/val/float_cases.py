@@ -79,7 +79,7 @@ def literal(text: str) -> str:
 
 
 def main() -> None:
-    rng = random.Random(20261204)  # noqa: S311 - a fixed seed keeps the cases reproducible; nothing here is secret
+    rng = random.Random(20261204)
     parse_lines = []
     texts = [random_text(rng) for _ in range(PARSE_CASES)]
     for _ in range(HALFWAY_CASES // 4):

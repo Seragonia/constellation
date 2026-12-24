@@ -99,12 +99,6 @@ CN_TEST(u_base_leb128_reject)
 CN_TEST(u_base_narrow)
 {
     uint32_t word = 1;
-    uint16_t half = 1;
-    uint8_t byte = 1;
     CN_CHECK(base_narrow_u32(UINT32_MAX, &word) && word == UINT32_MAX);
     CN_CHECK(!base_narrow_u32((uint64_t)UINT32_MAX + 1, &word) && word == 0);
-    CN_CHECK(base_narrow_u16(UINT16_MAX, &half) && half == UINT16_MAX);
-    CN_CHECK(!base_narrow_u16(UINT16_MAX + 1, &half) && half == 0);
-    CN_CHECK(base_narrow_u8(UINT8_MAX, &byte) && byte == UINT8_MAX);
-    CN_CHECK(!base_narrow_u8(UINT8_MAX + 1, &byte) && byte == 0);
 }

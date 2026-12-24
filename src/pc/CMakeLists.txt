@@ -16,7 +16,7 @@ if(pc_sim_srcs)
     list(TRANSFORM ${m}_srcs PREPEND ${CMAKE_SOURCE_DIR}/src/${m}/)
   endforeach()
   list(TRANSFORM PC_SOURCES PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/)
-  add_executable(unit_pc_sim ${pc_sim_srcs} ${CMAKE_SOURCE_DIR}/tests/unit/cn_test.c ${PC_SOURCES} ${tmp_srcs}
+  add_executable(unit_pc_sim ${pc_sim_srcs} ${CN_TEST_MAIN} ${PC_SOURCES} ${tmp_srcs}
                              ${buf_srcs} ${mem_srcs} ${sch_srcs})
   target_include_directories(unit_pc_sim PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit ${CMAKE_SOURCE_DIR}/tests/unit/buf
                                                  ${CMAKE_SOURCE_DIR}/tests/unit/tmp ${CMAKE_SOURCE_DIR}/tests/unit/pc

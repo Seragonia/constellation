@@ -11,7 +11,7 @@ CN_TEST(u_recover_create_reopen)
     CN_CHECK(tst->info.dropped_from_block == LOG_SCAN_ACCEPT_NONE && ckpt_halted(tst->ckp) == CN_OK);
     CN_CHECK(ckpt_txn_mgr(tst->ckp) != nullptr && ckpt_corruption_page(tst->ckp) == 0);
     uint64_t writes = ck_writes(), sync_before = os_sim_calls(OS_SIM_CALL_SYNC);
-    // Nothing to repair: R4's one sync, no root written.
+    // Nothing to repair: only R4's one sync, and no root written.
     CN_CHECK(ck_recover(tst, 0) == CN_OK && ck_writes() - writes == 1 &&
              os_sim_calls(OS_SIM_CALL_SYNC) - sync_before == 1);
     CN_CHECK(ck_recover(tst, CKPT_OPEN_READ_ONLY) == CN_OK);
@@ -30,7 +30,7 @@ CN_TEST(u_recover_version_refuse)
         CN_CHECK(ck_writes() == writes && tst->ckp == nullptr);
         ck_stop(tst);
     }
-    // An unknown feature_ro_compat bit: read-write refused before any write, read-only allowed.
+    // An unknown feature_ro_compat bit: a read-write open is refused before any write, and a read-only one is allowed.
     CN_CHECK(ck_start(tst, 2, "C:\\ck.db") && ck_create(tst));
     ck_slot_edit(tst, 0, 2);
     uint64_t writes = ck_writes();
@@ -39,7 +39,7 @@ CN_TEST(u_recover_version_refuse)
     ck_stop(tst);
 }
 
-/* Worker: the slots of a new database written whole at the device's slot size. */
+/* Worker: the slots of a new database, written whole at the device's slot size. */
 static void sector_file_body(void *arg, uint32_t, int *failed)
 {
     struct ck_test *tst = arg;
@@ -89,7 +89,7 @@ CN_TEST(f_recover_unreadable_slot)
         CN_CHECK(ck_start(tst, 4, "C:\\ck.db") && ck_create(tst));
         ck_detach(tst);
         CN_CHECK(ck_attach(tst, false) == CN_OK);
-        // The slot's read and its retry fail: the other slot is used, and a read-write open rewrites this one.
+        // The read of the slot and its retry fail: the other slot is used, and a read-write open rewrites this one.
         uint64_t reads = os_sim_calls(OS_SIM_CALL_READ);
         uint64_t first = reads + 1 + slot;
         os_sim_fail_nth(OS_SIM_CALL_READ, first, OS_SIM_FAIL, CN_ERR_IO, false);
@@ -99,7 +99,7 @@ CN_TEST(f_recover_unreadable_slot)
         CN_CHECK(buf_test_run(&tst->base, 1, recover_body, tst) && tst->status == CN_OK);
         CN_CHECK(tst->info.slot_used == 1 - slot && tst->info.slots_repaired &&
                  os_sim_calls(OS_SIM_CALL_WRITE) > writes);
-        // R3 rewrites the slot before the log scan: an open the scan then refuses has already written it.
+        // R3 rewrites the slot before the log scan, so an open that the scan then refuses has already written it.
         ck_detach(tst);
         CN_CHECK(ck_attach(tst, false) == CN_OK);
         reads = os_sim_calls(OS_SIM_CALL_READ);
@@ -147,20 +147,20 @@ CN_TEST(f_recover_accept_log_loss)
     CN_CHECK(ck_start(tst, 7, "C:\\ck.db") && ck_create(tst));
     ck_detach(tst);
     CN_CHECK(ck_attach(tst, false) == CN_OK);
-    // Block 0 is the candidate batch of an empty log: refused, naming it.
+    // Block 0 is the candidate batch of an empty log: the open is refused and names it.
     fail_block0(os_sim_calls(OS_SIM_CALL_READ));
     tst->flags = 0;
     uint64_t writes = ck_writes();
     CN_CHECK(buf_test_run(&tst->base, 1, recover_body, tst) && tst->status == CN_ERR_IO && tst->err.position == 0);
     CN_CHECK(ck_writes() - writes <= 1);
-    // The flag naming another block opens as without it.
+    // The flag that names another block opens as it would without the flag.
     ck_detach(tst);
     CN_CHECK(ck_attach(tst, false) == CN_OK);
     fail_block0(os_sim_calls(OS_SIM_CALL_READ));
     tst->flags = CKPT_OPEN_ACCEPT_LOG_LOSS;
     tst->deps.accept_log_loss_block = 1;
     CN_CHECK(buf_test_run(&tst->base, 1, recover_body, tst) && tst->status == CN_ERR_IO);
-    // Naming block 0: opens, zeroes the block, and the next plain open reads it.
+    // With block 0 named, the open succeeds and zeroes the block, and the next plain open reads it.
     ck_detach(tst);
     CN_CHECK(ck_attach(tst, false) == CN_OK);
     fail_block0(os_sim_calls(OS_SIM_CALL_READ));
@@ -189,14 +189,14 @@ static void write_log_body(void *arg, uint32_t, int *failed)
 
 static uint64_t ck_base_csn;
 
-/* Transaction 1 of the workload logged next = its csn, two past the created file's, for (FMT_SEQ_TXN, 1). */
+/* Transaction 1 of the workload logged next = its csn, two past that of the created file, for (FMT_SEQ_TXN, 1). */
 static void seq_txn_body(void *arg, uint32_t, int *failed)
 {
     uint64_t next = 0;
     CN_CHECK(ckpt_seq_peek(arg, FMT_SEQ_TXN, 1, &next) == CN_OK && next == ck_base_csn + 2);
 }
 
-/* Transaction 0 (id 1000) replays as T' = bound = 1002 with statement 0: its ADD key holds that suffix. */
+/* Transaction 0 (id 1000) replays as T' = bound = 1002 with statement 0, and its ADD key holds that suffix. */
 static void replayed_body(void *arg, uint32_t, int *failed)
 {
     struct ckpt *ckp = arg;
@@ -224,9 +224,11 @@ CN_TEST(u_recover_image_only)
     CN_CHECK(ck_recover(tst, CKPT_OPEN_IMAGE_ONLY) == CN_ERR_ARGUMENT);
     uint64_t writes = ck_writes();
     CN_CHECK(ck_recover(tst, CKPT_OPEN_READ_ONLY) == CN_ERR_RECOVERY_REQUIRED);
+    CN_CHECK(strcmp(tst->err.message,
+                    "the log holds commits to replay: open read-write, or read-only with CN_OPEN_IMAGE_ONLY") == 0);
     CN_CHECK(ck_recover(tst, CKPT_OPEN_READ_ONLY | CKPT_OPEN_IMAGE_ONLY) == CN_OK && tst->info.log_ignored);
     CN_CHECK(ck_writes() == writes);
-    // The read-write open replays both transactions and moves the log epoch; the next open finds no batch.
+    // The read-write open replays both transactions and moves the log epoch. The next open finds no batch.
     CN_CHECK(ck_recover(tst, 0) == CN_OK && tst->info.batches == 1 && tst->info.txns == 2);
     CN_CHECK(buf_test_run(&tst->base, 1, seq_txn_body, tst->ckp) &&
              buf_test_run(&tst->base, 1, replayed_body, tst->ckp));
@@ -304,4 +306,126 @@ CN_TEST(f_recover_crash_in_recover)
             if (!crashed) break;
         }
     }
+}
+
+enum : uint32_t { SEQ_GRAPHS = 100 };
+enum : uint64_t { SEQ_SMALL_ARENA = 1ull << 20 };
+
+struct seq_many {
+    struct txn *txn;
+    cn_status status;
+};
+
+/* Worker: one statement that takes a node id of each graph 1 to SEQ_GRAPHS, so the commit logs that many SEQ records.
+ */
+static void seq_many_body(void *arg, uint32_t, int *failed)
+{
+    struct seq_many *job = arg;
+    uint32_t stmt = 0;
+    job->status = txn_stmt_begin(job->txn, true, &stmt);
+    for (uint64_t graph = 1; graph <= SEQ_GRAPHS && job->status == CN_OK; graph++) {
+        struct sch_wait_desc wait = {0};
+        uint64_t first = 0;
+        job->status = txn_seq_take(job->txn, FMT_SEQ_NODE, graph, 1, &wait, &first);
+        CN_CHECK(job->status != CN_OK || first == 1);
+    }
+    job->status = txn_stmt_end(job->txn, job->status);
+}
+
+/* Worker: every graph's next node id is 2, the take logged before the crash. */
+static void seq_many_check_body(void *arg, uint32_t, int *failed)
+{
+    struct ckpt *ckp = arg;
+    for (uint64_t graph = 1; graph <= SEQ_GRAPHS; graph++) {
+        uint64_t next = 0;
+        CN_CHECK(ckpt_seq_peek(ckp, FMT_SEQ_NODE, graph, &next) == CN_OK && next == 2);
+    }
+}
+
+/* ck_recover with the sequence table sized for an arena of arena_bytes. */
+static cn_status recover_arena(struct ck_test *tst, uint64_t arena_bytes)
+{
+    ck_detach(tst);
+    CN_TRY(ck_attach(tst, false));
+    tst->deps.arena_bytes = arena_bytes;
+    tst->flags = 0;
+    if (!buf_test_run(&tst->base, 1, recover_body, tst)) return CN_ERR_INTERNAL;
+    if (tst->status == CN_OK) CN_TRY(store_start(ckpt_store(tst->ckp)));
+    return tst->status;
+}
+
+/* A log written at the full arena changes more sequences than the table of a small arena holds: recovery there puts
+ * them in the tree it publishes and opens, also after a crash in the middle of that recovery, and every next id
+ * survives. */
+CN_TEST(f_recover_seq_small_arena)
+{
+    struct ck_test *tst = &ck_test;
+    bool verified = false;
+    CN_CHECK(ck_start(tst, 52, "C:\\ck.db") && ck_create(tst));
+    CN_CHECK(os_file_create_durable(tst->file, tst->path, &verified) == CN_OK && ck_recover(tst, 0) == CN_OK);
+    CN_CHECK(tst->ckp->n_seqs > SEQ_GRAPHS);
+    struct seq_many job = {.txn = ck_txn_put(tst, 3, 100)};
+    CN_CHECK(job.txn != nullptr && buf_test_run(&tst->base, 1, seq_many_body, &job) && job.status == CN_OK);
+    CN_CHECK(ck_commit(tst, job.txn, nullptr) == CN_OK && tst->ckp->log.next_block > 0);
+    // Crash, then crash again at the first write of the small open's recovery.
+    os_sim_crash(OS_SIM_CRASH_LOSE, 0);
+    CN_CHECK(ck_temp_reopen(tst));
+    os_sim_crash_at(OS_SIM_CALL_WRITE, os_sim_calls(OS_SIM_CALL_WRITE) + 1, OS_SIM_CRASH_LOSE, 0);
+    CN_CHECK(recover_arena(tst, SEQ_SMALL_ARENA) != CN_OK);
+    os_sim_fail_clear();
+    CN_CHECK(ck_temp_reopen(tst));
+    CN_CHECK(recover_arena(tst, SEQ_SMALL_ARENA) == CN_OK && tst->info.txns == 1 && tst->ckp->n_seqs < SEQ_GRAPHS);
+    CN_CHECK(buf_test_run(&tst->base, 1, seq_many_check_body, tst->ckp));
+    CN_CHECK(recover_arena(tst, SEQ_SMALL_ARENA) == CN_OK && tst->info.batches == 0);
+    CN_CHECK(buf_test_run(&tst->base, 1, seq_many_check_body, tst->ckp));
+    ck_stop(tst);
+}
+
+/* Worker: block 1 of the log run holds a written page, which os_sim then makes unreadable. */
+static void damage_block1_body(void *arg, uint32_t, int *failed)
+{
+    struct ck_test *tst = arg;
+    const uint64_t offset = FMT_LOG_RUN_OFFSET + FMT_PAGE_SIZE;
+    memset(tst->base.scratch, 0x5A, FMT_PAGE_SIZE);
+    os_io req = {
+        .file = tst->file, .offset = offset, .buf = tst->base.scratch, .len = FMT_PAGE_SIZE, .op = OS_IO_WRITE};
+    os_io *one = &req;
+    CN_CHECK(os_io_submit(&one, 1) == CN_OK);
+    sch_wait_io(tst->base.sch, &req);
+    CN_CHECK(req.status == CN_OK && os_file_sync(tst->file) == CN_OK);
+    os_sim_unreadable(tst->file, offset, FMT_PAGE_SIZE);
+}
+
+static cn_status recover_accept(struct ck_test *tst, uint32_t flags, uint64_t accept_block)
+{
+    ck_detach(tst);
+    CN_TRY(ck_attach(tst, false));
+    tst->flags = flags;
+    tst->deps.accept_log_loss_block = accept_block;
+    if (!buf_test_run(&tst->base, 1, recover_body, tst)) return CN_ERR_INTERNAL;
+    return tst->status;
+}
+
+/* A good batch in block 0 and block 1 unreadable on every read: the open refuses, naming block 1; the flag naming any
+ * other block changes nothing; naming block 1 replays block 0, drops from 1 and zeroes it, and the next open is plain.
+ */
+CN_TEST(f_recover_accept_loss_after_batch)
+{
+    struct ck_test *tst = &ck_test;
+    CN_CHECK(ck_start(tst, 53, "C:\\ck.db") && ck_create(tst) && ck_recover(tst, 0) == CN_OK);
+    const uint64_t csn = tst->ckp->root.ckpt_csn;
+    struct txn *txn = ck_txn_put(tst, 3, 100);
+    CN_CHECK(txn != nullptr && ck_commit(tst, txn, nullptr) == CN_OK && tst->ckp->log.next_block == 1);
+    ck_detach(tst);
+    CN_CHECK(ck_attach(tst, false) == CN_OK && buf_test_run(&tst->base, 1, damage_block1_body, tst));
+    CN_CHECK(recover_accept(tst, 0, LOG_SCAN_ACCEPT_NONE) == CN_ERR_IO && tst->err.position == 1);
+    CN_CHECK(recover_accept(tst, CKPT_OPEN_ACCEPT_LOG_LOSS, 0) == CN_ERR_IO && tst->err.position == 1);
+    CN_CHECK(recover_accept(tst, CKPT_OPEN_ACCEPT_LOG_LOSS, 2) == CN_ERR_IO && tst->err.position == 1);
+    CN_CHECK(recover_accept(tst, CKPT_OPEN_READ_ONLY | CKPT_OPEN_ACCEPT_LOG_LOSS, 1) == CN_ERR_IO);
+    CN_CHECK(recover_accept(tst, CKPT_OPEN_ACCEPT_LOG_LOSS, 1) == CN_OK);
+    CN_CHECK(tst->info.batches == 1 && tst->info.txns == 1 && tst->info.dropped_from_block == 1 &&
+             tst->info.unreadable_blocks == 1 && tst->ckp->root.ckpt_csn == csn + 1);
+    CN_CHECK(recover_accept(tst, 0, LOG_SCAN_ACCEPT_NONE) == CN_OK && tst->info.batches == 0 &&
+             tst->info.unreadable_blocks == 0 && tst->ckp->root.ckpt_csn == csn + 1);
+    ck_stop(tst);
 }

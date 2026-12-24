@@ -40,30 +40,6 @@ size_t base_utf8_next(const uint8_t *bytes, size_t n, uint32_t *code_point)
     return len;
 }
 
-size_t base_utf8_put(uint32_t code_point, uint8_t out[4])
-{
-    if (code_point < 0x80) {
-        out[0] = (uint8_t)code_point;
-        return 1;
-    }
-    if (code_point < 0x800) {
-        out[0] = (uint8_t)(0xC0 | code_point >> 6);
-        out[1] = (uint8_t)(0x80 | (code_point & 0x3Fu));
-        return 2;
-    }
-    if (code_point < 0x10000) {
-        out[0] = (uint8_t)(0xE0 | code_point >> 12);
-        out[1] = (uint8_t)(0x80 | (code_point >> 6 & 0x3Fu));
-        out[2] = (uint8_t)(0x80 | (code_point & 0x3Fu));
-        return 3;
-    }
-    out[0] = (uint8_t)(0xF0 | code_point >> 18);
-    out[1] = (uint8_t)(0x80 | (code_point >> 12 & 0x3Fu));
-    out[2] = (uint8_t)(0x80 | (code_point >> 6 & 0x3Fu));
-    out[3] = (uint8_t)(0x80 | (code_point & 0x3Fu));
-    return 4;
-}
-
 size_t base_utf8_check(const uint8_t *bytes, size_t n)
 {
     size_t i = 0;
@@ -82,4 +58,16 @@ size_t base_utf8_check(const uint8_t *bytes, size_t n)
         i += len;
     }
     return n;
+}
+
+size_t base_utf8_keep(char *text, size_t n)
+{
+    size_t kept = 0;
+    for (size_t at = 0; at < n; at++) {
+        const size_t whole = base_utf8_check((const uint8_t *)text + at, n - at);
+        memmove(text + kept, text + at, whole);
+        kept += whole;
+        at += whole;
+    }
+    return kept;
 }

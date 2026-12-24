@@ -1,4 +1,5 @@
-/* Transfers the real layer cannot provoke: short and zero-byte transfers inside a file, and the buffered fallback. */
+/* Transfers that the real layer cannot be made to produce: short and zero-byte transfers inside a file, and the
+ * buffered fallback. */
 #include "sim_test.h"
 
 CN_TEST(u_os_sim_short_io)
@@ -11,7 +12,7 @@ CN_TEST(u_os_sim_short_io)
     uint32_t done = 0;
     memset(slab, 0x5A, 8192);
     CN_CHECK(sim_test_io(file, OS_IO_WRITE, 0, slab, 8192, &done) == CN_OK && done == 8192);
-    // Inside the file a short or empty read is an I/O error; past its end it is truncation.
+    // Inside the file, a short or empty read is an I/O error. Past its end, it is truncation.
     os_sim_fail_nth(OS_SIM_CALL_READ, os_sim_calls(OS_SIM_CALL_READ) + 1, OS_SIM_SHORT, CN_OK, false);
     CN_CHECK(sim_test_io(file, OS_IO_READ, 0, slab, 8192, &done) == CN_ERR_IO && done == 4096);
     os_sim_fail_nth(OS_SIM_CALL_READ, os_sim_calls(OS_SIM_CALL_READ) + 1, OS_SIM_ZERO, CN_OK, false);
@@ -29,7 +30,7 @@ CN_TEST(u_os_sim_short_io)
     CN_CHECK(sim_test_filled(slab, 4096, 0x5A) && sim_test_filled(slab + 4096, 2048, 0x11));
     os_file_close(file);
 
-    // Buffered positioned transfers: a short read reports its count, a short or empty write fails.
+    // Buffered positioned transfers: a short read reports its count, and a short or empty write fails.
     CN_CHECK(os_file_open("C:\\short.db", OS_READ | OS_WRITE, &file, nullptr) == CN_OK);
     os_sim_fail_nth(OS_SIM_CALL_READ, os_sim_calls(OS_SIM_CALL_READ) + 1, OS_SIM_SHORT, CN_OK, false);
     CN_CHECK(os_file_read_at(file, 0, slab, 4096, &done) == CN_OK && done == 2048);
@@ -77,7 +78,7 @@ CN_TEST(u_os_sim_buffered_fallback)
 
 CN_TEST(u_os_sim_write_buffer_late)
 {
-    // The device or the cache reads a write's buffer until the write completes, so bytes changed after the submit
+    // The device or the cache reads the buffer of a write until the write completes, so bytes changed after the submit
     // can land, on a direct file and on a buffered one alike.
     os_sim_reset(6);
     CN_CHECK(os_sim_volume_add('E', &(struct os_sim_volume){.direct_refused = true}) == CN_OK);

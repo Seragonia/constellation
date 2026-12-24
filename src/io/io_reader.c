@@ -1,4 +1,4 @@
-/* io_reader: the format dispatch, row errors and rejects. */
+/* io_reader: format dispatch, row error and rejects. */
 #include "io_read.h"
 
 #include <stdio.h>
@@ -21,8 +21,8 @@ static bool is_arrow(uint8_t format)
     return format == IO_FMT_ARROW_C || format == IO_FMT_ARROW_STREAM || format == IO_FMT_ARROW_FILE;
 }
 
-/* The text formats the CSV reader frames: JSON Lines and N-Quads as one field per line, Turtle and TriG by statement;
- * JSON and GraphML documents staged as JSON Lines, RDF/XML and JSON-LD staged as N-Quads. */
+/* The text formats that the CSV reader frames: JSON Lines and N-Quads as one field per line, Turtle and TriG by
+ * statement; JSON and GraphML documents are staged as JSON Lines, and RDF/XML and JSON-LD as N-Quads. */
 static bool is_csv(uint8_t format)
 {
     return format == IO_FMT_CSV || format == IO_FMT_TSV || format == IO_FMT_EDGES || format == IO_FMT_JSONL ||
@@ -31,14 +31,10 @@ static bool is_csv(uint8_t format)
 }
 
 cn_status io_reader_open(struct io_reader *reader, struct exec_ctx *ctx, uint8_t format,
-                         const struct io_options *options, struct io_source *src, const struct io_range *range)
+                         const struct io_options *options, struct io_source *src)
 {
     struct io_reader_state *state = reader_state(reader);
-    *state = (struct io_reader_state){.ctx = ctx,
-                                      .options = options,
-                                      .src = src,
-                                      .format = format,
-                                      .range = range != nullptr ? *range : (struct io_range){.end = UINT64_MAX}};
+    *state = (struct io_reader_state){.ctx = ctx, .options = options, .src = src, .format = format};
     if (!is_csv(format) && format != IO_FMT_PARQUET && !is_arrow(format)) {
         char message[96];
         snprintf(message, sizeof(message), "format %s is not available in this build for reading", format_name(format));
@@ -68,16 +64,18 @@ void io_reader_counts(const struct io_reader *reader, struct io_counts *out)
     *out = ((const struct io_reader_state *)reader->state)->counts;
 }
 
-/* A parked reader holds nothing but its handle: what it needs again is in temp or read again from the source. */
+static void window_put(struct io_reader_state *state)
+{
+    if (state->window.ptr != nullptr) mem_slab_put(state->ctx->run.runtime, state->ctx->run.account, state->window);
+    state->window = (mem_slab){0};
+}
+
 cn_status io_reader_park(struct io_reader *reader)
 {
     struct io_reader_state *state = reader_state(reader);
     if (state->window.ptr == nullptr) return CN_OK;
-    CN_TRY(is_arrow(state->format) ? io_arrow_park(state)
-           : is_csv(state->format) ? io_csv_park(state)
-                                   : io_parquet_park(state));
-    mem_slab_put(state->ctx->run.runtime, state->ctx->run.account, state->window);
-    state->window = (mem_slab){0};
+    CN_TRY(io_csv_park(state));
+    window_put(state);
     return CN_OK;
 }
 
@@ -86,8 +84,9 @@ cn_status io_reader_unpark(struct io_reader *reader)
     struct io_reader_state *state = reader_state(reader);
     if (state->window.ptr != nullptr) return CN_OK;
     CN_TRY(mem_slab_get(state->ctx->run.runtime, state->ctx->run.account, &state->window));
-    if (is_arrow(state->format)) return io_arrow_unpark(state);
-    return is_csv(state->format) ? io_csv_unpark(state) : io_parquet_unpark(state);
+    const cn_status status = io_csv_unpark(state);
+    if (status != CN_OK) window_put(state);
+    return status;
 }
 
 void io_reader_close(struct io_reader *reader)
@@ -97,12 +96,11 @@ void io_reader_close(struct io_reader *reader)
     if (is_csv(state->format)) io_csv_close(state);
     if (state->format == IO_FMT_PARQUET) io_parquet_close(state);
     if (is_arrow(state->format)) io_arrow_close(state);
-    if (state->window.ptr != nullptr) mem_slab_put(state->ctx->run.runtime, state->ctx->run.account, state->window);
+    window_put(state);
     *state = (struct io_reader_state){0};
 }
 
-/* sample escaped: printable ASCII as is, '"' and '\' escaped, other bytes as \xHH; cut at max bytes. */
-static uint32_t escape_sample(cn_slice sample, char *out, uint32_t max)
+uint32_t io_escape_sample(cn_slice sample, char *out, uint32_t max)
 {
     uint32_t len = 0;
     for (uint64_t i = 0; i < sample.len; i++) {
@@ -123,7 +121,7 @@ cn_status io_row_error(struct io_reader_state *reader, cn_status code, uint64_t 
                        const char *reason, cn_slice sample)
 {
     char escaped[IO_ERROR_SAMPLE_BYTES + 1];
-    escape_sample(sample, escaped, IO_ERROR_SAMPLE_BYTES);
+    io_escape_sample(sample, escaped, IO_ERROR_SAMPLE_BYTES);
     char where[64];
     if (column != 0)
         snprintf(where, sizeof(where), "%llu:%u", (unsigned long long)row, column);
@@ -190,14 +188,14 @@ cn_status io_set_value(struct io_reader_state *reader, struct exec_batch *batch,
     return status;
 }
 
-/* Text inside a quoted CSV field: each quote doubled. */
+/* Text inside a quoted CSV field: each quote is doubled. */
 static cn_status write_doubled(void *ctx, cn_slice text)
 {
     struct io_sink *sink = ctx;
     uint64_t start = 0;
     for (uint64_t i = 0; i <= text.len; i++) {
         if (i < text.len && text.ptr[i] != '"') continue;
-        // Up to and with the quote, which then starts the next piece, so it is written twice.
+        // Up to and including the quote, which then also starts the next piece, so it is written twice.
         uint64_t end = i < text.len ? i + 1 : i;
         if (end > start) CN_TRY(sink->write(sink->ctx, text.ptr + start, (uint32_t)(end - start)));
         start = i;
@@ -216,6 +214,7 @@ cn_status io_row_reject_pieces(struct io_reader_state *reader, cn_status code, u
     const struct io_options *options = reader->options;
     if (options->on_error != IO_ON_ERROR_SKIP || options->reject == nullptr)
         return io_row_error(reader, code, row, column, offset, reason, sample);
+    reader->counts.rows_read++;
     reader->counts.rows_rejected++;
     if (reader->counts.rows_rejected > options->reject_limit)
         return io_row_error(reader, CN_ERR_IMPORT_LIMIT, row, column, offset, "more rejected rows than the limit",

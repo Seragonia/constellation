@@ -1,4 +1,5 @@
-/* The array at the edges of its indexes, past 2^32, and its park; the bitmap's scan; the stack and the queue. */
+/* The array at the edges of its indexes and past 2^32, and its park. The scan of the bitmap, the stack and the
+ * queue. */
 #include "pc_internal.h"
 #include "pc_test.h"
 
@@ -69,7 +70,7 @@ CN_TEST(u_pc_index_past_2_32)
 }
 
 /* Runs across leaves, holes, slabs and the end of the grant read what the per-element calls read, and a paged run
- * fixes each of its leaves once. */
+ * fixes each of its leaves once, plus the path to their parent once to read the next leaves ahead. */
 static void pc_runs_body(void *arg, uint32_t, int *failed)
 {
     struct pc_test *test = arg;
@@ -98,7 +99,7 @@ static void pc_runs_body(void *arg, uint32_t, int *failed)
             CN_CHECK(pc_array_read_run(&arr, 0, 2 * per, run) == CN_OK);
             buf_stats_read(test->base.base.pool, &after);
             uint64_t fixes = after.hits + after.misses - before.hits - before.misses;
-            CN_CHECK(fixes == (grant != 0 ? 0 : 2 * (state->height + 1)));
+            CN_CHECK(fixes == (grant != 0 ? 0 : 2 * (state->height + 1) + state->height));
             uint64_t len = span + per;
             CN_CHECK(len * elem <= RUN_BYTES);
             CN_CHECK(pc_array_read_run(&arr, 1, len, run) == CN_OK);
@@ -122,7 +123,8 @@ static void pc_runs_body(void *arg, uint32_t, int *failed)
                 CN_CHECK(pc_array_read_run(&arr, end - 2, 4, back) == CN_OK && back[0] == 0);
                 for (uint32_t byte = 0; byte < 2 * elem; byte++) CN_CHECK(back[(2 * (size_t)elem) + byte] == 0);
             }
-            /* A write across a leaf boundary; in a grant it also crosses the grant's end, which moves it to pages. */
+            /* A write across a leaf boundary. In a grant it also crosses the grant's end, which moves the array to
+             * pages. */
             uint64_t first = grant != 0 ? (uint64_t)state->per_slab * state->n_slabs - 2 : per - 3;
             for (uint64_t i = 0; i < per + 6; i++) pc_test_value(first + i + 7, elem, run + i * elem);
             CN_CHECK(pc_array_write_run(&arr, first, per + 6, run) == CN_OK);
@@ -137,8 +139,8 @@ static void pc_runs_body(void *arg, uint32_t, int *failed)
                 CN_CHECK(pc_array_get(&arr, i, got) == CN_OK);
                 CN_CHECK((i % 3 == 0 && i < span) == (memcmp(got, value, elem) == 0));
             }
-            /* Past the tree's capacity, at an index whose digits would name leaf 0, everything reads as zero. */
-            uint64_t beyond = pc_capacity(state->height, elem) * 64;
+            /* Past the capacity of the tree, at an index whose digits would name leaf 0, everything reads as zero. */
+            uint64_t beyond = per * PC_FANOUT * 64;
             memset(back, 0xFF, sizeof(back));
             CN_CHECK(state->height == 1 && pc_array_read_run(&arr, beyond, 2, back) == CN_OK);
             for (uint32_t byte = 0; byte < 2 * elem; byte++) CN_CHECK(back[byte] == 0);
@@ -169,7 +171,7 @@ CN_TEST(u_pc_array_runs)
     pc_test_stop(&test);
 }
 
-/* Bits across leaf boundaries and at 2^40: the scan finds each set bit in order, and skips the absent ranges. */
+/* bits across leaf boundaries and 2^40. */
 static void pc_bitmap_body(void *arg, uint32_t, int *failed)
 {
     struct pc_test *test = arg;
@@ -180,21 +182,12 @@ static void pc_bitmap_body(void *arg, uint32_t, int *failed)
     bool flag = false;
     CN_CHECK(pc_bitmap_test(&arr, 64, &flag) == CN_OK && flag);
     CN_CHECK(pc_bitmap_test(&arr, 65, &flag) == CN_OK && !flag);
-    CN_CHECK(pc_bitmap_clear(&arr, 4096) == CN_OK);
-    CN_CHECK(pc_bitmap_test(&arr, 4096, &flag) == CN_OK && !flag);
-    uint64_t from = 0, bit = 0;
-    static const uint64_t want[] = {0, 63, 64, 4095, 1ull << 20, 1ull << 40};
-    for (uint32_t i = 0; i < 6; i++) {
-        CN_CHECK(pc_bitmap_next_set(&arr, from, &bit) == CN_OK && bit == want[i]);
-        from = bit + 1;
-    }
-    CN_CHECK(pc_bitmap_next_set(&arr, from, &bit) == CN_EOF);
     pc_array_close(&arr);
     CN_CHECK(tmp_test_balanced(&test->base, 0));
     (void)failed;
 }
 
-CN_TEST(u_pc_bitmap_next)
+CN_TEST(u_pc_bitmap)
 {
     static struct pc_test test;
     CN_CHECK(pc_test_start(&test, 0) == CN_OK);
@@ -241,7 +234,7 @@ CN_TEST(u_pc_stack_queue)
     pc_test_stop(&test);
 }
 
-/* The queue pops in memcmp order across runs: many more elements than its heap holds. */
+/* The queue pops in memcmp order across runs, with many more elements than its heap holds. */
 static void pc_pq_body(void *arg, uint32_t, int *failed)
 {
     struct pc_test *test = arg;
@@ -288,17 +281,11 @@ static void pc_park_body(void *arg, uint32_t, int *failed)
         uint64_t val = i * 3 + 1;
         CN_CHECK(pc_array_set(&arr, i, &val) == CN_OK);
     }
-    // The last set index is 994, in the grant and after a park.
+    // The last set index is 994, both in the grant and after a park.
     CN_CHECK(pc_array_size(&arr) == 995);
     CN_CHECK(pc_array_park(&arr) == CN_OK);
     CN_CHECK(pc_array_park(&arr) == CN_OK);
     CN_CHECK(pc_array_size(&arr) == 995);
-    for (uint64_t i = 0; i < 1000; i++) {
-        uint64_t got = 99;
-        CN_CHECK(pc_array_get(&arr, i, &got) == CN_OK);
-        CN_CHECK(got == (i % 7 == 0 ? i * 3 + 1 : 0));
-    }
-    CN_CHECK(pc_array_unpark(&arr, 4) == CN_OK);
     for (uint64_t i = 0; i < 1000; i++) {
         uint64_t got = 99;
         CN_CHECK(pc_array_get(&arr, i, &got) == CN_OK);
@@ -309,7 +296,7 @@ static void pc_park_body(void *arg, uint32_t, int *failed)
     (void)failed;
 }
 
-/* Moving from slabs to pages gives one SPILL with the slabs held; a second park and an array opened on pages give
+/* Moving from slabs to pages gives one SPILL with the slabs held. A second park and an array opened on pages give
  * none. */
 static void pc_spill_body(void *arg, uint32_t, int *failed)
 {
@@ -352,7 +339,7 @@ CN_TEST(u_pc_park)
     pc_test_stop(&test);
 }
 
-/* A priority queue with runs parks, unparks, and pops in order; a parked one closes without an unpark. */
+/* A priority queue with runs parks, unparks and pops in order. A parked one closes without an unpark. */
 static void pc_pq_park_body(void *arg, uint32_t, int *failed)
 {
     struct pc_test *test = arg;
@@ -428,7 +415,7 @@ CN_TEST(u_pc_stale_leaf)
     pc_test_stop(&test);
 }
 
-/* The account's grant, measured as the slabs it gives before it refuses; every slab goes back. */
+/* The grant of the account, measured as the number of slabs that it gives before it refuses. Every slab goes back. */
 static uint32_t pc_grant_probe(struct pc_test *test)
 {
     static mem_slab held[512];
@@ -441,8 +428,8 @@ static uint32_t pc_grant_probe(struct pc_test *test)
     return n;
 }
 
-/* An in-grant array that needs more slabs than the account has free: growth happens for the shortfall only, and
- * closing gives the slabs back, so the grant does not grow on later opens. */
+/* An in-grant array that needs more slabs than the account has free: the grant grows only by the shortfall, and closing
+ * gives the slabs back, so the grant does not grow on later opens. */
 static void pc_grant_body(void *arg, uint32_t, int *failed)
 {
     struct pc_test *test = arg;
@@ -467,6 +454,47 @@ CN_TEST(u_pc_grant_cycles)
     static struct pc_test test;
     CN_CHECK(pc_test_start(&test, 0) == CN_OK);
     CN_CHECK(buf_test_run(&test.base.base, 1, pc_grant_body, &test));
+    pc_test_stop(&test);
+}
+
+/* A run that reads the leaf after the one read last finds the leaves after it already asked for, and a run that jumps
+ * asks for none. */
+static void pc_ahead_body(void *arg, uint32_t, int *failed)
+{
+    struct pc_test *test = arg;
+    enum : uint64_t { LEAVES = 8, PAGES = 64 };
+    static uint64_t run[RUN_BYTES / 8];
+    const uint64_t per = pc_per_leaf(8);
+    CN_CHECK(per <= RUN_BYTES / 8);
+    buf_pool *pool = test->base.base.pool;
+    const uint8_t slot = tmp_space_slot(test->base.space);
+    struct pc_array arr = {0};
+    CN_CHECK(pc_array_open(&arr, &test->base.ctx, 8, 0) == CN_OK);
+    for (uint64_t leaf = 0; leaf < LEAVES; leaf++) {
+        for (uint64_t i = 0; i < per; i++) run[i] = leaf * per + i + 1;
+        CN_CHECK(pc_array_write_run(&arr, leaf * per, per, run) == CN_OK);
+    }
+    // Written and waited for, every page of the array leaves the pool.
+    (void)buf_clean_and_wait(pool);
+    for (uint64_t page = 0; page < PAGES; page++) (void)buf_test_evicts(pool, slot, page);
+    CN_CHECK(buf_test_stats(&test->base.base).frames_resident == 0);
+    uint64_t misses[LEAVES];
+    for (uint64_t leaf = 3; leaf < LEAVES; leaf++) {
+        const uint64_t before = buf_test_stats(&test->base.base).misses;
+        CN_CHECK(pc_array_read_run(&arr, leaf * per, per, run) == CN_OK);
+        for (uint64_t i = 0; i < per; i++) CN_CHECK(run[i] == leaf * per + i + 1);
+        misses[leaf] = buf_test_stats(&test->base.base).misses - before;
+    }
+    CN_CHECK(misses[3] >= 1 && misses[4] == 1 && misses[5] == 0 && misses[6] == 0 && misses[7] == 0);
+    pc_array_close(&arr);
+    CN_CHECK(tmp_test_balanced(&test->base, 0));
+}
+
+CN_TEST(u_pc_scan_reads_ahead)
+{
+    static struct pc_test test;
+    CN_CHECK(pc_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, pc_ahead_body, &test));
     pc_test_stop(&test);
 }
 

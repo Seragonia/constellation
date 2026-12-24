@@ -1,6 +1,6 @@
 /* Values past the memory limit and past one batch of credit: a string, a list and a path larger than the limit, read
- * with earlier batches held; a map key of 64 MiB; a list nested 1,000,000 deep; an Arrow stream at one batch of
- * credit; and host-buffer export of a 100 MiB string and a 300 MiB bytes value. */
+ * with earlier batches held, a map key of 64 MiB, a list nested 1,000,000 deep, an Arrow stream at one batch of credit,
+ * and the host-buffer export of a 100 MiB string and a 300 MiB bytes value. */
 #include "engine_test.h"
 
 #include "cn_arrow_abi.h"
@@ -20,7 +20,7 @@ enum : uint64_t {
     LIST_ITEMS = 8000000,
     PATH_STEPS = 500000,
     DEEP_LEVELS = 1000000,
-    /* About 120 s on an idle machine at the smallest limit; a walk in depth squared would take hours. */
+    /* About 120 s on an idle machine at the smallest limit. A walk quadratic in depth would take hours. */
     DEEP_MS = 300000,
 };
 
@@ -38,7 +38,8 @@ static uint8_t lob_buf[MIB];
 
 static const char CHAIN_NODES[] = "UNWIND range(0, 500000) AS i CREATE (:C {i: i})";
 static const char CHAIN_INDEX[] = "CREATE INDEX c_i FOR (n:C) ON (n.i)";
-static const char CHAIN_LINKS[] = "UNWIND range(0, 499999) AS i MATCH (a:C {i: i}), (b:C {i: i + 1}) CREATE (a)-[:NEXT]->(b)";
+static const char CHAIN_LINKS[] =
+    "UNWIND range(0, 499999) AS i MATCH (a:C {i: i}), (b:C {i: i + 1}) CREATE (a)-[:NEXT]->(b)";
 static const char STRING_Q[] = "RETURN reduce(s = 'x', i IN range(1, 26) | s + s) AS s";
 static const char LIST_Q[] = "RETURN range(1, 8000000) AS l";
 static const char PATH_Q[] = "MATCH p = (a:C {i: 0})-[:NEXT*500000]->(b:C) RETURN p";
@@ -55,7 +56,7 @@ static void fill_blocks(void)
     for (uint32_t i = 0; i < BYTES_PERIOD; i++) bytes_block[i] = (uint8_t)(i * 7 + 3);
 }
 
-/* The n bytes from offset off of a value that repeats block, which has period bytes. */
+/* The n bytes, from offset off, of a value that repeats block, which has period bytes. */
 static void copy_pattern(uint8_t *dst, uint64_t n, uint64_t off, const uint8_t *block, uint32_t period)
 {
     for (uint64_t k = 0; k < n;) {
@@ -77,25 +78,31 @@ static bool same_pattern(const uint8_t *got, uint64_t n, uint64_t off, const uin
     return true;
 }
 
-/* The smallest memory limit the API accepts, read from the refusal of one below it. */
+/* The smallest memory limit that the API accepts, read from the refusal of one below it. */
 static uint64_t minimum_limit(void)
 {
     static cn_error error;
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     scratch_path(path, sizeof path, "values_scale_min");
     cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
-                               .struct_size = sizeof options, .memory_limit = 1u << 20, .threads = 2};
+                               .struct_size = sizeof options,
+                               .busy_timeout_ms = UINT32_MAX,
+                               .memory_limit = 1u << 20,
+                               .threads = 2};
     if (cn_open(path, strlen(path), &options, &database, &error) != CN_ERR_LIMIT_TOO_SMALL) return 0;
     const char *digits = strpbrk(cn_error_message(&error), "0123456789");
-    DeleteFileA(path);
+    cn_test_remove(path);
     return digits == nullptr ? 0 : strtoull(digits, nullptr, 10);
 }
 
 static bool open_file(const char *path, uint64_t limit, cn_db *database, cn_conn *conn)
 {
     cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
-                               .struct_size = sizeof options, .memory_limit = limit, .threads = 2};
+                               .struct_size = sizeof options,
+                               .busy_timeout_ms = UINT32_MAX,
+                               .memory_limit = limit,
+                               .threads = 2};
     return cn_open(path, strlen(path), &options, database, nullptr) == CN_OK &&
            cn_connect(*database, conn, nullptr) == CN_OK;
 }
@@ -106,15 +113,15 @@ static bool open_at(const char *name, uint64_t limit, char *path, size_t cap, cn
     return open_file(path, limit, database, conn);
 }
 
-/* Every handle is closed, the database is closed and its file removed. */
+/* Closes all handles, closes the database, and removes its file. */
 static bool close_at(const char *path, cn_db database, cn_conn conn)
 {
     bool ok = cn_disconnect(conn) == CN_OK && all_closed(database);
     ok = cn_close(database) == CN_OK && ok;
-    return DeleteFileA(path) != 0 && ok;
+    return cn_test_remove(path) != 0 && ok;
 }
 
-/* Every batch of the result is taken and released, then the result is closed. */
+/* Takes and releases every batch of the result, then closes the result. */
 static bool drain_close(cn_result result)
 {
     cn_batch batch;
@@ -146,7 +153,7 @@ static bool bind_pattern(cn_stmt stmt, const char *name, uint32_t type, uint64_t
     return cn_value_writer_end(w) == CN_OK;
 }
 
-/* Binds parameter m to the map {K: 1}, where K is KEY_BYTES long, streamed as key pieces of 1 MiB. */
+/* Binds parameter m to the map {K: 1}, where K is KEY_BYTES long and is streamed as key pieces of 1 MiB. */
 static bool bind_big_key(cn_stmt stmt)
 {
     static uint8_t piece[MIB];
@@ -163,7 +170,7 @@ static bool bind_big_key(cn_stmt stmt)
            cn_value_writer_end(w) == CN_OK;
 }
 
-/* The n bytes of the lob repeat block, read in pieces. */
+/* The n bytes of the lob, read in pieces, repeat block. */
 static bool lob_is(cn_lob lob, uint64_t n, const uint8_t *block, uint32_t period)
 {
     uint64_t size = 0;
@@ -178,7 +185,7 @@ static bool lob_is(cn_lob lob, uint64_t n, const uint8_t *block, uint32_t period
     return off == n;
 }
 
-/* The cell at (col, row) is a large string or bytes of n bytes repeating block; its lob is closed again. */
+/* The cell at (col, row) is a large string or bytes value of n bytes that repeat block. Its lob is closed again. */
 static bool cell_large_is(cn_batch batch, uint32_t col, uint32_t row, uint32_t type, uint64_t n, const uint8_t *block,
                           uint32_t period)
 {
@@ -190,8 +197,7 @@ static bool cell_large_is(cn_batch batch, uint32_t col, uint32_t row, uint32_t t
            cn_lob_close(lob) == CN_OK;
 }
 
-static bool small_cell_is(cn_batch batch, uint32_t col, uint32_t row, uint32_t type, const uint8_t *bytes,
-                          uint64_t len)
+static bool small_cell_is(cn_batch batch, uint32_t col, uint32_t row, uint32_t type, const uint8_t *bytes, uint64_t len)
 {
     cn_value value = {0};
     return cn_batch_value(batch, col, row, &value) == CN_OK && value.type == type &&
@@ -205,7 +211,7 @@ struct held {
     cn_batch batch;
 };
 
-/* Runs text and keeps its first batch, which must have one row. */
+/* Runs text, and keeps its first batch (which must have one row). */
 static bool run_first(cn_conn conn, const char *text, struct held *h)
 {
     uint32_t rows = 0;
@@ -215,16 +221,15 @@ static bool run_first(cn_conn conn, const char *text, struct held *h)
            rows == 1;
 }
 
-/* The list 1 to items, every item an int64. */
+/* The list from 1 to items, where every item is an int64. */
 static bool list_is_range(cn_batch batch, uint64_t items)
 {
     cn_value_reader reader = {0};
     cn_value value = {0};
-    bool ok = cn_value_reader_open(batch, 0, 0, &reader, nullptr) == CN_OK &&
-              expect_event(reader, CN_VE_LIST_BEGIN, &value);
+    bool ok =
+        cn_value_reader_open(batch, 0, 0, &reader, nullptr) == CN_OK && expect_event(reader, CN_VE_LIST_BEGIN, &value);
     for (uint64_t i = 1; ok && i <= items; i++)
-        ok = expect_event(reader, CN_VE_SCALAR, &value) && value.type == CN_TYPE_INT64 &&
-             value.u.i64 == (int64_t)i;
+        ok = expect_event(reader, CN_VE_SCALAR, &value) && value.type == CN_TYPE_INT64 && value.u.i64 == (int64_t)i;
     ok = ok && expect_event(reader, CN_VE_LIST_END, &value) && expect_event(reader, CN_VE_END, &value);
     return cn_value_reader_close(reader) == CN_OK && ok;
 }
@@ -236,8 +241,8 @@ static bool path_is(cn_batch batch, uint64_t steps)
     cn_value_event event = 0;
     uint64_t nodes = 0;
     uint64_t rels = 0;
-    bool ok = cn_value_reader_open(batch, 0, 0, &reader, nullptr) == CN_OK &&
-              expect_event(reader, CN_VE_PATH_BEGIN, &value);
+    bool ok =
+        cn_value_reader_open(batch, 0, 0, &reader, nullptr) == CN_OK && expect_event(reader, CN_VE_PATH_BEGIN, &value);
     while (ok) {
         ok = cn_value_reader_next(reader, &event, &value, nullptr) == CN_OK;
         if (!ok || event == CN_VE_PATH_END) break;
@@ -248,14 +253,14 @@ static bool path_is(cn_batch batch, uint64_t steps)
     return cn_value_reader_close(reader) == CN_OK && ok;
 }
 
-/* The map {K: 1} of row, where K is KEY_BYTES long and read through its lob. */
+/* The map {K: 1} of row, where K is KEY_BYTES long and is read through its lob. */
 static bool big_key_map_is(cn_batch batch, uint32_t row)
 {
     cn_value_reader reader = {0};
     cn_value value = {0};
     cn_lob lob = {0};
-    bool ok = cn_value_reader_open(batch, 0, row, &reader, nullptr) == CN_OK &&
-              expect_event(reader, CN_VE_MAP_BEGIN, &value);
+    bool ok =
+        cn_value_reader_open(batch, 0, row, &reader, nullptr) == CN_OK && expect_event(reader, CN_VE_MAP_BEGIN, &value);
     ok = ok && expect_event(reader, CN_VE_MAP_KEY, &value) && value.type == CN_TYPE_STRING &&
          (value.flags & CN_VALUE_LARGE) != 0;
     ok = ok && cn_value_reader_lob(reader, &lob) == CN_OK && lob_is(lob, KEY_BYTES, text_block, TEXT_PERIOD) &&
@@ -278,7 +283,7 @@ static bool small_map_is(cn_batch batch, uint32_t row, int64_t want)
     return cn_value_reader_close(reader) == CN_OK && ok;
 }
 
-/* Row i of an Arrow array is not null. */
+/* Whether row i of an Arrow array is not null. */
 static bool is_valid(const struct ArrowArray *a, int64_t i)
 {
     const uint8_t *bits = a->buffers[0];
@@ -308,7 +313,7 @@ static bool slab_statement(cn_conn conn, cn_stmt *stmt)
            cn_stmt_set_u64(*stmt, CN_STMT_RESULT_CREDIT_BYTES, ONE_BATCH) == CN_OK;
 }
 
-/* REFERENCE: each array holds until the next call answers EAGAIN, then is released; the value above a slab is read
+/* REFERENCE: each array is held until the next call answers EAGAIN, then released. The value above a slab is read
  * through its lob handle while its array is held. */
 static bool credit_reference(cn_conn conn)
 {
@@ -352,8 +357,8 @@ static bool credit_reference(cn_conn conn)
     return rows == 3 && waits >= 1 && cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK;
 }
 
-/* ERROR: the array held at one batch of credit makes the next call EAGAIN; once released, the value above a slab ends
- * the stream, and cn_result_next continues from its row. */
+/* ERROR: the array held at one batch of credit makes the next call EAGAIN. Once it is released, the value above a slab
+ * ends the stream, and cn_result_next continues from its row. */
 static bool credit_error(cn_conn conn)
 {
     cn_stmt stmt;
@@ -383,7 +388,7 @@ static bool credit_error(cn_conn conn)
     return cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK;
 }
 
-/* Reads the value above a slab of the held batch's row through a value reader, whole. */
+/* Reads the whole value above a slab, in the given row of the held batch, through a value reader. */
 static bool read_large_row(cn_batch batch, uint32_t row)
 {
     cn_value_reader reader = {0};
@@ -397,7 +402,8 @@ static bool read_large_row(cn_batch batch, uint32_t row)
     return cn_value_reader_close(reader) == CN_OK && ok;
 }
 
-/* At one batch of credit the batch holding the value above a slab is held while its value reader reads it whole. */
+/* At one batch of credit, the batch that holds the value above a slab stays held while its value reader reads the whole
+ * value. */
 static bool credit_batch(cn_conn conn)
 {
     cn_stmt stmt;
@@ -427,8 +433,8 @@ static bool credit_batch(cn_conn conn)
 /* Row global of the two columns of an exported array: the big string, the big bytes or the small values. */
 static bool mixed_entry_is(const struct ArrowArray *s, const struct ArrowArray *b, int64_t i, int64_t global)
 {
-    bool ok = global == 1 ? large_entry_is(s, i, BIG_STRING, text_block, TEXT_PERIOD)
-                          : large_entry_is(s, i, 1, x_block, 1);
+    bool ok =
+        global == 1 ? large_entry_is(s, i, BIG_STRING, text_block, TEXT_PERIOD) : large_entry_is(s, i, 1, x_block, 1);
     return ok && (global == 2 ? large_entry_is(b, i, BIG_BYTES, bytes_block, BYTES_PERIOD)
                               : large_entry_is(b, i, 2, pair_block, 2));
 }
@@ -472,7 +478,7 @@ static void counting_free(void *ctx, void *ptr, uint64_t bytes)
 
 CN_TEST(s_api_value_over_limit)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     struct cn_memory_stats stats = {.struct_size = sizeof stats};
@@ -485,11 +491,12 @@ CN_TEST(s_api_value_over_limit)
     CN_CHECK(exec_text(conn, CHAIN_NODES) == CN_OK && exec_text(conn, CHAIN_INDEX) == CN_OK &&
              exec_text(conn, CHAIN_LINKS) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    // A batch held past its statement keeps its share of the one-statement floor: the next one needs room of its own.
+    // A batch held past its statement keeps its share of the one-statement floor, so the next one needs room of its
+    // own.
     const uint64_t limit = minimum_limit() / 4 * 5;
     CN_CHECK(limit != 0 && limit < STRING_BYTES && limit < PATH_STEPS * 40ull);
     CN_CHECK(open_file(path, limit, &database, &conn));
-    // Each statement is closed before the next, its batch still held.
+    // Each statement is closed before the next, while its batch is still held.
     CN_CHECK(run_first(conn, STRING_Q, &s) && cell_large_is(s.batch, 0, 0, CN_TYPE_STRING, STRING_BYTES, x_block, 1));
     CN_CHECK(cn_result_close(s.result) == CN_OK && cn_stmt_close(s.stmt) == CN_OK);
     CN_CHECK(run_first(conn, LIST_Q, &l) && list_is_range(l.batch, LIST_ITEMS));
@@ -504,15 +511,16 @@ CN_TEST(s_api_value_over_limit)
     CN_CHECK(close_at(path, database, conn));
 }
 
-/* A batch held after its result and statement are closed keeps only its own slabs: at 5/4 of the smallest limit the
- * next statement runs, and at the smallest it runs or fails at once, never waiting on the host that holds the batch. */
+/* A batch held after its result and statement are closed keeps only its own slabs. At 5/4 of the smallest limit the
+ * next statement runs. At the smallest limit it runs or fails at once, and never waits on the host that holds the
+ * batch. */
 CN_TEST(u_api_engine_held_batch)
 {
     static const char next[] = "RETURN range(1, 200000) AS l";
     const uint64_t minimum = minimum_limit();
     CN_CHECK(minimum != 0);
     for (uint32_t round = 0; round < 2; round++) {
-        char path[MAX_PATH];
+        char path[CN_TEST_PATH];
         cn_db database;
         cn_conn conn;
         struct held s = {0};
@@ -533,14 +541,14 @@ CN_TEST(u_api_engine_held_batch)
     }
 }
 
-/* At the smallest limit, a string and an RDF literal past an inline value bind through the value writer and read
+/* At the smallest limit, a string and an RDF literal longer than an inline value bind through the value writer and read
  * back. */
 CN_TEST(s_api_bind_at_min_limit)
 {
     enum { LEN = 3000 };
     static uint8_t big[LEN];
     static const char text[] = "RETURN $p AS v, $l AS l";
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -570,10 +578,11 @@ CN_TEST(s_api_bind_at_min_limit)
     CN_CHECK(close_at(path, database, conn));
 }
 
-/* A list 1,000,000 deep, written and read back level by level at the smallest limit, within DEEP_MS. */
+/* A list 1,000,000 deep, written and read back level by level at the smallest limit, under b_api_engine within
+ * DEEP_MS. */
 CN_TEST(s_api_deep_value)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -589,13 +598,13 @@ CN_TEST(s_api_deep_value)
     CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, text, strlen(text), 0, &stmt, nullptr) == CN_OK);
     cn_value_writer w = {0};
     CN_CHECK(cn_bind_value_begin(stmt, "p", 1, &w) == CN_OK);
-    const ULONGLONG start = GetTickCount64();
+    const uint64_t start = cn_test_ms();
     cn_status status = CN_OK;
     for (uint64_t i = 0; i < DEEP_LEVELS && status == CN_OK; i++) status = cn_value_writer_begin(w, CN_VE_LIST_BEGIN);
     CN_CHECK(status == CN_OK);
     CN_CHECK(cn_value_writer_scalar(w, &(cn_value){.type = CN_TYPE_INT64, .u.i64 = 7}) == CN_OK);
     for (uint64_t i = 0; i < DEEP_LEVELS && status == CN_OK; i++) status = cn_value_writer_end(w);
-    CN_CHECK(status == CN_OK && GetTickCount64() - start < DEEP_MS);
+    CN_CHECK(status == CN_OK && (!cn_test_timed() || cn_test_ms() - start < DEEP_MS));
     CN_CHECK(cn_execute(stmt, &result, &error) == CN_OK);
     CN_CHECK(cn_result_next(result, &batch, nullptr) == CN_OK);
     CN_CHECK(cn_value_reader_open(batch, 0, 0, &reader, nullptr) == CN_OK);
@@ -609,7 +618,8 @@ CN_TEST(s_api_deep_value)
         ends += event == CN_VE_LIST_END;
         if (event == CN_VE_SCALAR) leaf = value.u.i64;
     }
-    CN_CHECK(begins == DEEP_LEVELS && ends == DEEP_LEVELS && leaf == 7 && GetTickCount64() - start < DEEP_MS);
+    CN_CHECK(begins == DEEP_LEVELS && ends == DEEP_LEVELS && leaf == 7 &&
+             (!cn_test_timed() || cn_test_ms() - start < DEEP_MS));
     CN_CHECK(cn_value_reader_close(reader) == CN_OK && cn_batch_release(batch) == CN_OK);
     CN_CHECK(drain_close(result) && cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(close_at(path, database, conn));
@@ -617,12 +627,12 @@ CN_TEST(s_api_deep_value)
 
 CN_TEST(u_api_engine_limit_returns)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     struct cn_memory_stats stats = {.struct_size = sizeof stats};
     CN_CHECK(open_at("limit_returns", minimum_limit(), path, sizeof path, &database, &conn));
-    CN_CHECK(cn_memory_stats(database, &stats) == CN_OK);
+    CN_CHECK(maint_ended(database) && cn_memory_stats(database, &stats) == CN_OK);
     uint64_t base = stats.statement_bytes;
     for (uint32_t i = 0; i < 120; i++) {
         if (i < 20) {
@@ -641,7 +651,7 @@ CN_TEST(u_api_engine_limit_returns)
 
 CN_TEST(s_api_large_map_key)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -679,7 +689,7 @@ CN_TEST(s_api_large_map_key)
 
 CN_TEST(s_api_arrow_credit)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     fill_blocks();
@@ -690,11 +700,11 @@ CN_TEST(s_api_arrow_credit)
     CN_CHECK(close_at(path, database, conn));
 }
 
-/* HOST: the 100 MiB string and the 300 MiB bytes are in host buffers, one allocation each; every array is freed once,
- * an array kept past the stream included. A refused third allocation ends the stream at its row. */
+/* HOST: 100 MiB string and 300 MiB bytes are in host blocks; all arrays are released once and an array past the stream
+ * is included. A refused second allocation terminates the stream at its row. */
 CN_TEST(s_api_arrow_host_alloc)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -706,7 +716,7 @@ CN_TEST(s_api_arrow_host_alloc)
     cn_value small = {.type = CN_TYPE_BYTES, .u.bytes = {.ptr = pair_block, .len = 2}};
     cn_arrow_options options = {.struct_size = sizeof options, .large_values = CN_ARROW_HOST, .allocator = &allocator};
     struct ArrowArrayStream stream;
-    // The default credit is two arrays: one is kept past the stream, the next one is read with the other.
+    // The default credit is two arrays: one is kept past the stream, and the next ones are read with the other.
     struct ArrowArray kept = {0};
     int64_t global = 0;
     fill_blocks();
@@ -761,7 +771,7 @@ CN_TEST(s_api_arrow_host_alloc)
     CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, REFUSE_Q, strlen(REFUSE_Q), 0, &refuse, nullptr) == CN_OK);
     CN_CHECK(bind_pattern(refuse, "s", CN_TYPE_STRING, BIG_STRING, text_block, TEXT_PERIOD));
     host.calls = 0;
-    host.refuse_call = 3;
+    host.refuse_call = 2;
     CN_CHECK(cn_execute(refuse, &refuse_result, nullptr) == CN_OK);
     CN_CHECK(cn_result_arrow_stream(refuse_result, &options, &refuse_stream, nullptr) == CN_OK);
     int rc = 0;
@@ -772,7 +782,7 @@ CN_TEST(s_api_arrow_host_alloc)
         array.release(&array);
     }
     CN_CHECK(rc == ENOMEM);
-    // The refused row is a large one; it and the rows after it come back through cn_result_next.
+    // The refused row is a large one. It and the rows after it come back through cn_result_next.
     const char *row = strstr(refuse_stream.get_last_error(&refuse_stream), "row ");
     int64_t at = row != nullptr ? strtoll(row + 4, nullptr, 10) : -1;
     CN_CHECK(at > 0 && at < 6 && at % 2 == 1);

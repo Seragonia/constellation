@@ -1,15 +1,14 @@
 /* Host registrations: cn_register_function, cn_register_aggregate, cn_register_table_function and
- * cn_register_table_procedure, and the
- * cn_fn_* calls a callback makes. A registration lives in a chunk of its own until the database closes; its registry
- * entry points into it. */
+ * cn_register_table_procedure, and the cn_fn_* calls a callback makes. A registration lives in a chunk of its own until
+ * the database closes, and its registry entry points into it. */
 #include <stddef.h>
 #include <string.h>
 
 #include "api_stmt.h"
 #include "exec_internal.h"
 
-/* A cell of a table procedure: text (a string, bytes or IRI) as its content, any other value as its encoding, in
- * pieces of at most one chunk allocation. */
+/* A cell of a table procedure: text (a string, bytes or IRI) as its content, any other value as its encoding, in pieces
+ * of at most one chunk allocation. */
 struct host_piece {
     struct host_piece *next;
     uint32_t len;
@@ -37,11 +36,11 @@ struct api_host {
     mem_chunk chunk;
     struct api_engine *engine;
     void *user;
-    cn_function_def function;     /* a scalar function */
-    cn_aggregate_def aggregate;   /* an aggregate */
-    struct exec_agg_vtab agg_vt;  /* a fixed-state aggregate's, of its state_size */
-    cn_table_function_def table;  /* a table function */
-    struct cell_run *cells;       /* a table procedure */
+    cn_function_def function;    /* a scalar function */
+    cn_aggregate_def aggregate;  /* an aggregate */
+    struct exec_agg_vtab agg_vt; /* a fixed-state aggregate's, of its state_size */
+    cn_table_function_def table; /* a table function */
+    struct cell_run *cells;      /* a table procedure */
     uint64_t rows;
     uint32_t inputs, outputs;
     struct func_column cols[]; /* the entry's argument names, then its outputs */
@@ -61,7 +60,7 @@ static const struct api_host *host_of(const struct func_entry *entry)
     return (const struct api_host *)(const void *)((const uint8_t *)entry->args - offsetof(struct api_host, cols));
 }
 
-/* The chunk holds the record itself, so it is copied out before it is given back. */
+/* The chunk holds the record itself, so the record is copied out before the chunk is given back. */
 static void host_free(struct api_host *host)
 {
     mem_chunk chunk = host->chunk;
@@ -99,7 +98,7 @@ static cn_status room_alloc(const struct room *room, uint32_t size, void **out)
     return status == CN_ERR_NO_GRANT ? CN_ERR_MEMORY_LIMIT : status;
 }
 
-/* size bytes of the registration's chunk, on the database's account. */
+/* Allocates size bytes of the registration's chunk, on the database's account. */
 static cn_status host_alloc(struct api_host *host, uint32_t size, void **out)
 {
     const struct room room = {&host->chunk, host->engine->mem, host->engine->account};
@@ -143,8 +142,8 @@ static bool type_fits(uint32_t types, uint8_t tag)
     return (types & 1u << tag) != 0 || (tag == FMT_TAG_UNBOUND && (types & 1u << FMT_TAG_NULL) != 0);
 }
 
-/* A node or relationship as a batch lends it, the relationship's type in the union's last 8 bytes, so a host can yield
- * an element it read. */
+/* A node or relationship as a batch lends it, with the relationship's type in the last 8 bytes of the union, so a host
+ * can yield an element it read. */
 static cn_status element_encode(const cn_value *value, struct val_sink *sink)
 {
     val_ref element = {.tag = value->type == CN_TYPE_NODE ? FMT_TAG_NODE : FMT_TAG_RELATIONSHIP};
@@ -162,7 +161,7 @@ static cn_status element_encode(const cn_value *value, struct val_sink *sink)
     return val_encode(&element, sink);
 }
 
-/* A cell copied from the host's value into room, checked against its column's types. */
+/* A cell copied from the host's value into room and checked against the types of its column. */
 static cn_status cell_copy(const struct room *room, const cn_value *value, uint32_t types, struct host_cell *cell,
                            struct base_error *error)
 {
@@ -179,7 +178,9 @@ static cn_status cell_copy(const struct room *room, const cn_value *value, uint3
         const uint64_t len = iri ? value->u.term.lexical_len : value->u.bytes.len;
         tag = iri ? FMT_TAG_IRI : value->type == CN_TYPE_STRING ? FMT_TAG_STRING : FMT_TAG_BYTES;
         cell->tag = tag;
-        status = bytes == nullptr && len != 0 ? CN_ERR_ARGUMENT : piece_put(&sink, bytes, len);
+        status = (bytes == nullptr && len != 0) || (tag != FMT_TAG_BYTES && base_utf8_check(bytes, len) != len)
+                     ? CN_ERR_ARGUMENT
+                     : piece_put(&sink, bytes, len);
     } else if (value->type == CN_TYPE_PROPERTY) {
         const cn_slice body = {value->u.bytes.ptr, value->u.bytes.len};
         tag = FMT_TAG_PROPERTY;
@@ -201,7 +202,7 @@ static cn_status cell_copy(const struct room *room, const cn_value *value, uint3
     return status;
 }
 
-/* The cell as a value: in place when its encoding fits inline, else a temp large value the caller drops. */
+/* The cell as a value: in place when its encoding fits inline, else a temp large value that the caller drops. */
 static cn_status cell_value(struct exec_ctx *ctx, const struct host_cell *cell, val_ref *out)
 {
     if (cell->tag == FMT_TAG_LOB_REF) {
@@ -230,7 +231,7 @@ static void cell_drop(struct exec_ctx *ctx, const val_ref *value)
 
 /* Table procedures */
 
-/* A row matches when each argument the call gives equals its input cell; null matches null. */
+/* A row matches when each argument the call gives equals its input cell. Null matches null. */
 static const struct host_cell *cell_next(struct cell_pos *pos)
 {
     if (pos->off == pos->run->n) *pos = (struct cell_pos){pos->run->next, 0};
@@ -267,8 +268,8 @@ static const struct host_cell *array_next(void *it)
     return (*at)++;
 }
 
-/* The n cells next gives, as one output row. A large cell is a temp large value the statement counts while the row is
- * copied. */
+/* Emits the n cells that next gives as one output row. A large cell is a temp large value that the statement counts
+ * while the row is copied. */
 static cn_status row_emit(struct exec_ctx *ctx, struct exec_proc_sink *sink, const struct host_cell *(*next)(void *),
                           void *it, uint32_t n, val_ref *values)
 {
@@ -284,13 +285,12 @@ static cn_status row_emit(struct exec_ctx *ctx, struct exec_proc_sink *sink, con
     if (status != CN_OK) built--;
     if (status == CN_OK) status = sink->row(sink, values, n);
     for (uint32_t i = 0; i < built; i++)
-        if (values[i].tag == FMT_TAG_LOB_REF)
-            exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)values[i].u.raw);
+        if (values[i].tag == FMT_TAG_LOB_REF) exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)values[i].u.raw);
     return status;
 }
 
-/* The procedure's place: the next row to look at and its first cell, so a row the sink did not take is offered
- * again; the output values after it, or in a slab when they pass the state. */
+/* The procedure's place: the next row to look at and its first cell, so a row the sink did not take is offered again.
+ * The output values follow it, or lie in a slab when they do not fit in the state. */
 struct walk {
     uint64_t row;
     struct cell_pos pos;
@@ -338,10 +338,10 @@ struct cn_fn_ctx {
     const struct api_host *host;
     const val_ref *args;
     uint32_t n;
-    bool appending;    /* cn_fn_result_append opened out */
-    struct api_writer *writer; /* cn_fn_result_writer's, until the call ends */
-    cn_status failed;  /* cn_fn_error's code, 0 when none */
-    struct fn_out out; /* the appended result */
+    bool appending;              /* cn_fn_result_append opened out */
+    struct api_writer *writer;   /* cn_fn_result_writer's, until the call ends */
+    cn_status failed;            /* cn_fn_error's code, 0 when none */
+    struct fn_out out;           /* the appended result */
     struct exec_proc_sink *sink; /* a table function's rows go here */
     const struct room *rows;     /* and are copied into this room first */
     cn_status stopped;           /* the sink's answer that ended the batch: CN_PENDING when full */
@@ -350,7 +350,7 @@ struct cn_fn_ctx {
     char message[BASE_ERROR_MESSAGE_BYTES];
 };
 
-/* The host's callback runs between these, so cn_fn_arg_reader can open readers that end with it. */
+/* The host's callback runs between these two, so cn_fn_arg_reader can open readers that end with it. */
 static void call_begin(struct cn_fn_ctx *fn)
 {
     api_fn_readers_begin(&fn->vc, fn->exec->param_ctx, fn->exec->txn);
@@ -372,7 +372,8 @@ static cn_status area_write(struct val_sink *sink, const uint8_t *bytes, uint32_
     return CN_OK;
 }
 
-/* n bytes for an argument's text: the evaluation's area in a scalar call, which has no room, else room's chunk. */
+/* n bytes for the text of an argument: from the evaluation's area in a scalar call, which has no room, else from room's
+ * chunk. */
 static cn_status text_bytes(struct exec_ctx *ctx, const struct room *room, uint32_t n, uint8_t **out)
 {
     if (room == nullptr) return exec_func_bytes(ctx, n, out);
@@ -380,7 +381,8 @@ static cn_status text_bytes(struct exec_ctx *ctx, const struct room *room, uint3
     return room_alloc(room, n, (void **)out);
 }
 
-/* A dictionary term read into the area: its tag, the LEB128 length, then the bytes, kept once the length is known. */
+/* A dictionary term read into the area: its tag, the LEB128 length, then the bytes, which are kept once the length is
+ * known. */
 struct term_sink {
     struct val_sink base;
     struct exec_ctx *ctx;
@@ -403,7 +405,8 @@ static cn_status term_write(struct val_sink *sink, const uint8_t *bytes, uint32_
             out->shift += 7;
             out->sized = (bytes[i++] & 0x80) == 0;
             if (out->sized && out->len > UINT16_MAX) return CN_ERR_TYPE_UNREPRESENTABLE;
-            if (out->sized) CN_TRY(text_bytes(out->ctx, out->room, (uint32_t)(out->len == 0 ? 1 : out->len), &out->dst));
+            if (out->sized)
+                CN_TRY(text_bytes(out->ctx, out->room, (uint32_t)(out->len == 0 ? 1 : out->len), &out->dst));
         } else {
             const uint32_t part = (uint32_t)(n - i < out->len - out->got ? n - i : out->len - out->got);
             if (part == 0) return CN_ERR_CORRUPT_PAGE;
@@ -415,7 +418,7 @@ static cn_status term_write(struct val_sink *sink, const uint8_t *bytes, uint32_
     return CN_OK;
 }
 
-/* An argument as the host sees it: what a batch cell lends, the texts in the area text_bytes gives. */
+/* An argument as the host sees it: what a batch cell lends, with its texts in the area text_bytes gives. */
 static cn_status arg_value(struct exec_ctx *ctx, const struct room *room, const val_ref *value, cn_value *out)
 {
     api_value_from_val(value, out);
@@ -498,15 +501,15 @@ static cn_status result_value(struct exec_ctx *ctx, const cn_value *value, val_r
 
 static bool result_fits(uint32_t types, const val_ref *value)
 {
-    const uint8_t tag = value->tag == FMT_TAG_LOB_REF ? ((const lob_loc *)(const void *)value->u.raw)->lob.inner_tag
-                                                       : value->tag;
+    const uint8_t tag =
+        value->tag == FMT_TAG_LOB_REF ? ((const lob_loc *)(const void *)value->u.raw)->lob.inner_tag : value->tag;
     return types == 0 || type_fits(types, tag);
 }
 
 /* The statement's error for a failed call: the host's message when it gave one through cn_fn_error. */
 static cn_status call_error(struct exec_ctx *ctx, const struct cn_fn_ctx *fn, cn_status status, const char *message)
 {
-    // A status that is no error is a misuse of the contract: the call must return CN_OK or an error.
+    // Returning a status that is not an error is a misuse of the contract: the call must return CN_OK or an error.
     if (status < CN_ERR_LOCKED) status = CN_ERR_MISUSE;
     (void)exec_error(ctx, status, EXEC_DETAIL_HOST_FUNCTION, nullptr, 0);
     const char *text = fn != nullptr && fn->failed == status ? fn->message : message;
@@ -536,7 +539,7 @@ static cn_status writer_result(struct exec_ctx *ctx, struct api_writer *writer, 
     if (status == CN_OK && out->tag == FMT_TAG_LOB_REF)
         status = exec_lob_ref(ctx->lobs, (const lob_loc *)(const void *)out->u.raw);
     if (status != CN_OK && len > 0 && staged[0] == FMT_TAG_LOB_REF) {
-        // The large value was handed over: it is dropped here when it could not be counted.
+        // The large value was handed over, so it is dropped here when it could not be counted.
         val_ref lost;
         base_cursor cur = {staged, staged + len};
         if (api_writer_decode(&ctx->run, &cur, &lost) == CN_OK)
@@ -550,7 +553,7 @@ static cn_status call_values(struct exec_ctx *ctx, const val_ref *args, uint32_t
 {
     *out = nullptr;
     if (n == 0) return CN_OK;
-    // The area gives bytes at any address: the values start at the next multiple of 8.
+    // The area gives bytes at any address, so the values start at the next multiple of 8.
     uint8_t *area = nullptr;
     CN_TRY(exec_func_bytes(ctx, n * (uint32_t)sizeof(cn_value) + 7, &area));
     cn_value *values = (cn_value *)(void *)(area + (-(uintptr_t)area & 7));
@@ -559,7 +562,8 @@ static cn_status call_values(struct exec_ctx *ctx, const val_ref *args, uint32_t
     return CN_OK;
 }
 
-/* The value a scalar call or an aggregate's finalize gave, by whichever of its three ways, once it returned status. */
+/* The value that a scalar call or an aggregate's finalize gave, by whichever of its three ways, once it has returned
+ * status. */
 static cn_status call_result(struct exec_ctx *ctx, struct cn_fn_ctx *fn, cn_status status, const cn_value *result,
                              val_ref *out)
 {
@@ -574,15 +578,15 @@ static cn_status call_result(struct exec_ctx *ctx, struct cn_fn_ctx *fn, cn_stat
         status = fn_out_end(&fn->out, out);
         fn->appending = false;
     } else if (status == CN_OK) {
-        // Text is stored and returned as it is: a string that is not UTF-8 would fail later, far from its cause.
-        if (result->type == CN_TYPE_STRING && result->u.bytes.ptr != nullptr &&
-            base_utf8_check(result->u.bytes.ptr, result->u.bytes.len) != result->u.bytes.len)
-            return call_error(ctx, nullptr, CN_ERR_ARGUMENT, "the function returned a string that is not UTF-8");
         status = result_value(ctx, result, out);
         if (status != CN_OK && status != CN_WAIT)
             return call_error(ctx, nullptr, status, "the function returned a value the engine does not take");
     }
     if (fn->appending) fn_out_close(&fn->out);
+    // A large text was checked when it was built.
+    if (status == CN_OK && (out->tag == FMT_TAG_STRING || out->tag == FMT_TAG_IRI) &&
+        base_utf8_check(out->u.s.ptr, out->u.s.len) != out->u.s.len)
+        return call_error(ctx, nullptr, CN_ERR_ARGUMENT, "the function returned a string that is not UTF-8");
     if (status == CN_OK && !result_fits(ctx->entry->result_types, out)) {
         if (out->tag == FMT_TAG_LOB_REF) exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)out->u.raw);
         return call_error(ctx, nullptr, CN_ERR_TYPE, "the function returned a type its signature does not declare");
@@ -604,7 +608,7 @@ static cn_status host_function(struct exec_ctx *ctx, const val_ref *args, uint32
 }
 
 /* Aggregates. Their callbacks run outside any expression, so each runs in an evaluation of its own, whose area holds
- * the arguments' texts and the result until the operator copies it. */
+ * the texts of the arguments and the result until the operator copies it. */
 
 struct agg_call {
     struct cn_fn_ctx fn;
@@ -632,8 +636,8 @@ static cn_status step_run(struct exec_ctx *ctx, void *arg)
 
 static cn_status agg_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *args, uint32_t n)
 {
-    struct agg_call call = {
-        .fn = {.exec = ctx, .host = host_of(ctx->entry), .args = args, .n = n, .no_result = true}, .state = state};
+    struct agg_call call = {.fn = {.exec = ctx, .host = host_of(ctx->entry), .args = args, .n = n, .no_result = true},
+                            .state = state};
     return exec_scratch_run(ctx, step_run, &call);
 }
 
@@ -660,7 +664,7 @@ static cn_status agg_finalize(struct exec_ctx *ctx, const uint8_t *state, val_re
     return exec_scratch_run(ctx, final_run, &call);
 }
 
-/* An empty group finalizes a state just initialized, in the area. */
+/* An empty group finalizes a state that was just initialized, in the area. */
 static cn_status empty_run(struct exec_ctx *ctx, void *arg)
 {
     struct agg_call *call = arg;
@@ -677,8 +681,8 @@ static cn_status agg_empty(struct exec_ctx *ctx, val_ref *out)
     return exec_scratch_run(ctx, empty_run, &call);
 }
 
-/* A collecting aggregate's state is its group's list: each item is the argument, or the list of the arguments when
- * the signature takes other than one; nulls are kept. finalize reads the list as argument 0. */
+/* The state of a collecting aggregate is its group's list. Each item is the argument, or the list of the arguments when
+ * the signature does not take exactly one. Nulls are kept. finalize reads the list as argument 0. */
 static void group_init(struct exec_ctx *, uint8_t *state)
 {
     memset(state, 0, sizeof(struct fn_out));
@@ -711,7 +715,7 @@ static cn_status group_step(struct exec_ctx *ctx, uint8_t *state, const val_ref 
     return exec_scratch_run(ctx, row_run, &call);
 }
 
-/* finalize over group, a list the caller owns. */
+/* Runs finalize over group, a list the caller owns. */
 static cn_status group_final(struct exec_ctx *ctx, const val_ref *group, val_ref *out)
 {
     struct agg_call call = {.fn = {.exec = ctx, .host = host_of(ctx->entry), .args = group, .n = 1}, .out = out};
@@ -759,7 +763,8 @@ struct table_call {
     bool rows_ready, opened;
 };
 
-/* Closes the host's state and frees the call; also the operator's cleanup when the statement stops before done. */
+/* Closes the host's state and frees the call. It is also the operator's cleanup when the statement stops before
+ * done. */
 static void table_end(struct exec_ctx *ctx, uint8_t *state)
 {
     struct table_call *call = (struct table_call *)(void *)state;
@@ -826,7 +831,8 @@ cn_status cn_fn_row(cn_fn_ctx *fn, const cn_value *cells, uint32_t n)
     const struct host_cell *at = row;
     cn_status status = row_emit(fn->exec, fn->sink, array_next, &at, n, values);
     if (status == CN_OK) return CN_OK;
-    // The row was not taken: a full batch was emitted, or the statement failed. The host returns and offers it again.
+    // The row was not taken: a full batch was emitted, or the statement failed. The host returns and offers the row
+    // again.
     fn->stopped = status;
     return CN_EOF;
 }
@@ -906,7 +912,7 @@ static uint32_t colons(const char *text, uint64_t len)
     return n;
 }
 
-/* The host record with its signature parsed into entry; the caller links it or frees its chunk. */
+/* The host record with its signature parsed into entry. The caller links it or frees its chunk. */
 static cn_status host_make(struct api_engine *engine, const char *signature, uint64_t len, struct func_entry *entry,
                            struct api_host **out, struct base_error *error)
 {
@@ -939,8 +945,8 @@ static cn_status host_make(struct api_engine *engine, const char *signature, uin
     struct api_host *host = object;
     *host = probe;
     memcpy(text, signature, len);
-    *entry = (struct func_entry){.args = host->cols, .outputs = host->cols + cap, .argc_max = (uint16_t)cap,
-                                 .n_outputs = (uint16_t)cap};
+    *entry = (struct func_entry){
+        .args = host->cols, .outputs = host->cols + cap, .argc_max = (uint16_t)cap, .n_outputs = (uint16_t)cap};
     const cn_slice slice = {text, len};
     const struct base_src src = base_src_slice(&slice);
     status = lang_signature_parse(&src, entry, error);
@@ -956,7 +962,7 @@ static cn_status host_make(struct api_engine *engine, const char *signature, uin
     return CN_OK;
 }
 
-/* Publishes entry under the registration lock; the record stays until close. */
+/* Publishes entry under the registration lock. The record stays until close. */
 static cn_status host_publish(struct api_engine *engine, struct api_host *host, const struct func_entry *entry,
                               struct base_error *error)
 {
@@ -987,8 +993,8 @@ struct host_args {
     const cn_table_function_def *table;
 };
 
-static cn_status procedure_cells(struct api_host *host, const cn_table_procedure_def *def, const struct func_entry *entry,
-                                 struct base_error *error)
+static cn_status procedure_cells(struct api_host *host, const cn_table_procedure_def *def,
+                                 const struct func_entry *entry, struct base_error *error)
 {
     const uint64_t width = (uint64_t)host->inputs + host->outputs;
     if (def->rows != 0 && (def->cells == nullptr || width == 0))
@@ -1038,9 +1044,9 @@ static cn_status host_register(struct api_engine *engine, const struct host_args
         // The executor runs both table forms through ProcedureCall.
         entry.kind = FUNC_PROCEDURE_TABLE;
         entry.langs = CALL_LANGS;
-        // NOLINTNEXTLINE(performance-no-int-to-ptr): impl holds the adapter's pointer
         entry.impl = table ? (const void *)(uintptr_t)host_table : (const void *)(uintptr_t)host_procedure;
-        entry.flags = (!table || (args->table->flags & CN_FN_DETERMINISTIC) != 0 ? FUNC_DETERMINISTIC : 0) | FUNC_HOSTED;
+        entry.flags =
+            (!table || (args->table->flags & CN_FN_DETERMINISTIC) != 0 ? FUNC_DETERMINISTIC : 0) | FUNC_HOSTED;
         entry.error_rule = FUNC_ERR_ANY;
         if (table) {
             host->table = *args->table;
@@ -1072,7 +1078,6 @@ static cn_status host_register(struct api_engine *engine, const struct host_args
             entry.flags = (def->flags & CN_FN_DETERMINISTIC) != 0 ? FUNC_DETERMINISTIC : 0;
         } else {
             entry.kind = FUNC_SCALAR;
-            // NOLINTNEXTLINE(performance-no-int-to-ptr): impl holds the function's pointer
             entry.impl = (const void *)(uintptr_t)host_function;
             entry.flags = (args->function->flags & CN_FN_DETERMINISTIC) != 0 ? FUNC_DETERMINISTIC : 0;
             host->function = *args->function;
@@ -1092,23 +1097,14 @@ static cn_status register_on(cn_db handle, const struct host_args *args, cn_erro
     struct base_error error;
     base_error_set(&error, CN_OK, 0, nullptr);
     struct api_runtime *runtime = nullptr;
-    cn_status status = api_enter(&runtime);
-    if (status != CN_OK) {
-        base_error_set(&error, status, 0, "no open database runs in this process, or a wrong thread called");
-        return api_error_out(err, &error);
-    }
     void *object = nullptr;
-    status = api_acquire(runtime, handle.v, CN_KIND_DB, &object);
-    if (status != CN_OK) {
-        base_error_set(&error, status, 0, "the database handle is closed");
-    } else {
-        struct api_engine *engine = ((struct api_db *)object)->engine;
-        os_mutex_lock(&engine->hosts.lock);
-        (void)host_register(engine, args, &error);
-        os_mutex_unlock(&engine->hosts.lock);
-        api_release(runtime, api_slot_of(handle.v));
-    }
-    api_leave();
+    if (api_object_begin(handle.v, CN_KIND_DB, "the database handle is closed", &runtime, &object, &error) != CN_OK)
+        return api_error_out(err, &error);
+    struct api_engine *engine = ((struct api_db *)object)->engine;
+    os_mutex_lock(&engine->hosts.lock);
+    (void)host_register(engine, args, &error);
+    os_mutex_unlock(&engine->hosts.lock);
+    api_object_end(runtime, handle.v);
     return api_error_out(err, &error);
 }
 
@@ -1129,8 +1125,9 @@ cn_status cn_register_table_function(cn_db handle, const cn_table_function_def *
     if (def == nullptr || def->struct_size < sizeof *def || def->open == nullptr || def->next == nullptr ||
         (def->flags & ~CN_FN_DETERMINISTIC) != 0 || def->state_size == 0 || def->state_size > EXEC_PROC_STATE_BYTES) {
         struct base_error error;
-        base_error_set(&error, CN_ERR_ARGUMENT, 0, "def is null, older than this header, without open or next, "
-                                                   "flagged with an unknown bit, or its state is not 1 to 4,096 bytes");
+        base_error_set(&error, CN_ERR_ARGUMENT, 0,
+                       "def is null, older than this header, without open or next, "
+                       "flagged with an unknown bit, or its state is not 1 to 4,096 bytes");
         return api_error_out(err, &error);
     }
     const struct host_args args = {
@@ -1147,9 +1144,10 @@ cn_status cn_register_aggregate(cn_db handle, const cn_aggregate_def *def, cn_er
                     : def->state_size == 0 || def->state_size > SORT_COMBINE_MAX || def->step == nullptr ||
                           def->merge == nullptr)) {
         struct base_error error;
-        base_error_set(&error, CN_ERR_ARGUMENT, 0, "def is null, older than this header, without finalize, flagged "
-                                                   "with an unknown bit, or a fixed state without step and merge or "
-                                                   "not of 1 to 4,096 bytes, or a collecting one with a state");
+        base_error_set(&error, CN_ERR_ARGUMENT, 0,
+                       "def is null, older than this header, without finalize, flagged "
+                       "with an unknown bit, or a fixed state without step and merge or "
+                       "not of 1 to 4,096 bytes, or a collecting one with a state");
         return api_error_out(err, &error);
     }
     const struct host_args args = {
@@ -1162,8 +1160,9 @@ cn_status cn_register_function(cn_db handle, const cn_function_def *def, cn_erro
     if (def == nullptr || def->struct_size < sizeof *def || def->call == nullptr ||
         (def->flags & ~CN_FN_DETERMINISTIC) != 0) {
         struct base_error error;
-        base_error_set(&error, CN_ERR_ARGUMENT, 0, "def is null, older than this header, without call, or flagged "
-                                                   "with an unknown bit");
+        base_error_set(&error, CN_ERR_ARGUMENT, 0,
+                       "def is null, older than this header, without call, or flagged "
+                       "with an unknown bit");
         return api_error_out(err, &error);
     }
     const struct host_args args = {

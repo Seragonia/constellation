@@ -1,4 +1,4 @@
-/* The index's logical keys and the point reads of its rows, shared by maintenance, queries and builds. */
+/* The logical keys of the index and the point reads of its rows, shared by maintenance, queries and builds. */
 #include "fts_internal.h"
 
 #include "store.h"

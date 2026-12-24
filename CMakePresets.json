@@ -2,10 +2,21 @@
   "version": 6,
   "configurePresets": [
     { "name": "base", "hidden": true, "generator": "Ninja", "binaryDir": "${sourceDir}/out/${presetName}",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" },
       "cacheVariables": { "CMAKE_C_COMPILER": "${sourceDir}/tools/llvm/bin/clang.exe",
                           "CMAKE_MAKE_PROGRAM": "${sourceDir}/tools/ninja/ninja.exe" } },
     { "name": "debug", "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" } },
     { "name": "asan", "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "CN_SANITIZE": "asan" } },
-    { "name": "release", "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" } }
+    { "name": "release", "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" } },
+    { "name": "conformance", "inherits": "release",
+      "cacheVariables": { "CN_TCK": "ON", "CN_GQL_TCK": "ON", "CN_GREMLIN_FEATURES": "ON", "CN_CONFORMANCE_REQUIRED": "ON" } },
+
+    { "name": "posix", "hidden": true, "generator": "Ninja", "binaryDir": "${sourceDir}/out/${presetName}",
+      "condition": { "type": "notEquals", "lhs": "${hostSystemName}", "rhs": "Windows" } },
+    { "name": "posix-debug", "inherits": "posix", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" } },
+    { "name": "posix-asan", "inherits": "posix", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "CN_SANITIZE": "asan" } },
+    { "name": "posix-release", "inherits": "posix", "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" } },
+    { "name": "posix-conformance", "inherits": "posix-release",
+      "cacheVariables": { "CN_TCK": "ON", "CN_GQL_TCK": "ON", "CN_GREMLIN_FEATURES": "ON", "CN_CONFORMANCE_REQUIRED": "ON" } }
   ]
 }

@@ -86,8 +86,8 @@ enum gql_kind : uint8_t {
     GQL_OBJECT,
     GQL_OBJECT_FIELD,
     /* A scalar leaf of a variable's value, read from the parameter when the statement runs: mark is the value's tag,
-     * aux.offset the list of steps from the parameter (name records and GQL_STEP_INDEX positions), aux.len the
-     * parameter index, name a short string's bytes, child_count an integer's value. */
+     * aux.offset is the list of steps from the parameter (name records and GQL_STEP_INDEX positions), aux.len is the
+     * parameter index, name holds a short string's bytes, and child_count is an integer's value. */
     GQL_BOUND,
     /* Type system: every kind from here on is a constant context. */
     GQL_SCHEMA,
@@ -122,8 +122,8 @@ enum : uint8_t {
 struct gql_span {
     uint64_t offset, len;
 };
-/* A span marked in len names arena bytes at offset instead of the text, a key of a variable's value; with LOB too, the
- * arena copy of a temp large value's locator. */
+/* A span marked with this bit in len names arena bytes at offset instead of the text, such as a key of a variable's
+ * value; with LOB too, it names the arena copy of a temp large value's locator. */
 enum : uint64_t {
     GQL_SPAN_ARENA = 1ULL << 63,
     GQL_SPAN_LOB = 1ULL << 62,
@@ -131,7 +131,7 @@ enum : uint64_t {
     GQL_STEP_INDEX = 1ULL << 63
 };
 
-/* 88 bytes in arena pages; children in source order through first, last and next. */
+/* 96 bytes in arena pages, children in source order, through first, last and next. */
 struct gql_node {
     uint8_t kind;
     uint8_t flags;
@@ -143,18 +143,20 @@ struct gql_node {
     struct gql_span name; /* the name, or a value's token */
     struct gql_span aux;  /* a field's alias, or a definition's description token */
     plan_ref parent, first, last, next;
+    plan_ref written; /* the variable this value took the place of, 0 for none */
 };
-static_assert(sizeof(struct gql_node) == 88);
+static_assert(sizeof(struct gql_node) == 96);
 
 cn_status gql_node_get(struct plan_arena *arena, plan_ref ref, struct gql_node *out);
 cn_status gql_node_put(struct plan_arena *arena, plan_ref ref, const struct gql_node *node);
 
-/* The parser automaton: its whole state is this record, the open nodes' phases and the scanner, so a turn can stop
- * after any token and an arena failure before a node's commit changes nothing. */
+/* The parser automaton: its whole state is this record, the phases of the open nodes and the scanner, so a turn can
+ * stop after any token, and an arena failure before a node's commit changes nothing. */
 struct gql_parser {
     struct lang_parser *syntax;
     struct plan_arena *arena;
     plan_ref doc, top;
+    plan_ref variables;   /* the parameters: name records, set by gql_operation_select */
     struct gql_span desc; /* a description waiting for its definition */
     uint64_t minus;       /* 1 + offset of a '-' waiting for its number, else 0 */
     uint64_t extend_at;   /* offset of the pending "extend" */
@@ -164,29 +166,37 @@ struct gql_parser {
 };
 
 cn_status gql_parse_open(struct gql_parser *parser, struct lang_parser *syntax, struct plan_arena *arena);
-/* At most max_tokens parser steps; *done once the document is whole. LANG_YIELD when the steps ran out. */
+/* Runs at most max_tokens parser steps; *done is set once the document is whole. LANG_YIELD when the steps ran out. */
 cn_status gql_parse_turn(struct gql_parser *parser, uint32_t max_tokens, bool *done);
 
-/* The bytes of a span, read again from the text: the first cap go to dst, *len is the whole length. */
+/* The bytes of a span, read again from the text: the first cap bytes go to dst, and *len is the whole length. */
 cn_status gql_span_text(struct lang_scanner *scanner, struct gql_span span, uint8_t *dst, uint32_t cap, uint64_t *len);
 /* Whether a span spells text exactly. */
 cn_status gql_span_is(struct lang_scanner *scanner, struct gql_span span, const char *text, bool *equal);
-/* A compile error at pos: code, LANG_DETAIL_* or 0, phase compile. */
+/* Sets a compile error at pos, with code and LANG_DETAIL_* or 0, in the compile phase. */
 cn_status gql_error(struct run_ctx *ctx, cn_status code, uint8_t diag, uint64_t pos, const char *message);
 
-/* The document's kind once parsed: executable or type system; mixing both is a semantic error, a subscription is
- * refused by name. */
+/* The kind of the document once it is parsed: executable or type system. Mixing both is a semantic error, and a
+ * subscription is refused by name. */
 enum gql_doc_kind : uint8_t { GQL_DOC_EXECUTABLE = 1, GQL_DOC_TYPE_SYSTEM };
 cn_status gql_doc_classify(struct gql_parser *parser, uint8_t *kind);
-/* The operation to run: the one named name (len 0 for none), or the only one. */
-cn_status gql_operation_select(struct gql_parser *parser, const uint8_t *name, uint64_t len, plan_ref *operation);
+struct gql_names;
+struct gql_source;
+/* The operation to perform: the one called name, or without a name the only one; 0 without a name when there are
+ * several. */
+cn_status gql_operation_select(struct gql_names *names, struct gql_parser *parser, const struct base_src *name,
+                               plan_ref *operation);
+/* The place of the variable name among the first count of the parser's variables, count when it is not one of them. */
+cn_status gql_parameter_index(struct gql_names *names, const struct gql_parser *parser, const struct gql_source *name,
+                              uint64_t count, uint64_t *index);
 
-/* The plan of a type system document: one Catalog write storing the whole SDL text as the schema. Above the inline
- * limit the constant is a LOB_REF head of a temp large value, counted in lobs (or dropped by the caller when null). */
+/* The plan of a type system document: one Catalog write that stores the whole SDL text as the schema. Above the inline
+ * limit, the constant is a LOB_REF head of a temp large value, counted in lobs (or dropped by the caller when lobs is
+ * null). */
 struct exec_lobs;
 cn_status gql_schema_write(struct plan_arena *arena, const struct run_ctx *run, struct exec_lobs *lobs,
                            const struct base_src *sdl, plan_ref *root);
-/* A source reading a large value: a stored schema's database copy or a temp one. */
+/* A source that reads a large value: a stored schema's copy in the database, or a temp one. */
 struct gql_lob_src {
     lob_loc loc;
     buf_pool *pool;
@@ -196,11 +206,6 @@ struct gql_lob_src {
 /* CN_ERR_CORRUPT_PAGE when no length head fits the value's size. */
 cn_status gql_lob_source(struct gql_lob_src *lob, struct base_src *out);
 
-/* Fixed records in the arena, copied in and out whole. */
-cn_status gql_rec_new(struct plan_arena *arena, const void *record, uint32_t bytes, plan_ref *out);
-cn_status gql_rec_get(struct plan_arena *arena, plan_ref ref, void *record, uint32_t bytes);
-cn_status gql_rec_put(struct plan_arena *arena, plan_ref ref, const void *record, uint32_t bytes);
-
 /* Names and strings of any length. A name record above the inline limit is a temp large value whose locator is the
  * record's bytes, counted in lobs (none in unit tests). */
 struct gql_names {
@@ -208,7 +213,7 @@ struct gql_names {
     struct run_ctx *run;
     struct exec_lobs *lobs;
 };
-/* Bytes read in pieces from a span of the text, a C string, a name record's arena bytes or its large value. */
+/* Bytes read in pieces from a span of the text, a C string, the arena bytes of a name record or its large value. */
 struct gql_source {
     uint64_t len;
     plan_ref bytes;
@@ -226,7 +231,7 @@ struct gql_source {
     uint8_t pad[4];
 };
 struct gql_source gql_source_span(struct lang_scanner *scanner, struct gql_span span);
-/* src followed by tail, its first letter lower-cased when asked. */
+/* src followed by tail, with its first letter lower-cased when asked. */
 struct gql_source gql_source_join(const struct gql_source *src, const char *tail, bool lower_first);
 /* head followed by src. */
 struct gql_source gql_source_after(const char *head, const struct gql_source *src);
@@ -239,7 +244,8 @@ cn_status gql_source_read(struct gql_names *names, const struct gql_source *src,
 cn_status gql_name_from(struct gql_names *names, const struct gql_source *src, uint8_t kind, plan_ref *out);
 cn_status gql_name_span(struct gql_names *names, struct lang_scanner *scanner, struct gql_span span, uint8_t kind,
                         plan_ref *out);
-/* Whether lhs spells rhs then suffix (may be null), each side first letter lower-cased when asked. */
+/* Whether lhs spells rhs followed by suffix (which may be null), each side with its first letter lower-cased when
+ * asked. */
 cn_status gql_names_match(struct gql_names *names, const struct gql_source *lhs, bool lhs_lower,
                           const struct gql_source *rhs, bool rhs_lower, const char *suffix, bool *equal);
 cn_status gql_same(struct gql_names *names, const struct gql_source *lhs, const struct gql_source *rhs, bool *equal);
@@ -248,9 +254,9 @@ cn_status gql_record_is(struct gql_names *names, plan_ref record, const struct g
 /* Whether the source is a GraphQL Name, read with its first letter lower-cased when asked. */
 cn_status gql_source_is_name(struct gql_names *names, const struct gql_source *src, bool lower_first, bool *valid);
 cn_status gql_const_expr(struct plan_arena *arena, const val_ref *value, plan_ref *out);
-/* A STRING constant; above the inline limit a LOB_REF head of a temp large value. */
+/* A STRING constant; above the inline limit, a LOB_REF head of a temp large value. */
 cn_status gql_string_const(struct gql_names *names, const struct gql_source *src, plan_ref *out);
-/* format with each %s replaced by the start of the next source (either may be null). */
+/* Writes format to out with each %s replaced by the start of the next source (either may be null). */
 cn_status gql_message(struct gql_names *names, char *out, size_t cap, const char *format,
                       const struct gql_source *first, const struct gql_source *second);
 cn_status gql_fail(struct gql_names *names, cn_status code, uint8_t diag, uint64_t pos, const char *format,
@@ -286,13 +292,14 @@ struct gql_mfield {
     plan_ref inner;         /* a list of lists: the schema's node of its item type, itself a list type; else 0 */
     plan_ref deprecation;   /* name record of its @deprecated reason, 0 when not deprecated */
 };
-/* Two list item types of the schema with the same nesting, own's levels non-null wherever wanted's are. */
+/* Whether two list item types of the schema have the same nesting, with own's levels non-null wherever wanted's are. */
 cn_status gql_shape_fits(struct plan_arena *arena, plan_ref own, plan_ref wanted, bool *fits);
 struct gql_mtype {
     plan_ref name;
     uint8_t kind; /* gql_kind of its definition */
     uint8_t is_node;
-    uint8_t pad[6];
+    uint8_t one_of; /* an input object type with @oneOf */
+    uint8_t pad[5];
     plan_ref label; /* plan name of a node type's label; its root field is the label first letter lower-cased */
     plan_ref fields;
     uint64_t field_count;
@@ -308,10 +315,14 @@ struct gql_mtype {
 struct gql_model {
     plan_ref types;
     uint64_t type_count;
+    plan_ref description; /* name record of the schema definition's, 0 when none */
 };
 /* Builds the model of a parsed type system document; schema errors are CN_ERR_SEMANTIC at the definition. */
 cn_status gql_model_build(struct gql_names *names, struct gql_parser *sdl, struct gql_model *out);
-/* The type named by src, 0 when none. */
+/* What a schema must keep to be stored: names given once and free of the generated ones, directives that exist, the
+ * interfaces of an interface implemented too. */
+cn_status gql_model_check(struct gql_names *names, struct gql_parser *sdl, const struct gql_model *model);
+/* The type named by src, or 0 when there is none. */
 cn_status gql_model_type(struct gql_names *names, const struct gql_model *model, const struct gql_source *src,
                          plan_ref *out);
 
@@ -322,21 +333,21 @@ struct gql_check {
     uint8_t pad[7];
 };
 cn_status gql_check_step(struct gql_names *names, struct gql_parser *query, struct gql_check *check, bool *done);
-/* The fragment definition named name (0 when none). */
+/* The fragment definition named name, or 0 when there is none. */
 cn_status gql_fragment_named(struct gql_names *names, struct gql_parser *query, struct gql_span name, plan_ref *out);
-/* The operation's definition of the variable named name (0 when none) and its index, the parameter index. */
+/* The definition of the variable named name in the operation, or 0 when none. */
 cn_status gql_variable_definition(struct gql_names *names, struct gql_parser *query, plan_ref operation,
-                                  struct gql_span name, plan_ref *out, uint64_t *index);
-/* Whether two fields have the same arguments with values written alike. */
+                                  struct gql_span name, plan_ref *out);
+/* Whether two fields have the same arguments, with values written alike. */
 cn_status gql_same_arguments(struct gql_names *names, struct gql_parser *query, plan_ref lhs_field, plan_ref rhs_field,
                              bool *same);
 
-/* Introspection: the schema described as constant tables, one per object kind, built a type per step on first use.
+/* Introspection: the schema described as constant tables, one per object kind, built one type per step on first use.
  * Rows: SCHEMA (description, queryType, mutationType, subscriptionType); TYPE (id, kind, name, description, ofType,
  * specifiedByURL, interfaces, possibleTypes, isOneOf); FIELD (owner, id, name, description, type, isDeprecated,
  * deprecationReason); INPUT (owner, name, description, type, defaultValue, isDeprecated, deprecationReason); ENUM
  * (owner, name, description, isDeprecated, deprecationReason); DIRECTIVE (id, name, description, locations,
- * isRepeatable), its arguments the INPUT rows it owns. */
+ * isRepeatable), whose arguments are the INPUT rows that it owns. */
 enum gql_intro_kind : uint8_t {
     GQL_IN_SCHEMA = 1,
     GQL_IN_TYPE,
@@ -367,11 +378,13 @@ struct gql_intro_field {
 struct gql_lower;
 /* One step of the build; built is set once every table is whole. */
 cn_status gql_intro_step(struct gql_lower *lower);
-/* The field of an introspection object named name, or null. */
+/* CN_ERR_SEMANTIC when a type of the model has the name of a built-in or generated one. */
+cn_status gql_intro_check(struct gql_names *names, const struct gql_model *model);
+/* The field named name of an introspection object, or null. */
 const struct gql_intro_field *gql_intro_field(uint8_t kind, struct gql_names *names, const struct gql_source *name,
                                               cn_status *status);
 uint32_t gql_intro_width(uint8_t kind);
-/* A column never null in a row of kind, the value that makes its object present. */
+/* A column that is never null in a row of kind, whose value makes its object present. */
 uint32_t gql_intro_present(uint8_t kind);
 enum : uint32_t { GQL_INTRO_TYPE_KIND = 1, GQL_INTRO_TYPE_NAME = 2 }; /* columns of a TYPE row */
 /* Values over the rows of one table. */
@@ -379,7 +392,8 @@ cn_status gql_intro_values(struct gql_lower *lower, uint8_t kind, plan_ref *out)
 /* The name of the introspection type whose objects are the rows of kind. */
 const char *gql_intro_name(uint8_t kind);
 
-/* Lowering of the chosen operation over the model into a ConstructTree plan; resumable, LANG_YIELD at budget. */
+/* Lowers the chosen operation over the model into a ConstructTree plan; resumable, with LANG_YIELD when the budget runs
+ * out. */
 struct gql_lower {
     struct gql_names names;
     struct gql_check check;
@@ -388,13 +402,15 @@ struct gql_lower {
     struct gql_parser *query;
     struct binder *binder;
     plan_ref operation;
-    uint64_t graph;    /* the statement's bound graph: the instance every data record reads and writes */
-    plan_ref frames;   /* the stack of open selection sets */
-    plan_ref root;     /* the finished plan */
-    /* Parameter values, null at prepare: a variable of input object type is then left for the execute's compile. */
+    uint64_t graph;  /* the statement's bound graph: the instance every data record reads and writes */
+    plan_ref frames; /* the stack of open selection sets */
+    plan_ref root;   /* the finished plan */
+    /* Parameter values, null at prepare: a variable of input object type is then left for the compile of the
+     * execute. */
     cn_status (*param)(void *param_ctx, uint32_t index, val_ref *out);
     void *param_ctx;
-    /* Which parameters the execute binds, null when not known: an unbound variable then takes its default. */
+    /* Which parameters the execute binds, or null when that is not known: an unbound variable then takes its
+     * default. */
     const struct lang_param_types *params;
     bool checked;
     bool deferred;    /* a variable's value was needed and param is null */

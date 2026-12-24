@@ -1,6 +1,6 @@
-/* cn_grammar_export over the real engine: names in base trees and in the delta after a reopen, in name byte order
- * with each kind apart, long names that share their first bytes, enough rows to fill several batches, the production
- * rows of a language that has a table, and the refusals. */
+/* cn_grammar_export over the real engine. Checks names in base trees and in the delta after a reopen, in name byte
+ * order with each kind apart, long names that share their first bytes, enough rows to fill several batches, the
+ * production rows of a language that has a table, and the refusals. */
 #include "engine_test.h"
 
 #include <stdlib.h>
@@ -12,7 +12,7 @@ struct grow {
     uint64_t name_len, text_len;
 };
 
-/* The string cell at (col, row), whole, NUL-terminated, in a buffer the caller frees; nullptr for a null. */
+/* The whole string cell at (col, row), NUL-terminated, in a buffer that the caller frees. nullptr for a null. */
 static bool cell_text(cn_batch batch, uint32_t col, uint32_t row, char **out, uint64_t *len)
 {
     cn_value value;
@@ -106,7 +106,7 @@ CN_TEST(u_api_grammar_export)
     CN_CHECK(stmt != nullptr && rows != nullptr && shared[0] != nullptr && shared[1] != nullptr &&
              shared[2] != nullptr && shared[3] != nullptr);
 
-    // Base trees: half the names, then a reopen.
+    // Base trees: half of the names, reopen.
     CN_CHECK(db_open_at(path, &database) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     // A new database holds only the reserved @id property key.
@@ -147,8 +147,8 @@ CN_TEST(u_api_grammar_export)
                  memcmp(row->text + 1, shared[i], strlen(shared[i])) == 0);
     }
     CN_CHECK(row_is(&rows[MANY + 7], "type", "R", "`R`") && row_is(&rows[MANY + 8], "type", "S", "`S`"));
-    CN_CHECK(row_is(&rows[MANY + 9], "property", "@id", "`@id`") &&
-             row_is(&rows[MANY + 10], "property", "p", "`p`") && row_is(&rows[MANY + 11], "property", "q", "`q`"));
+    CN_CHECK(row_is(&rows[MANY + 9], "property", "@id", "`@id`") && row_is(&rows[MANY + 10], "property", "p", "`p`") &&
+             row_is(&rows[MANY + 11], "property", "q", "`q`"));
     rows_free(rows, n);
 
     // A language with a production table gives its productions first, each as "name ::= body".
@@ -161,11 +161,11 @@ CN_TEST(u_api_grammar_export)
                  strncmp(rows[i].text + name_len, " ::= ", 5) == 0);
     }
     CN_CHECK(row_is(&rows[productions], "label", "A", "<A>"));
-    // A backtick has no IRI spelling: that name's text is null.
+    // A backtick has no IRI spelling, so the text of that name is null.
     CN_CHECK(strcmp(rows[productions + MANY + 2].name, "a`b") == 0 && rows[productions + MANY + 2].text == nullptr);
     rows_free(rows, n);
     CN_CHECK(export_rows(conn, CN_LANG_GREMLIN, rows, &n) == CN_OK && n > MANY + 12);
-    // Its table already writes "name ::= body": the rule is not named twice.
+    // Its table already writes "name ::= body", so the rule is not named twice.
     const size_t first = strlen(rows[0].name);
     CN_CHECK(strcmp(rows[0].kind, "production") == 0 && strncmp(rows[0].text, rows[0].name, first) == 0 &&
              strncmp(rows[0].text + first, " ::= ", 5) == 0 &&
@@ -175,7 +175,7 @@ CN_TEST(u_api_grammar_export)
              strcmp(rows[0].kind, "production") == 0 && strcmp(rows[0].name, "gqlProgram") == 0);
     rows_free(rows, n);
 
-    // Refusals: no out, a value that names no language, a templates-only connection, a closed connection.
+    // Refusals: no out, a value that names no language, a templates-only connection, and a closed connection.
     cn_result result;
     const uint32_t no_language = 3;
     CN_CHECK(cn_grammar_export(conn, CN_LANG_OPENCYPHER, nullptr, nullptr) == CN_ERR_ARGUMENT);
@@ -194,5 +194,5 @@ CN_TEST(u_api_grammar_export)
     CN_CHECK(cn_disconnect(conn) == CN_OK);
     CN_CHECK(all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    DeleteFileA(path);
+    cn_test_remove(path);
 }

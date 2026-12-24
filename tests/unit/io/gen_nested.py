@@ -31,7 +31,7 @@ class Map(list):
         self.strings = strings
 
 
-def ours(value):  # noqa: PLR0911 - one return per kind
+def ours(value):
     if value is None:
         return b"\x00"
     if isinstance(value, bool):
@@ -294,8 +294,16 @@ def legacy_file(path, thrift):
     ]
     hand_file(path, thrift, schema, leaves, 4)
     return [
-        [[1, 2], [Struct(x=1)], [Struct(y=5)], [Struct(z=1, w=2)], [7, 8], Map([("b", 1), ("a", None)]), [1, None],
-         Map([("k", 4)])],
+        [
+            [1, 2],
+            [Struct(x=1)],
+            [Struct(y=5)],
+            [Struct(z=1, w=2)],
+            [7, 8],
+            Map([("b", 1), ("a", None)]),
+            [1, None],
+            Map([("k", 4)]),
+        ],
         [[], None, [], [Struct(z=3, w=4), Struct(z=5, w=6)], [], Map(), [], None],
         [None, [], [Struct(y=6)], [], [9], None, None, Map()],
         [[3], [Struct(x=2), Struct(x=3)], None, None, [], Map([("z", 2)]), [None], Map([("j", None), ("i", 5)])],
@@ -337,8 +345,8 @@ def very_deep_file(path, thrift):
 def shredded_file(path, thrift, plain_path=None):
     """Shredded VARIANTs: v an object with a typed field a, a typed list t of strings, and other fields in its value; w
     a list of unshredded VARIANTs; p shredded as an int32. Also the rows read raw, each VARIANT [metadata, value] with
-    what was shredded re-encoded (integers as int64, values in field order), and at plain_path those binaries unshredded,
-    which must read as the shredded file does."""
+    what was shredded re-encoded (integers as int64, values in field order), and at plain_path those binaries
+    unshredded, which must read as the shredded file does."""
     variant = thrift([(16, "struct", thrift([]))])
     meta, ids = v_meta(["a", "t", "z"])
 
@@ -474,21 +482,46 @@ def typed_file(data, thrift):
     big = -(10**30 + 7)
     fields = [
         ("b", BOOLEAN, [], True, ("true",), ("true",)),
-        ("d16", FIXED, [(6, "i32", 5), (7, "i32", 5), (8, "i32", 38)], big.to_bytes(16, "big", signed=True),
-         ("dec16", big, 5), ("dec16", big, 5)),
+        (
+            "d16",
+            FIXED,
+            [(6, "i32", 5), (7, "i32", 5), (8, "i32", 38)],
+            big.to_bytes(16, "big", signed=True),
+            ("dec16", big, 5),
+            ("dec16", big, 5),
+        ),
         ("d4", INT32, [(6, "i32", 5), (7, "i32", 2), (8, "i32", 9)], -12345, ("dec4", -12345, 2), ("dec4", -12345, 2)),
-        ("d8", INT64, [(6, "i32", 5), (7, "i32", 3), (8, "i32", 18)], 123456789012345, ("dec8", 123456789012345, 3),
-         ("dec8", 123456789012345, 3)),
+        (
+            "d8",
+            INT64,
+            [(6, "i32", 5), (7, "i32", 3), (8, "i32", 18)],
+            123456789012345,
+            ("dec8", 123456789012345, 3),
+            ("dec8", 123456789012345, 3),
+        ),
         ("dt", INT32, [(6, "i32", 6)], 19000, ("date", 19000), ("date", 19000)),
         ("f", FLOAT, [], 1.5, ("float", 1.5), ("double", 1.5)),
         ("g", DOUBLE, [], -2.25, ("double", -2.25), ("double", -2.25)),
         ("s", BYTE_ARRAY, utf8, "s" * 70, ("str", "s" * 70), ("str", "s" * 70)),
-        ("t", INT64, [logical(7, [(1, "bool", False), unit(2)])], 3723000001, ("time", 3723000001), ("time", 3723000001)),
+        (
+            "t",
+            INT64,
+            [logical(7, [(1, "bool", False), unit(2)])],
+            3723000001,
+            ("time", 3723000001),
+            ("time", 3723000001),
+        ),
         ("u", FIXED, [logical(14, [])], bytes(range(16)), ("uuid", bytes(range(16))), ("uuid", bytes(range(16)))),
         ("x", BYTE_ARRAY, [], b"\x00\xff", ("bin", b"\x00\xff"), ("bin", b"\x00\xff")),
         ("y", INT64, [(6, "i32", 10)], 1700000000123456, ("ts", 1700000000123456), ("ts", 1700000000123456)),
-        ("z", INT64, [logical(8, [(1, "bool", False), unit(3)])], 1700000000123456789,
-         ("tsnntz", 1700000000123456789), ("tsnntz", 1700000000123456789)),
+        (
+            "z",
+            INT64,
+            [logical(8, [(1, "bool", False), unit(3)])],
+            1700000000123456789,
+            ("tsnntz", 1700000000123456789),
+            ("tsnntz", 1700000000123456789),
+        ),
     ]
     meta, ids = v_meta([f[0] for f in fields])
     schema = [
@@ -563,7 +596,7 @@ def shredded_bad_files(data, thrift):
         (["v", "typed_value", "a", "typed_value"], INT32, 3, 0, [(3, 0, 2)]),
     ]
     hand_file(data / "pq_variant_bad_unsorted.parquet", thrift, unsorted, leaves, 1)
-    # Read raw: the field's id is looked up in a metadata without its name.
+    # Read raw: the field's id is looked up in a metadata that lacks its name.
     other, _ = v_meta(["b"])
     leaves = [
         (["v", "metadata"], BYTE_ARRAY, 1, 0, [(1, 0, other)]),

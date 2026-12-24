@@ -24,7 +24,7 @@ static uint64_t hash_whole(uint32_t c_rounds, uint32_t d_rounds, bool wide, uint
 
 CN_TEST(u_base_siphash_24)
 {
-    // Reference outputs as little-endian integers; length 15 is the paper's a129ca6149be45e5.
+    // Reference outputs as little-endian integers. The one for length 15 is the paper's a129ca6149be45e5.
     static const uint64_t expected[6] = {0x726fdb47dd0e0e31, 0x74f839c593dc67fd, 0xab0200f58b01d137,
                                          0x93f5f5799a932462, 0xa129ca6149be45e5, 0x958a324ceb064572};
     fill_inputs();

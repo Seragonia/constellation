@@ -1,7 +1,7 @@
-/* Root record: prologue check, decode under every slot rule, encode with both checksums. */
+/* The root record: checks the prologue, decodes under every slot rule, and encodes with both checksums. */
 #include "fmt_cursor.h"
 
-/* The format this build reads and writes, and the feature_incompat bits it knows: none yet. */
+/* The format that this build reads and writes, and the feature_incompat bits that it knows: none yet. */
 enum : uint32_t { ROOT_FORMAT_MAJOR = 0, ROOT_INCOMPAT_KNOWN = 0, PROLOGUE_CRC_OFFSET = 60 };
 
 /* The version and feature rules of a prologue whose magic and checksum passed. */
@@ -12,7 +12,8 @@ static cn_status prologue_status(const struct fmt_prologue *prologue)
     return prologue->page_size == FMT_PAGE_SIZE ? CN_OK : CN_ERR_FORMAT_FEATURE;
 }
 
-cn_status fmt_prologue_check(base_cursor input, struct fmt_prologue *out)
+/* The 64 prologue bytes under magic, which tells a root from a creation record. */
+static cn_status prologue_read(base_cursor input, uint64_t magic, struct fmt_prologue *out)
 {
     *out = (struct fmt_prologue){0};
     struct fmt_prologue prologue = {0};
@@ -23,11 +24,43 @@ cn_status fmt_prologue_check(base_cursor input, struct fmt_prologue *out)
               base_rd_u32le(&input, &prologue.page_size) && base_rd_u32le(&input, &prologue.feature_incompat) &&
               base_rd_u32le(&input, &prologue.feature_ro_compat) && base_rd_u32le(&input, &prologue.feature_compat) &&
               fmt_rd_zeros(&input, sizeof prologue.reserved_48) && base_rd_u32le(&input, &prologue.prologue_crc);
-    if (!ok || prologue.magic != FMT_ROOT_MAGIC || prologue.prologue_crc != base_crc32c(0, start, PROLOGUE_CRC_OFFSET))
+    if (!ok || prologue.magic != magic || prologue.prologue_crc != base_crc32c(0, start, PROLOGUE_CRC_OFFSET))
         return CN_ERR_CORRUPT_ROOT;
     cn_status status = prologue_status(&prologue);
     if (status == CN_OK) *out = prologue;
     return status;
+}
+
+/* Writes bytes 0-63 of rec, the crc last. */
+static void prologue_write(const struct fmt_prologue *prologue, uint8_t rec[FMT_PROLOGUE_BYTES])
+{
+    base_wcursor cur = {rec, rec + FMT_PROLOGUE_BYTES};
+    bool ok = base_wr_u64le(&cur, prologue->magic) && base_wr_u32le(&cur, prologue->format_major) &&
+              base_wr_u32le(&cur, prologue->format_minor) &&
+              base_wr_bytes(&cur, prologue->db_id, sizeof prologue->db_id) &&
+              base_wr_u32le(&cur, prologue->page_size) && base_wr_u32le(&cur, prologue->feature_incompat) &&
+              base_wr_u32le(&cur, prologue->feature_ro_compat) && base_wr_u32le(&cur, prologue->feature_compat) &&
+              fmt_wr_zeros(&cur, sizeof prologue->reserved_48) &&
+              base_wr_u32le(&cur, base_crc32c(0, rec, PROLOGUE_CRC_OFFSET));
+    CN_ASSERT(ok && cur.p == cur.end);
+}
+
+cn_status fmt_prologue_check(base_cursor input, struct fmt_prologue *out)
+{
+    return prologue_read(input, FMT_ROOT_MAGIC, out);
+}
+
+void fmt_creation_encode(const uint8_t db_id[16], uint8_t rec[FMT_PROLOGUE_BYTES])
+{
+    struct fmt_prologue prologue = {.magic = FMT_CREATION_MAGIC, .page_size = FMT_PAGE_SIZE};
+    memcpy(prologue.db_id, db_id, sizeof prologue.db_id);
+    prologue_write(&prologue, rec);
+}
+
+bool fmt_creation_check(base_cursor input)
+{
+    struct fmt_prologue prologue;
+    return prologue_read(input, FMT_CREATION_MAGIC, &prologue) == CN_OK;
 }
 
 bool fmt_prologues_agree(const struct fmt_prologue *slot_a, const struct fmt_prologue *slot_b)
@@ -78,7 +111,8 @@ static bool root_body_decode(base_cursor *body, struct fmt_root *root)
 
 static const char root_reserved[] = "root: reserved byte not zero or tree reference invalid";
 
-/* Pages handed out by the space map lie after the log run and inside file_pages; page id 0 means none. */
+/* Whether page_id may have been handed out by the space map: such pages lie after the log run and inside file_pages.
+ * Page id 0 means none. */
 static bool page_handed_out(const struct fmt_root *root, uint64_t page_id)
 {
     return page_id == 0 || (page_id >= root->log_start_page + root->log_blocks && page_id < root->file_pages);
@@ -94,7 +128,7 @@ static bool references_inside(const struct fmt_root *root)
     return inside;
 }
 
-/* Text, then zeros, so the field has one byte form. */
+/* Text followed by zeros, so the field has a single byte form. */
 static bool writer_version_valid(const char version[static 32])
 {
     uint32_t i = 0;
@@ -103,8 +137,8 @@ static bool writer_version_valid(const char version[static 32])
     return i == 32;
 }
 
-/* The body rules that do not need the file size, shared by the decoder and the encoder; the broken one, or nullptr.
- * Each bound keeps the later sums and products below 2^64. */
+/* The body rules that do not need the file size, shared by the decoder and the encoder; returns the broken rule, or
+ * nullptr. Each bound keeps the later sums and products below 2^64. */
 static const char *root_rule(const struct fmt_root *root)
 {
     static const struct fmt_durable_pin no_pin;
@@ -165,31 +199,25 @@ bool fmt_root_encode(const struct fmt_root *root, uint8_t rec[FMT_ROOT_BYTES])
     const struct fmt_prologue *prologue = &root->prologue;
     if (prologue->magic != FMT_ROOT_MAGIC || prologue_status(prologue) != CN_OK || root_rule(root) != nullptr)
         return false;
-    base_wcursor cur = {rec, rec + FMT_ROOT_BYTES};
-    bool ok = base_wr_u64le(&cur, prologue->magic) && base_wr_u32le(&cur, prologue->format_major) &&
-              base_wr_u32le(&cur, prologue->format_minor) &&
-              base_wr_bytes(&cur, prologue->db_id, sizeof prologue->db_id) &&
-              base_wr_u32le(&cur, prologue->page_size) && base_wr_u32le(&cur, prologue->feature_incompat) &&
-              base_wr_u32le(&cur, prologue->feature_ro_compat) && base_wr_u32le(&cur, prologue->feature_compat) &&
-              fmt_wr_zeros(&cur, sizeof prologue->reserved_48);
-    CN_ASSERT(ok);
+    prologue_write(prologue, rec);
+    base_wcursor cur = {rec + FMT_PROLOGUE_BYTES, rec + FMT_ROOT_BYTES};
     uint32_t prologue_crc = base_crc32c(0, rec, PROLOGUE_CRC_OFFSET);
-    ok = base_wr_u32le(&cur, prologue_crc) && base_wr_u64le(&cur, root->generation) &&
-         base_wr_u64le(&cur, root->epoch) && base_wr_u64le(&cur, root->ckpt_csn) &&
-         base_wr_u64le(&cur, root->file_pages) && base_wr_u64le(&cur, root->catalog_version) &&
-         base_wr_u64le(&cur, root->log_epoch) && base_wr_u64le(&cur, root->log_start_page) &&
-         base_wr_u32le(&cur, root->log_blocks) && base_wr_u32le(&cur, root->flags) &&
-         fmt_tree_ref_encode(&root->meta, &cur) && fmt_tree_ref_encode(&root->delta, &cur) &&
-         fmt_pref_encode(&root->sm_root, &cur) && base_wr_u8(&cur, root->sm_height) &&
-         fmt_wr_zeros(&cur, sizeof root->sm_height_pad) && base_wr_u64le(&cur, root->sm_free_pages) &&
-         fmt_wr_zeros(&cur, sizeof root->reserved_240) && base_wr_u64le(&cur, root->freed_runs) &&
-         base_wr_u64le(&cur, root->txn_id_bound) && base_wr_u64le(&cur, root->outcome_floor_txn) &&
-         fmt_wr_zeros(&cur, sizeof root->reserved_296) && base_wr_u16le(&cur, root->n_pins) &&
-         fmt_wr_zeros(&cur, sizeof root->n_pins_pad + sizeof root->reserved_304) &&
-         base_wr_u64le(&cur, root->maint_reserve_pages) && base_wr_u64le(&cur, root->created_wall_ns) &&
-         base_wr_u64le(&cur, root->written_wall_ns) &&
-         base_wr_bytes(&cur, (const uint8_t *)root->writer_version, sizeof root->writer_version) &&
-         fmt_wr_zeros(&cur, sizeof root->reserved_368);
+    bool ok = base_wr_u64le(&cur, root->generation) && base_wr_u64le(&cur, root->epoch) &&
+              base_wr_u64le(&cur, root->ckpt_csn) && base_wr_u64le(&cur, root->file_pages) &&
+              base_wr_u64le(&cur, root->catalog_version) && base_wr_u64le(&cur, root->log_epoch) &&
+              base_wr_u64le(&cur, root->log_start_page) && base_wr_u32le(&cur, root->log_blocks) &&
+              base_wr_u32le(&cur, root->flags) && fmt_tree_ref_encode(&root->meta, &cur) &&
+              fmt_tree_ref_encode(&root->delta, &cur) && fmt_pref_encode(&root->sm_root, &cur) &&
+              base_wr_u8(&cur, root->sm_height) && fmt_wr_zeros(&cur, sizeof root->sm_height_pad) &&
+              base_wr_u64le(&cur, root->sm_free_pages) && fmt_wr_zeros(&cur, sizeof root->reserved_240) &&
+              base_wr_u64le(&cur, root->freed_runs) && base_wr_u64le(&cur, root->txn_id_bound) &&
+              base_wr_u64le(&cur, root->outcome_floor_txn) && fmt_wr_zeros(&cur, sizeof root->reserved_296) &&
+              base_wr_u16le(&cur, root->n_pins) &&
+              fmt_wr_zeros(&cur, sizeof root->n_pins_pad + sizeof root->reserved_304) &&
+              base_wr_u64le(&cur, root->maint_reserve_pages) && base_wr_u64le(&cur, root->created_wall_ns) &&
+              base_wr_u64le(&cur, root->written_wall_ns) &&
+              base_wr_bytes(&cur, (const uint8_t *)root->writer_version, sizeof root->writer_version) &&
+              fmt_wr_zeros(&cur, sizeof root->reserved_368);
     for (uint32_t i = 0; i < FMT_DURABLE_PINS; i++) ok = ok && pin_encode(&root->pins[i], &cur);
     ok = ok && base_wr_u64le(&cur, root->floor_hold_csn) && base_wr_u64le(&cur, root->corruption_page) &&
          fmt_wr_zeros(&cur, FMT_ROOT_BODY_CRC_OFFSET - sizeof(struct fmt_root)) &&

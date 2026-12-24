@@ -103,7 +103,8 @@ static cn_status filter_block(struct rewrite *w)
         case FMT_KS_RTYPE:
         case FMT_KS_EPROP: {
             uint64_t id = b->keyspace == FMT_KS_RTYPE ? b->columns[2][i] : second;
-            const uint8_t *bits = id / 8 / MEM_SLAB_BYTES < w->n_edges ? w->edges[id / 8 / MEM_SLAB_BYTES].ptr : nullptr;
+            const uint8_t *bits =
+                id / 8 / MEM_SLAB_BYTES < w->n_edges ? w->edges[id / 8 / MEM_SLAB_BYTES].ptr : nullptr;
             drop = bits && (bits[id / 8 % MEM_SLAB_BYTES] & (1u << (id % 8)));
             if (drop && b->keyspace == FMT_KS_EPROP) CN_TRY(removed(w, STAT_PROP_VALUES, a, 2));
             break;
@@ -199,10 +200,7 @@ static cn_status secondary_row(void *ctx, const struct fmt_leaf_cell *cell)
     struct rewrite *w = ctx;
     cn_slice key = cell->key;
     if (cell->value_is_lob || key.len < 8) return CN_ERR_CORRUPT_PAGE;
-    base_cursor src = {key.ptr + key.len - 8, key.ptr + key.len};
-    uint64_t id;
-    if (!base_rd_u64be(&src, &id)) return CN_ERR_CORRUPT_PAGE;
-    return selected(w, id) ? CN_OK : bt_build_add(&w->builder, key, cell->value, false);
+    return selected(w, base_be64(key.ptr + key.len - 8)) ? CN_OK : bt_build_add(&w->builder, key, cell->value, false);
 }
 
 static cn_status retire(struct rewrite *w, fmt_pref page)
@@ -286,7 +284,8 @@ static cn_status merged_rows(struct rewrite *w, uint64_t leaf)
                 const uint32_t prefix = store_base_prefix(FMT_KS_KEY);
                 if (row->key.len < prefix) return CN_ERR_CORRUPT_PAGE;
                 struct fmt_leaf_cell cell = {.key = {row->key.ptr + prefix, row->key.len - prefix},
-                                             .value = row->value, .value_is_lob = row->value_is_lob};
+                                             .value = row->value,
+                                             .value_is_lob = row->value_is_lob};
                 CN_TRY(secondary_row(w, &cell));
             }
         } else {
@@ -316,8 +315,7 @@ static cn_status visit(void *ctx, uint32_t level, struct fmt_inner_cell cell, cn
         bool last = !upper.len || !in_column(w, upper, (cn_slice){0});
         return merged_rows(w, last ? 0 : cell.child.page_id);
     }
-    if (w->old.keyspace == FMT_KS_KEY)
-        return bt_walk_keys(&w->old, w->env->sm, cell.child, w->bytes, secondary_row, w);
+    if (w->old.keyspace == FMT_KS_KEY) return bt_walk_keys(&w->old, w->env->sm, cell.child, w->bytes, secondary_row, w);
     struct fmt_tree_ref ref = w->old.ref;
     ref.height = 1;
     ref.root = cell.child;
@@ -379,8 +377,8 @@ static cn_status rewrite_tree(struct rewrite *w, uint16_t tag, uint64_t index)
     struct txn_rebuild *r = &w->result->base;
     if (r->n_trees == sizeof r->trees / sizeof *r->trees) return CN_EOF;
     const struct fmt_tree_ref *ref = &w->old.ref;
-    CN_TRY(bt_build_begin(&w->builder, &w->ctx, w->env->meta, w->env->sm, w->owner, tag, ref->leaf_kind,
-                          ref->arity, ref->key_cols, w->old.tree_id, false));
+    CN_TRY(bt_build_begin(&w->builder, &w->ctx, w->env->meta, w->env->sm, w->owner, tag, ref->leaf_kind, ref->arity,
+                          ref->key_cols, w->old.tree_id, false));
     w->builder.build = w->build;
     cn_status status = CN_OK;
     if (w->merging) {
@@ -389,7 +387,8 @@ static cn_status rewrite_tree(struct rewrite *w, uint16_t tag, uint64_t index)
                                  store_key_slice(&w->high), nullptr);
         if (status == CN_OK) store_iter_retire(&w->iter, r);
     }
-    if (status == CN_OK) status = found ? bt_walk(&w->old, w->env->sm, w->path, !w->apply, visit, w) : merged_rows(w, 0);
+    if (status == CN_OK)
+        status = found ? bt_walk(&w->old, w->env->sm, w->path, !w->apply, visit, w) : merged_rows(w, 0);
     if (w->merging) store_iter_close(&w->iter);
     bt_tree tree;
     if (status == CN_OK) status = bt_build_end(&w->builder, &tree);
@@ -417,22 +416,25 @@ static cn_status indexes(struct rewrite *w)
             uint64_t props[CAT_PROPS_MAX];
             uint8_t n;
             CN_TRY(store_cat_props(&entry, props, &n));
-            for (uint32_t j = 0; j < n; j++) if (props[j] == w->prop) return CN_EOF;
+            for (uint32_t j = 0; j < n; j++)
+                if (props[j] == w->prop) return CN_EOF;
             continue;
         }
         uint64_t index;
         if (entry.kind == CAT_CONSTRAINT) {
             struct cat_constraint def;
             CN_TRY(store_cat_constraint_decode(&entry, &def));
-            if (def.element != CAT_ELEM_NODE || (def.kind != CAT_CONSTRAINT_UNIQUE &&
-                def.kind != CAT_CONSTRAINT_NODE_KEY)) return CN_EOF;
+            if (def.element != CAT_ELEM_NODE ||
+                (def.kind != CAT_CONSTRAINT_UNIQUE && def.kind != CAT_CONSTRAINT_NODE_KEY))
+                return CN_EOF;
             index = def.key_index;
         } else if (entry.kind == CAT_INDEX) {
             struct cat_index def;
             CN_TRY(store_cat_index_decode(&entry, &def));
             if (def.element != CAT_ELEM_NODE || def.index_kind != CAT_INDEX_VALUE) return CN_EOF;
             index = def.key_index;
-        } else return CN_EOF;
+        } else
+            return CN_EOF;
         // Truncated tuples maintain a separate counter.
         int64_t cut;
         CN_TRY(store_stat_read(w->txn, w->graph, STAT_INDEX_KEYS, (uint64_t[]){index, 0, 0}, &cut));
@@ -479,7 +481,8 @@ static cn_status combine(struct replacement *dst, const struct replacement *src)
     if (a->n_lobs + b->n_lobs > sizeof a->lobs / sizeof *a->lobs ||
         a->n_runs + b->n_runs > sizeof a->runs / sizeof *a->runs ||
         a->n_trees + b->n_trees > sizeof a->trees / sizeof *a->trees ||
-        dst->n_counts + src->n_counts > sizeof dst->counts / sizeof *dst->counts) return CN_EOF;
+        dst->n_counts + src->n_counts > sizeof dst->counts / sizeof *dst->counts)
+        return CN_EOF;
     memcpy(a->runs + a->n_runs, b->runs, b->n_runs * sizeof *b->runs);
     memcpy(a->lobs + a->n_lobs, b->lobs, b->n_lobs * sizeof *b->lobs);
     a->n_lobs += b->n_lobs;
@@ -595,8 +598,8 @@ static cn_status assignment(struct rewrite *w)
     if (found) CN_TRY(bt_walk(&w->old, w->env->sm, w->path, true, retire_page, w));
     struct store_tree_build builder;
     CN_TRY(store_build_begin(w->txn, &w->ctx, FMT_KS_NPROP, w->graph, 0, w->owner, w->build, &builder));
-    cn_status status = store_iter_open(&w->iter, w->txn, &w->ctx, FMT_KS_NPROP, w->graph, 0,
-                                       (cn_slice){0}, (cn_slice){0}, nullptr);
+    cn_status status =
+        store_iter_open(&w->iter, w->txn, &w->ctx, FMT_KS_NPROP, w->graph, 0, (cn_slice){0}, (cn_slice){0}, nullptr);
     if (status == CN_OK) {
         store_iter_retire(&w->iter, &w->result->base);
         status = assign_rows(w, &builder);
@@ -605,8 +608,7 @@ static cn_status assignment(struct rewrite *w)
     struct store_tree_ref out;
     if (status == CN_OK) status = store_tree_build_end(&builder, w->wait, &out);
     if (status != CN_OK) {
-        struct sch_wait_desc cleanup = {0};
-        (void)store_tree_build_abort(&builder, &cleanup);
+        (void)store_tree_build_abort(&builder, nullptr);
         return status;
     }
     if (store_rebuild_test_leaf) store_rebuild_test_leaf();
@@ -619,8 +621,8 @@ static cn_status assignment(struct rewrite *w)
     return rewrite_tree(w, FMT_KS_NODE, 0);
 }
 
-/* A sparse terminal DETACH can rule out incoming property lookups with one pass over EPROP.
- * The statement has no registered indexes. Collisions still do the exact OUT lookup. */
+/* A sparse terminal DETACH can rule out incoming property lookups with one pass over EPROP. The statement has no
+ * registered indexes. Collisions still do the exact OUT lookup. */
 static cn_status edge_filter(struct rewrite *w)
 {
     struct store_stmt *stmt = *txn_stmt_state(w->txn);
@@ -629,8 +631,8 @@ static cn_status edge_filter(struct rewrite *w)
     if (!props.entries || props.entries > STORE_EDGE_BYTES * 8) return CN_EOF;
     uint8_t *bits = (void *)stmt->entries;
     memset(bits, 0, STORE_EDGE_BYTES);
-    CN_TRY(store_iter_open(&w->iter, w->txn, &w->ctx, FMT_KS_EPROP, w->graph, 0,
-                           (cn_slice){0}, (cn_slice){0}, nullptr));
+    CN_TRY(
+        store_iter_open(&w->iter, w->txn, &w->ctx, FMT_KS_EPROP, w->graph, 0, (cn_slice){0}, (cn_slice){0}, nullptr));
     cn_status status;
     while ((status = store_iter_next_block(&w->iter, &w->block)) == CN_OK) {
         for (uint32_t i = 0; i < w->block.n_rows; i++) {
@@ -649,7 +651,7 @@ static cn_status edge_filter(struct rewrite *w)
 
 static cn_status rebuild_all(struct rewrite *w)
 {
-    // Count candidate leaves from inner fences only. For DETACH use the source runs of OUT.
+    // Count candidate leaves from inner fences only. For DETACH, use the source runs of OUT.
     bool anchor;
     CN_TRY(lookup(w, w->apply ? FMT_KS_NPROP : FMT_KS_OUT, 0, &anchor));
     if (!anchor && !w->apply) CN_TRY(lookup(w, FMT_KS_NODE, 0, &anchor));
@@ -664,15 +666,13 @@ static cn_status rebuild_all(struct rewrite *w)
     }
     if (!w->apply && w->touched * 4 < w->leaves * 3) return CN_EOF;
     if (!w->apply) {
-        bool found;
-        CN_TRY(has_delta(w, FMT_KS_PMETA, 0, &found));
-        if (found) return CN_EOF;
-        CN_TRY(lookup(w, FMT_KS_PMETA, 0, &found));
-        if (found) return CN_EOF;
-        CN_TRY(has_delta(w, FMT_KS_USERID, 0, &found));
-        if (found) return CN_EOF;
-        CN_TRY(lookup(w, FMT_KS_USERID, 0, &found));
-        if (found) return CN_EOF;
+        static const uint16_t absent[] = {FMT_KS_PMETA, FMT_KS_USERID};
+        for (uint32_t i = 0; i < 2; i++) {
+            bool found;
+            CN_TRY(has_delta(w, absent[i], 0, &found));
+            if (!found) CN_TRY(lookup(w, absent[i], 0, &found));
+            if (found) return CN_EOF;
+        }
         CN_TRY(delete_trees(w));
     } else {
         CN_TRY(indexes(w));
@@ -703,14 +703,13 @@ static cn_status counts_install(struct txn *txn, struct sch_wait_desc *wait, str
     return CN_OK;
 }
 
-cn_status store_rebuild(struct txn *txn, struct sch_wait_desc *wait, uint64_t graph, uint64_t prop,
-                        const uint8_t *bits, uint32_t limit, uint32_t count, store_update_fn *apply, void *arg,
-                        uint32_t item)
+cn_status store_rebuild(struct txn *txn, struct sch_wait_desc *wait, uint64_t graph, uint64_t prop, const uint8_t *bits,
+                        uint32_t limit, uint32_t count, store_update_fn *apply, void *arg, uint32_t item)
 {
     struct txn_rebuild *prev = txn_rebuild_get(txn);
     if (prev && prev->stmt == txn_stmt(txn) && ((struct replacement *)prev)->item == item)
         return counts_install(txn, wait, (void *)prev);
-    // A following SET or DETACH replaces the staged property root as well as its original.
+    // A SET or DETACH that follows replaces the staged property root as well as its original.
     if (prev && (prev->trees[0].tag != FMT_KS_NPROP || prev->trees[0].graph != graph ||
                  (prev->n_trees != 1 && (prev->n_trees != 2 || prev->trees[1].tag != FMT_KS_NODE)) ||
                  (apply && !item && prev->prop != prop)))
@@ -735,7 +734,7 @@ cn_status store_rebuild(struct txn *txn, struct sch_wait_desc *wait, uint64_t gr
     if (!nodes.entries || count < 256) return CN_EOF;
     bool sparse_delete = count * 1000ull < nodes.entries * 15u;
     if (apply && sparse_delete) return CN_EOF;
-    // The highest id survives deletions. The remaining entry count can be much smaller.
+    // The highest id survives deletions, so the remaining entry count can be much smaller.
     uint64_t next = 0;
     if (!apply && !sparse_delete) CN_TRY(env->seq_take(env->ckpt, FMT_SEQ_REL_ID, graph, 0, wait, &next));
     uint64_t slabs = (next + 8 * MEM_SLAB_BYTES - 1) / (8 * MEM_SLAB_BYTES);
@@ -803,7 +802,8 @@ cn_status store_rebuild(struct txn *txn, struct sch_wait_desc *wait, uint64_t gr
                 mem_account old = prev->account;
                 mem_slab_put(store->runtime, old, (mem_slab){prev});
                 mem_account_close(store->runtime, old);
-            } else status = txn_publish_set(txn, w->owner, 0, nullptr, nullptr);
+            } else
+                status = txn_publish_set(txn, w->owner, 0, nullptr, nullptr);
             if (status == CN_OK) txn_rebuild_set(txn, r);
         }
         if (status != CN_OK) {
@@ -811,10 +811,9 @@ cn_status store_rebuild(struct txn *txn, struct sch_wait_desc *wait, uint64_t gr
                 drop_claim(store, slot);
                 txn_rebuild_cancel(txn);
             }
-            struct sch_wait_desc cleanup = {0};
             for (bool done = sparse_delete; !done;) {
-                if (bt_meta_reclaim_build_step(env->meta, env->sm, w->path.ptr, w->owner, w->build,
-                                               BT_STEP_ROWS, &cleanup, &done) != CN_OK)
+                if (bt_meta_reclaim_build_step(env->meta, env->sm, w->path.ptr, w->owner, w->build, BT_STEP_ROWS,
+                                               nullptr, &done) != CN_OK)
                     break;
             }
             if (status == CN_WAIT && !stmt->set_wait) status = CN_EOF;
@@ -825,6 +824,7 @@ cn_status store_rebuild(struct txn *txn, struct sch_wait_desc *wait, uint64_t gr
         mem_account_close(store->runtime, account);
         return status;
     }
-    (void)mem_grant_shrink(store->runtime, account, grant - (((struct replacement *)pages[0].ptr)->base.folded ? 5u : 1u));
+    (void)mem_grant_shrink(store->runtime, account,
+                           grant - (((struct replacement *)pages[0].ptr)->base.folded ? 5u : 1u));
     return counts_install(txn, wait, pages[0].ptr);
 }

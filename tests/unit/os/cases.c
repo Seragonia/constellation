@@ -20,9 +20,11 @@ static void os_case_arm(enum os_case_fault fault)
 {
     switch (fault) {
     case OS_CASE_DIR_FLUSH: os_test_fault(OS_FAULT_DIR_FLUSH); break;
+#ifdef _WIN32
     case OS_CASE_PORT_ADD: os_test_fault(OS_FAULT_PORT_ADD); break;
+#endif
     case OS_CASE_SNAPSHOT: os_test_fault(OS_FAULT_SNAPSHOT); break;
-    default: CN_ASSERT(false); // the other faults are for rows marked OS_CASE_SIM_ONLY
+    default: CN_ASSERT(false); // the other faults are for rows another side runs
     }
 }
 
@@ -38,8 +40,7 @@ static void os_case_crash(void)
 
 static bool os_case_link(const char *path, const char *target, bool directory)
 {
-    DWORD flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE | (directory ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0);
-    return CreateSymbolicLinkA(path, target, flags) != 0;
+    return os_test_symlink(path, target, directory);
 }
 
 CN_TEST(u_os_conformance)

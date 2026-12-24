@@ -11,11 +11,16 @@ foreach(header constellation.h constellation_arrow.h)
   endforeach()
 endforeach()
 
-# An import library names each export __imp_<name>; a shared object lists its defined dynamic symbols.
+# An import library names each export __imp_<name>; an ELF shared object lists its defined dynamic symbols; a Mach-O
+# one has no dynamic table, so its defined external symbols are the exports, each with a leading underscore.
 if(LIBRARY MATCHES "\\.lib$")
   execute_process(COMMAND ${NM} ${LIBRARY} OUTPUT_VARIABLE symbols RESULT_VARIABLE code)
   string(REGEX MATCHALL "__imp_[A-Za-z0-9_]+" exported "${symbols}")
   list(TRANSFORM exported REPLACE "^__imp_" "")
+elseif(LIBRARY MATCHES "\\.dylib$")
+  execute_process(COMMAND ${NM} -g --defined-only ${LIBRARY} OUTPUT_VARIABLE symbols RESULT_VARIABLE code)
+  string(REGEX MATCHALL " [A-Z] _[A-Za-z0-9_]+" exported "${symbols}")
+  list(TRANSFORM exported REPLACE "^ [A-Z] _" "")
 else()
   execute_process(COMMAND ${NM} -D --defined-only ${LIBRARY} OUTPUT_VARIABLE symbols RESULT_VARIABLE code)
   string(REGEX MATCHALL " [TDBRW] [A-Za-z0-9_]+" exported "${symbols}")

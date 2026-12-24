@@ -60,8 +60,12 @@ def make_columns(rng):
     col("f16", pa.float16(), f16, lambda v: "NULL" if v is None else canon_float(v))
 
     f32 = [maybe(0.25, lambda: rng.choice([0.5, -3.25, 1e30, 0.125])) for _ in range(n)]
-    col("f32", pa.float32(), f32,
-        lambda v: "NULL" if v is None else canon_float(struct.unpack("<f", struct.pack("<f", v))[0]))
+    col(
+        "f32",
+        pa.float32(),
+        f32,
+        lambda v: "NULL" if v is None else canon_float(struct.unpack("<f", struct.pack("<f", v))[0]),
+    )
 
     f64 = [maybe(0.25, lambda: rng.uniform(-1e6, 1e6)) for _ in range(n)]
     col("f64", pa.float64(), f64, lambda v: "NULL" if v is None else canon_float(v))
@@ -78,23 +82,31 @@ def make_columns(rng):
     fsb = [maybe(0.25, lambda: bytes(rng.randrange(256) for _ in range(4))) for _ in range(n)]
     col("fsb", pa.binary(4), fsb, lambda v: "NULL" if v is None else hexs(v))
 
-    day = [maybe(0.25, lambda: datetime.date(1970, 1, 1) + datetime.timedelta(days=rng.randint(-20000, 40000)))
-           for _ in range(n)]
+    day = [
+        maybe(0.25, lambda: datetime.date(1970, 1, 1) + datetime.timedelta(days=rng.randint(-20000, 40000)))
+        for _ in range(n)
+    ]
     col("day", pa.date32(), day, lambda v: "NULL" if v is None else v.isoformat())
 
     struct_t = pa.struct([("b", pa.utf8()), ("a", pa.int32())])
 
     def make_item():
-        return maybe(0.2, lambda: {"a": maybe(0.2, lambda: rng.randint(-5, 5)),
-                                   "b": maybe(0.2, lambda: rng.choice(["p", "q", ""]))})
+        return maybe(
+            0.2,
+            lambda: {"a": maybe(0.2, lambda: rng.randint(-5, 5)), "b": maybe(0.2, lambda: rng.choice(["p", "q", ""]))},
+        )
 
     lst = [maybe(0.2, lambda: [make_item() for _ in range(rng.randint(0, 3))]) for _ in range(n)]
 
     def canon_item(d):
         if d is None:
             return "NULL"
-        return canon_struct([("a", "NULL" if d["a"] is None else str(d["a"])),
-                             ("b", "NULL" if d["b"] is None else hexs(d["b"].encode()))])
+        return canon_struct(
+            [
+                ("a", "NULL" if d["a"] is None else str(d["a"])),
+                ("b", "NULL" if d["b"] is None else hexs(d["b"].encode())),
+            ]
+        )
 
     def canon_list(v):
         if v is None:
@@ -119,8 +131,12 @@ def make_columns(rng):
 
     dct_values = ["red", "green", "blue"]
     dct = [maybe(0.25, lambda: rng.randrange(3)) for _ in range(n)]
-    col("dict", pa.dictionary(pa.int8(), pa.utf8()), dct,
-        lambda v: "NULL" if v is None else hexs(dct_values[v].encode()))
+    col(
+        "dict",
+        pa.dictionary(pa.int8(), pa.utf8()),
+        dct,
+        lambda v: "NULL" if v is None else hexs(dct_values[v].encode()),
+    )
 
     ree = []
     while len(ree) < n:
@@ -135,8 +151,12 @@ def make_columns(rng):
             uni.append((0, maybe(0.25, lambda: rng.randint(-1000, 1000))))
         else:
             uni.append((1, maybe(0.25, lambda: rng.choice(["one", "two"]))))
-    col("uni", pa.dense_union([pa.field("i", pa.int32()), pa.field("s", pa.utf8())]), uni,
-        lambda v: "NULL" if v[1] is None else (str(v[1]) if v[0] == 0 else hexs(v[1].encode())))
+    col(
+        "uni",
+        pa.dense_union([pa.field("i", pa.int32()), pa.field("s", pa.utf8())]),
+        uni,
+        lambda v: "NULL" if v[1] is None else (str(v[1]) if v[0] == 0 else hexs(v[1].encode())),
+    )
 
     long_text = [maybe(0.25, lambda: ("L%05d" % rng.randint(0, 99999)) * rng.choice([1, 300])) for _ in range(n)]
     col("long", pa.utf8(), long_text, lambda v: "NULL" if v is None else hexs(v.encode()))
@@ -145,7 +165,7 @@ def make_columns(rng):
 
 def build_arrays(cols):
     arrays = []
-    for name, typ, values, _ in cols:
+    for _, typ, values, _ in cols:
         if typ == pa.utf8() or typ == pa.binary() or typ == pa.binary(4) or typ == pa.bool_():
             arrays.append(pa.array(values, type=typ))
         elif pa.types.is_decimal(typ):
@@ -163,8 +183,7 @@ def build_arrays(cols):
                 else:
                     runs.append(v)
                     ends.append(i + 1)
-            arrays.append(pa.RunEndEncodedArray.from_arrays(pa.array(ends, pa.int32()),
-                                                            pa.array(runs, pa.utf8())))
+            arrays.append(pa.RunEndEncodedArray.from_arrays(pa.array(ends, pa.int32()), pa.array(runs, pa.utf8())))
         elif pa.types.is_union(typ):
             codes = [c for c, _ in values]
             offsets, ints, strs = [], [], []
@@ -175,14 +194,21 @@ def build_arrays(cols):
                 else:
                     offsets.append(len(strs))
                     strs.append(v)
-            arrays.append(pa.UnionArray.from_dense(pa.array(codes, pa.int8()), pa.array(offsets, pa.int32()),
-                                                   [pa.array(ints, pa.int32()), pa.array(strs, pa.utf8())],
-                                                   ["i", "s"], [0, 1]))
+            arrays.append(
+                pa.UnionArray.from_dense(
+                    pa.array(codes, pa.int8()),
+                    pa.array(offsets, pa.int32()),
+                    [pa.array(ints, pa.int32()), pa.array(strs, pa.utf8())],
+                    ["i", "s"],
+                    [0, 1],
+                )
+            )
         elif pa.types.is_map(typ):
             arrays.append(pa.array([None if v is None else list(v) for v in values], type=typ))
         elif pa.types.is_list(typ):
-            rows = [None if v is None else [None if d is None else {"a": d["a"], "b": d["b"]} for d in v]
-                    for v in values]
+            rows = [
+                None if v is None else [None if d is None else {"a": d["a"], "b": d["b"]} for d in v] for v in values
+            ]
             arrays.append(pa.array(rows, type=typ))
         elif typ == pa.float16():
             arrays.append(pa.array([None if v is None else np.float16(v) for v in values], type=pa.float16()))
@@ -192,15 +218,18 @@ def build_arrays(cols):
 
 
 def write_types(name, arrays, cols, options, file_form):
-    schema = pa.schema([pa.field(c[0], a.type, nullable=True) for c, a in zip(cols, arrays)])
+    schema = pa.schema([pa.field(c[0], a.type, nullable=True) for c, a in zip(cols, arrays, strict=False)])
     path = os.path.join(DATA, name)
     cuts = [0]
     for size in ROWS_PER_BATCH:
         cuts.append(cuts[-1] + size)
-    with (pa.OSFile(path, "wb") as sink):
-        writer = pa.ipc.new_file(sink, schema, options=options) if file_form else \
-            pa.ipc.new_stream(sink, schema, options=options)
-        for lo, hi in zip(cuts, cuts[1:]):
+    with pa.OSFile(path, "wb") as sink:
+        writer = (
+            pa.ipc.new_file(sink, schema, options=options)
+            if file_form
+            else pa.ipc.new_stream(sink, schema, options=options)
+        )
+        for lo, hi in zip(cuts, cuts[1:], strict=False):
             batch = pa.RecordBatch.from_arrays([a.slice(lo, hi - lo) for a in arrays], schema=schema)
             writer.write_batch(batch)
         writer.close()
@@ -300,10 +329,21 @@ def write_errors():
 
     corrupt = []
     # Cut short: no end marker, or a message or a length that is not all there.
-    for cut in [0, 3, 6, 9, schema_pos + 12, schema_pos + 8 + schema_len, batch1[0] + 20,
-                batch1[0] + 8 + batch1[2] + 2, batch2[0] + 12, eos, eos + 4]:
+    for cut in [
+        0,
+        3,
+        6,
+        9,
+        schema_pos + 12,
+        schema_pos + 8 + schema_len,
+        batch1[0] + 20,
+        batch1[0] + 8 + batch1[2] + 2,
+        batch2[0] + 12,
+        eos,
+        eos + 4,
+    ]:
         corrupt.append(good[:cut])
-    # Framing: a bad continuation, a length past the source, a negative length, a root offset past the message.
+    # Framing: a bad continuation, a length past the source, a negative length, and a root offset past the message.
     corrupt.append(b"\x12\x34\x56\x78" + good[4:])
     corrupt.append(good[:4] + struct.pack("<i", 0x7FFFFF0) + good[8:])
     corrupt.append(good[:4] + struct.pack("<i", -8) + good[8:])
@@ -311,23 +351,23 @@ def write_errors():
     # A message whose body is past the source or negative, and a record batch whose lengths are wrong.
     root1 = batch1[1]
     body_field = field_at(good, root1, 3)
-    corrupt.append(good[:body_field] + struct.pack("<q", 1 << 40) + good[body_field + 8:])
-    corrupt.append(good[:body_field] + struct.pack("<q", -1000) + good[body_field + 8:])
+    corrupt.append(good[:body_field] + struct.pack("<q", 1 << 40) + good[body_field + 8 :])
+    corrupt.append(good[:body_field] + struct.pack("<q", -1000) + good[body_field + 8 :])
     header = deref(good, field_at(good, root1, 2))
     nodes = deref(good, field_at(good, header, 1))
     buffers = deref(good, field_at(good, header, 2))
     n0 = nodes + 4
-    corrupt.append(good[:n0] + struct.pack("<q", -5) + good[n0 + 8:])
-    corrupt.append(good[:n0 + 8] + struct.pack("<q", 1000) + good[n0 + 16:])
+    corrupt.append(good[:n0] + struct.pack("<q", -5) + good[n0 + 8 :])
+    corrupt.append(good[: n0 + 8] + struct.pack("<q", 1000) + good[n0 + 16 :])
     b1 = buffers + 4 + 16 * 1
-    corrupt.append(good[:b1] + struct.pack("<q", 1 << 40) + good[b1 + 8:])
-    corrupt.append(good[:b1 + 8] + struct.pack("<q", 1 << 40) + good[b1 + 16:])
-    # A missing schema: the stream starts with a record batch.
-    corrupt.append(good[batch1[0]:])
-    # The file form: magic, footer length, trailing magic, and a file cut one byte short.
+    corrupt.append(good[:b1] + struct.pack("<q", 1 << 40) + good[b1 + 8 :])
+    corrupt.append(good[: b1 + 8] + struct.pack("<q", 1 << 40) + good[b1 + 16 :])
+    # Missing schema: stream starts with record batch.
+    corrupt.append(good[batch1[0] :])
+    # The file form: a bad magic, footer length or trailing magic, and a file cut one byte short.
     corrupt.append(b"ARROW2" + gfile[6:])
     footer_len_at = len(gfile) - 10
-    corrupt.append(gfile[:footer_len_at] + struct.pack("<i", 1 << 30) + gfile[footer_len_at + 4:])
+    corrupt.append(gfile[:footer_len_at] + struct.pack("<i", 1 << 30) + gfile[footer_len_at + 4 :])
     corrupt.append(gfile[:-6] + b"ARROW2")
     corrupt.append(gfile[:-1])
     corrupt.append(gfile[:8] + struct.pack("<I", 0x7FFFFFFF) + gfile[12:])
@@ -335,11 +375,11 @@ def write_errors():
         write_corrupt("arrow_corrupt_%02d.arrow" % i, data)
     assert len(corrupt) >= 15, len(corrupt)
 
-    # A big-endian schema: a Schema table whose endianness is big, with no fields; the reader refuses it.
+    # A big-endian schema: a Schema table whose endianness is big, with no fields. The reader refuses it.
     write_corrupt("arrow_bigendian.arrow", big_endian_stream())
     write_bad_footer_and_map(gfile)
 
-    # An unknown body codec: the ZSTD file's codec (1, present in the table) set to a value no codec reads.
+    # An unknown body codec: the codec of the ZSTD file (1, present in the table) is set to a value that no codec reads.
     zs = bytearray(open(zstd_path, "rb").read())
     zroot = messages(bytes(zs))[1][1]
     zheader = deref(bytes(zs), field_at(bytes(zs), zroot, 2))
@@ -356,7 +396,7 @@ def write_bad_footer_and_map(gfile):
     vt = schema - i32(b, schema)
     assert struct.unpack_from("<4H", b, vt) == (8, 8, 0, 4)
     struct.pack_into("<4H", b, vt, 8, 16, 4, 12)
-    b[schema + 4:schema + 4] = struct.pack("<h6x", 1)
+    b[schema + 4 : schema + 4] = struct.pack("<h6x", 1)
     struct.pack_into("<i", b, len(b) - 10, len(b) - 10 - footer)
     write_corrupt("arrow_bigendian_footer.arrow", b)
 
@@ -394,10 +434,14 @@ def big_endian_stream():
 
 
 def write_wide():
-    table = pa.table({"fixed": pa.array([b"q" * 9000], type=pa.binary(9000)),
-                      "instant": pa.array([0], type=pa.timestamp("ns", tz="+01:30")),
-                      "view": pa.array([[1]], type=pa.list_view(pa.int32())),
-                      "list": pa.array([[42]], type=pa.large_list(pa.int64()))})
+    table = pa.table(
+        {
+            "fixed": pa.array([b"q" * 9000], type=pa.binary(9000)),
+            "instant": pa.array([0], type=pa.timestamp("ns", tz="+01:30")),
+            "view": pa.array([[1]], type=pa.list_view(pa.int32())),
+            "list": pa.array([[42]], type=pa.large_list(pa.int64())),
+        }
+    )
     with pa.OSFile(os.path.join(DATA, "arrow_wide.arrow"), "wb") as sink:
         with pa.ipc.new_stream(sink, table.schema) as writer:
             writer.write_table(table)

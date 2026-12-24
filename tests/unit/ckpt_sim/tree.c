@@ -1,5 +1,5 @@
-/* Tree rules that need the checkpoint path, on os_sim: a release and a reclaim raced against a writer of the freed
- * page and a checkpoint-path commit, and the reopen halves of the tree fault tests. */
+/* Tree rules that need the checkpoint path, on os_sim: a release and a reclaim raced against a writer of the freed page
+ * and a checkpoint-path commit, and the reopen halves of the tree fault tests. */
 #include "ck_test.h"
 #include <stdlib.h>
 
@@ -20,7 +20,7 @@ static struct sm_edit tr_edit;
 static bt_cursor tr_cur;
 static cn_status tr_halt_at_end;
 
-/* Meta rows under a tag no keyspace uses, so the root reaches them and nothing else reads them. */
+/* Meta rows under a tag that no keyspace uses, so the root reaches them and nothing else reads them. */
 static cn_slice tr_key(uint8_t *buf, uint64_t id)
 {
     buf[0] = (uint8_t)(TR_TAG >> 8);
@@ -127,7 +127,7 @@ static cn_status tr_rows(struct ckpt *ckp, bt_cursor *cur, uint16_t tag, uint64_
     return status == CN_EOF || status == CN_OK ? CN_OK : status;
 }
 
-/* The freed rows both root slots allow; the steps' own edits add rows of later epochs. */
+/* The freed rows that both root slots allow. The steps' own edits add rows of later epochs. */
 static cn_status tr_freed(struct ckpt *ckp, uint64_t *n, uint64_t *lobs)
 {
     return tr_rows(ckp, &tr_cur, FMT_KS_FREED, 0, ckp->root.epoch, n, lobs);
@@ -138,7 +138,8 @@ static cn_status tr_release_all(struct ckpt *ckp)
 {
     struct sch_wait_desc wait = {0};
     for (uint64_t rows = UINT64_MAX, now = 0;; rows = now) {
-        CN_TRY(bt_meta_release_step(&ckp->meta, ckp->sm, &tr_edit, ckp->root.epoch, nullptr, 0, 64, &wait));
+        CN_TRY(bt_meta_release_from(&ckp->meta, ckp->sm, &tr_edit, ckp->root.epoch, nullptr, 0, 64,
+                                    &(struct bt_release_pos){0}, &wait));
         uint64_t lobs = 0;
         CN_TRY(tr_freed(ckp, &now, &lobs));
         if (now == rows) return CN_OK;
@@ -148,7 +149,8 @@ static cn_status tr_release_all(struct ckpt *ckp)
 static cn_status tr_release_once(struct ckpt *ckp)
 {
     struct sch_wait_desc wait = {0};
-    return bt_meta_release_step(&ckp->meta, ckp->sm, &tr_edit, ckp->root.epoch, nullptr, 0, 64, &wait);
+    return bt_meta_release_from(&ckp->meta, ckp->sm, &tr_edit, ckp->root.epoch, nullptr, 0, 64,
+                                &(struct bt_release_pos){0}, &wait);
 }
 
 static fmt_pref tr_leaf_of(struct ckpt *ckp, cn_slice key)
@@ -210,8 +212,8 @@ static void drop_body(void *arg, uint32_t, int *failed)
         CN_CHECK(tr_del(job->tst->ckp, tr_key(kbuf, id)) == CN_OK);
 }
 
-/* Worker: a large value under a fresh staging owner, installed as row lob_id of the tree, which publishes its owner,
- * then its staged rows retired. */
+/* Worker: a large value under a fresh staging owner is installed as row lob_id of the tree, which publishes its owner.
+ * Its staged rows are then retired. */
 static void lob_body(void *arg, uint32_t, int *failed)
 {
     struct tr_job *job = arg;
@@ -273,7 +275,7 @@ static void retry_twice_body(void *arg, uint32_t, int *failed)
     CN_CHECK(two_puts(ckp, 20, 200, true) == CN_ERR_IO && tr_halt_at_end == CN_ERR_IO);
 }
 
-/* Worker: every row holds version 0 but keys 10 and 300, which the retried edit set to 1. */
+/* Worker: every row holds version 0 except keys 10 and 300, which the retried edit set to 1. */
 static void retry_check_body(void *arg, uint32_t, int *failed)
 {
     struct ckpt *ckp = arg;
@@ -304,7 +306,7 @@ CN_TEST(f_edit_read_retry_reopen)
     CN_CHECK(ck_checkpoint(tst, CKPT_REASON_LOG) == CN_OK);
     uint64_t generation = tst->ckp->root.generation;
     CN_CHECK(buf_test_run(&tst->base, 1, retry_twice_body, tst->ckp));
-    // The halted edit's first put is dirty in this epoch: the checkpoint that would publish it fails.
+    // The first put of the halted edit is dirty in this epoch, so the checkpoint that would publish it fails.
     CN_CHECK(ck_checkpoint(tst, CKPT_REASON_LOG) == CN_ERR_IO && tst->ckp->root.generation == generation);
     CN_CHECK(ck_recover(tst, 0) == CN_OK && tst->ckp->root.generation == generation);
     CN_CHECK(ckpt_halted(tst->ckp) == CN_OK && tst->info.corruption_page == 0 && tst->info.txns == 0);
@@ -324,7 +326,8 @@ static void lf_fail_body(void *arg, uint32_t, int *failed)
     uint64_t rows = 0, lobs = 0, left = 0;
     lf_marks = sm_corruption_mark(ckp->sm);
     CN_CHECK(tr_freed(ckp, &rows, &lobs) == CN_OK && lobs == 1 && rows > 1);
-    // Once failed, then flipped: each step skips the value without halting, and the plain runs go.
+    // The read fails once, then the page reads flipped: each step skips the value without halting, and the plain runs
+    // go.
     CN_CHECK(tr_evicts(ckp, job->lob.root.page_id));
     tr_read_fails(OS_SIM_FAIL, false);
     CN_CHECK(tr_release_once(ckp) == CN_OK);
@@ -369,7 +372,7 @@ CN_TEST(f_sm_release_lob_read_fail_reopen)
     CN_CHECK(ck_checkpoint(tst, CKPT_REASON_LOG) == CN_OK);
     // The setup's rows go first, so the value's row is among the first of the next step.
     CN_CHECK(buf_test_run(&tst->base, 1, release_all_body, tst->ckp));
-    // The value and the rows beside it freed in one epoch, which the next root holds in both slots.
+    // The value and the rows beside it are freed in one epoch, which the next root holds in both slots.
     struct tr_job drop = {.tst = tst, .first = 1, .n = 39};
     CN_CHECK(buf_test_run(&tst->base, 1, drop_body, &drop));
     CN_CHECK(ck_checkpoint(tst, CKPT_REASON_LOG) == CN_OK);
@@ -391,7 +394,8 @@ struct cs_case {
     uint64_t page;
 };
 
-/* Worker: the freed value B's index page read flipped by a release step: skipped, recorded once, nothing halts. */
+/* Worker: a release step reads the index page of the freed value B flipped. It is skipped and recorded once, and
+ * nothing halts. */
 static void cs_freed_body(void *arg, uint32_t, int *failed)
 {
     struct cs_case *one = arg;
@@ -424,7 +428,7 @@ static void cs_leaf_body(void *arg, uint32_t, int *failed)
     bt_cursor_close(&tr_cur);
 }
 
-/* Worker: the live value A's index page flipped under a read. */
+/* Worker: the index page of the live value A flipped under a read. */
 static void cs_lob_body(void *arg, uint32_t, int *failed)
 {
     struct cs_case *one = arg;
@@ -446,8 +450,8 @@ static void cs_clear_body(void *arg, uint32_t, int *)
     sm_corruption_clear(ckp->sm, sm_corruption_mark(ckp->sm));
 }
 
-/* One case: recorded once, absent from the durable root until the next checkpoint, which carries it past a crash;
- * then cleared, as a clean full check would. */
+/* One case: recorded once and absent from the durable root until the next checkpoint, which carries it past a crash.
+ * Then it is cleared, as a clean full check would do. */
 static void cs_run(struct ck_test *tst, buf_test_body *body, struct cs_case *one, int *failed)
 {
     CN_CHECK(tst->ckp->root.corruption_page == 0 && sm_corruption_page(tst->ckp->sm) == 0);
@@ -473,7 +477,7 @@ CN_TEST(u_tree_corruption_seen_root)
     CN_CHECK(buf_test_run(&tst->base, 1, release_all_body, tst->ckp));
     struct tr_job drop = {.tst = tst, .first = 1001, .n = 1};
     CN_CHECK(buf_test_run(&tst->base, 1, drop_body, &drop) && ck_checkpoint(tst, CKPT_REASON_LOG) == CN_OK);
-    // The release case first, while every space-map page its other rows need is resident.
+    // The release case goes first, while every space-map page that its other rows need is resident.
     struct cs_case cases[3] = {{.job = &freed}, {.job = &rows}, {.job = &live}};
     cs_run(tst, cs_freed_body, &cases[0], failed);
     if (*failed) return;
@@ -483,8 +487,8 @@ CN_TEST(u_tree_corruption_seen_root)
     ck_stop(tst);
 }
 
-/* The race: R releases (or reclaims) the run of page p and then others, one run per step; W waits for p to come free,
- * allocates it, fills a new frame and unpins it; C, once W is done, commits on the checkpoint path. */
+/* The race: R releases (or reclaims) the run of page p and then others, one run per step. W waits for p to come free,
+ * allocates it, fills a new frame and unpins it. C, once W is done, commits on the checkpoint path. */
 struct race {
     struct ck_test *tst;
     bool reclaim;
@@ -529,9 +533,9 @@ static enum sch_turn_result release_turn(void *state, struct sch_wait_desc *wait
     *status = CN_OK;
     while (rc->left > 0 && rc->broke == 0) {
         bool done = false;
-        cn_status got = rc->reclaim
-                            ? bt_meta_reclaim_step(&ckp->meta, ckp->sm, &rc->r_edit, rc->owner, 1, wait, &done)
-                            : bt_meta_release_step(&ckp->meta, ckp->sm, &rc->r_edit, rc->durable, nullptr, 0, 1, wait);
+        cn_status got = rc->reclaim ? bt_meta_reclaim_step(&ckp->meta, ckp->sm, &rc->r_edit, rc->owner, 1, wait, &done)
+                                    : bt_meta_release_from(&ckp->meta, ckp->sm, &rc->r_edit, rc->durable, nullptr, 0, 1,
+                                                           &(struct bt_release_pos){0}, wait);
         if (got == CN_WAIT) return SCH_WAIT;
         uint64_t left = 0;
         if (got == CN_OK) got = race_left(rc, &left);
@@ -606,8 +610,8 @@ static enum sch_turn_result commit_turn2(void *state, struct sch_wait_desc *wait
     return SCH_DONE;
 }
 
-/* Worker: pages p and q freed into their own rows, both of an epoch the root holds; or staged as one-page runs of an
- * unpublished owner with dirty frames. */
+/* Worker: pages p and q are freed into their own rows, both of an epoch that the root holds. Or they are staged as
+ * one-page runs of an unpublished owner, with dirty frames. */
 static void race_free_body(void *arg, uint32_t, int *failed)
 {
     struct race *rc = arg;
@@ -714,7 +718,7 @@ static void race_run(struct ck_test *tst, bool reclaim, uint32_t k, uint8_t v, u
         txn_rollback(rc->txn);
     }
     CN_CHECK(rc->broke == 0 && rc->c_status == CN_OK && rc->left == 0);
-    // The writer's frame survived the release, and the root the commit published holds its bytes at p.
+    // The writer's frame survived the release, and the root that the commit published holds its bytes at p.
     buf_frame *frame = buf_test_lookup(tst->base.pool, tst->slot, rc->p);
     CN_CHECK(frame != nullptr && atomic_load(&frame->write_gen) == rc->w_gen && race_marked(frame->data));
     CN_CHECK(tst->ckp->root.epoch >= rc->w_gen && ckpt_halted(tst->ckp) == CN_OK);
@@ -723,7 +727,7 @@ static void race_run(struct ck_test *tst, bool reclaim, uint32_t k, uint8_t v, u
 }
 
 /* The orders with one switch: at every stride-th point of the race, to either other thread, until switches stop
- * changing the run. Returns the orders run. */
+ * changing the run. Returns the number of orders run. */
 static uint32_t race_all(struct ck_test *tst, bool reclaim, uint32_t stride, int *failed)
 {
     uint64_t base = 0;
@@ -745,7 +749,8 @@ static uint32_t race_all(struct ck_test *tst, bool reclaim, uint32_t stride, int
 CN_TEST(u_sm_release_drop_race)
 {
     struct ck_test *tst = &ck_test;
-    // Every point takes about a minute, too long for a repeat gate: by default every 16th, CN_RACE_FULL=1 for all.
+    // Every point takes about a minute, too long for a repeat gate. The default is every 16th, and CN_RACE_FULL=1 runs
+    // all.
     const char *full = getenv("CN_RACE_FULL");
     uint32_t stride = full != nullptr && full[0] == '1' ? 1 : 16;
     uint32_t released = race_all(tst, false, stride, failed);

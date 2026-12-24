@@ -23,12 +23,13 @@ struct catalog_state {
     uint8_t fed;
     uint8_t walking;
 };
-static_assert(sizeof(struct catalog_state) <= MEM_SLAB_BYTES);
+/* The state's slab ends with the struct exec_schema of an index or constraint operation. */
+enum : uint32_t { SCHEMA_AT = MEM_SLAB_BYTES - EXEC_SCHEMA_BYTES };
+static_assert(sizeof(struct catalog_state) <= SCHEMA_AT);
 
 struct catalog_priv {
     mem_slab state;
-    mem_slab schema; /* index and constraint operations only */
-    mem_slab rows;   /* graph operations only: the NAMED or ALL walk's batch */
+    mem_slab rows; /* graph operations only: the NAMED or ALL walk's batch */
 };
 
 static struct catalog_state *catalog_of(exec_op *oper)
@@ -36,25 +37,20 @@ static struct catalog_state *catalog_of(exec_op *oper)
     return ((struct catalog_priv *)(void *)oper->priv)->state.ptr;
 }
 
-static struct exec_schema *schema_of(exec_op *oper)
-{
-    return ((struct catalog_priv *)(void *)oper->priv)->schema.ptr;
-}
-
-static cn_status unsupported(struct exec_ctx *ctx, uint16_t op)
-{
-    return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0,
-                          op == PLAN_CATALOG_SHOW ? "SHOW returns rows, and 12-plan.md does not define its output columns"
-                                                  : "catalog operation is not run by this version");
-}
-
 static bool schema_op(uint16_t op)
 {
     return op >= PLAN_CATALOG_CREATE_INDEX && op <= PLAN_CATALOG_DROP_CONSTRAINT;
 }
 
-/* A create of an index or constraint takes [name, label, kind, element, if_not_exists] and 1 to CAT_PROPS_MAX
- * properties, then a full-text or vector index its options. */
+/* nullptr for the other operations. */
+static struct exec_schema *schema_of(exec_op *oper)
+{
+    struct catalog_state *st = catalog_of(oper);
+    return schema_op(st->op) ? (struct exec_schema *)(void *)((uint8_t *)(void *)st + SCHEMA_AT) : nullptr;
+}
+
+/* Creating an index or constraint takes [name, label, kind, element, if_not_exists] and 1 to CAT_PROPS_MAX properties,
+ * followed by the options for a full-text or vector index. */
 static bool arity_ok(uint16_t op, uint32_t n)
 {
     if (op == PLAN_CATALOG_CREATE_INDEX) return n > 5 && n <= 6 + CAT_PROPS_MAX;
@@ -87,7 +83,9 @@ static bool word_is(const val_ref *value, const char *word)
 static cn_status args_eval(struct exec_ctx *ctx, struct catalog_state *st, const struct exec_batch *batch, uint32_t row)
 {
     for (uint32_t i = 0; i < st->n_args; i++) {
+        const uint64_t made = exec_lobs_mark(ctx->lobs);
         CN_TRY(exec_exprs_eval(ctx, st->args, i, batch, row, &st->vals[i]));
+        CN_TRY(exec_lob_own(ctx, made, &st->vals[i]));
         if (exec_tag_body(st->vals[i].tag) != EXEC_BODY_BYTES || st->vals[i].u.s.len == 0) continue;
         if (st->vals[i].u.s.len > FMT_INLINE_VALUE_MAX) return CN_ERR_INTERNAL;
         uint8_t *dst = st->buf + (size_t)i * FMT_INLINE_VALUE_MAX;
@@ -146,7 +144,7 @@ static cn_status walk_put(struct exec_ctx *ctx, struct catalog_state *st, uint64
     return exec_row_append(ctx, st->rows, &id, 1);
 }
 
-/* One listed graph: the named graphs that are not dropped, and the default graph (0) under ALL, go to the walk. */
+/* One listed graph: named graphs that are not dropped go to the walk, and so does the default graph (0) under ALL. */
 static cn_status walk_row(struct exec_ctx *ctx, struct catalog_state *st, const struct store_row *found)
 {
     struct fmt_graphs_row row = {0};
@@ -154,14 +152,13 @@ static cn_status walk_row(struct exec_ctx *ctx, struct catalog_state *st, const 
     if (found->value_is_lob || found->key.len != EXEC_KEY_HEAD + 8 || !fmt_graphs_row_decode(&cur, &row) ||
         cur.p != cur.end)
         return CN_ERR_CORRUPT_PAGE;
-    uint64_t named = 0;
-    for (uint32_t i = 0; i < 8; i++) named = named << 8 | found->key.ptr[EXEC_KEY_HEAD + i];
+    const uint64_t named = exec_key_col(found->key.ptr, 0);
     if (named == 0 || (row.flags & FMT_GRAPHS_DROPPED) != 0) return CN_OK;
     return walk_put(ctx, st, named);
 }
 
-/* Reads the graphs of the bound graph into the spool, then the walk reads them back: the list is complete before the
- * first clear or drop, so the walk is not disturbed by its own writes. */
+/* Reads the graphs of the bound graph into the spool, and the walk then reads them back. The list is complete before
+ * the first clear or drop, so the walk is not disturbed by its own writes. */
 static cn_status walk_list(struct exec_ctx *ctx, struct catalog_state *st, uint64_t graph, bool all)
 {
     uint8_t low[GRAPH_KEY_MAX];
@@ -187,8 +184,9 @@ static cn_status walk_list(struct exec_ctx *ctx, struct catalog_state *st, uint6
     return CN_OK;
 }
 
-/* CLEAR or DROP of every named graph (NAMED) or of the default graph and every named one (ALL). The default graph is
- * only cleared. Each graph is one store call; a CN_WAIT keeps its place, so the call runs again on the same graph. */
+/* CLEAR or DROP of every named graph (NAMED), or of the default graph and every named one (ALL). The default graph is
+ * only ever cleared. Each graph takes one store call; a CN_WAIT keeps its place, so the call runs again on the same
+ * graph. */
 static cn_status walk_step(struct exec_ctx *ctx, struct catalog_state *st, uint64_t graph)
 {
     if (!st->walking) {
@@ -276,13 +274,14 @@ static cn_status lpg_fail(struct exec_ctx *ctx, cn_status code, const char *mess
     return base_error_set(ctx->run.error, code, 0, message);
 }
 
-/* A GQL property graph: a name for a new instance, or a dropped name. The name is resolved again on a resume, which
- * finds the same answer: nothing else writes in this transaction meanwhile. */
+/* A GQL property graph: a name for a new instance, or a dropped name. A resume resolves the name again and finds the
+ * same answer, because nothing else writes in this transaction in the meantime. */
 static cn_status lpg_step(struct exec_ctx *ctx, struct catalog_state *st)
 {
     const val_ref *name = &st->vals[0];
     if (name->tag != FMT_TAG_STRING && name->tag != FMT_TAG_LOB_REF) return CN_ERR_TYPE;
-    if (word_is(name, "default")) return lpg_fail(ctx, CN_ERR_SEMANTIC, "the default graph is never created or dropped");
+    if (word_is(name, "default"))
+        return lpg_fail(ctx, CN_ERR_SEMANTIC, "the default graph is never created or dropped");
     struct val_reader reader;
     struct base_src src;
     CN_TRY(val_src_open(&src, &reader, name, &ctx->run));
@@ -291,8 +290,9 @@ static cn_status lpg_step(struct exec_ctx *ctx, struct catalog_state *st)
         CN_TRY(lpg_exists(ctx, name, &exists));
         if (st->op == PLAN_CATALOG_DROP_PROPERTY_GRAPH) {
             if (!exists)
-                return st->vals[1].tag == FMT_TAG_TRUE ? CN_OK
-                                                       : lpg_fail(ctx, CN_ERR_ENTITY_NOT_FOUND, "no graph has this name");
+                return st->vals[1].tag == FMT_TAG_TRUE
+                           ? CN_OK
+                           : lpg_fail(ctx, CN_ERR_ENTITY_NOT_FOUND, "no graph has this name");
             st->named = 0;
             st->step = STEP_NAMED;
         } else {
@@ -322,7 +322,7 @@ static cn_status schema_step(struct exec_ctx *ctx, struct catalog_state *st)
     uint64_t graph = 0, catalog_id = 0;
     CN_TRY(default_graph(ctx, &graph, &catalog_id));
     uint8_t key[KEY_CATALOG] = {FMT_KS_CATALOG >> 8, FMT_KS_CATALOG & 0xFF, CAT_GRAPHQL_SCHEMA};
-    for (uint32_t i = 0; i < 8; i++) key[3 + i] = (uint8_t)(catalog_id >> (56 - 8 * i));
+    base_put_be64(key + 3, catalog_id);
     return store_put(ctx->txn, &st->ws, ctx->wait, (cn_slice){key, sizeof key}, &st->vals[0]);
 }
 
@@ -337,8 +337,8 @@ static cn_status run_row(struct exec_ctx *ctx, struct catalog_state *st, const s
         case PLAN_CATALOG_CREATE_PROPERTY_GRAPH:
         case PLAN_CATALOG_DROP_PROPERTY_GRAPH: status = lpg_step(ctx, st); break;
         default:
-            status = schema_op(st->op) ? exec_schema_step(ctx, schema, st->op, st->vals, st->n_args)
-                                       : graph_step(ctx, st);
+            status =
+                schema_op(st->op) ? exec_schema_step(ctx, schema, st->op, st->vals, st->n_args) : graph_step(ctx, st);
             break;
         }
     }
@@ -359,11 +359,9 @@ static cn_status catalog_open(exec_op *oper, struct exec_ctx *ctx)
     if (ctx->txn == nullptr) return CN_ERR_INTERNAL;
     CN_TRY(exec_node_get(ctx, oper->node, &node));
     CN_TRY(exec_object_get(ctx, node.params, &params, sizeof params));
-    if (params.op == PLAN_CATALOG_SHOW || params.op > PLAN_CATALOG_DROP_PROPERTY_GRAPH)
-        return unsupported(ctx, params.op);
     CN_TRY(exec_op_slab(oper, &priv->state));
     struct catalog_state *st = priv->state.ptr;
-    memset(st, 0, sizeof *st);
+    memset(priv->state.ptr, 0, MEM_SLAB_BYTES);
     st->op = params.op;
     st->leaf = node.child_count == 0;
     CN_TRY(exec_exprs_open(ctx, params.args, &st->args, &st->n_args));
@@ -374,9 +372,6 @@ static cn_status catalog_open(exec_op *oper, struct exec_ctx *ctx)
         const struct exec_col_def id_col = {EXEC_COL_FIXED8, (uint8_t)(FMT_TAG_INTEGER << EXEC_COL_TAG_SHIFT), 0};
         CN_TRY(exec_batch_init(st->rows, &id_col, 1, 0, 0));
     }
-    if (!schema_op(st->op)) return CN_OK;
-    CN_TRY(exec_op_slab(oper, &priv->schema));
-    memset(priv->schema.ptr, 0, exec_schema_bytes());
     return CN_OK;
 }
 
@@ -426,15 +421,13 @@ static void catalog_close(exec_op *oper)
     if (st->held) args_release(exec_op_ctx(oper), st);
     store_iter_close(&st->iter);
     exec_spool_close(&st->ids);
+    struct exec_schema *schema = schema_of(oper);
+    if (schema != nullptr) exec_schema_reset(schema);
     exec_op_slab_put(oper, priv->state);
     priv->state = (mem_slab){0};
     if (priv->rows.ptr != nullptr) exec_op_slab_put(oper, priv->rows);
     priv->rows = (mem_slab){0};
-    if (priv->schema.ptr == nullptr) return;
-    exec_schema_reset(priv->schema.ptr);
-    exec_op_slab_put(oper, priv->schema);
-    priv->schema = (mem_slab){0};
 }
 
-const exec_vtab exec_catalog_vtab = {catalog_open, catalog_push,   catalog_finish, exec_no_park,
-                                     exec_no_park, exec_no_shrink, catalog_close};
+const exec_vtab exec_catalog_vtab = {catalog_open, catalog_push, catalog_finish,
+                                     exec_no_park, exec_no_park, catalog_close};

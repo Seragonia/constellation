@@ -1,4 +1,5 @@
-/* Crashes on os_sim: whatever survives of writes in flight, the pages a durable root reaches read back unchanged. */
+/* Crashes on os_sim: whatever survives of the writes in flight, the pages that a durable root reaches read back
+ * unchanged. */
 #include "buf_test.h"
 #include "os_sim.h"
 
@@ -11,7 +12,7 @@ struct crash_run {
     uint64_t choice;
 };
 
-/* Pages 1-4 of generation 1 are durable; at epoch 2 they are copied and changed, new pages join, cleaning and a flush
+/* Pages 1-4 of generation 1 are durable. At epoch 2 they are copied and changed, new pages join, cleaning and a flush
  * put writes in flight, and the disk crashes. */
 static void crash_body(void *arg, uint32_t, int *failed)
 {
@@ -37,18 +38,18 @@ static void crash_body(void *arg, uint32_t, int *failed)
         buf_unfix(pool, frame, BUF_EXCLUSIVE);
         CN_CHECK(buf_test_new(test, &run->db, 20 + id, 0xD0, &frame) == CN_OK);
         buf_unfix(pool, frame, BUF_EXCLUSIVE);
-        if (id == 2) CN_CHECK(buf_clean_step(pool, 3) == CN_OK);
+        if (id == 2) buf_clean_step(pool, 3);
     }
     buf_epoch_advance(pool, run->db.slot);
     CN_CHECK(buf_flush_gen(pool, run->db.slot, 2) == CN_OK);
-    CN_CHECK(buf_clean_step(pool, BUF_BATCH) == CN_OK);
+    buf_clean_step(pool, BUF_BATCH);
     os_sim_crash(run->policy, run->choice);
-    // The writes in flight complete failed, which halts the file; nothing more reaches its disk.
-    CN_CHECK(buf_clean_step(pool, 0) == CN_OK);
+    // The writes in flight complete as failed, which halts the file. Nothing more reaches its disk.
+    buf_clean_step(pool, 0);
     buf_discard_file(pool, run->db.slot);
 }
 
-/* After the crash: every page the durable root reaches verifies with its old bytes. */
+/* After the crash, every page that the durable root reaches verifies with its old bytes. */
 static void crash_check_body(void *arg, uint32_t, int *failed)
 {
     struct crash_run *run = arg;

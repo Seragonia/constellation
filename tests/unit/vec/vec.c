@@ -1,5 +1,5 @@
-/* Vector keys against Python's exact integers: rounding under every metric, the exact order and its byte encoding,
- * the catalog and entry codecs, and the rows a vector index refuses. */
+/* Vector keys against Python's exact integers: rounding under every metric, the exact order and its byte encoding, the
+ * catalog and entry codecs, and the rows that a vector index refuses. */
 #include <float.h>
 #include <math.h>
 #include <stdlib.h>
@@ -42,7 +42,7 @@ static uint64_t bits(double value)
     return raw;
 }
 
-/* A vector value over body, values stored as elem (each exactly representable). */
+/* A vector value over body, with values stored as elem (each exactly representable). */
 static val_ref vector_of(uint8_t elem, const double *values, uint32_t dims, uint8_t body[BODY_MAX])
 {
     base_wcursor cur = {body, body + BODY_MAX};
@@ -92,7 +92,7 @@ static bool usable(uint32_t start, uint32_t dims, uint8_t metric)
     return vec_check(&vval, dims, metric, nullptr) == CN_OK;
 }
 
-/* Keys and encodings of group g's rows under metric; false when the query is refused. */
+/* The keys and encodings of the rows of group grp_i under metric. False when the query is refused. */
 static bool group_keys(uint32_t grp_i, uint8_t metric)
 {
     const struct vec_group *grp = &groups[grp_i];
@@ -152,14 +152,14 @@ static uint64_t next(void)
     return rng_state;
 }
 
-/* An exact check of a cosine rounding, apart from the code under test: d = 1 - D / sqrt(P) against the midpoints
+/* An exact check of a cosine rounding, separate from the code under test: d = 1 - D / sqrt(P) against the midpoints
  * around the returned double, by squaring both sides of each comparison. */
 static struct {
     uint32_t dot[VEC_BIG_DIGITS], prod[VEC_BIG_DIGITS], norm[VEC_BIG_DIGITS], left[VEC_BIG_DIGITS],
         right[VEC_BIG_DIGITS], two[VEC_BIG_DIGITS], mid[VEC_BIG_DIGITS], gap[VEC_BIG_DIGITS], tmp[VEC_BIG_DIGITS];
 } chk;
 
-/* x * 2^scale into out, x >= 0 a multiple of 2^-scale. */
+/* Writes value * 2^scale into out, where value >= 0 is a multiple of 2^-scale. */
 static uint32_t scaled_of(double value, uint32_t scale, uint32_t *out)
 {
     if (value == 0) return 0;
@@ -170,8 +170,9 @@ static uint32_t scaled_of(double value, uint32_t scale, uint32_t *out)
         CN_ASSERT((mant & 1) == 0);
         mant >>= 1;
     }
-    uint32_t n = vec_big_from_u128(mant, chk.tmp);
-    return vec_big_shl(chk.tmp, n, (uint64_t)shift, out);
+    chk.tmp[0] = (uint32_t)mant;
+    chk.tmp[1] = (uint32_t)(mant >> 32);
+    return vec_big_shl(chk.tmp, vec_big_trim(chk.tmp, 2), (uint64_t)shift, out);
 }
 
 /* The sign of d - mid / 2^scale. dot_n and prod_n describe |D| in chk.dot and P in chk.prod. */
@@ -195,7 +196,7 @@ static int against(bool dot_negative, uint32_t dot_n, uint32_t prod_n, uint32_t 
     if (d_sign == 0) return t_sign;
     if (t_sign >= 0 && d_sign < 0) return 1;
     if (t_sign <= 0 && d_sign > 0) return -1;
-    // Same signs: compare t^2 P with D^2 4^scale, the larger magnitude deciding.
+    // Same signs: compare t^2 P with D^2 4^scale, and the larger magnitude decides.
     uint32_t sq_n = vec_big_mul(chk.gap, gap_n, chk.gap, gap_n, chk.tmp);
     uint32_t left_n = vec_big_mul(chk.tmp, sq_n, chk.prod, prod_n, chk.left);
     sq_n = vec_big_mul(chk.dot, dot_n, chk.dot, dot_n, chk.tmp);
@@ -316,8 +317,8 @@ static int by_encoding(const void *lhs, const void *rhs)
     return bytes_order(*(const uint32_t *)lhs, *(const uint32_t *)rhs);
 }
 
-/* Keys a and b: bytes order equals vec_key_compare, rounding is monotone, and neither encoding is a proper prefix of
- * the other. */
+/* Keys lhs and rhs: the order of their bytes equals vec_key_compare, rounding is monotone, and neither encoding is a
+ * proper prefix of the other. */
 static bool neighbours_agree(uint32_t lhs, uint32_t rhs)
 {
     int order = vec_key_compare(&keys[lhs], &keys[rhs]);
@@ -369,7 +370,7 @@ CN_TEST(u_vec_encode_order)
                 }
                 val_ref vval = vector_of(elem, values, DIMS, body);
                 if (vec_check(&vval, DIMS, metric, nullptr) != CN_OK) continue;
-                // Past the sorted batch, slots 0 and 1 alternate: each key is checked against the one before.
+                // Past the sorted batch, slots 0 and 1 alternate, so each key is checked against the one before.
                 uint32_t slot = made < KEYS ? made : made % 2;
                 CN_CHECK(vec_key_compute(&query, &vval, nullptr, &keys[slot]) == CN_OK);
                 encoded_len[slot] = vec_key_encode(&keys[slot], encoded[slot]);
@@ -422,7 +423,7 @@ CN_TEST(u_vec_spec_codec)
     const struct vec_spec approx = {.dims = 8, .elem = VEC_F32, .metric = VEC_L2SQ, .flags = VEC_SPEC_APPROX};
     CN_CHECK(vec_spec_encode(&approx, out) == CN_OK && out[6] == VEC_SPEC_APPROX);
     CN_CHECK(vec_spec_decode((cn_slice){out, VEC_SPEC_BYTES}, &back) == CN_OK && back.flags == VEC_SPEC_APPROX);
-    // L1 is for exact scans only, the approximate index ranks by squared L2 only; no dimension, an unknown element
+    // L1 is for exact scans only, and the approximate index ranks by squared L2 only. No dimension, an unknown element
     // type, metric or flag, a pad byte or a length is refused.
     static const struct vec_spec bad[] = {
         {.dims = 3, .elem = VEC_F32, .metric = VEC_L1},
@@ -489,7 +490,7 @@ CN_TEST(u_vec_bad_rows)
     CN_CHECK(vec_check(&text, 3, VEC_L2SQ, nullptr) == CN_ERR_TYPE);
 }
 
-/* Group g's row r under metric: its key into keys[r]. */
+/* Row row_i of group grp_i under metric: its key goes into keys[row_i]. */
 static double round_of(uint32_t grp_i, uint32_t row_i, uint8_t metric)
 {
     CN_ASSERT(group_keys(grp_i, metric) && encoded_len[row_i] != 0);
@@ -498,8 +499,8 @@ static double round_of(uint32_t grp_i, uint32_t row_i, uint8_t metric)
 
 CN_TEST(u_vec_distance_overflow)
 {
-    // Group 1: [0] to [2e200] and [1e200]; group 2: [-DBL_MAX] to [DBL_MAX] and [-DBL_MAX/2]; group 3 near DBL_MAX in
-    // two dimensions, for every metric; group 4 subnormal coordinates whose squares underflow.
+    // Group 1: [0] to [2e200] and [1e200]. Group 2: [-DBL_MAX] to [DBL_MAX] and [-DBL_MAX/2]. Group 3: near DBL_MAX in
+    // two dimensions, for every metric. Group 4: subnormal coordinates whose squares underflow.
     CN_CHECK(isinf(round_of(1, 0, VEC_L2SQ)) && isinf(round_of(1, 1, VEC_L2SQ)));
     CN_CHECK(vec_key_compare(&keys[1], &keys[0]) < 0);
     for (uint8_t metric = VEC_L2SQ; metric <= VEC_L1; metric += 3) {
@@ -519,8 +520,8 @@ CN_TEST(u_vec_distance_overflow)
 
 CN_TEST(u_vec_product_underflow)
 {
-    // Group 0: the first row's dot product is exactly 2^-1126 and rounds to -0.0, the zero row's to +0.0; the first
-    // still ranks strictly ahead.
+    // Group 0: the dot product of the first row is exactly 2^-1126 and rounds to -0.0, and that of the zero row rounds
+    // to +0.0. The first still ranks strictly ahead.
     CN_CHECK(bits(round_of(0, 0, VEC_NEG_IP)) == bits(-0.0));
     CN_CHECK(bits(round_of(0, 1, VEC_NEG_IP)) == bits(0.0));
     CN_CHECK(vec_key_compare(&keys[0], &keys[1]) < 0 && bytes_order(0, 1) < 0);

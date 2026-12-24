@@ -1,6 +1,6 @@
-/* The vector index's maintenance: every covered write checks the new vector against the index's dimension and metric,
- * and a build checks every covered vector; an approximate index also keeps its entries (vec_ivf.c). And its part of
- * CREATE VECTOR INDEX. */
+/* Maintenance of the vector index: every covered write checks the new vector against the index's dimension and metric,
+ * and a build checks every covered vector. An approximate index also keeps its entries (vec_ivf.c). This file also
+ * holds the index's part of CREATE VECTOR INDEX. */
 #include <stdio.h>
 
 #include "exec.h"
@@ -11,25 +11,25 @@
 #include "vec.h"
 #include "vec_internal.h"
 
-cn_status vec_refuse(const struct run_ctx *run, const struct store_owner *owner, const struct vec_spec *spec,
+cn_status vec_refuse(const struct run_ctx *run, const struct store_owner *owner, uint32_t dims, bool index,
                      const val_ref *value, cn_status status)
 {
     if (status != CN_ERR_ARGUMENT) return status;
     struct vec_query query;
     const cn_status shape = vec_query_open(&query, value, VEC_L2SQ, run);
     char reason[64];
-    if (shape == CN_OK && query.dims != spec->dims)
-        snprintf(reason, sizeof reason, "%u dimensions, the index has %u", query.dims, spec->dims);
+    if (shape == CN_OK && query.dims != dims)
+        snprintf(reason, sizeof reason, "%u dimensions, the %s has %u", query.dims, index ? "index" : "query", dims);
     else
         snprintf(reason, sizeof reason, "%s", shape == CN_OK ? "a zero vector under cosine" : "a NaN or an infinity");
     const bool rel = owner->kind == FMT_TAG_RELATIONSHIP;
     char message[160];
-    snprintf(message, sizeof message, "invalid vector for the index on %s %llu: %s", rel ? "relationship" : "node",
-             (unsigned long long)(rel ? owner->rel_id : owner->node), reason);
+    snprintf(message, sizeof message, "invalid vector for %s%s %llu: %s", index ? "the index on " : "",
+             rel ? "relationship" : "node", (unsigned long long)(rel ? owner->rel_id : owner->node), reason);
     return base_error_set(run->error, status, 0, message);
 }
 
-/* The check of a written vector runs in on_change, which knows the owner to name; a statement that fails there rolls
+/* The check of a written vector runs in on_change, which knows the owner to name. A statement that fails there rolls
  * back like any failed write. */
 static cn_status vec_prepare(struct txn *, const struct cat_index *, const val_ref *, struct store_index_stmt *,
                              struct sch_wait_desc *, struct store_index_prep *)
@@ -47,7 +47,7 @@ static cn_status vec_on_change(struct txn *txn, const struct cat_index *index, c
     const struct run_ctx run = {.pool = txn_env(txn)->pool, .error = ctx->error};
     cn_status status = new_v == nullptr ? CN_ERR_TYPE : vec_check(new_v, spec.dims, spec.metric, &run);
     // Other values are not vectors of this index and stay out of it, as nulls do.
-    if (status != CN_ERR_TYPE) CN_TRY(vec_refuse(&run, owner, &spec, new_v, status));
+    if (status != CN_ERR_TYPE) CN_TRY(vec_refuse(&run, owner, spec.dims, true, new_v, status));
     if (!(spec.flags & VEC_SPEC_APPROX)) return CN_OK;
     // The old vector leads to the leaf it leaves, which may then merge.
     const bool old_vec = old_v != nullptr && vec_check(old_v, spec.dims, spec.metric, &run) == CN_OK;
@@ -87,7 +87,7 @@ struct build_work {
 };
 static_assert(sizeof(struct build_work) <= MEM_SLAB_BYTES);
 
-/* approx selects vec_ivf.c's build, which keeps its own state in the rest of the bytes. */
+/* approx selects the build of vec_ivf.c, which keeps its own state in the rest of the bytes. */
 struct build_state {
     struct build_work *bld;
     bool approx;
@@ -103,19 +103,12 @@ static cn_status check_prop(void *arg, uint64_t prop, cn_slice value_enc, bool i
 {
     struct build_work *bld = arg;
     if (prop != bld->index->props[0]) return CN_OK;
-    val_ref value = {.tag = FMT_TAG_LOB_REF};
-    if (is_lob) {
-        lob_loc loc;
-        CN_TRY(store_row_lob(bld->txn, value_enc, &loc));
-        memcpy(value.u.raw, &loc, sizeof loc);
-    } else {
-        base_cursor cur = {value_enc.ptr, value_enc.ptr + value_enc.len};
-        if (!val_decode(&cur, &value) || cur.p != cur.end) return CN_ERR_CORRUPT_PAGE;
-    }
+    val_ref value;
+    CN_TRY(store_row_value(bld->txn, value_enc, is_lob, &value));
     const cn_status status = vec_check(&value, bld->spec.dims, bld->spec.metric, &bld->run);
     // Other values are not vectors of this index and stay out of it, as nulls do.
     if (status == CN_ERR_TYPE) return CN_OK;
-    return vec_refuse(&bld->run, &bld->owner, &bld->spec, &value, status);
+    return vec_refuse(&bld->run, &bld->owner, bld->spec.dims, true, &value, status);
 }
 
 static bool approx_build(struct vec_build *build)
@@ -257,7 +250,7 @@ static const struct store_index_ops vec_ops = {
 
 cn_status vec_register(struct exec_funcs *funcs)
 {
-    // The maintenance table is the process's, the procedures each database's.
+    // Maintenance table: process's, procedures each database's.
     static bool ops_set;
     if (!ops_set) {
         CN_TRY(store_index_ops_set(CAT_INDEX_VEC, &vec_ops));

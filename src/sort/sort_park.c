@@ -1,5 +1,5 @@
-/* Park and unpark: a sorter that holds no slab. Its state goes to one park image, a TMP_FORWARD stream whose saved form
- * (TMP_SAVED_BYTES) stays in the handle. Run descriptors and list segments stay on disk, named by the image. */
+/* Park and unpark: a parked sorter holds no slab. Its state goes to one park image, a TMP_FORWARD stream whose saved
+ * form (TMP_SAVED_BYTES) stays in the handle. Run descriptors and list segments stay on disk, named by the image. */
 #include "sort_internal.h"
 
 #include <string.h>
@@ -8,35 +8,12 @@ enum : uint32_t {
     SORT_IMG_HEAD = 40,
     SORT_IMG_LIST = 128,
     SORT_IMG_INPUT = 152,
-    SORT_IMG_PHASE_DONE = 3,
 };
 
 static cn_status sort_img_put(struct sort_state *sst, struct tmp_stream *image, const void *bytes, uint32_t n)
 {
     if (n == 0) return CN_OK;
     return sort_fail(sst, tmp_stream_append(image, (cn_slice){bytes, n}));
-}
-
-static void sort_put_u32(uint8_t *pos, uint32_t val)
-{
-    for (uint32_t idx = 0; idx < 4; idx++) pos[idx] = (uint8_t)(val >> (8 * idx));
-}
-
-static void sort_put_u64(uint8_t *pos, uint64_t val)
-{
-    for (uint32_t idx = 0; idx < 8; idx++) pos[idx] = (uint8_t)(val >> (8 * idx));
-}
-
-static uint32_t sort_get_u32(const uint8_t *pos)
-{
-    return (uint32_t)pos[0] | (uint32_t)pos[1] << 8 | (uint32_t)pos[2] << 16 | (uint32_t)pos[3] << 24;
-}
-
-static uint64_t sort_get_u64(const uint8_t *pos)
-{
-    uint64_t val = 0;
-    for (uint32_t idx = 0; idx < 8; idx++) val |= (uint64_t)pos[idx] << (8 * idx);
-    return val;
 }
 
 /* The spill of an area in the open phase, and the merge's group, are finished first; the image holds the rest. */
@@ -51,15 +28,12 @@ static cn_status sort_park_prepare(struct sort_state *sst)
         CN_TRY(sort_list_flush(sst, sst->cur));
     }
     if (sst->phase == SORT_PH_MERGE) {
-        while (sst->group_open) {
-            bool done = false;
-            CN_TRY(sort_group_step(sst, &done));
-        }
+        while (sst->group_open) CN_TRY(sort_group_step(sst));
         CN_TRY(sort_list_flush(sst, 0));
         CN_TRY(sort_list_flush(sst, 1));
     }
     if (sst->phase != SORT_PH_READY || (!sst->mem_final && sst->n_inputs <= sst->fan)) return CN_OK;
-    /* A memory output parks as one run of its remaining records, so the image names runs only. */
+    /* A memory output parks as one run of its remaining records, so the image names only runs. */
     if (sst->spec.limit != UINT64_MAX) sst->spec.limit -= sst->emitted;
     sst->emitted = 0;
     sst->write_pos = sst->mem_pos;
@@ -74,11 +48,7 @@ static cn_status sort_park_prepare(struct sort_state *sst)
         while (more && sst->emitted < sst->spec.limit) CN_TRY(sort_pull_one(sst, &work->out_stream, &more));
         for (uint32_t i = 0; i < sst->n_inputs; i++) sort_input_close(sst, i);
     }
-    CN_TRY(sort_flush_pending(sst, &work->out_stream));
-    CN_TRY(sort_fail(sst, tmp_stream_seal(&work->out_stream)));
-    tmp_stream_save(&work->out_stream, work->inputs[0].desc);
-    sst->out_open = false;
-    memcpy(work->inputs[0].desc + TMP_SAVED_BYTES, &sst->emitted, 8);
+    CN_TRY(sort_out_end(sst, work->inputs[0].desc));
     work->inputs[0].offset = 0;
     work->inputs[0].left = sst->emitted;
     work->inputs[0].has_head = false;
@@ -103,12 +73,12 @@ static cn_status sort_park_write(struct sort_state *sst, struct tmp_stream *imag
     head[4] = (uint8_t)sst->n_inputs;
     uint64_t limit_left = sst->spec.limit == UINT64_MAX ? UINT64_MAX : sst->spec.limit - sst->emitted;
     if (sst->phase != SORT_PH_READY) limit_left = sst->spec.limit;
-    sort_put_u64(head + 8, limit_left);
+    base_put_le64(head + 8, limit_left);
     // A flushed pending record or a reset last key leaves its lengths behind; the image keeps only live ones.
-    sort_put_u32(head + 16, sst->has_last ? sst->last_key_len : 0);
-    sort_put_u32(head + 20, sst->has_pend ? sst->pend_key_len : 0);
-    sort_put_u64(head + 24, sst->has_pend ? sst->pend_seq : 0);
-    sort_put_u32(head + 32, sst->has_pend ? sst->pend_acc_len : 0);
+    base_put_le32(head + 16, sst->has_last ? sst->last_key_len : 0);
+    base_put_le32(head + 20, sst->has_pend ? sst->pend_key_len : 0);
+    base_put_le64(head + 24, sst->has_pend ? sst->pend_seq : 0);
+    base_put_le32(head + 32, sst->has_pend ? sst->pend_acc_len : 0);
     CN_TRY(sort_img_put(sst, image, head, SORT_IMG_HEAD));
     if (keys_saved != nullptr) CN_TRY(sort_img_put(sst, image, keys_saved, TMP_SAVED_BYTES));
     if (sst->has_last) CN_TRY(sort_img_put(sst, image, work->last_key, sst->last_key_len));
@@ -123,8 +93,8 @@ static cn_status sort_park_write(struct sort_state *sst, struct tmp_stream *imag
         uint8_t fixed[SORT_IMG_LIST] = {0};
         fixed[0] = lst->has_head;
         memcpy(fixed + 4, lst->head, SORT_DESC_BYTES);
-        sort_put_u32(fixed + 116, rest);
-        sort_put_u64(fixed + 120, lst->runs);
+        base_put_le32(fixed + 116, rest);
+        base_put_le64(fixed + 120, lst->runs);
         CN_TRY(sort_img_put(sst, image, fixed, SORT_IMG_LIST));
         CN_TRY(sort_img_put(sst, image, work->rbuf + SORT_SEG_HEAD + (size_t)lst->read_pos * SORT_DESC_BYTES,
                             rest * SORT_DESC_BYTES));
@@ -133,12 +103,12 @@ static cn_status sort_park_write(struct sort_state *sst, struct tmp_stream *imag
         const struct sort_input *input = &work->inputs[idx];
         uint8_t fixed[SORT_IMG_INPUT] = {0};
         memcpy(fixed, input->desc, SORT_DESC_BYTES);
-        sort_put_u64(fixed + 112, input->offset);
-        sort_put_u64(fixed + 120, input->left);
+        base_put_le64(fixed + 112, input->offset);
+        base_put_le64(fixed + 120, input->left);
         fixed[128] = input->has_head;
-        sort_put_u32(fixed + 132, input->key_len);
-        sort_put_u32(fixed + 136, input->payload_len);
-        sort_put_u64(fixed + 140, input->seq);
+        base_put_le32(fixed + 132, input->key_len);
+        base_put_le32(fixed + 136, input->payload_len);
+        base_put_le64(fixed + 140, input->seq);
         CN_TRY(sort_img_put(sst, image, fixed, SORT_IMG_INPUT));
         if (input->has_head) CN_TRY(sort_img_put(sst, image, input->key, input->key_len));
     }
@@ -149,17 +119,16 @@ cn_status sort_park(struct sorter *sst)
 {
     struct sort_state *state = (struct sort_state *)sst->state;
     if (state->parked) return CN_OK;
-    if (state->error != CN_OK) return state->error;
     CN_TRY(sort_cancel_check(state));
     struct sort_work *work = sort_work_of(state);
     CN_TRY(sort_park_prepare(state));
-    /* The key stream is sealed by the finish step, so its saved form is complete: the image names it. */
+    /* The key stream is sealed by the finish step, so its saved form is complete and the image names it. */
     uint8_t keys_saved[TMP_SAVED_BYTES] = {0};
     if (state->spec.long_keys) {
         CN_ASSERT(state->finishing);
         tmp_stream_save(&work->keys, keys_saved);
     }
-    if (state->phase == SORT_PH_READY && !state->mem_final) {
+    if (state->phase == SORT_PH_READY) {
         for (uint32_t idx = 0; idx < state->n_inputs; idx++) {
             struct sort_input *input = &work->inputs[idx];
             if (!input->open) continue;
@@ -171,7 +140,7 @@ cn_status sort_park(struct sorter *sst)
         }
     }
     if (state->phase == SORT_PH_DONE) {
-        // The output ended with its inputs open, all read or cut by the limit: no unpark reads them again.
+        // The output ended with its inputs open, all read or cut by the limit, so no unpark reads them again.
         for (uint32_t idx = 0; idx < state->n_inputs; idx++) sort_input_close(state, idx);
         state->n_inputs = 0;
     }
@@ -182,7 +151,7 @@ cn_status sort_park(struct sorter *sst)
     if (status != CN_OK) {
         tmp_stream_drop(&work->out_stream);
         state->out_open = false;
-        /* The key stream goes back, so the sorter still reads its keys. */
+        /* The key stream goes back, so the sorter can still read its keys. */
         if (state->spec.long_keys) sort_fail(state, tmp_stream_load(state->ctx, keys_saved, &work->keys));
         return status;
     }
@@ -200,8 +169,8 @@ cn_status sort_park(struct sorter *sst)
     return CN_OK;
 }
 
-/* Reads the image into the workspace: the lists, the pending state, and the inputs' descriptors and heads. The reader
- * is the image's; the caller drops the image after this. */
+/* Reads the image into the workspace: the lists, the pending state, and the descriptors and heads of the inputs. The
+ * reader is that of the image, which the caller drops after this. */
 cn_status sort_park_read(struct sort_state *sst, struct tmp_reader *image)
 {
     struct sort_work *work = sort_work_of(sst);
@@ -211,8 +180,7 @@ cn_status sort_park_read(struct sort_state *sst, struct tmp_reader *image)
     if (sst->spec.long_keys) CN_TRY(sort_read_exact(sst, image, keys_saved, TMP_SAVED_BYTES));
     uint8_t phase = head[0];
     uint32_t n_inputs = head[4];
-    uint32_t last_len = sort_get_u32(head + 16), pend_key_len = sort_get_u32(head + 20),
-             acc_len = sort_get_u32(head + 32);
+    uint32_t last_len = base_le32(head + 16), pend_key_len = base_le32(head + 20), acc_len = base_le32(head + 32);
     if (phase > SORT_PH_DONE || head[2] > 1 || head[3] > 1 || n_inputs > SORT_FAN_MAX || last_len > SORT_KEY_MAX ||
         pend_key_len > SORT_KEY_MAX || acc_len > SORT_CHUNK || (phase != SORT_PH_READY && n_inputs != 0) ||
         (head[2] == 0 && last_len != 0) || (head[3] == 0 && (pend_key_len != 0 || acc_len != 0)))
@@ -222,11 +190,11 @@ cn_status sort_park_read(struct sort_state *sst, struct tmp_reader *image)
     sst->has_last = head[2] == 1;
     sst->has_pend = head[3] == 1;
     sst->n_inputs = n_inputs;
-    sst->spec.limit = sort_get_u64(head + 8);
+    sst->spec.limit = base_le64(head + 8);
     sst->last_key_len = last_len;
     sst->pend_key_len = pend_key_len;
     sst->pend_acc_len = acc_len;
-    sst->pend_seq = sort_get_u64(head + 24);
+    sst->pend_seq = base_le64(head + 24);
     if (sst->has_last) CN_TRY(sort_read_exact(sst, image, work->last_key, last_len));
     if (sst->has_pend) {
         CN_TRY(sort_read_exact(sst, image, work->pend_key, pend_key_len));
@@ -236,11 +204,11 @@ cn_status sort_park_read(struct sort_state *sst, struct tmp_reader *image)
         uint8_t fixed[SORT_IMG_LIST];
         CN_TRY(sort_read_exact(sst, image, fixed, SORT_IMG_LIST));
         struct sort_list *lst = &work->lists[which];
-        uint32_t rest = sort_get_u32(fixed + 116);
+        uint32_t rest = base_le32(fixed + 116);
         if (fixed[0] > 1 || rest > SORT_SEG_RUNS_MAX) return sort_fail(sst, CN_ERR_CORRUPT_TEMP);
         lst->has_head = fixed[0] == 1;
         memcpy(lst->head, fixed + 4, SORT_DESC_BYTES);
-        lst->runs = sort_get_u64(fixed + 120);
+        lst->runs = base_le64(fixed + 120);
         lst->pend = 0;
         lst->read_pos = 0;
         lst->read_count = rest;
@@ -251,12 +219,12 @@ cn_status sort_park_read(struct sort_state *sst, struct tmp_reader *image)
         uint8_t fixed[SORT_IMG_INPUT];
         CN_TRY(sort_read_exact(sst, image, fixed, SORT_IMG_INPUT));
         memcpy(input->desc, fixed, SORT_DESC_BYTES);
-        input->offset = sort_get_u64(fixed + 112);
-        input->left = sort_get_u64(fixed + 120);
+        input->offset = base_le64(fixed + 112);
+        input->left = base_le64(fixed + 120);
         input->has_head = fixed[128] == 1;
-        input->key_len = sort_get_u32(fixed + 132);
-        input->payload_len = sort_get_u32(fixed + 136);
-        input->seq = sort_get_u64(fixed + 140);
+        input->key_len = base_le32(fixed + 132);
+        input->payload_len = base_le32(fixed + 136);
+        input->seq = base_le64(fixed + 140);
         if (fixed[128] > 1 || !sort_shape_ok(sst, input->key_len, input->payload_len))
             return sort_fail(sst, CN_ERR_CORRUPT_TEMP);
         if (input->has_head) CN_TRY(sort_read_exact(sst, image, input->key, input->key_len));
@@ -269,7 +237,7 @@ cn_status sort_park_read(struct sort_state *sst, struct tmp_reader *image)
 }
 
 /* Opens a parked input at its offset: the stream, a reader positioned there, and its head when it has one. */
-cn_status sort_input_restore(struct sort_state *sst, uint32_t idx)
+static cn_status sort_input_restore(struct sort_state *sst, uint32_t idx)
 {
     struct sort_work *work = sort_work_of(sst);
     struct sort_input *input = &work->inputs[idx];
@@ -295,17 +263,6 @@ cn_status sort_input_restore(struct sort_state *sst, uint32_t idx)
     return CN_OK;
 }
 
-/* Frees the runs of inputs still parked. */
-void sort_park_inputs_drop(struct sort_state *sst)
-{
-    struct sort_work *work = sort_work_of(sst);
-    for (uint32_t idx = 0; idx < SORT_FAN_MAX; idx++) {
-        if (!work->inputs[idx].parked) continue;
-        sort_segment_drop_runs(sst, work->inputs[idx].desc);
-        work->inputs[idx].parked = false;
-    }
-}
-
 cn_status sort_unpark(struct sorter *sst, uint32_t slabs)
 {
     struct sort_state *state = (struct sort_state *)sst->state;
@@ -329,12 +286,14 @@ cn_status sort_unpark(struct sorter *sst, uint32_t slabs)
     }
     status = sort_park_read(state, &reader);
     tmp_reader_close(&reader);
-    /* The image stays while it is unread: a failed read leaves it named by the state for the close to read again. */
+    /* The image stays while it is unread: after a failed read the state still names it, so the close can read it
+     * again. */
     if (status != CN_OK) return status;
     tmp_stream_drop(&image);
     CN_ASSERT(state->phase != SORT_PH_READY || state->n_inputs <= state->fan);
     state->parked = false;
-    state->finishing = state->phase != SORT_PH_OPEN;
+    // With long keys only a sorter whose finish has begun parks, and its key stream is sealed already.
+    state->finishing = state->phase != SORT_PH_OPEN || state->spec.long_keys;
     if (state->phase == SORT_PH_READY) {
         CN_TRY(sort_slab_take(state, &state->out_slab));
         state->emitted = 0;

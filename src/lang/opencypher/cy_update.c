@@ -1,7 +1,7 @@
 /* CREATE, MERGE, SET, REMOVE and DELETE. */
 #include "cy_bind.h"
 
-/* What an update clause gathers before its plan nodes. */
+/* What an update clause gathers before its plan nodes are built. */
 struct cy_update {
     plan_ref items;  /* plan_create_item records of CREATE or of the MERGE pattern */
     plan_ref props;  /* pairs: a property map's AST, the item record it fills */
@@ -53,7 +53,7 @@ static cn_status write_node(struct cy_bind *bind, uint16_t oper, const void *rec
     return CN_OK;
 }
 
-/* A created node's labels: names joined by ':' or '&', as a list of LABEL expressions. */
+/* The labels of a created node: names joined by ':' or '&', as a list of LABEL expressions. */
 static cn_status label_list(struct cy_bind *bind, plan_ref labels, uint8_t name_kind, plan_ref *list)
 {
     struct pc_stack todo;
@@ -85,7 +85,7 @@ static cn_status label_list(struct cy_bind *bind, plan_ref labels, uint8_t name_
     return status == CN_EOF ? CN_OK : status;
 }
 
-/* A new item; its properties wait for their map, or are an empty map. */
+/* A new item. Its properties wait for their map, or are an empty map. */
 static cn_status item_add(struct cy_bind *bind, struct cy_update *rec, struct plan_create_item *item, plan_ref props)
 {
     plan_ref ref = 0;
@@ -110,8 +110,8 @@ static bool in_items(struct cy_bind *bind, const struct cy_update *rec, uint32_t
     return false;
 }
 
-/* A node of a CREATE or MERGE path: a bound one is only referenced and takes no label or property; merge_col is
- * its MERGE column, or UINT32_MAX for CREATE. */
+/* A node of a CREATE or MERGE path. A bound node is only referenced and takes no label or property. merge_col is its
+ * MERGE column, or UINT32_MAX for CREATE. */
 static cn_status create_node(struct cy_bind *bind, struct cy_update *rec, plan_ref ref, bool alone, uint32_t merge_col,
                              uint32_t *col)
 {
@@ -139,12 +139,11 @@ static cn_status create_node(struct cy_bind *bind, struct cy_update *rec, plan_r
     if (bound) return CN_OK;
     struct plan_create_item item = {.element = PLAN_ELEMENT_NODE, .out_col = *col};
     CN_TRY(label_list(bind, labels, FMT_NAME_LABEL, &item.labels));
-    if (!merge && var_ref != 0)
-        CN_TRY(cy_declare(bind, &var_ast, BIND_KIND_NODE, cy_kind_type(BIND_KIND_NODE), *col, nullptr));
+    if (!merge && var_ref != 0) CN_TRY(cy_declare(bind, &var_ast, BIND_KIND_NODE, cy_kind_type(BIND_KIND_NODE), *col));
     return item_add(bind, rec, &item, props);
 }
 
-/* A relationship of a CREATE or MERGE path: new, of one type, directed unless merged. */
+/* A relationship of a CREATE or MERGE path: new, of one type, and directed unless it is merged. */
 static cn_status create_rel(struct cy_bind *bind, struct cy_update *rec, plan_ref ref, const uint32_t ends[2],
                             uint32_t merge_col, uint32_t *col)
 {
@@ -184,11 +183,11 @@ static cn_status create_rel(struct cy_bind *bind, struct cy_update *rec, plan_re
                                     .to_col = ends[left ? 0 : 1]};
     CN_TRY(label_list(bind, types, FMT_NAME_RTYPE, &item.labels));
     if (!merge && var_ref != 0)
-        CN_TRY(cy_declare(bind, &var_ast, BIND_KIND_RELATIONSHIP, cy_kind_type(BIND_KIND_RELATIONSHIP), *col, nullptr));
+        CN_TRY(cy_declare(bind, &var_ast, BIND_KIND_RELATIONSHIP, cy_kind_type(BIND_KIND_RELATIONSHIP), *col));
     return item_add(bind, rec, &item, props);
 }
 
-/* The column MERGE gave the element at position pos of its path, or UINT32_MAX for CREATE. */
+/* The column that MERGE gave the element at position pos of its path, or UINT32_MAX for CREATE. */
 static cn_status merge_col_at(struct cy_bind *bind, const struct cy_update *rec, uint64_t pos, uint32_t *col)
 {
     uint64_t value = UINT32_MAX;
@@ -255,7 +254,7 @@ static cn_status bind_paths(struct cy_bind *bind, const struct cy_update *rec)
 
 /* SET and REMOVE items */
 
-/* The column of a written variable, or of a subject expression SET or REMOVE projected. */
+/* The column of a variable being written, or of a subject expression that SET or REMOVE projected. */
 static cn_status target_col(struct cy_bind *bind, const struct cy_update *rec, plan_ref subject, uint32_t *col)
 {
     struct lang_ast node;
@@ -273,8 +272,7 @@ static cn_status target_col(struct cy_bind *bind, const struct cy_update *rec, p
     CN_TRY(cy_ast(bind, subject, &node));
     if (node.kind != LANG_AST_VARIABLE) return CN_ERR_INTERNAL; // subjects_next projected every other subject
     CN_TRY(cy_lookup(bind, &node, &var, &found));
-    if (!found)
-        return cy_undefined(bind, &node, "variable not defined");
+    if (!found) return cy_undefined(bind, &node);
     if (var.flags & CY_VAR_LOCAL) return cy_refuse(bind, node.offset, "writing to a local variable is not supported");
     *col = var.col;
     return CN_OK;
@@ -314,7 +312,7 @@ static cn_status label_writes(struct cy_bind *bind, struct cy_update *rec, uint6
     return CN_OK;
 }
 
-/* n.key as a PROPERTY write without its value yet. */
+/* n.key as a PROPERTY write, without its value yet. */
 static cn_status property_write(struct cy_bind *bind, const struct cy_update *rec, const struct lang_ast *prop,
                                 struct plan_write_item *item)
 {
@@ -328,8 +326,19 @@ static cn_status property_write(struct cy_bind *bind, const struct cy_update *re
     return target_col(bind, rec, subject, &item->target_col);
 }
 
-/* One SET or REMOVE item: labels and removed properties are written at once; the others wait for their value, whose
- * AST asts[0] names, and a computed key's, whose AST asts[1] names. */
+/* n[key]: the write names the element, and *key the key's AST. */
+static cn_status index_write(struct cy_bind *bind, const struct cy_update *rec, const struct lang_ast *node,
+                             struct plan_write_item *item, plan_ref *key)
+{
+    plan_ref subject = 0;
+    CN_TRY(cy_child(bind, node, 0, &subject));
+    CN_TRY(cy_child(bind, node, 1, key));
+    *item = (struct plan_write_item){.op = PLAN_WRITE_PROPERTY, .key = PLAN_ID_ANY};
+    return target_col(bind, rec, subject, &item->target_col);
+}
+
+/* One SET or REMOVE item. Labels and removed properties are written at once. The others wait for their value, whose AST
+ * asts[0] names, and for the value of a computed key, whose AST asts[1] names. */
 static cn_status set_item(struct cy_bind *bind, struct cy_update *rec, plan_ref ref, uint64_t action, bool remove,
                           struct plan_write_item *item, plan_ref asts[2])
 {
@@ -342,13 +351,7 @@ static cn_status set_item(struct cy_bind *bind, struct cy_update *rec, plan_ref 
         CN_TRY(property_write(bind, rec, &node, item));
         return write_add(bind, rec, action, item);
     }
-    if (remove && node.kind == LANG_AST_INDEX) {
-        plan_ref subject = 0;
-        CN_TRY(cy_child(bind, &node, 0, &subject));
-        CN_TRY(cy_child(bind, &node, 1, &asts[1]));
-        *item = (struct plan_write_item){.op = PLAN_WRITE_PROPERTY, .key = PLAN_ID_ANY};
-        return target_col(bind, rec, subject, &item->target_col);
-    }
+    if (remove && node.kind == LANG_AST_INDEX) return index_write(bind, rec, &node, item, &asts[1]);
     if (remove || node.kind != CY_AST_SET_ITEM)
         return syntax(bind, node.offset,
                       remove ? "REMOVE takes n.key, n[key] or n:Label" : "SET takes n.key = value or n:Label");
@@ -357,18 +360,12 @@ static cn_status set_item(struct cy_bind *bind, struct cy_update *rec, plan_ref 
     CN_TRY(cy_child(bind, &node, 1, &asts[0]));
     CN_TRY(cy_ast(bind, lhs_ref, &lhs));
     if (!merge && lhs.kind == LANG_AST_PROPERTY) return property_write(bind, rec, &lhs, item);
-    if (!merge && lhs.kind == LANG_AST_INDEX) {
-        plan_ref subject = 0;
-        CN_TRY(cy_child(bind, &lhs, 0, &subject));
-        CN_TRY(cy_child(bind, &lhs, 1, &asts[1]));
-        *item = (struct plan_write_item){.op = PLAN_WRITE_PROPERTY, .key = PLAN_ID_ANY};
-        return target_col(bind, rec, subject, &item->target_col);
-    }
+    if (!merge && lhs.kind == LANG_AST_INDEX) return index_write(bind, rec, &lhs, item, &asts[1]);
     *item = (struct plan_write_item){.op = merge ? PLAN_WRITE_PROPS_MERGE : PLAN_WRITE_PROPS_REPLACE};
     return target_col(bind, rec, lhs_ref, &item->target_col);
 }
 
-/* The element a SET or REMOVE item writes to, or 0 for a malformed item set_item reports. */
+/* The element that a SET or REMOVE item writes to, or 0 for a malformed item, which set_item reports. */
 static cn_status item_subject(struct cy_bind *bind, plan_ref ref, plan_ref *subject)
 {
     struct lang_ast node, lhs;
@@ -383,8 +380,8 @@ static cn_status item_subject(struct cy_bind *bind, plan_ref ref, plan_ref *subj
     return CN_OK;
 }
 
-/* SET and REMOVE bind each subject that is not a variable, MERGE after its node every subject, then project them all
- * into columns the writes target; frame->index counts from first. */
+/* SET and REMOVE bind each subject that is not a variable, and MERGE, after its node, binds every subject. They are
+ * then all projected into columns that the writes target. frame->index counts from first. */
 static cn_status subjects_next(struct cy_bind *bind, struct cy_bind_frame *frame, struct cy_update *rec, uint64_t first,
                                bool *pushed)
 {
@@ -422,7 +419,7 @@ static cn_status subjects_next(struct cy_bind *bind, struct cy_bind_frame *frame
 
 /* SET, REMOVE and DELETE nodes */
 
-/* Runs of property writes become SetProperty or RemoveProperty, runs of labels SetLabels or RemoveLabels. */
+/* Runs of property writes become SetProperty or RemoveProperty, and runs of labels become SetLabels or RemoveLabels. */
 static cn_status writes_finish(struct cy_bind *bind, const struct cy_update *rec, bool remove)
 {
     uint64_t count = 0;
@@ -472,15 +469,16 @@ static cn_status shift_columns(struct cy_bind *bind, plan_ref root, uint32_t fro
         for (uint32_t j = 0; j < expr.child_count; j++) {
             plan_ref child = 0;
             CN_TRY(cy_get(bind, expr.children, j, &child));
-            CN_TRY(cy_append(bind, &queue, child));
+            if (child != 0) CN_TRY(cy_append(bind, &queue, child));
         }
         CN_TRY(plan_list_count(bind->arena, queue, &count));
     }
     return CN_OK;
 }
 
-/* Subqueries in CREATE's property values run in Applies before it, so their columns come right after the old ones:
- * the created elements move up past them, and a Project after the Create puts them back where the variables say. */
+/* Subqueries in the property values of CREATE run in Applies before it, so their columns come right after the old ones.
+ * The created elements move up past those columns, and a Project after the Create puts them back where the variables
+ * expect them. */
 static cn_status create_with_subs(struct cy_bind *bind, const struct cy_update *rec, plan_ref *items_out)
 {
     uint32_t base = rec->n_old, n_made = bind->ctx.n_cols - rec->n_old, n_subs = bind->ctx.n_subs;
@@ -527,15 +525,15 @@ static cn_status reads_columns(struct cy_bind *bind, plan_ref root, uint32_t fro
         for (uint32_t j = 0; j < expr.child_count; j++) {
             plan_ref child = 0;
             CN_TRY(cy_get(bind, expr.children, j, &child));
-            CN_TRY(cy_append(bind, &queue, child));
+            if (child != 0) CN_TRY(cy_append(bind, &queue, child));
         }
         CN_TRY(plan_list_count(bind->arena, queue, &count));
     }
     return CN_OK;
 }
 
-/* Create evaluates properties over its input row, so an element whose properties read one made earlier in the same
- * clause, as in CREATE (a {id: 0}), ({num: a.id}), starts another Create over the first one's output. */
+/* Create evaluates properties over its input row. So an element whose properties read one created earlier in the same
+ * clause, as in CREATE (a {id: 0}), ({num: a.id}), starts another Create over the output of the first. */
 static cn_status create_runs(struct cy_bind *bind, const struct cy_update *rec)
 {
     uint64_t count = 0;
@@ -573,8 +571,8 @@ static cn_status create_finish(struct cy_bind *bind, const struct cy_update *rec
     return bind_paths(bind, rec);
 }
 
-/* A target that may be a path deletes its elements: per row, an Apply unwinds what each such target removes, so the
- * row count after DELETE stays. */
+/* A target that may be a path deletes the elements of the path. For each row, an Apply unwinds what each such target
+ * removes, so the row count after DELETE does not change. */
 static cn_status delete_finish(struct cy_bind *bind, const struct cy_update *rec)
 {
     struct plan_delete record = {
@@ -595,7 +593,7 @@ static cn_status delete_finish(struct cy_bind *bind, const struct cy_update *rec
             CN_TRY(cy_get(bind, rec->unwound, next, &at));
             if (at == i) {
                 struct plan_unwind unwind = {.out_col = bind->ctx.n_cols};
-                CN_TRY(cy_call(bind, 0, "delete:items", &target, 1, true, &unwind.list));
+                CN_TRY(cy_call(bind, 0, "delete:items", &target, 1, &unwind.list));
                 CN_TRY(cy_node(bind, PLAN_OP_UNWIND, bind->ctx.plan, &unwind, sizeof unwind, &bind->ctx.plan));
                 CN_TRY(cy_column(bind, bind->ctx.n_cols++, &target));
                 next++;
@@ -616,7 +614,7 @@ static cn_status delete_finish(struct cy_bind *bind, const struct cy_update *rec
 
 /* MERGE */
 
-/* The subqueries of the property maps of the MERGE pattern. */
+/* The subqueries in the property maps of the MERGE pattern. */
 static cn_status pattern_subqueries(struct cy_bind *bind, plan_ref pattern_ref, uint32_t *count)
 {
     struct lang_ast pattern;
@@ -657,7 +655,7 @@ static cn_status runs_after(struct cy_bind *bind, plan_ref item, bool *after)
 }
 
 /* MERGE matches its pattern below the row before it, as OPTIONAL MATCH does, and collects its ON actions. The
- * subqueries of its created values run before it, in columns kept for them now. */
+ * subqueries of its created values run before it, in columns that are reserved for them now. */
 static cn_status merge_enter(struct cy_bind *bind, struct cy_bind_frame *frame, struct cy_update *rec)
 {
     plan_ref pattern = 0;
@@ -690,7 +688,8 @@ static cn_status merge_enter(struct cy_bind *bind, struct cy_bind_frame *frame, 
     return CN_OK;
 }
 
-/* The match plan: the pattern's filter and uniqueness, then only the pattern's columns; then the items to create. */
+/* The match plan: the filter and uniqueness of the pattern, then only the columns of the pattern, then the items to
+ * create. */
 static cn_status merge_pattern(struct cy_bind *bind, struct cy_bind_frame *frame, struct cy_update *rec)
 {
     plan_ref items = 0, pattern = 0;
@@ -716,7 +715,7 @@ static cn_status merge_pattern(struct cy_bind *bind, struct cy_bind_frame *frame
     return create_walk(bind, pattern, rec);
 }
 
-/* The Merge sees its own writes row by row, and a null in its pattern fails. */
+/* The Merge sees its own writes row by row, and it fails on a null in its pattern. */
 static cn_status merge_node(struct cy_bind *bind, const struct cy_update *rec, plan_ref *out)
 {
     struct plan_merge record = {.pattern = rec->items,
@@ -730,8 +729,8 @@ static cn_status merge_node(struct cy_bind *bind, const struct cy_update *rec, p
     return cy_node_set(bind, *out, 0, 0, PLAN_ROW_ORDER_SEQUENCE, PLAN_NULL_ERROR);
 }
 
-/* The created values are bound: their subqueries run on the row before the MERGE, in the columns merge_enter kept.
- * ON actions that run after the Merge then bind over its rows, with its created mark in m_end. */
+/* The created values are bound. Their subqueries run on the row before the MERGE, in the columns that merge_enter kept.
+ * ON actions that run after the Merge are then bound over its rows, with its created mark in m_end. */
 static cn_status merge_values_done(struct cy_bind *bind, struct cy_update *rec)
 {
     struct cy_ctx inner = bind->ctx;
@@ -747,8 +746,8 @@ static cn_status merge_values_done(struct cy_bind *bind, struct cy_update *rec)
     if (!rec->after) return CN_OK;
     CN_TRY(merge_node(bind, rec, &bind->ctx.plan));
     if (rec->n_old > 0) {
-        /* A Merge's rows leave the row before it out (10-operators.md): an Apply over that row puts it back in
-         * front, where the ON actions' columns count it. */
+        /* The rows of a Merge leave out the row before it (10-operators.md). An Apply over that row puts it back in
+         * front, where the columns of the ON actions expect it. */
         plan_ref before = 0;
         CN_TRY(cy_argument(bind, &before));
         CN_TRY(cy_apply(bind, before, bind->ctx.plan, rec->n_old, PLAN_JOIN_INNER, PLAN_COL_NONE, &bind->ctx.plan));
@@ -757,7 +756,7 @@ static cn_status merge_values_done(struct cy_bind *bind, struct cy_update *rec)
     return CN_OK;
 }
 
-/* The Merge, or after it the ON actions' writes, below an Apply over the row before it. */
+/* The Merge, or the writes of the ON actions after it, below an Apply over the row before it. */
 static cn_status merge_finish(struct cy_bind *bind, const struct cy_update *rec)
 {
     plan_ref inner = 0, apply = 0;
@@ -783,7 +782,7 @@ static cn_status merge_finish(struct cy_bind *bind, const struct cy_update *rec)
     return bind_paths(bind, rec);
 }
 
-/* An ON action's subject after the Merge: the element on the rows of its action, null on the others. */
+/* The subject of an ON action after the Merge: the element on the rows of its action, and null on the others. */
 static cn_status on_target(struct cy_bind *bind, const struct cy_update *rec, uint64_t action, plan_ref *expr)
 {
     plan_ref mark = 0, when = 0, out = 0;
@@ -824,7 +823,7 @@ static cn_status update_enter(struct cy_bind *bind, struct cy_bind_frame *frame,
     }
 }
 
-/* Takes the value the last state asked for. */
+/* Takes the value that the last state asked for. */
 static cn_status update_absorb(struct cy_bind *bind, struct cy_bind_frame *frame, struct cy_update *rec)
 {
     struct cy_val got = bind->value;
@@ -889,7 +888,8 @@ static cn_status update_absorb(struct cy_bind *bind, struct cy_bind_frame *frame
     }
 }
 
-/* The next value to bind: property maps, then SET values, then DELETE targets; *pushed when one was pushed. */
+/* The next value to bind: the property maps, then the SET values, then the DELETE targets. *pushed is set when one was
+ * pushed. */
 static cn_status update_next(struct cy_bind *bind, struct cy_bind_frame *frame, struct cy_update *rec, bool *pushed)
 {
     uint64_t n_props = 0, n_sets = 0;
@@ -902,7 +902,7 @@ static cn_status update_next(struct cy_bind *bind, struct cy_bind_frame *frame, 
         CN_TRY(cy_get(bind, rec->props, 2 * (uint64_t)frame->index + 1, &frame->keep[0]));
         frame->state = U_PROPS;
         if (frame->kind == CY_F_MERGE) {
-            // A subquery here runs before the Merge, so it must not read the pattern's columns.
+            // A subquery here runs before the Merge, so it must not read the columns of the pattern.
             CN_TRY(cy_watch_begin(bind, rec->n_old, rec->m_end, &rec->watch));
         }
         return cy_push_expr(bind, ast, 0);
@@ -939,7 +939,7 @@ static cn_status update_next(struct cy_bind *bind, struct cy_bind_frame *frame, 
         frame->keep[0] = ref;
         frame->keep[1] = action;
         if (asts[1] != 0) {
-            // The key binds first; the value's AST is found again from the SET item.
+            // The key is bound first; the AST of the value is then found again from the SET item.
             frame->keep[2] = asts[1];
             frame->state = U_KEY;
             return cy_push_expr(bind, asts[1], 0);

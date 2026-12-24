@@ -8,8 +8,8 @@ enum : uint32_t { NODE_TAGS = 1u << FMT_TAG_NODE, REL_TAGS = 1u << FMT_TAG_RELAT
 static struct exec_test fixture;
 static uint8_t fake_txn;
 
-/* 1 -T1-> 2, 1 -T1-> 3 twice, 1 -T2-> 3, 1 -T1-> 1, 1 -T1-> 4, 4 -T1-> 1, and 1 -T1-> 2 in another graph. Rel ids
- * are 500 on, in this order. */
+/* 1 -T1-> 2, 1 -T1-> 3 twice, 1 -T2-> 3, 1 -T1-> 1, 1 -T1-> 4, 4 -T1-> 1, and 1 -T1-> 2 in another graph. Rel ids are
+ * 500 and up, in this order. */
 static void graph(void)
 {
     sd_reset();
@@ -58,7 +58,7 @@ static bool rows_are(plan_ref root, const char *want)
     cn_status status = exec_test_rows(&fixture, root, 40, text, sizeof text, &batches);
     bool same = status == CN_OK && store_dbl.open_iters == 0 && strcmp(text, want) == 0;
     if (!same) printf("  status %d got %s\n  want %s\n", (int)status, text, want);
-    return same;
+    return same && exec_test_refused(&fixture, root, 40, want);
 }
 
 static void typed_and_untyped(int *failed)
@@ -102,7 +102,8 @@ static void optional_and_into(int *failed)
                       "n1,n3,r501;n1,n3,r502;n1,n3,r503;n3,n1,r501;n3,n1,r502;n3,n1,r503;n1,n1,r504;"));
 }
 
-/* 300 starts overflow several output batches: each resumes at its kept key, so every start gives the same text one. */
+/* 300 starts overflow several output batches. Each batch resumes at its kept key, so every start gives the same text
+ * one. */
 static void resume(int *failed, struct plan_expand params, const char *one)
 {
     enum : uint32_t { STARTS = 300 };
@@ -147,9 +148,9 @@ static void optional_where(int *failed)
     resume(failed, optional, "n1,r501,n3;n1,r502,n3;n1,r503,n3;");
 }
 
-/* 6,000 neighbours of node 1 over T1, the even ones labelled 77: the far label is one point read per neighbour until
+/* 6,000 neighbours of node 1 over T1, the even ones labelled 77. The far label is one point read per neighbour until
  * the bitmap is built after 4,096 of them, so both modes must give the same rows. Label sets are shared through
- * store_node_set_labels, since the double holds only 64 sets. */
+ * store_node_set_labels, because the double holds only 64 sets. */
 enum : uint32_t { FAR_NEIGHBOURS = 6000, FAR_TEXT = FAR_NEIGHBOURS / 2 * 24 };
 
 static void far_graph(int *failed)
@@ -198,8 +199,9 @@ static void far_label(int *failed)
     CN_CHECK(got[0] == 0 && store_dbl.open_iters == 0);
 }
 
-/* Force one side onto pages before the intersection. Its cold sources should stay uncached. */
-static void multiway_spill(int *failed, plan_ref root)
+/* Force one side onto pages before the intersection. Its cold sources should stay uncached. Not inlined, so its
+ * statement stays off the frame of the test body. */
+[[gnu::noinline]] static void multiway_spill(int *failed, plan_ref root)
 {
     static struct store_iter iter;
     static struct fmt_block block;
@@ -212,7 +214,8 @@ static void multiway_spill(int *failed, plan_ref root)
     CN_CHECK(exec_adj_span_of(ctx, adj, 4, &iter, &block, &span) == CN_OK && span.count == 1);
     CN_CHECK(pc_array_park(&adj->entries) == CN_OK);
     cn_status status;
-    do status = exec_stmt_turn(&stmt); while (status == CN_OK);
+    do status = exec_stmt_turn(&stmt);
+    while (status == CN_OK);
     CN_CHECK(status == CN_PENDING);
     mem_slab slab;
     CN_CHECK(exec_result_take(&stmt, &slab) == CN_OK);
@@ -243,8 +246,7 @@ static void multiway(int *failed)
             &(struct plan_expand){.from_col = 1, .to_col = 2, .direction = PLAN_DIR_IN, .types = type_label(T1)},
             sizeof(struct plan_expand)),
     };
-    struct plan_multiway_expand params = {
-        .to_col = 2, .n_ranges = 2, .graph = GRAPH, .ranges = exec_test_list(&fixture, 2, ranges)};
+    struct plan_multiway_expand params = {.to_col = 2, .graph = GRAPH, .ranges = exec_test_list(&fixture, 2, ranges)};
     for (uint32_t mode = 0; mode < 3; mode++) {
         params.adj_min_rows = mode;
         uint32_t scans = store_dbl.side_scans;
@@ -260,8 +262,8 @@ static void multiway(int *failed)
     CN_CHECK(rows_are(exec_test_result(&fixture, multi, 3, tags), "n1,n1,n4;"));
 }
 
-/* Node 1 has T1 and T2 relationships out, one of them a self-loop; 8 has a parallel pair, 14 a T2 self-loop, 15 none.
- * Nodes 2, 5, 9 and 14 have label 77. */
+/* Node 1 has T1 and T2 relationships out, one of them a self-loop. 8 has a parallel pair, 14 a T2 self-loop, and 15
+ * none. Nodes 2, 5, 9 and 14 have label 77. */
 enum : uint64_t { ADJ_NODES = 15, FAR_ID = 77 };
 enum : uint32_t { ADJ_TEXT = 1 << 16, ADJ_ROWS = 16, ADJ_BIG = 400 };
 
@@ -297,7 +299,7 @@ static void adj_graph(void)
     sd_node_labels(GRAPH, 14, &label, 1);
 }
 
-/* The same Expand plan without and with PLAN_PARAM_ADJACENCY: the same text, from one run to the next, with no
+/* The same Expand plan without and with PLAN_PARAM_ADJACENCY gives the same text from one run to the next, with no
  * iterator left open. */
 static void adj_same(int *failed, uint32_t n_rows, uint32_t n_cols, uint16_t kind, const uint64_t *nodes,
                      struct plan_expand params, uint32_t *batches)
@@ -316,8 +318,8 @@ static void adj_same(int *failed, uint32_t n_rows, uint32_t n_cols, uint16_t kin
     CN_CHECK(store_dbl.open_iters == 0 && strcmp(adjacent, plain) == 0 && *batches == plain_batches);
 }
 
-/* From the third input row on, the Expand reads its rows from adjacency arrays; every shape of it gives the rows of the
- * plain run. The 400 starts give 1,200 rows, more than one output batch, resumed from the kept entry. */
+/* From the third input row on, the Expand reads its rows from adjacency arrays, and every shape of it gives the rows of
+ * the plain run. The 400 starts give 1,200 rows, more than one output batch, resumed from the kept entry. */
 static void adjacency(int *failed)
 {
     static uint64_t starts[ADJ_BIG];
@@ -526,7 +528,7 @@ static void adj_shared(int *failed)
     scans = store_dbl.side_scans;
     CN_CHECK(exec_test_rows(&fixture, hops_plan(first, second, false), 40, got, sizeof got, &batches) == CN_OK);
     CN_CHECK(store_dbl.side_scans == scans && store_dbl.open_iters == 0);
-    // The second Expand requests only sources already read by the first.
+    // The second Expand requests only sources that the first one has already read.
     static const uint64_t nodes[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0};
     const uint32_t tags[] = {NODE_TAGS, REL_TAGS, NODE_TAGS, REL_TAGS, NODE_TAGS};
     exec_expand_test_adj_after = 1;
@@ -599,8 +601,8 @@ static void count_mode(int *failed)
     exec_expand_test_adj_after = saved;
 }
 
-/* Every span holds its source's relationships, in order, whether it was read by its own seek, beside another source or
- * by the pass over all of them that follows enough seeks. */
+/* Every span holds the relationships of its source, in order, whether it was read by its own seek, beside another
+ * source, or by the pass over all of them that follows enough seeks. */
 static void adjacency_spans(int *failed)
 {
     enum : uint32_t { SOURCES = 499, STEP = 197 };
@@ -652,8 +654,11 @@ static void degree_cache(int *failed)
     fixture.ctx.adj_cache = &cache;
     struct plan_scan input = {.element = PLAN_ELEMENT_NODE, .graph = GRAPH};
     const uint32_t nodes[] = {NODE_TAGS}, counts[] = {1u << FMT_TAG_INTEGER};
-    struct plan_expand params = {.graph = GRAPH, .direction = PLAN_DIR_OUT, .types = type_label(T1),
-                                 .flags = PLAN_PARAM_ADJACENCY | PLAN_PARAM_COUNT, .rel_col = PLAN_COL_NONE};
+    struct plan_expand params = {.graph = GRAPH,
+                                 .direction = PLAN_DIR_OUT,
+                                 .types = type_label(T1),
+                                 .flags = PLAN_PARAM_ADJACENCY | PLAN_PARAM_COUNT,
+                                 .rel_col = PLAN_COL_NONE};
     plan_ref scan = exec_test_node(&fixture, PLAN_OP_SCAN, 0, &input, sizeof input, 1, nodes);
     plan_ref root = exec_test_node(&fixture, PLAN_OP_EXPAND, scan, &params, sizeof params, 1, counts);
     root = exec_test_result(&fixture, root, 1, counts);

@@ -1,18 +1,30 @@
-/* Exact top k for vector search: fts_topk keeps the entries by rounded distance and owner, and each group of equal
- * rounded distances is ordered by exact keys in a long-key sorter stage of its own. */
-#include "vec.h"
+/* Exact top k for vector search. A k whose exact keys fit EXACT_SLABS slabs keeps them in a bounded heap. A larger one
+ * keeps the entries by rounded distance and owner in fts_topk, and each group of equal rounded distances is ordered by
+ * exact keys in a long-key sorter stage of its own, its vectors read again. */
+#include "vec_internal.h"
 
+#include <math.h>
 #include <string.h>
 
 #include "fts.h"
 #include "mem.h"
+#include "pc.h"
 #include "sort.h"
-#include "tmp.h"
 
 enum : uint32_t {
     DIST = 8, /* the rounded-distance part of an entry */
     LONG_PREFIX = 64,
+    EXACT_SLABS = 2,
 };
+
+/* A row of the bounded heap: its entry (rounded distance, owner), whose order the exact key refines, and its payload.
+ */
+struct exact_row {
+    uint8_t ent[VEC_ENTRY_BYTES];
+    struct vec_key key;
+    uint8_t payload[FTS_TOPK_ENTRY_MAX - VEC_ENTRY_BYTES];
+};
+enum : uint32_t { EXACT_PER_SLAB = MEM_SLAB_BYTES / sizeof(struct exact_row) };
 
 struct topk_work {
     struct run_ctx run;
@@ -24,13 +36,97 @@ struct topk_work {
     uint64_t seq;
     uint32_t entry_len;
     uint8_t group[FTS_TOPK_ENTRY_MAX], pending[FTS_TOPK_ENTRY_MAX], payload[FTS_TOPK_ENTRY_MAX];
-    bool has_pending, in_group, ranks_open, spool_open;
+    bool has_pending, in_group, ranks_open, tied_open;
     struct sorter ranks;
-    struct tmp_stream spool;
-    struct tmp_reader spool_reader;
+    struct pc_stack tied;
     struct vec_key key;
     uint8_t long_key[VEC_KEY_ENCODED_MAX + 8];
+    mem_slab exact[EXACT_SLABS];
+    uint64_t limit, count, at; /* the bounded heap: its rows, then the next one out */
+    bool bounded, sorted;
 };
+
+static_assert(sizeof(struct topk_work) <= MEM_SLAB_BYTES);
+
+static struct exact_row *row_at(struct topk_work *work, uint64_t idx)
+{
+    return (struct exact_row *)work->exact[idx / EXACT_PER_SLAB].ptr + idx % EXACT_PER_SLAB;
+}
+
+/* Rounded distance, then the exact key where those tie, then owner. */
+static int row_cmp(const uint8_t *ent, const struct vec_key *key, const struct exact_row *row)
+{
+    int ord = memcmp(ent, row->ent, DIST);
+    if (ord == 0) ord = vec_key_compare(key, &row->key);
+    return ord != 0 ? ord : memcmp(ent + DIST, row->ent + DIST, VEC_ENTRY_BYTES - DIST);
+}
+
+static void row_swap(struct topk_work *work, uint64_t lhs, uint64_t rhs)
+{
+    struct exact_row tmp;
+    memcpy(&tmp, row_at(work, lhs), sizeof tmp);
+    memcpy(row_at(work, lhs), row_at(work, rhs), sizeof tmp);
+    memcpy(row_at(work, rhs), &tmp, sizeof tmp);
+}
+
+static int rows_cmp(struct topk_work *work, uint64_t lhs, uint64_t rhs)
+{
+    const struct exact_row *row = row_at(work, lhs);
+    return row_cmp(row->ent, &row->key, row_at(work, rhs));
+}
+
+/* A max-heap: the root is the farthest row kept. */
+static void sift_down(struct topk_work *work, uint64_t idx, uint64_t len)
+{
+    for (;;) {
+        uint64_t big = idx, child = 2 * idx + 1;
+        if (child < len && rows_cmp(work, child, big) > 0) big = child;
+        if (child + 1 < len && rows_cmp(work, child + 1, big) > 0) big = child + 1;
+        if (big == idx) return;
+        row_swap(work, idx, big);
+        idx = big;
+    }
+}
+
+static void bounded_add(struct topk_work *work, const uint8_t *ent)
+{
+    uint64_t idx = work->count;
+    if (idx == work->limit) {
+        if (row_cmp(ent, &work->key, row_at(work, 0)) >= 0) return;
+        idx = 0;
+    } else {
+        work->count++;
+    }
+    struct exact_row *row = row_at(work, idx);
+    memcpy(row->ent, ent, VEC_ENTRY_BYTES);
+    row->key = work->key;
+    memcpy(row->payload, ent + VEC_ENTRY_BYTES, work->entry_len - VEC_ENTRY_BYTES);
+    if (idx == 0) {
+        sift_down(work, 0, work->count);
+        return;
+    }
+    while (idx > 0 && rows_cmp(work, (idx - 1) / 2, idx) < 0) {
+        row_swap(work, (idx - 1) / 2, idx);
+        idx = (idx - 1) / 2;
+    }
+}
+
+static cn_status bounded_next(struct topk_work *work, uint64_t *owner, double *distance, const uint8_t **payload)
+{
+    if (!work->sorted) {
+        for (uint64_t len = work->count; len > 1; len--) {
+            row_swap(work, 0, len - 1);
+            sift_down(work, 0, len - 1);
+        }
+        work->sorted = true;
+    }
+    if (work->at == work->count) return CN_EOF;
+    const struct exact_row *row = row_at(work, work->at++);
+    vec_entry_decode(row->ent, distance, owner);
+    memcpy(work->payload, row->payload, work->entry_len - VEC_ENTRY_BYTES);
+    *payload = work->payload;
+    return CN_OK;
+}
 
 cn_status vec_topk_open(struct vec_topk *topk, struct run_ctx *run, const struct vec_query *query, uint64_t limit,
                         uint32_t payload_len, vec_fetch_fn fetch, void *fetch_ctx)
@@ -46,18 +142,49 @@ cn_status vec_topk_open(struct vec_topk *topk, struct run_ctx *run, const struct
     work->fetch = fetch;
     work->fetch_ctx = fetch_ctx;
     work->entry_len = VEC_ENTRY_BYTES + payload_len;
+    work->limit = limit;
     topk->work = work;
-    return fts_topk_open(&work->best, &work->run, limit, VEC_ENTRY_BYTES, DIST, payload_len);
+    work->bounded = limit <= (uint64_t)EXACT_SLABS * EXACT_PER_SLAB;
+    if (!work->bounded) return fts_topk_open(&work->best, &work->run, limit, VEC_ENTRY_BYTES, DIST, payload_len);
+    for (uint64_t i = 0; i * EXACT_PER_SLAB < limit; i++)
+        CN_TRY(mem_slab_get(run->runtime, run->account, &work->exact[i]));
+    return CN_OK;
+}
+
+bool vec_topk_takes(const struct vec_topk *topk, double floor)
+{
+    struct topk_work *work = topk->work;
+    // A floor that is not a number says nothing.
+    if (work->limit == 0 || isnan(floor)) return work->limit != 0;
+    uint8_t ent[VEC_ENTRY_BYTES];
+    if (!work->bounded) {
+        vec_entry_encode(floor, 0, ent);
+        return fts_topk_takes(&work->best, ent, DIST);
+    }
+    if (work->count < work->limit) return true;
+    double worst = 0;
+    uint64_t owner = 0;
+    vec_entry_decode(row_at(work, 0)->ent, &worst, &owner);
+    return floor <= nextafter(worst, INFINITY);
 }
 
 cn_status vec_topk_add(struct vec_topk *topk, uint64_t owner, const val_ref *row, const uint8_t *payload)
 {
     struct topk_work *work = topk->work;
+    if (work->bounded && (work->limit == 0 || work->count == work->limit)) {
+        if (work->limit == 0) return CN_OK;
+        // A row whose distance is surely beyond the farthest row kept would be refused: its exact key is not needed.
+        double floor = 0;
+        CN_TRY(vec_distance_floor(work->query, row, &work->run, &floor));
+        if (!vec_topk_takes(topk, floor)) return CN_OK;
+    }
     CN_TRY(vec_key_compute(work->query, row, &work->run, &work->key));
     uint8_t ent[FTS_TOPK_ENTRY_MAX];
     vec_entry_encode(vec_key_round(work->query, &work->key), owner, ent);
     if (work->entry_len > VEC_ENTRY_BYTES) memcpy(ent + VEC_ENTRY_BYTES, payload, work->entry_len - VEC_ENTRY_BYTES);
-    return fts_topk_add(&work->best, ent);
+    if (!work->bounded) return fts_topk_add(&work->best, ent);
+    if (work->limit != 0) bounded_add(work, ent);
+    return CN_OK;
 }
 
 static cn_status source_next(struct topk_work *work, uint8_t *out, bool *got)
@@ -77,14 +204,7 @@ static cn_status source_next(struct topk_work *work, uint8_t *out, bool *got)
     return CN_OK;
 }
 
-static uint64_t owner_of(const uint8_t *bytes)
-{
-    uint64_t owner = 0;
-    for (uint32_t i = 0; i < 8; i++) owner = owner << 8 | bytes[i];
-    return owner;
-}
-
-/* One rank record, spilling the run area first when it is full. */
+/* Adds one rank record, spilling the run area first when it is full. */
 static cn_status put(struct topk_work *work, uint32_t len, const uint8_t *payload)
 {
     const uint64_t seq = work->seq++;
@@ -96,56 +216,46 @@ static cn_status put(struct topk_work *work, uint32_t len, const uint8_t *payloa
     }
 }
 
-/* A tied owner's exact key, read again from its stored vector, then the owner: the rank sorter's order. */
+/* The exact key of a tied owner, read again from its stored vector, then the owner: the order of the rank sorter. */
 static cn_status rank_add(struct topk_work *work, const uint8_t *ent)
 {
-    const uint64_t owner = owner_of(ent + DIST);
+    const uint64_t owner = base_be64(ent + DIST);
     val_ref row;
     CN_TRY(work->fetch(work->fetch_ctx, owner, ent + VEC_ENTRY_BYTES, &row));
     CN_TRY(vec_key_compute(work->query, &row, &work->run, &work->key));
     const uint32_t len = vec_key_encode(&work->key, work->long_key);
-    for (uint32_t i = 0; i < 8; i++) work->long_key[len + i] = (uint8_t)(owner >> (56 - 8 * i));
+    base_put_be64(work->long_key + len, owner);
     return put(work, len + 8, ent + VEC_ENTRY_BYTES);
 }
 
-/* The group goes to a spool, so the entry sorter can park while the rank sorter runs. */
+/* The group goes to pages, so the entries can park while the rank sorter is running. */
 static cn_status group_collect(struct topk_work *work, const uint8_t *first, const uint8_t *second)
 {
     memcpy(work->group, first, work->entry_len);
-    CN_TRY(tmp_stream_create(&work->run, TMP_FORWARD, &work->spool));
-    work->spool_open = true;
-    CN_TRY(tmp_stream_append(&work->spool, (cn_slice){first, work->entry_len}));
+    CN_TRY(pc_stack_open(&work->tied, &work->run, work->entry_len));
+    work->tied_open = true;
+    CN_TRY(pc_stack_push(&work->tied, first));
     uint8_t ent[FTS_TOPK_ENTRY_MAX];
     memcpy(ent, second, work->entry_len);
-    uint64_t size = 1;
     for (bool got = true; got;) {
         if (memcmp(ent, first, DIST) != 0) {
             memcpy(work->pending, ent, work->entry_len);
             work->has_pending = true;
             break;
         }
-        size++;
-        CN_TRY(tmp_stream_append(&work->spool, (cn_slice){ent, work->entry_len}));
+        CN_TRY(pc_stack_push(&work->tied, ent));
         CN_TRY(source_next(work, ent, &got));
     }
-    CN_TRY(tmp_stream_seal(&work->spool));
     CN_TRY(fts_topk_park(&work->best));
     const struct sort_spec spec = {
         .slabs = SORT_SLABS_LONG_MIN, .prefix_len = LONG_PREFIX, .long_keys = true, .limit = UINT64_MAX};
     CN_TRY(sort_open(&work->ranks, &work->run, &spec));
     work->ranks_open = true;
-    CN_TRY(tmp_reader_open(&work->spool, &work->spool_reader));
-    cn_status status = CN_OK;
-    for (uint64_t i = 0; i < size && status == CN_OK; i++) {
-        uint32_t got = 0;
-        status = tmp_stream_read(&work->spool_reader, ent, work->entry_len, &got);
-        if (status == CN_OK && got != work->entry_len) status = CN_ERR_CORRUPT_TEMP;
-        if (status == CN_OK) status = rank_add(work, ent);
-    }
-    tmp_reader_close(&work->spool_reader);
-    tmp_stream_drop(&work->spool);
-    work->spool_open = false;
-    CN_TRY(status);
+    cn_status status;
+    while ((status = pc_stack_pop(&work->tied, ent)) == CN_OK) CN_TRY(rank_add(work, ent));
+    if (status != CN_EOF) return status;
+    pc_stack_close(&work->tied);
+    work->tied_open = false;
     for (bool ready = false; !ready;) CN_TRY(sort_finish_step(&work->ranks, &ready));
     work->in_group = true;
     return CN_OK;
@@ -160,7 +270,7 @@ static cn_status group_next(struct topk_work *work, uint64_t *owner, double *dis
     if (status == CN_OK) {
         uint64_t ignored = 0;
         vec_entry_decode(work->group, distance, &ignored);
-        *owner = owner_of(key.ptr + key.len - 8);
+        *owner = base_be64(key.ptr + key.len - 8);
         if (rest.len > 0) memcpy(work->payload, rest.ptr, rest.len);
         *payload = work->payload;
         return CN_OK;
@@ -175,6 +285,7 @@ static cn_status group_next(struct topk_work *work, uint64_t *owner, double *dis
 cn_status vec_topk_next(struct vec_topk *topk, uint64_t *owner, double *distance, const uint8_t **payload)
 {
     struct topk_work *work = topk->work;
+    if (work->bounded) return bounded_next(work, owner, distance, payload);
     for (;;) {
         if (work->in_group) {
             bool done = false;
@@ -206,9 +317,11 @@ void vec_topk_close(struct vec_topk *topk)
 {
     struct topk_work *work = topk->work;
     if (work == nullptr) return;
-    if (work->spool_open) tmp_stream_drop(&work->spool);
+    if (work->tied_open) pc_stack_close(&work->tied);
     if (work->ranks_open) sort_close(&work->ranks);
     fts_topk_close(&work->best);
+    for (uint32_t i = 0; i < EXACT_SLABS; i++)
+        if (work->exact[i].ptr != nullptr) mem_slab_put(work->run.runtime, work->run.account, work->exact[i]);
     mem_slab_put(work->run.runtime, work->run.account, work->slab);
     topk->work = nullptr;
 }

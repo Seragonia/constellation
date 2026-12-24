@@ -1,8 +1,8 @@
 /* Crashes: which unsynced writes and names survive under each policy, torn writes, and handles after a crash. */
 #include "sim_test.h"
 
-/* Writes 4,096 bytes of value at offset of path, creating the file when create; syncs when sync, and a created file's
- * name is then made durable too. */
+/* Writes 4,096 bytes of value at offset of path, and creates the file when create is set. When sync is set it syncs,
+ * and the name of a created file is then made durable too. */
 static bool put(const char *path, bool create, uint64_t offset, uint8_t value, bool sync)
 {
     uint8_t *slab = sim_test_slab();
@@ -14,13 +14,13 @@ static bool put(const char *path, bool create, uint64_t offset, uint8_t value, b
     }
     if (ok && sync) ok = os_file_sync(file) == CN_OK;
     bool verified = true;
-    if (ok && sync && create) ok = os_file_create_durable(file, path, &verified) == CN_OK && !verified;
+    if (ok && sync && create) ok = os_file_create_durable(file, path, &verified) == CN_OK && verified;
     os_file_close(file);
     os_mem_release(slab, SIM_TEST_SLAB);
     return ok;
 }
 
-/* The file's size and how many of the 512-byte sectors in its first 8,192 bytes are wholly value. */
+/* The size of the file, and how many of the 512-byte sectors in its first 8,192 bytes are wholly value. */
 static uint32_t sectors_equal(const char *path, uint8_t value, uint64_t *size)
 {
     *size = 0;
@@ -58,7 +58,7 @@ CN_TEST(u_sim_log_fallback)
     CN_CHECK(os_sim_volume_add('D', &(struct os_sim_volume){.direct_refused = true}) == CN_OK);
     os_file *file = sim_test_open("D:\\buffered.db", true);
     CN_CHECK(file != nullptr && os_file_log_writer(file) == file);
-    CN_CHECK(os_file_log_sync(file) == CN_OK && os_sim_calls(OS_SIM_CALL_SYNC) == 1);
+    CN_CHECK(os_file_sync(file) == CN_OK && os_sim_calls(OS_SIM_CALL_SYNC) == 1);
     os_file_close(file);
     CN_CHECK(os_file_open("locked.db", OS_READ | OS_WRITE | OS_DIRECT | OS_CREATE_NEW | OS_LOCK_EXCLUSIVE, &file,
                           nullptr) == CN_OK);
@@ -88,10 +88,10 @@ CN_TEST(u_sim_log_write_through)
         if (complete) {
             CN_CHECK(collect_one() && req.status == CN_OK);
             if (complete == 3) {
-                CN_CHECK(os_file_log_sync(writer) == CN_OK);
+                CN_CHECK(os_file_sync(writer) == CN_OK);
             } else {
                 os_sim_fail_nth(OS_SIM_CALL_SYNC, os_sim_calls(OS_SIM_CALL_SYNC) + 1, OS_SIM_FAIL, CN_ERR_IO, false);
-                CN_CHECK(os_file_log_sync(writer) == CN_ERR_IO);
+                CN_CHECK(os_file_sync(writer) == CN_ERR_IO);
             }
         }
         os_sim_crash(OS_SIM_CRASH_LOSE, 0);
@@ -105,7 +105,7 @@ CN_TEST(u_sim_log_write_through)
     }
 }
 
-/* Writes 64 KiB of value through a buffered handle over the start of path and syncs it. */
+/* Writes 64 KiB of value over the start of path through a buffered handle, and syncs it. */
 static bool put_synced(const char *path, uint8_t *slab, uint8_t value)
 {
     os_file *file = nullptr;
@@ -130,8 +130,8 @@ static bool reads_back(const char *path, uint8_t *slab, uint8_t value)
 
 CN_TEST(f_os_sim_crash_landed)
 {
-    // Only a write that reached the disk at a power cut leaves its sectors unreadable: not a read in flight, not a
-    // write the cut found still in flight from an earlier cut.
+    // Only a write that reached the disk at a power cut leaves its sectors unreadable. A read in flight does not, nor
+    // does a write that the cut found still in flight from an earlier cut.
     os_sim_reset(28);
     uint8_t *slab = sim_test_slab(), *other = sim_test_slab();
     CN_CHECK(slab != nullptr && other != nullptr && put("C:\\land.db", true, 0, 1, true));
@@ -144,7 +144,8 @@ CN_TEST(f_os_sim_crash_landed)
     CN_CHECK(sim_test_collect(&collected) && req.status == CN_ERR_IO);
     os_file_close(file);
     CN_CHECK(reads_back("C:\\land.db", slab, 0x11));
-    // This write lands at the first cut and may spoil its sectors; rewritten and synced, they survive the second.
+    // This write lands at the first cut and may spoil its sectors. Once rewritten and synced, they survive the second
+    // cut.
     file = sim_test_open("C:\\land.db", false);
     memset(other, 0x22, SIM_TEST_SLAB);
     req = (os_io){.file = file, .offset = 0, .buf = other, .len = SIM_TEST_SLAB, .op = OS_IO_WRITE};
@@ -175,7 +176,7 @@ CN_TEST(f_os_sim_crash_data)
     os_sim_crash(OS_SIM_CRASH_KEEP, 0);
     CN_CHECK(sectors_equal("C:\\c.db", 0xBB, &size) == 8 && size == 8192);
 
-    // A prefix keeps the earlier of two unsynced writes only, and counts no synced write in between.
+    // A prefix keeps only the earlier of two unsynced writes, and does not count a synced write between them.
     CN_CHECK(put("C:\\d.db", true, 0, 0, true));
     CN_CHECK(put("C:\\c.db", false, 0, 0x01, false) && put("C:\\d.db", false, 0, 0x07, true));
     CN_CHECK(put("C:\\c.db", false, 4096, 0x01, false) && put("C:\\c.db", false, 0, 0x02, false));
@@ -197,7 +198,7 @@ CN_TEST(f_os_sim_crash_data)
     }
     CN_CHECK(torn);
 
-    // A shrink is durable only once synced: until then a crash may bring back the old size and bytes.
+    // A shrink is durable only once synced. Until then, a crash may bring back the old size and bytes.
     CN_CHECK(put("C:\\s.db", true, 0, 0x5A, true) && put("C:\\s.db", false, 4096, 0x5A, true));
     os_file *cut = sim_test_open("C:\\s.db", false);
     CN_CHECK(cut != nullptr && os_file_resize(cut, 100) == CN_OK && os_file_resize(cut, 8192) == CN_OK);
@@ -230,7 +231,7 @@ CN_TEST(f_os_sim_crash_names)
     CN_CHECK(os_dir_open("C:\\", &root, nullptr) == CN_OK);
     CN_CHECK(os_dir_create_file(root, "stage", OS_WRITE, &staged, nullptr) == CN_OK && os_file_sync(staged) == CN_OK);
     CN_CHECK(os_dir_publish(root, staged, "final", &published) == CN_OK);
-    // A sync writes a file's data, never its name.
+    // A sync writes the data of a file, never its name.
     CN_CHECK(put("C:\\never.db", true, 0, 1, false));
     os_file *unnamed = sim_test_open("C:\\data-only.db", true);
     CN_CHECK(unnamed != nullptr && os_file_sync(unnamed) == CN_OK);
@@ -244,8 +245,8 @@ CN_TEST(f_os_sim_crash_names)
     CN_CHECK(sectors_equal("C:\\synced.db", 2, &size) == 8);
     CN_CHECK(os_path_identity("C:\\final", &id) == CN_OK && os_path_identity("C:\\stage", &id) == CN_ERR_NOT_FOUND);
 
-    // The directory flush of a publish is a sync call of its own: when it fails, or a crash cuts it, the rename may
-    // go back.
+    // The directory flush of a publish is a sync call of its own. When it fails, or a crash cuts it, the rename may go
+    // back.
     CN_CHECK(os_dir_open("C:\\", &root, nullptr) == CN_OK);
     CN_CHECK(os_dir_create_file(root, "stage2", OS_WRITE, &staged, nullptr) == CN_OK);
     os_sim_fail_nth(OS_SIM_CALL_SYNC, os_sim_calls(OS_SIM_CALL_SYNC) + 1, OS_SIM_FAIL, CN_ERR_IO, false);
@@ -262,7 +263,7 @@ CN_TEST(f_os_sim_crash_names)
     CN_CHECK(os_path_identity("C:\\final3", &id) == CN_OK && os_path_identity("C:\\final4", &id) == CN_OK);
     CN_CHECK(os_path_identity("C:\\final5", &id) == CN_ERR_NOT_FOUND);
 
-    // A write still in flight at a crash fails, and under KEEP it reached the disk.
+    // A write still in flight at a crash fails, and under KEEP it has reached the disk.
     uint8_t *slab = sim_test_slab();
     os_file *file = sim_test_open("C:\\synced.db", false);
     CN_CHECK(slab != nullptr && file != nullptr);
@@ -288,7 +289,7 @@ CN_TEST(f_os_sim_crash_names)
     os_file_close(file);
     CN_CHECK(sectors_equal("C:\\synced.db", 3, &size) == 8 && size == 8192);
 
-    // A power cut may leave a sector being written unreadable, until it is written again.
+    // A power cut may leave a sector that is being written unreadable, until it is written again.
     bool spoiled = false;
     for (uint64_t round = 0; round < 8 && !spoiled; round++) {
         file = sim_test_open("C:\\synced.db", false);
@@ -302,7 +303,7 @@ CN_TEST(f_os_sim_crash_names)
         os_file_close(file);
     }
     CN_CHECK(spoiled);
-    // A buffered write of part of a sector reads the rest first, so it fails there; a whole sector heals it.
+    // A buffered write of part of a sector reads the rest first, so it fails there. Writing the whole sector heals it.
     CN_CHECK(os_file_open("C:\\synced.db", OS_READ | OS_WRITE, &file, nullptr) == CN_OK);
     uint32_t got = 0, bad = 0;
     while (bad < 4096 && os_file_read_at(file, bad, slab, 512, &got) == CN_OK) bad += 512;
@@ -331,8 +332,8 @@ CN_TEST(f_os_sim_crash_names)
     CN_CHECK(sectors_equal("C:\\synced.db", 6, &size) == 8);
     os_mem_release(slab, SIM_TEST_SLAB);
 
-    // A removal is durable only once its directory is flushed, here by a create made durable beside it; until then a
-    // crash brings the old file back, also when a new file took its name meanwhile.
+    // A removal is durable only once its directory is flushed, here by a create made durable beside it. Until then a
+    // crash brings the old file back, even when a new file took its name meanwhile.
     CN_CHECK(put("C:\\gone.db", true, 0, 5, true));
     CN_CHECK(os_path_identity("C:\\gone.db", &original) == CN_OK);
     CN_CHECK(os_dir_open("C:\\", &root, nullptr) == CN_OK && os_dir_remove(root, "gone.db") == CN_OK);
@@ -349,7 +350,7 @@ CN_TEST(f_os_sim_crash_names)
     os_dir_close(root);
     CN_CHECK(os_path_identity("C:\\gone.db", &id) == CN_ERR_NOT_FOUND);
 
-    // So is the delete on close of a temp file whose name a flush wrote.
+    // The same holds for the delete on close of a temp file whose name a flush wrote.
     os_file *temp = nullptr;
     CN_CHECK(os_file_open("C:\\t.tmp", OS_READ | OS_WRITE | OS_TEMP, &temp, nullptr) == CN_OK);
     CN_CHECK(put("C:\\flush2.db", true, 0, 2, true));

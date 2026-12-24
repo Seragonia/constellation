@@ -1,12 +1,12 @@
-/* cn_template_list over the real engine: an empty list, the rows of templates in three languages in the order added, a long
- * name and a long text read back through a lob, a templates-only connection, and the refusals. */
+/* cn_template_list over the real engine: an empty list, the rows of templates in three languages in the order they were
+ * added, a long name and a long text read back through a lob, a templates-only connection, and the refusals. */
 #include "engine_test.h"
 
 #include <stdlib.h>
 
 enum : uint32_t { LIST_LONG_NAME = 40000, LIST_LONG_TEXT = 2u << 20 };
 
-/* The string cell at (col, row) of batch, whole, in a buffer the caller frees. */
+/* The whole string cell at (col, row) of batch, in a buffer that the caller frees. */
 static bool cell_string(cn_batch batch, uint32_t col, uint32_t row, char **out, uint64_t *len)
 {
     cn_value value;
@@ -35,7 +35,7 @@ struct listed {
     uint64_t name_len, text_len;
 };
 
-/* Every row of cn_template_list on conn, up to cap of them; *rows counts them all. */
+/* Every row of cn_template_list on conn, up to cap of them. *rows counts them all. */
 static cn_status list_rows(cn_conn conn, struct listed *rows_out, uint32_t cap, uint32_t *rows)
 {
     cn_result result;
@@ -61,8 +61,7 @@ static cn_status list_rows(cn_conn conn, struct listed *rows_out, uint32_t cap, 
             struct listed *r = &rows_out[*rows];
             uint64_t lang_len = 0;
             if (!cell_string(batch, 0, row, &r->name, &r->name_len) ||
-                !cell_string(batch, 1, row, &r->lang, &lang_len) ||
-                !cell_string(batch, 2, row, &r->text, &r->text_len))
+                !cell_string(batch, 1, row, &r->lang, &lang_len) || !cell_string(batch, 2, row, &r->text, &r->text_len))
                 status = CN_ERR_INTERNAL;
         }
         cn_batch_release(batch);
@@ -101,8 +100,7 @@ CN_TEST(u_api_template_list)
     for (uint32_t i = sizeof head - 1; i < LIST_LONG_TEXT - 6; i++) long_text[i] = (char)('a' + i % 26);
     memcpy(long_text + LIST_LONG_TEXT - 6, "' AS s", 6);
     CN_CHECK(cn_template_add(database, "b", 1, CN_LANG_OPENCYPHER, "RETURN 1 AS x", 13, nullptr) == CN_OK);
-    CN_CHECK(cn_template_add(database, "a", 1, CN_LANG_SPARQL, "SELECT ?s WHERE { ?s ?p ?o }", 28, nullptr) ==
-             CN_OK);
+    CN_CHECK(cn_template_add(database, "a", 1, CN_LANG_SPARQL, "SELECT ?s WHERE { ?s ?p ?o }", 28, nullptr) == CN_OK);
     CN_CHECK(cn_template_add(database, long_name, LIST_LONG_NAME, CN_LANG_OPENCYPHER, long_text, LIST_LONG_TEXT,
                              nullptr) == CN_OK);
     CN_CHECK(cn_template_add(database, "", 0, CN_LANG_GREMLIN, "g.V().count()", 13, nullptr) == CN_OK);
@@ -114,7 +112,8 @@ CN_TEST(u_api_template_list)
              strcmp(rows[1].text, "SELECT ?s WHERE { ?s ?p ?o }") == 0);
     CN_CHECK(rows[2].name_len == LIST_LONG_NAME && memcmp(rows[2].name, long_name, LIST_LONG_NAME) == 0);
     CN_CHECK(rows[2].text_len == LIST_LONG_TEXT && memcmp(rows[2].text, long_text, LIST_LONG_TEXT) == 0);
-    CN_CHECK(rows[3].name_len == 0 && strcmp(rows[3].lang, "gremlin") == 0 && strcmp(rows[3].text, "g.V().count()") == 0);
+    CN_CHECK(rows[3].name_len == 0 && strcmp(rows[3].lang, "gremlin") == 0 &&
+             strcmp(rows[3].text, "g.V().count()") == 0);
     listed_free(rows, 4);
 
     // A templates-only connection lists them too, and the internal statement leaves no handle behind.
@@ -131,6 +130,5 @@ CN_TEST(u_api_template_list)
     CN_CHECK(cn_disconnect(conn) == CN_OK);
     CN_CHECK(all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    DeleteFileA(path);
+    cn_test_remove(path);
 }
-

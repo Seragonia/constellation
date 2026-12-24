@@ -2,7 +2,7 @@
 
 #include "pc.h"
 
-/* One counted value, indexed by its first temp page. */
+/* One counted value per first temp page. */
 struct lob_count {
     uint32_t count;
     uint32_t flags;
@@ -16,8 +16,8 @@ enum : uint32_t {
     LOB_MADE = 2, /* one count is its maker's, an expression evaluation: exec_lobs_made_drop gives it back */
 };
 
-/* In one slab of the statement's account. made lists the first pages of the values marked made that no sweep has
- * settled yet, in the order they were made; an entry whose value lost the mark is skipped. */
+/* Held in one slab of the statement's account. made lists, in the order they were made, the first pages of the values
+ * marked made that no sweep has settled yet; an entry whose value lost the mark is skipped. */
 struct exec_lobs {
     struct run_ctx run;
     mem_slab slab;
@@ -71,7 +71,7 @@ void exec_lob_unref(struct exec_lobs *lobs, const lob_loc *loc)
     if (pc_array_get(&lobs->counts, key_of(loc), &entry) != CN_OK || entry.count == 0 || entry.count == LOB_FOREIGN)
         return;
     if (--entry.count > 0) {
-        // Whoever gives a count back may be the maker's owner: no sweep gives that one back again.
+        // Whoever gives a count back may be the maker's owner, so no sweep gives that count back again.
         entry.flags &= ~LOB_MADE;
         (void)pc_array_set(&lobs->counts, key_of(loc), &entry); /* on failure the value waits for close */
         return;
@@ -152,7 +152,7 @@ uint64_t exec_lobs_live(const struct exec_lobs *lobs)
 void exec_lobs_close(struct exec_lobs *lobs)
 {
     if (lobs == nullptr) return;
-    /* The table is indexed by temp page, so its size is at most the statement's peak of temp pages. */
+    /* The table is indexed by temp page, so its size is at most the statement's peak number of temp pages. */
     for (uint64_t key = 0, size = pc_array_size(&lobs->counts); key < size; key++) {
         struct lob_count entry = {0};
         if (pc_array_get(&lobs->counts, key, &entry) != CN_OK) continue;
@@ -168,6 +168,16 @@ bool exec_lob_is_temp(const struct run_ctx *run, const val_ref *value)
 {
     const lob_loc *loc = (const lob_loc *)(const void *)value->u.raw;
     return value->tag == FMT_TAG_LOB_REF && run->temp != nullptr && loc->file == tmp_space_slot(run->temp);
+}
+
+cn_status exec_lob_own(struct exec_ctx *ctx, uint64_t made, val_ref *value)
+{
+    cn_status status = CN_OK;
+    if (exec_lob_is_temp(&ctx->run, value))
+        status = exec_lob_ref(ctx->lobs, (const lob_loc *)(const void *)value->u.raw);
+    if (status != CN_OK) *value = (val_ref){.tag = FMT_TAG_NULL};
+    exec_lobs_made_drop(ctx->lobs, made, nullptr, 0);
+    return status;
 }
 
 /* A temp large value of tag holding head then body, counted once. */
@@ -194,7 +204,7 @@ static cn_status spill(struct exec_ctx *ctx, uint8_t tag, cn_slice head, cn_slic
     return CN_OK;
 }
 
-/* A large value holds the encoding after its tag: a string, bytes or IRI starts with its LEB128 length. */
+/* A large value holds the encoding after its tag; a string, bytes or IRI starts with its LEB128 length. */
 cn_status exec_lob_spill(struct exec_ctx *ctx, const val_ref *value, val_ref *out)
 {
     uint8_t len[10];
@@ -218,4 +228,11 @@ cn_status exec_error(struct exec_ctx *ctx, cn_status code, uint32_t detail, cons
     ctx->error_func[len] = 0;
     for (uint32_t i = 0; i < n_args && i < EXEC_ERROR_ARGS; i++) base_error_suggest(err, args[i]);
     return code;
+}
+
+bool exec_error_taken(struct exec_ctx *ctx, cn_status status)
+{
+    if (status != CN_ERR_ARGUMENT && status != CN_ERR_TYPE) return false;
+    if (ctx->run.error != nullptr) *ctx->run.error = (struct base_error){0};
+    return true;
 }

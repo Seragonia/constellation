@@ -1,5 +1,5 @@
-/* The CLI's memory: its account's slabs, bump allocation in them, and chains of slabs. The account is the runtime's
- * (api_runtime.c opens it when the CLI enabled it), so every call here needs a live runtime. */
+/* The CLI's memory: the slabs of its account, bump allocation in them, and chains of slabs. The account is the
+ * runtime's (api_runtime.c opens it when the CLI enabled it), so every call here needs a live runtime. */
 #include <string.h>
 
 #include "api_cli.h"

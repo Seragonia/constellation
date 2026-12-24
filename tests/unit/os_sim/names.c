@@ -2,6 +2,11 @@
 #include "sim_test.h"
 
 #include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+#include "os_drive.h"
 
 static bool same_identity(const os_file_id *left, const os_file_id *right)
 {
@@ -26,10 +31,7 @@ CN_TEST(u_os_sim_files)
     os_file_id by_path, by_handle;
     CN_CHECK(os_path_identity("C:\\db\\..\\db\\x.db", &by_path) == CN_OK);
     CN_CHECK(os_file_identity(file, &by_handle) == CN_OK && same_identity(&by_path, &by_handle));
-    char canonical[64];
-    CN_CHECK(os_file_canonical(file, canonical, sizeof(canonical)) == CN_OK && strcmp(canonical, "C:\\db\\x.db") == 0);
-    CN_CHECK(os_file_canonical(file, canonical, 5) == CN_ERR_ARGUMENT);
-    // Below a directory means below it component by component: "C:\\d" is no prefix of "C:\\db".
+    // Below a directory means below it component by component: "C:\\d" is not a prefix of "C:\\db".
     bool under = false;
     CN_CHECK(os_file_under(file, "C:\\db", 5, &under) == CN_OK && under);
     CN_CHECK(os_file_under(file, "C:\\db\\", 6, &under) == CN_OK && under);
@@ -89,8 +91,8 @@ CN_TEST(u_os_sim_files)
     os_dir_close(db_dir);
     CN_CHECK(os_dir_remove(root, "db") == CN_ERR_BUSY);
 
-    // NtCreateFile refuses wildcards, quotes, redirection characters and controls in a name; NTFS folds case over
-    // Unicode, so "é" and "É" are one name.
+    // NtCreateFile refuses wildcards, quotes, redirection characters and control characters in a name. NTFS folds case
+    // over Unicode, so "é" and "É" are the same name.
     const char *refused[] = {"a?b", "a*b", "a\"b", "a<b", "a>b", "a|b", "a\tb"};
     for (uint32_t i = 0; i < 7; i++) {
         CN_CHECK(os_dir_create_file(root, refused[i], OS_WRITE, &file, nullptr) == CN_ERR_ARGUMENT);
@@ -110,7 +112,7 @@ CN_TEST(u_os_sim_pools)
     CN_CHECK(os_file_open("C:\\pool", OS_READ | OS_CREATE_NEW, &files[0], nullptr) == CN_OK);
     for (uint32_t i = 1; i < 64; i++) CN_CHECK(os_file_open("C:\\pool", OS_READ, &files[i], nullptr) == CN_OK);
     CN_CHECK(os_file_open("C:\\pool", OS_READ, &files[64], nullptr) == CN_ERR_BUSY);
-    // A full pool refuses before anything is created.
+    // Full pool: block before anything created.
     os_file_id id;
     CN_CHECK(os_file_open("C:\\new", OS_READ | OS_CREATE_NEW, &files[64], nullptr) == CN_ERR_BUSY);
     CN_CHECK(os_path_identity("C:\\new", &id) == CN_ERR_NOT_FOUND);
@@ -150,7 +152,7 @@ CN_TEST(u_os_path_local_walk)
                             "C:\\data\\autofs\\db", "\\\\server\\share\\db",  "R:\\db"};
     for (uint32_t i = 0; i < 6; i++) {
         CN_CHECK(os_file_open(remote[i], OS_READ | OS_WRITE, &file, nullptr) == CN_ERR_NOT_LOCAL);
-        // A create never goes over the link it would follow, so only a link on the way fails as not local.
+        // A create never goes over the link that it would follow, so only a link on the way fails as not local.
         cn_status created = i == 0 ? CN_ERR_FILE_EXISTS : CN_ERR_NOT_LOCAL;
         CN_CHECK(os_file_open(remote[i], OS_READ | OS_WRITE | OS_CREATE_NEW, &file, nullptr) == created);
         CN_CHECK(os_dir_open(remote[i], &root, nullptr) == CN_ERR_NOT_LOCAL);
@@ -184,18 +186,6 @@ CN_TEST(u_os_path_local_walk)
     CN_CHECK(os_path_identity("D:\\rooted", &linked_id) == CN_OK && same_identity(&direct_id, &linked_id));
     // Removing a link leaves its target.
     CN_CHECK(os_dir_remove(data, "local") == CN_OK && os_path_identity("D:\\target\\db", &linked_id) == CN_OK);
-    // Clearing a directory removes its links, never what they lead to, and empties subdirectories first; a held file
-    // stops it.
-    os_dir *inner = nullptr;
-    CN_CHECK(os_dir_create_dir(data, "inner", &inner, nullptr) == CN_OK);
-    CN_CHECK(os_dir_create_file(inner, "f", OS_WRITE, &file, nullptr) == CN_OK);
-    os_dir_close(inner);
-    CN_CHECK(os_dir_clear(data) == CN_ERR_LOCKED);
-    os_file_close(file);
-    CN_CHECK(os_dir_clear(data) == CN_OK && os_path_identity("D:\\target\\db", &linked_id) == CN_OK);
-    char name[OS_DIR_NAME_BYTES];
-    bool is_dir = false;
-    CN_CHECK(os_dir_next(data, true, name, sizeof(name), &is_dir) == CN_EOF);
     os_dir_close(target);
     os_dir_close(data);
 }
@@ -226,8 +216,8 @@ CN_TEST(u_os_sim_win32_names)
         os_file_close(file);
     }
 
-    // A full path loses the trailing dots and spaces of its last component and a single trailing dot of the others,
-    // as GetFullPathNameW strips them; only NUL is still a device in any directory.
+    // A full path loses the trailing dots and spaces of its last component and a single trailing dot of the others, as
+    // GetFullPathNameW strips them. Only NUL is still a device in any directory.
     CN_CHECK(os_file_open("C:\\y. . ", OS_WRITE | OS_CREATE_NEW, &file, nullptr) == CN_OK);
     CN_CHECK(os_file_identity(file, &id) == CN_OK && os_path_identity("C:\\y", &other_id) == CN_OK);
     CN_CHECK(memcmp(id.bytes, other_id.bytes, sizeof(id.bytes)) == 0);
@@ -265,18 +255,18 @@ CN_TEST(u_os_sim_links)
     CN_CHECK(os_sim_link("C:\\data\\to_file", "f") == CN_OK && os_sim_link("C:\\data\\to_dir", "d") == CN_OK);
     CN_CHECK(os_sim_link("C:\\data\\dangling", "missing") == CN_OK);
     CN_CHECK(os_sim_link("C:\\data\\dangling", "f") == CN_ERR_FILE_EXISTS);
-    // No create goes over an existing name, a link included, whether it would be followed or not.
+    // No create goes over an existing name, even a link, whether or not it would be followed.
     uint32_t creates[] = {OS_WRITE | OS_CREATE_NEW, OS_READ | OS_WRITE | OS_TEMP,
                           OS_WRITE | OS_CREATE_NEW | OS_NO_FOLLOW};
     for (uint32_t i = 0; i < 3; i++)
         CN_CHECK(os_file_open("C:\\data\\dangling", creates[i], &file, nullptr) == CN_ERR_FILE_EXISTS);
     CN_CHECK(os_path_identity("C:\\data\\missing", &id) == CN_ERR_NOT_FOUND);
-    // Opened as a directory, a link to a file is not a directory, and a link to a directory is refused as a link.
+    // When opened as a directory, a link to a file is not a directory, and a link to a directory is refused as a link.
     CN_CHECK(os_dir_open_dir(data, "to_file", &opened) == CN_ERR_ARGUMENT);
     CN_CHECK(os_dir_open_dir(data, "to_dir", &opened) == CN_ERR_FILE_ACCESS_DENIED);
 
-    // A link swapped in between the walk's probe and its open, here one to the volume root: refused without
-    // following, else followed.
+    // A link swapped in between the walk's probe and its open, here one to the volume root, is refused when not
+    // following and followed otherwise.
     char canonical[16];
     os_sim_fail_nth(OS_SIM_CALL_OPEN, os_sim_calls(OS_SIM_CALL_OPEN) + 1, OS_SIM_REPLACE, CN_OK, false);
     CN_CHECK(os_file_open("C:\\data\\f", OS_READ | OS_NO_FOLLOW, &file, nullptr) == CN_ERR_FILE_ACCESS_DENIED);
@@ -296,46 +286,9 @@ CN_TEST(u_os_sim_links)
     os_dir_close(root);
 }
 
-CN_TEST(u_os_sim_clear)
-{
-    os_sim_reset(18);
-    os_dir *root = nullptr, *top = nullptr, *parent = nullptr, *child = nullptr, *held = nullptr;
-    os_file *file = nullptr;
-    os_file_id id;
-    char name[OS_DIR_NAME_BYTES];
-    bool is_dir = false;
-    CN_CHECK(os_dir_open("C:\\", &root, nullptr) == CN_OK && os_dir_create_dir(root, "top", &top, nullptr) == CN_OK);
-    // Subdirectories are emptied 32 levels down; a directory below that refuses the clear, even an empty one.
-    parent = top;
-    for (uint32_t level = 1; level <= 33; level++) {
-        CN_CHECK(os_dir_create_dir(parent, "n", &child, nullptr) == CN_OK);
-        if (level < 33 && parent != top) os_dir_close(parent);
-        if (level < 33) parent = child;
-    }
-    os_dir_close(child);
-    os_dir_close(parent);
-    CN_CHECK(os_dir_clear(top) == CN_ERR_ARGUMENT);
-    char deepest[80] = "C:\\top";
-    for (size_t level = 1; level <= 32; level++) memcpy(deepest + 4 + 2 * level, "\\n", 3);
-    CN_CHECK(os_dir_open(deepest, &parent, nullptr) == CN_OK);
-    CN_CHECK(os_dir_remove(parent, "n") == CN_OK);
-    os_dir_close(parent);
-    CN_CHECK(os_dir_clear(top) == CN_OK && os_dir_next(top, true, name, sizeof(name), &is_dir) == CN_EOF);
-
-    // A held subdirectory refuses the open for removal, so what it holds stays.
-    CN_CHECK(os_dir_create_dir(top, "held", &held, nullptr) == CN_OK);
-    CN_CHECK(os_dir_create_file(held, "inner", OS_WRITE, &file, nullptr) == CN_OK);
-    os_file_close(file);
-    CN_CHECK(os_dir_clear(top) == CN_ERR_LOCKED && os_dir_entry_identity(held, "inner", &id) == CN_OK);
-    os_dir_close(held);
-    CN_CHECK(os_dir_clear(top) == CN_OK);
-    os_dir_close(top);
-    os_dir_close(root);
-}
-
 CN_TEST(u_os_removable_read)
 {
-    const UINT types[] = {DRIVE_REMOVABLE, DRIVE_CDROM, DRIVE_REMOTE};
+    const uint32_t types[] = {DRIVE_REMOVABLE, DRIVE_CDROM, DRIVE_REMOTE};
     for (uint32_t i = 0; i < 3; i++) {
         os_sim_reset(14);
         CN_CHECK(os_sim_volume_add('E', &(struct os_sim_volume){.drive_type = types[i]}) == CN_OK);

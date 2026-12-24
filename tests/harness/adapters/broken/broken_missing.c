@@ -1,4 +1,4 @@
-/* x_harness_no_popup: the dependency of broken_dep; deleted after linking. */
+/* x_harness_no_popup: the dependency of broken_dep, deleted after linking. */
 #include <stdint.h>
 
 #if defined(_WIN32)

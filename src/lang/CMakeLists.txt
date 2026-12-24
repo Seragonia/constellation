@@ -34,7 +34,7 @@ endforeach()
 target_link_libraries(lang PRIVATE lang_frontends)
 set_property(TARGET lang PROPERTY LINK_INTERFACE_MULTIPLICITY 3)
 # The front-end table tests link every built front end, so a front end mid-edit cannot break unit_lang.
-add_executable(unit_lang_frontends ${CMAKE_SOURCE_DIR}/tests/unit/lang_frontends/frontends.c ${CMAKE_SOURCE_DIR}/tests/unit/cn_test.c)
+add_executable(unit_lang_frontends ${CMAKE_SOURCE_DIR}/tests/unit/lang_frontends/frontends.c ${CN_TEST_MAIN})
 target_include_directories(unit_lang_frontends PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit)
 target_link_libraries(unit_lang_frontends PRIVATE lang lang_frontends exec store txn val bt)
 target_include_directories(unit_lang_frontends PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit/plan ${CMAKE_SOURCE_DIR}/tests/unit/buf
@@ -45,7 +45,7 @@ cn_add_test(unit_lang_frontends)
 file(GLOB CN_EXEC_LANG_TESTS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/unit/exec_lang/*.c)
 if(CN_EXEC_LANG_TESTS AND TARGET lang_opencypher)
   add_executable(unit_exec_lang ${CN_EXEC_LANG_TESTS} ${CMAKE_SOURCE_DIR}/tests/unit/exec/store_double.c
-                                ${CMAKE_SOURCE_DIR}/tests/unit/cn_test.c)
+                                ${CN_TEST_MAIN})
   target_include_directories(unit_exec_lang PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit ${CMAKE_SOURCE_DIR}/tests/unit/exec
                                                     ${CMAKE_SOURCE_DIR}/tests/unit/buf ${CMAKE_SOURCE_DIR}/src/tmp
                                                     ${CMAKE_SOURCE_DIR}/src/buf)

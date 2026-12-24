@@ -3,23 +3,23 @@
 
 #include <string.h>
 
-/* SideEffect and cap(): each SideEffect operator keeps its named collection, the values of its expression in row
- * order, in its own slab, linked from the statement's context; cap(name, kind) reads every collection of that name.
- * Gremlin's aggregate and store collect values ("list"); group and groupCount collect [key, value] pairs, which cap
- * reduces by key into a map ("group:<reducer>", "groupCount", and "group[]:<reducer>" when each value is the list of a
- * value traversal's results). */
+/* SideEffect and cap(): each SideEffect operator keeps its named collection, the values of its expression in row order,
+ * in its own slab, linked from the statement's context; cap(name, kind) reads every collection of that name. Gremlin's
+ * aggregate and store collect values ("list"). group and groupCount collect [key, value] pairs, which cap reduces by
+ * key into a map ("group:<reducer>", "groupCount", and "group[]:<reducer>" when each value is the list of a value
+ * traversal's results). */
 
 enum : uint32_t { LANG_GREMLIN = 4 }; /* LANG_GREMLIN, as exec_fn_gremlin.c's bit */
 
-/* A collection outlives its operator: a later stage, or the next call of a sub-plan, reads or adds to it. The statement
- * frees them all when it closes. */
+/* A collection outlives its operator: a later stage, or the next call of a sub-plan, reads it or adds to it. The
+ * statement frees all of them when it closes. */
 struct exec_effect {
     struct exec_effect *next;
     mem_slab slab;
     plan_ref node;
     plan_ref name;
-    uint8_t keep_null;
-    /* The values so far: out while rows come, kept once cap read them; the next row copies kept into the other out. */
+    /* The values so far: in out while rows arrive, in kept once cap has read them; the next row then copies kept into
+     * the other out. */
     struct fn_out outs[2];
     val_ref kept;
     uint8_t current;
@@ -56,20 +56,11 @@ static cn_status effect_open(exec_op *oper, struct exec_ctx *ctx)
         mem_slab slab;
         CN_TRY(mem_slab_get(ctx->run.runtime, ctx->run.account, &slab));
         struct exec_effect *effect = slab.ptr;
-        *effect = (struct exec_effect){.next = ctx->effects,
-                                       .slab = slab,
-                                       .node = oper->node,
-                                       .name = params.name,
-                                       .keep_null = params.keep_null};
+        *effect = (struct exec_effect){.next = ctx->effects, .slab = slab, .node = oper->node, .name = params.name};
         ctx->effects = effect;
         priv->effect = effect;
     }
     return exec_expr_open(&priv->expr, ctx, params.expr);
-}
-
-static void item_drop(struct exec_ctx *ctx, const val_ref *item)
-{
-    if (item->tag == FMT_TAG_LOB_REF) exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)item->u.raw);
 }
 
 /* The collection's value now; it stays valid until the next row is added. */
@@ -91,9 +82,8 @@ static cn_status effect_read(struct exec_ctx *ctx, struct exec_effect *effect, v
 
 static cn_status effect_add(struct exec_ctx *ctx, struct exec_effect *effect, const val_ref *value)
 {
-    // A by() that yields nothing for a traverser (a missing property) leaves the collection as it is, unless
-    // ProductiveByStrategy keeps the null.
-    if (value->tag == FMT_TAG_NULL && !effect->keep_null) return CN_OK;
+    // A by() that produces nothing for a traverser (missing property) leaves the collection as it is.
+    if (value->tag == FMT_TAG_UNBOUND) return CN_OK;
     if (!effect->open) {
         // The next out starts with what cap read, so the collection keeps growing after a read.
         uint8_t next = effect->has_kept ? (uint8_t)(1 - effect->current) : effect->current;
@@ -105,7 +95,7 @@ static cn_status effect_add(struct exec_ctx *ctx, struct exec_effect *effect, co
             cn_status status = fn_iter_open(&iter, ctx, &effect->kept);
             while (status == CN_OK && (status = fn_iter_next(&iter, &key, &item)) == CN_OK) {
                 status = fn_out_item(out, &item);
-                item_drop(ctx, &item);
+                fn_item_drop(ctx, &item);
             }
             fn_iter_close(&iter);
             if (status != CN_EOF) {
@@ -113,7 +103,7 @@ static cn_status effect_add(struct exec_ctx *ctx, struct exec_effect *effect, co
                 return status;
             }
             fn_out_close(&effect->outs[effect->current]);
-            item_drop(ctx, &effect->kept);
+            fn_item_drop(ctx, &effect->kept);
             effect->has_kept = 0;
         }
         effect->current = next;
@@ -122,7 +112,7 @@ static cn_status effect_add(struct exec_ctx *ctx, struct exec_effect *effect, co
     return fn_out_item(&effect->outs[effect->current], value);
 }
 
-/* Each row's value joins the collection, once; the rows pass on unchanged. */
+/* Each row's value is added to the collection once; the rows pass on unchanged. */
 static cn_status effect_push(exec_op *oper, struct exec_batch *batch)
 {
     struct effect_priv *priv = priv_of(oper);
@@ -175,18 +165,17 @@ void exec_effects_close(struct exec_ctx *ctx)
         if (effect->open) fn_out_close(&effect->outs[effect->current]);
         if (effect->has_kept) {
             fn_out_close(&effect->outs[effect->current]);
-            item_drop(ctx, &effect->kept);
+            fn_item_drop(ctx, &effect->kept);
         }
         mem_slab_put(ctx->run.runtime, ctx->run.account, effect->slab);
     }
 }
 
-const exec_vtab exec_side_effect_vtab = {effect_open,  effect_push,    nullptr,     exec_no_park,
-                                         exec_no_park, exec_no_shrink, effect_close};
+const exec_vtab exec_side_effect_vtab = {effect_open, effect_push, nullptr, exec_no_park, exec_no_park, effect_close};
 
 /* cap() */
 
-/* Whether the plan name record is the string value text. */
+/* Whether the plan's name record equals the string value text. */
 static cn_status name_is(struct exec_ctx *ctx, plan_ref name_ref, const val_ref *text, bool *out)
 {
     struct plan_name name;
@@ -208,7 +197,7 @@ static cn_status name_is(struct exec_ctx *ctx, plan_ref name_ref, const val_ref 
     return status;
 }
 
-/* The key and value of a [key, value] pair; both borrow the pair. */
+/* The key and value of a [key, value] pair; both borrow from the pair. */
 static cn_status pair_get(struct exec_ctx *ctx, const val_ref *pair, val_ref *key, val_ref *value)
 {
     struct fn_iter iter = {0};
@@ -229,7 +218,7 @@ static cn_status agg_of(struct exec_ctx *ctx, const char *name, uint32_t argc, c
     return CN_OK;
 }
 
-/* exec_func_bytes gives bytes at any address: n of them where a state may lie. */
+/* exec_func_bytes gives bytes at any address; this gives n of them at an address where a state may lie. */
 static cn_status state_bytes(struct exec_ctx *ctx, uint32_t n, uint8_t **out)
 {
     const uintptr_t mask = alignof(max_align_t) - 1;
@@ -238,7 +227,7 @@ static cn_status state_bytes(struct exec_ctx *ctx, uint32_t n, uint8_t **out)
     return CN_OK;
 }
 
-/* One pair's value into the reduction, or each item of it when the values are lists. */
+/* Adds one pair's value to the reduction, or each item of that value when the values are lists. */
 static cn_status reduce_step(struct exec_ctx *ctx, const struct exec_agg_vtab *reduce, uint8_t *state,
                              const val_ref *value, bool lists)
 {
@@ -248,13 +237,13 @@ static cn_status reduce_step(struct exec_ctx *ctx, const struct exec_agg_vtab *r
     cn_status status = fn_iter_open(&iter, ctx, value);
     while (status == CN_OK && (status = fn_iter_next(&iter, &unused, &item)) == CN_OK) {
         status = reduce->step(ctx, state, &item, 1);
-        item_drop(ctx, &item);
+        fn_item_drop(ctx, &item);
     }
     fn_iter_close(&iter);
     return status == CN_EOF ? CN_OK : status;
 }
 
-/* The pairs' values reduced per key by reducer, as a map: a key's first pair starts a scan of the later ones. */
+/* The pairs' values reduced per key by reducer, as a map. The first pair of a key starts a scan of the later ones. */
 static cn_status group_map(struct exec_ctx *ctx, const val_ref *pairs, const char *reducer, bool lists, val_ref *out)
 {
     const struct exec_agg_vtab *group = nullptr, *reduce = nullptr;
@@ -282,7 +271,7 @@ static cn_status group_map(struct exec_ctx *ctx, const val_ref *pairs, const cha
             uint8_t rel = 0;
             if (status == CN_OK) status = val_compare(&key, &other_key, VAL_CMP_GREMLIN, ctx->vals, &ord, &rel);
             seen = status == CN_OK && ord == 0;
-            item_drop(ctx, &other);
+            fn_item_drop(ctx, &other);
         }
         fn_iter_close(&inner);
         if (status == CN_OK && !seen) {
@@ -291,7 +280,7 @@ static cn_status group_map(struct exec_ctx *ctx, const val_ref *pairs, const cha
             if (status == CN_OK) status = fn_iter_open(&inner, ctx, pairs);
             for (uint64_t j = 0; status == CN_OK && j <= i; j++) {
                 status = fn_iter_next(&inner, &unused, &other);
-                if (status == CN_OK) item_drop(ctx, &other);
+                if (status == CN_OK) fn_item_drop(ctx, &other);
             }
             while (status == CN_OK && (status = fn_iter_next(&inner, &unused, &other)) == CN_OK) {
                 int8_t ord = 0;
@@ -299,7 +288,7 @@ static cn_status group_map(struct exec_ctx *ctx, const val_ref *pairs, const cha
                 status = pair_get(ctx, &other, &other_key, &other_value);
                 if (status == CN_OK) status = val_compare(&key, &other_key, VAL_CMP_GREMLIN, ctx->vals, &ord, &rel);
                 if (status == CN_OK && ord == 0) status = reduce_step(ctx, reduce, state, &other_value, lists);
-                item_drop(ctx, &other);
+                fn_item_drop(ctx, &other);
             }
             fn_iter_close(&inner);
             if (status == CN_EOF) status = CN_OK;
@@ -307,10 +296,10 @@ static cn_status group_map(struct exec_ctx *ctx, const val_ref *pairs, const cha
             if (status == CN_OK) status = reduce->finalize(ctx, state, &reduced);
             const val_ref entry[2] = {key, reduced};
             if (status == CN_OK) status = group->step(ctx, map_state, entry, 2);
-            item_drop(ctx, &reduced); /* the map holds a copy */
+            fn_item_drop(ctx, &reduced); /* the map holds a copy */
             if (reduce->close != nullptr) reduce->close(ctx, state);
         }
-        item_drop(ctx, &pair);
+        fn_item_drop(ctx, &pair);
     }
     fn_iter_close(&outer);
     if (status == CN_EOF) status = group->finalize(ctx, map_state, out);
@@ -318,7 +307,7 @@ static cn_status group_map(struct exec_ctx *ctx, const val_ref *pairs, const cha
     return status;
 }
 
-/* The relationships of a subgraph collection, each once, in the order first seen. */
+/* The relationships of a subgraph collection, each listed once, in the order in which they were first seen. */
 static cn_status distinct_list(struct exec_ctx *ctx, const val_ref *values, val_ref *out)
 {
     uint8_t *bytes = nullptr;
@@ -339,11 +328,11 @@ static cn_status distinct_list(struct exec_ctx *ctx, const val_ref *values, val_
             uint8_t rel = 0;
             if (status == CN_OK) status = val_compare(&item, &other, VAL_CMP_CYPHER, ctx->vals, &ord, &rel);
             seen = status == CN_OK && ord == 0;
-            item_drop(ctx, &other);
+            fn_item_drop(ctx, &other);
         }
         fn_iter_close(&inner);
         if (status == CN_OK && !seen) status = fn_out_item(kept, &item);
-        item_drop(ctx, &item);
+        fn_item_drop(ctx, &item);
     }
     fn_iter_close(&outer);
     if (status == CN_EOF) return fn_out_end(kept, out);
@@ -351,7 +340,7 @@ static cn_status distinct_list(struct exec_ctx *ctx, const val_ref *values, val_
     return status;
 }
 
-/* cap(name, kind): every collection named name, its values in order, or for a group kind the map of them. */
+/* cap(name, kind): every collection with that name, its values in order, or the map of them for a group kind. */
 static cn_status fn_cap(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
     if (args[1].tag != FMT_TAG_STRING) return CN_ERR_INTERNAL;
@@ -367,10 +356,12 @@ static cn_status fn_cap(struct exec_ctx *ctx, const val_ref *args, uint32_t, val
     }
     val_ref values = {.tag = FMT_TAG_NULL};
     if (n_found <= 1) {
-        if (found != nullptr) CN_TRY(effect_read(ctx, found, &values));
-        else CN_TRY(effect_read(ctx, &(struct exec_effect){0}, &values));
+        if (found != nullptr)
+            CN_TRY(effect_read(ctx, found, &values));
+        else
+            CN_TRY(effect_read(ctx, &(struct exec_effect){0}, &values));
     } else {
-        // Several steps fill one name: their values, the steps in plan order.
+        // When several steps fill one name, the result holds the values of all of them, with the steps in plan order.
         uint8_t *bytes = nullptr;
         CN_TRY(state_bytes(ctx, sizeof(struct fn_out), &bytes));
         struct fn_out *all = (struct fn_out *)(void *)bytes;
@@ -386,7 +377,7 @@ static cn_status fn_cap(struct exec_ctx *ctx, const val_ref *args, uint32_t, val
             if (status == CN_OK) status = fn_iter_open(&iter, ctx, &part);
             while (status == CN_OK && (status = fn_iter_next(&iter, &unused, &item)) == CN_OK) {
                 status = fn_out_item(all, &item);
-                item_drop(ctx, &item);
+                fn_item_drop(ctx, &item);
             }
             fn_iter_close(&iter);
             if (status == CN_EOF) status = CN_OK;
@@ -398,7 +389,7 @@ static cn_status fn_cap(struct exec_ctx *ctx, const val_ref *args, uint32_t, val
         CN_TRY(fn_out_end(all, &values));
     }
     if (kind.len == 4 && memcmp(kind.ptr, "list", 4) == 0) {
-        // The collection keeps its own reference; the caller's evaluation counts the one it is given.
+        // The collection keeps its own reference, and the caller's evaluation counts the one it is given.
         if (n_found == 1 && values.tag == FMT_TAG_LOB_REF)
             CN_TRY(exec_lob_ref(ctx->lobs, (const lob_loc *)(const void *)values.u.raw));
         *out = values;

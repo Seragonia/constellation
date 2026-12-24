@@ -1,17 +1,14 @@
 /* Tree pages: checks of untrusted page bytes, cell access, in-place edits and compaction. bt writes every slotted leaf
- * with prefix_len 0 and refuses another, so a leaf's keys are stored whole. */
+ * with prefix_len 0 and refuses any other, so the keys of a leaf are stored whole. */
 #include "bt_internal.h"
 
 static const uint8_t no_summary[1] = {0};
 
-bool page_valid(const uint8_t *page, uint8_t type, uint32_t tree_id, uint32_t level)
+static bool shape_valid(const uint8_t *page, uint8_t type)
 {
     uint32_t n = pg_n(page), free_off = pg_u16(page + HDR_FREE_AT);
-    uint32_t tree = (uint32_t)page[HDR_TREE_AT] | (uint32_t)page[HDR_TREE_AT + 1] << 8 |
-                    (uint32_t)page[HDR_TREE_AT + 2] << 16 | (uint32_t)page[HDR_TREE_AT + 3] << 24;
-    if (page[HDR_TYPE_AT] != type || tree != tree_id || pg_level(page) != level) return false;
     if (type == FMT_PAGE_LEAF_PACKED) {
-        // n_blocks, then the directory; each block lies after it, inside the page.
+        // n_blocks, then the directory. Each block lies after it, inside the page.
         uint32_t dir_end = PACKED_DIR_AT + 4 * n;
         if (pg_u16(page + 32) != n || n == 0 || dir_end > PS || free_off < dir_end) return false;
         for (uint32_t i = 0; i < n; i++) {
@@ -33,16 +30,13 @@ bool page_valid(const uint8_t *page, uint8_t type, uint32_t tree_id, uint32_t le
     return !inner || n > 0;
 }
 
-/* page_valid for a fixed frame: the walk over the slots runs once per load of the frame, the header on every fix. */
+/* The header at every fix; the walk over the slots once per load of the frame. */
 bool frame_valid(buf_frame *frame, uint8_t type, uint32_t tree_id, uint32_t level)
 {
     const uint8_t *page = buf_data(frame);
-    if (buf_shape_checked(frame)) {
-        uint32_t tree = (uint32_t)page[HDR_TREE_AT] | (uint32_t)page[HDR_TREE_AT + 1] << 8 |
-                        (uint32_t)page[HDR_TREE_AT + 2] << 16 | (uint32_t)page[HDR_TREE_AT + 3] << 24;
-        return page[HDR_TYPE_AT] == type && tree == tree_id && pg_level(page) == level;
-    }
-    if (!page_valid(page, type, tree_id, level)) return false;
+    if (page[HDR_TYPE_AT] != type || base_le32(page + HDR_TREE_AT) != tree_id || pg_level(page) != level) return false;
+    if (buf_shape_checked(frame)) return true;
+    if (!shape_valid(page, type)) return false;
     buf_shape_set(frame);
     return true;
 }
@@ -59,7 +53,7 @@ bool inner_cell(const uint8_t *page, uint32_t idx, struct fmt_inner_cell *out)
     return fmt_inner_cell_decode(&cur, out);
 }
 
-/* The size of a cell that decodes; 0 otherwise. */
+/* The size of a cell that decodes, 0 otherwise. */
 uint32_t cell_size(const uint8_t *page, uint32_t idx, bool inner)
 {
     if (inner) {
@@ -72,7 +66,7 @@ uint32_t cell_size(const uint8_t *page, uint32_t idx, bool inner)
 
 uint32_t page_room(const uint8_t *page, bool inner)
 {
-    // Check overlap in slot order, even when cells were allocated in reverse order.
+    // Checks overlap in slot order, even when cells were allocated in reverse order.
     uint64_t occupied[PS / 64] = {0};
     uint32_t first = pg_u16(page + HDR_FREE_AT), used = first, n = pg_n(page), base = slots_at(inner);
     for (uint32_t i = 0; i < n; i++) {
@@ -93,7 +87,7 @@ uint32_t page_room(const uint8_t *page, bool inner)
     return used > PS ? UINT32_MAX : PS - used;
 }
 
-/* Lowest cell offset: the end of the gap. */
+/* Lowest cell offset: end of gap. */
 static uint32_t gap_end(const uint8_t *page, bool inner)
 {
     uint32_t low = PS, n = pg_n(page), base = slots_at(inner);
@@ -104,8 +98,8 @@ static uint32_t gap_end(const uint8_t *page, bool inner)
     return low;
 }
 
-/* Slides every cell to the page end, highest first, so each move goes up over space already free. False when the
- * cells overlap or overrun the page. */
+/* Slides every cell to the page end, highest first, so each move goes up over space already free. False when the cells
+ * overlap or overrun the page. */
 bool page_compact(uint8_t *page, bool inner)
 {
     uint16_t order[SLOTS_MAX];
@@ -184,7 +178,7 @@ bool inner_find(const uint8_t *page, cn_slice key, bool before, uint32_t *entry)
     return true;
 }
 
-/* Room for size bytes in the gap, compacting first if needed; the caller checked page_room. */
+/* Takes room for size bytes in the gap, compacting first if needed. The caller has checked page_room. */
 static uint32_t gap_take(uint8_t *page, bool inner, uint32_t size)
 {
     uint32_t free_off = pg_u16(page + HDR_FREE_AT);
@@ -206,7 +200,7 @@ static void slot_open(uint8_t *page, uint32_t idx, bool inner, uint32_t off)
     pg_put16(page + HDR_FREE_AT, base + 2 * (n + 1));
 }
 
-/* Merge the new slots from the end. Stop before a replacement, which may own a LOB. */
+/* Merges the new slots from the end. Stops before a replacement, which may own a LOB. */
 uint32_t leaf_insert_sorted(uint8_t *page, uint32_t pos, const struct bt_update *items, uint32_t count, uint32_t room)
 {
     uint16_t at[SLOTS_MAX];

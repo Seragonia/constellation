@@ -19,8 +19,8 @@ cn_status api_builder_new(struct api_runtime *runtime, struct api_engine *engine
     mem_account account = 0;
     mem_chunk chunk = {0};
     void *object = nullptr;
-    // One slab at the open: a second taken ahead would be the one the minimum limit keeps for the statement.
-    cn_status status = api_account_open(runtime, 1, 1, &account);
+    // Takes one slab at the open. A second one taken ahead would be the one the minimum limit keeps for the statement.
+    cn_status status = api_account_open(runtime, engine->busy_timeout_ms, nullptr, 1, 1, &account);
     if (status == CN_OK) status = mem_chunk_init(runtime->mem, account, &chunk);
     if (status == CN_OK) status = builder_alloc(engine, account, &chunk, sizeof(struct api_builder), &object);
     if (status == CN_OK) {
@@ -75,8 +75,11 @@ cn_status api_builder_append(struct api_builder *b, struct api_pieces *list, con
                 struct tmp_stream *stream = &b->tail;
                 if (!stream->ctx.temp) {
                     static const _Atomic uint32_t never;
-                    struct run_ctx run = {.runtime = b->engine->mem, .account = b->account, .temp = b->engine->temp,
-                                          .pool = b->engine->pool, .cancel = &never};
+                    struct run_ctx run = {.runtime = b->engine->mem,
+                                          .account = b->account,
+                                          .temp = b->engine->temp,
+                                          .pool = b->engine->pool,
+                                          .cancel = &never};
                     CN_TRY(tmp_stream_create(&run, TMP_REWINDABLE, stream));
                 }
                 struct text_append job = {stream, {bytes + at, len - at}};
@@ -150,7 +153,8 @@ uint32_t api_pieces_copy(const struct api_pieces *list, uint64_t offset, uint8_t
     uint64_t start = 0;
     for (const struct api_piece *piece = list->first; piece != nullptr && done < cap; piece = piece->next) {
         if (offset + done < start + piece->len) {
-            const uint64_t at = offset + done - start, take = piece->len - at < cap - done ? piece->len - at : cap - done;
+            const uint64_t at = offset + done - start,
+                           take = piece->len - at < cap - done ? piece->len - at : cap - done;
             memcpy(dst + done, (const uint8_t *)(piece + 1) + at, (size_t)take);
             done += (uint32_t)take;
         }

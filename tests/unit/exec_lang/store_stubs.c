@@ -1,4 +1,5 @@
-/* The store and transaction calls lang, opt and exec make that exec's store double lacks: no constraint; ANALYZE's and the plain writes fail. */
+/* The store and transaction calls lang, opt and exec make that exec's store double lacks: no constraint; ANALYZE's and
+ * the plain writes fail. */
 #include "store.h"
 #include "txn.h"
 

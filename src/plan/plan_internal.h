@@ -1,4 +1,4 @@
-/* The compile arena's state and the list layout, private to plan_*.c and its tests. */
+/* The state of the compile arena and the layout of lists, private to plan_*.c and its tests. */
 #ifndef CN_PLAN_INTERNAL_H
 #define CN_PLAN_INTERNAL_H
 
@@ -6,7 +6,7 @@
 
 enum : uint32_t {
     PLAN_EXTENT_PAGES = TMP_EXTENT_PAGES,
-    PLAN_IDLE_MAX = 6, /* pages kept fixed after their last unpin */
+    PLAN_IDLE_MAX = 6,                 /* pages kept fixed after their last unpin */
     PLAN_PAGE_END = FMT_PAGE_SIZE - 8, /* the page's last 8 bytes hold the arena id */
     PLAN_DIR_FANOUT = (FMT_PAGE_SIZE - FMT_PAGE_HDR_BYTES - 8) / 8,
     PLAN_DIR_HEIGHT_MAX = 8,
@@ -18,8 +18,8 @@ struct plan_pin {
     buf_frame *frame;
 };
 
-/* The directory maps an extent ordinal to its first temp page id plus one (0 = no extent): a radix tree of index
- * pages, each in an extent of its own, so walking it never reads a page a free already gave back. */
+/* The directory maps an extent ordinal to its first temp page id plus one (0 = no extent). It is a radix tree of index
+ * pages, each in an extent of its own, so walking it never reads a page that a free has already given back. */
 struct plan_arena_state {
     struct run_ctx *ctx;
     uint64_t id;
@@ -39,9 +39,9 @@ struct plan_arena_state {
 };
 static_assert(sizeof(struct plan_arena_state) <= sizeof(struct plan_arena));
 
-/* A list: its header object with the first items, then blocks of PLAN_LIST_FANOUT references, as a radix tree of
- * height levels. */
-/* The first PLAN_LIST_INLINE items sit in the head, so the many short lists of a tree take no page-sized block. */
+/* A list: its header object with the first items, then blocks of PLAN_LIST_FANOUT references, as a radix tree of height
+ * levels. */
+/* The first PLAN_LIST_INLINE items are in the head, so the many short lists of a tree take no page-sized block. */
 enum : uint32_t { PLAN_LIST_INLINE = 4 };
 struct plan_list_head {
     uint64_t count;
@@ -56,7 +56,7 @@ static inline struct plan_arena_state *plan_state(struct plan_arena *arena)
     return (struct plan_arena_state *)arena->state;
 }
 
-/* Test hook: leaves n extent ordinals unused, so the next pages sit past them in the reference space. */
+/* Test hook: leaves n extent ordinals unused, so that the next pages come after them in the reference space. */
 void plan_arena_skip_extents(struct plan_arena *arena, uint64_t n);
 
 #endif

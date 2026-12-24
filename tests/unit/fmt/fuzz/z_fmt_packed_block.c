@@ -1,23 +1,22 @@
-/* libFuzzer: packed block decode in each keyspace with packed leaves; a block that decodes is exactly the bytes the
- * encoder writes for its rows. */
+/* libFuzzer: packed block decode in each keyspace that has packed leaves. A block that decodes is exactly the bytes
+ * that the encoder writes for its rows. */
 #include "fmt.h"
 
 // NOLINTNEXTLINE(readability-identifier-naming,misc-use-internal-linkage): libFuzzer names its entry point
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 
-/* The packed payload table: each keyspace's columns, key columns and value vector. */
+/* The packed payload table: the columns, key columns and value vector of each keyspace. */
 static const struct {
     uint16_t keyspace;
     uint8_t arity;
     uint8_t key_cols;
     bool has_value;
 } keyspaces[] = {
-    {FMT_KS_NODE, 3, 1, false},     {FMT_KS_NPROP, 2, 2, true},   {FMT_KS_OUT, 5, 4, false},
-    {FMT_KS_IN, 4, 4, false},       {FMT_KS_EPROP, 2, 2, true},   {FMT_KS_SPOG, 4, 4, false},
-    {FMT_KS_POSG, 4, 4, false},     {FMT_KS_OSPG, 4, 4, false},   {FMT_KS_GSPO, 4, 4, false},
-    {FMT_KS_ID2TERM, 1, 1, true},   {FMT_KS_FT_POST, 2, 2, true}, {FMT_KS_FT_DOC, 1, 1, true},
-    {FMT_KS_STATDELTA, 4, 4, true}, {FMT_KS_FT_STAT, 2, 2, true}, {FMT_KS_LABEL, 2, 2, false},
-    {FMT_KS_RTYPE, 3, 3, false},
+    {FMT_KS_NODE, 3, 1, false},   {FMT_KS_NPROP, 2, 2, true},  {FMT_KS_OUT, 5, 4, false},
+    {FMT_KS_IN, 4, 4, false},     {FMT_KS_EPROP, 2, 2, true},  {FMT_KS_SPOG, 4, 4, false},
+    {FMT_KS_POSG, 4, 4, false},   {FMT_KS_OSPG, 4, 4, false},  {FMT_KS_ID2TERM, 1, 1, true},
+    {FMT_KS_FT_POST, 2, 2, true}, {FMT_KS_FT_DOC, 1, 1, true}, {FMT_KS_STATDELTA, 4, 4, true},
+    {FMT_KS_FT_STAT, 2, 2, true}, {FMT_KS_LABEL, 2, 2, false}, {FMT_KS_RTYPE, 3, 3, false},
 };
 
 /* Input: n_rows - 1, the keyspace index, then the block. */

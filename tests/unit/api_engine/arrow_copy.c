@@ -1,6 +1,6 @@
-/* COPY from a stream bound with cn_bind_arrow_source on the real engine: the export's arrays of every type, read back
- * after the COPY equal to what was exported; a producer that fails, a type the engine has no form for, and an array
- * that breaks its schema. */
+/* COPY from a stream bound with cn_bind_arrow_source on the real engine. The export's arrays of every type, read back
+ * after the COPY, equal what was exported. Also a producer that fails, a type for which the engine has no form, and an
+ * array that breaks its schema. */
 #include "engine_test.h"
 
 #include "cn_arrow_abi.h"
@@ -10,10 +10,11 @@
 
 enum { REPLAY_MAX = 4 };
 
-/* The names of the parameters a query of these tests binds, in order. */
+/* The names of the parameters that a query of these tests binds, in order. */
 static const char *const names[] = {"d", "far", "wide"};
 
-/* A stream handing out one schema and up to REPLAY_MAX arrays it owns, then the end or the error at fail_at. */
+/* A stream that hands out one schema and up to REPLAY_MAX arrays that it owns, then the end, or the error at
+ * fail_at. */
 struct replay {
     struct ArrowSchema schema;
     struct ArrowArray arrays[REPLAY_MAX];
@@ -65,7 +66,7 @@ static struct ArrowArrayStream replay_stream(struct replay *r)
                                      .private_data = r};
 }
 
-/* The query's schema and arrays, taken from its export; the statement and result are closed after. */
+/* The query's schema and arrays, taken from its export. The statement and result are closed afterwards. */
 static bool exported(cn_conn conn, const char *text, const cn_value *params, uint32_t n_params, struct replay *out)
 {
     cn_stmt stmt;
@@ -91,8 +92,8 @@ static bool exported(cn_conn conn, const char *text, const cn_value *params, uin
     return cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK && ok;
 }
 
-/* COPY P FROM $rows {format: 'arrow_c', key: 'id'} of the stream: its status and message; cells gets the rows read and
- * the nodes loaded. */
+/* COPY P FROM $rows {format: 'arrow_c', key: 'id'} of the stream: its status and message. cells gets the number of rows
+ * read and of nodes loaded. */
 static cn_status copy_arrow(cn_conn conn, struct ArrowArrayStream *stream, int64_t cells[2], cn_error *error)
 {
     static const char text[] = "COPY P FROM $rows {format: 'arrow_c', key: 'id'}";
@@ -117,7 +118,8 @@ static cn_status copy_arrow(cn_conn conn, struct ArrowArrayStream *stream, int64
     return status;
 }
 
-/* The one row of a query whose columns are booleans: true when each is true, else the first false one printed. */
+/* The one row of a query whose columns are booleans. True when each is true, otherwise the first false one is
+ * printed. */
 static bool all_true(cn_conn conn, const char *text, const cn_value *params, uint32_t n_params)
 {
     cn_stmt stmt;
@@ -165,7 +167,7 @@ CN_TEST(u_api_engine_arrow_copy_types)
         {.type = CN_TYPE_DATE, .u.temporal.days = 10000000000ll},
         {.type = CN_TYPE_LOCAL_DATETIME, .u.temporal = {.days = 1000000, .nanos = 1500000000ll}},
     };
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_error error;
@@ -180,10 +182,110 @@ CN_TEST(u_api_engine_arrow_copy_types)
     CN_CHECK(status == CN_OK && cells[0] == 1 && cells[1] == 1 && stream.release == nullptr);
     CN_CHECK(all_true(conn, check, params, 3));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* fixed_size_binary(16) with Arrow's own extension name arrow.uuid, and not ours, loads as a uuid. */
+static void array_forget(struct ArrowArray *array)
+{
+    array->release = nullptr;
+}
+
+static void schema_forget(struct ArrowSchema *schema)
+{
+    schema->release = nullptr;
+}
+
+/* Empty texts without a data buffer, next to a time, whose struct is read after them; the smallest timestamp; then a
+ * map of 100,000 entries, whose order outgrows the first grant. */
+CN_TEST(u_api_engine_arrow_copy_buffers)
+{
+    enum : uint32_t { ENTRIES = 100000, KEY = 7 };
+    char path[CN_TEST_PATH];
+    cn_db database;
+    cn_conn conn;
+    cn_error error;
+    struct replay replay;
+    int64_t cells[2] = {0};
+    scratch_path(path, sizeof path, "arrow_copy_buffers");
+    CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(exported(conn, "RETURN 1 AS id, '' AS s, time('12:00:01+02:00') AS t", nullptr, 0, &replay) &&
+             replay.n == 1);
+    replay.arrays[0].children[1]->buffers[2] = nullptr;
+    struct ArrowArrayStream stream = replay_stream(&replay);
+    CN_CHECK(copy_arrow(conn, &stream, cells, &error) == CN_OK && cells[1] == 1);
+    CN_CHECK(all_true(conn, "MATCH (p:P {id: 1}) RETURN p.s = '', p.t = time('12:00:01+02:00')", nullptr, 0));
+
+    CN_CHECK(exported(conn, "RETURN 3 AS id, localdatetime('2024-01-02T03:04:05') AS at", nullptr, 0, &replay) &&
+             replay.n == 1);
+    const struct ArrowArray *at = replay.arrays[0].children[1];
+    ((int64_t *)(uintptr_t)at->buffers[1])[at->offset] = INT64_MIN;
+    stream = replay_stream(&replay);
+    CN_CHECK(copy_arrow(conn, &stream, cells, &error) == CN_OK && cells[1] == 1);
+    CN_CHECK(
+        all_true(conn, "MATCH (p:P {id: 3}) RETURN p.at = localdatetime('1677-09-21T00:12:43.145224192')", nullptr, 0));
+
+    static char keys[ENTRIES * KEY + 1];
+    static int32_t offsets[ENTRIES + 1];
+    static int64_t values[ENTRIES];
+    for (uint32_t i = 0; i < ENTRIES; i++) {
+        // The keys come in falling order.
+        snprintf(keys + (size_t)i * KEY, KEY + 1, "k%06u", ENTRIES - 1 - i);
+        offsets[i + 1] = (int32_t)((i + 1) * KEY);
+        values[i] = ENTRIES - 1 - i;
+    }
+    static const int64_t id = 2;
+    static const int32_t whole[] = {0, ENTRIES};
+    const void *id_buffers[] = {nullptr, &id}, *map_buffers[] = {nullptr, whole}, *none[] = {nullptr};
+    const void *key_buffers[] = {nullptr, offsets, keys}, *value_buffers[] = {nullptr, values};
+    struct ArrowSchema key_schema = {.format = "u", .name = "key", .release = schema_forget};
+    struct ArrowSchema value_schema = {.format = "l", .name = "value", .release = schema_forget};
+    struct ArrowSchema *entry_schemas[] = {&key_schema, &value_schema};
+    struct ArrowSchema entries_schema = {
+        .format = "+s", .name = "entries", .n_children = 2, .children = entry_schemas, .release = schema_forget};
+    struct ArrowSchema *map_schemas[] = {&entries_schema};
+    struct ArrowSchema id_schema = {.format = "l", .name = "id", .release = schema_forget};
+    struct ArrowSchema map_schema = {
+        .format = "+m", .name = "m", .n_children = 1, .children = map_schemas, .release = schema_forget};
+    struct ArrowSchema *columns[] = {&id_schema, &map_schema};
+    struct ArrowArray key_array = {.length = ENTRIES, .n_buffers = 3, .buffers = key_buffers, .release = array_forget};
+    struct ArrowArray value_array = {
+        .length = ENTRIES, .n_buffers = 2, .buffers = value_buffers, .release = array_forget};
+    struct ArrowArray *entry_arrays[] = {&key_array, &value_array};
+    struct ArrowArray entries = {.length = ENTRIES,
+                                 .n_buffers = 1,
+                                 .n_children = 2,
+                                 .buffers = none,
+                                 .children = entry_arrays,
+                                 .release = array_forget};
+    struct ArrowArray *map_arrays[] = {&entries};
+    struct ArrowArray id_array = {.length = 1, .n_buffers = 2, .buffers = id_buffers, .release = array_forget};
+    struct ArrowArray map_array = {.length = 1,
+                                   .n_buffers = 2,
+                                   .n_children = 1,
+                                   .buffers = map_buffers,
+                                   .children = map_arrays,
+                                   .release = array_forget};
+    struct ArrowArray *column_arrays[] = {&id_array, &map_array};
+    replay = (struct replay){.n = 1, .fail_at = UINT32_MAX};
+    replay.schema = (struct ArrowSchema){
+        .format = "+s", .name = "", .n_children = 2, .children = columns, .release = schema_forget};
+    replay.arrays[0] = (struct ArrowArray){.length = 1,
+                                           .n_buffers = 1,
+                                           .n_children = 2,
+                                           .buffers = none,
+                                           .children = column_arrays,
+                                           .release = array_forget};
+    stream = replay_stream(&replay);
+    const cn_status status = copy_arrow(conn, &stream, cells, &error);
+    if (status != CN_OK) printf("  copy: %d %s\n", status, cn_error_message(&error));
+    CN_CHECK(status == CN_OK && cells[1] == 1);
+    CN_CHECK(all_true(conn, "MATCH (p:P {id: 2}) RETURN size(keys(p.m)) = 100000, p.m.k000000 = 0, p.m.k099999 = 99999",
+                      nullptr, 0));
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
+    CN_CHECK(cn_test_remove(path));
+}
+
+/* fixed_size_binary(16) with Arrow's own extension name arrow.uuid, and not the engine's, loads as a uuid. */
 CN_TEST(u_api_engine_arrow_copy_uuid)
 {
     static const char key[] = "ARROW:extension:name", name[] = "arrow.uuid";
@@ -194,8 +296,9 @@ CN_TEST(u_api_engine_arrow_copy_uuid)
     memcpy(metadata + 8, key, sizeof key - 1);
     memcpy(metadata + 8 + sizeof key - 1, &parts[2], 4);
     memcpy(metadata + 12 + sizeof key - 1, name, sizeof name - 1);
-    const cn_value params[] = {{.type = CN_TYPE_UUID, .u.uuid = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}}};
-    char path[MAX_PATH];
+    const cn_value params[] = {
+        {.type = CN_TYPE_UUID, .u.uuid = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}}};
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_error error;
@@ -221,16 +324,16 @@ CN_TEST(u_api_engine_arrow_copy_uuid)
              memcmp(value.u.uuid, params[0].u.uuid, 16) == 0);
     CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* A producer whose schema or next batch fails, a column of an Arrow type the engine has no form for, and an array shorter
- * than its rows: each fails the COPY with its message, loads nothing, and releases the stream. */
+/* A producer whose schema or next batch fails, a column of an Arrow type for which the engine has no form, and an array
+ * shorter than its rows. Each one fails the COPY with its message, loads nothing and releases the stream. */
 CN_TEST(u_api_engine_arrow_copy_failures)
 {
     static const char text[] = "UNWIND range(1, 3) AS id RETURN id, toString(id) AS s";
     static const char count[] = "MATCH (p:P) RETURN count(p) = 0";
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_error error;
@@ -285,5 +388,46 @@ CN_TEST(u_api_engine_arrow_copy_failures)
     }
 
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
+}
+
+/* The query head, then the integer 1 inside n lists, then tail. */
+static const char *nested(const char *head, uint32_t n, const char *tail)
+{
+    static char text[640];
+    char open[301], close[301];
+    memset(open, '[', n);
+    memset(close, ']', n);
+    snprintf(text, sizeof text, "%s%.*s1%.*s%s", head, (int)n, open, (int)n, close, tail);
+    return text;
+}
+
+CN_TEST(u_api_engine_arrow_copy_depth)
+{
+    enum : uint32_t { LISTS_MAX = 255 };
+    char path[CN_TEST_PATH];
+    cn_db database;
+    cn_conn conn;
+    cn_error error;
+    struct replay replay;
+    int64_t cells[2] = {0};
+    scratch_path(path, sizeof path, "arrow_copy_depth");
+    CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(exported(conn, nested("RETURN 1 AS id, ", LISTS_MAX, " AS v"), nullptr, 0, &replay) && replay.n == 1);
+    struct ArrowArrayStream stream = replay_stream(&replay);
+    CN_CHECK(copy_arrow(conn, &stream, cells, &error) == CN_OK && cells[1] == 1);
+    CN_CHECK(all_true(conn, nested("MATCH (p:P) RETURN p.v = ", LISTS_MAX, ""), nullptr, 0));
+    CN_CHECK(!exported(conn, nested("RETURN 1 AS id, ", LISTS_MAX + 1, " AS v"), nullptr, 0, &replay));
+    replay_release(&(struct ArrowArrayStream){.private_data = &replay});
+
+    // A schema that is its own child has no end.
+    struct ArrowSchema list = {.format = "+l", .name = "v", .n_children = 1}, *self = &list;
+    list.children = &self;
+    CN_CHECK(exported(conn, "RETURN 2 AS id, [1] AS v", nullptr, 0, &replay) && replay.n == 1);
+    replay.schema.children[1]->children = &self;
+    stream = replay_stream(&replay);
+    CN_CHECK(copy_arrow(conn, &stream, cells, &error) == CN_ERR_ARROW_SCHEMA && stream.release == nullptr);
+    CN_CHECK(strstr(cn_error_message(&error), "nests too deeply") != nullptr);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
+    CN_CHECK(cn_test_remove(path));
 }

@@ -14,12 +14,17 @@ import io.constellation.Statement;
 import io.constellation.ValueReader;
 import io.constellation.ValueTooLargeException;
 import io.constellation.ValueWriter;
+import java.lang.ref.WeakReference;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -43,10 +48,12 @@ public final class ApiTest {
     private static final long OUTCOME_COMMITTED = 1, EVENT_STMT_END = 1; // CN_OUTCOME_COMMITTED, CN_EVENT_STMT_END
 
     // CN_TEST(x_api_roundtrip) CN_TEST(u_java_min_version)
-    public static void main(String[] args) throws IOException {
+    public static void main(String[] args) throws Exception {
+        offsetOutsideZone();
         try (Database db = Database.open(null); Connection conn = db.connect()) {
             values(conn);
             largeValues(conn);
+            if (ON_STUB) aboveTheLongestArray(conn);
             writer(conn);
             results(conn);
             elements(conn);
@@ -56,6 +63,10 @@ public final class ApiTest {
             reports(db, conn);
         }
         closeOrder();
+        if (ON_STUB) {
+            closeDuringRead(false);
+            closeDuringRead(true);
+        }
         System.out.println("ok " + Database.version() + " on " + System.getProperty("java.version"));
     }
 
@@ -87,6 +98,41 @@ public final class ApiTest {
             } catch (IllegalArgumentException expected) {
                 // no engine type for it, or a lone surrogate
             }
+        }
+    }
+
+    // CN_TEST(u_java_offset_outside_zone): a stored datetime whose offset or local time its zone never has.
+    private static void offsetOutsideZone() throws ReflectiveOperationException {
+        Method decode = Class.forName("io.constellation.Values").getDeclaredMethod("decode", byte[].class);
+        decode.setAccessible(true);
+        LocalDateTime winter = LocalDateTime.of(2024, 1, 1, 12, 0), skipped = LocalDateTime.of(2024, 3, 31, 2, 30);
+        Check.equal(ZonedDateTime.of(winter, ZoneId.of("Europe/Paris")), decode.invoke(null, zoned(winter, 3600)));
+        for (byte[] record : new byte[][] {zoned(winter, 7200), zoned(skipped, 3600), zoned(skipped, 7200)}) {
+            try {
+                throw new AssertionError("decoded as " + decode.invoke(null, record));
+            } catch (InvocationTargetException e) {
+                Check.equal(ConstellationException.ERR_TYPE_UNREPRESENTABLE,
+                        ((ConstellationException) e.getCause()).code());
+            }
+        }
+    }
+
+    /** The record of a datetime in Europe/Paris, after its event. */
+    private static byte[] zoned(LocalDateTime local, int offset) {
+        byte[] zone = "Europe/Paris".getBytes(StandardCharsets.US_ASCII);
+        return ByteBuffer.allocate(36 + zone.length).order(ByteOrder.LITTLE_ENDIAN).putInt(0).putInt(CnType.DATETIME)
+                .putInt(0).putLong(local.toLocalDate().toEpochDay()).putLong(local.toLocalTime().toNanoOfDay())
+                .putInt(offset).putInt(zone.length).put(zone).array();
+    }
+
+    // CN_TEST(u_java_value_above_array): a value longer than any array is refused, whatever limit the caller gives.
+    private static void aboveTheLongestArray(Connection conn) {
+        byte[] data = Arrays.copyOf("3 GiB".getBytes(StandardCharsets.US_ASCII), 3000);
+        try (Result r = conn.execute("RETURN $a", Collections.singletonMap("a", data)); Batch b = r.next()) {
+            b.getObject(0, 0, Long.MAX_VALUE);
+            throw new AssertionError("no limit");
+        } catch (ValueTooLargeException expected) {
+            Check.that(expected.getMessage().startsWith("value of 3221225472 bytes"), expected.getMessage());
         }
     }
 
@@ -158,9 +204,10 @@ public final class ApiTest {
             st.setOption(Statement.PRIORITY, 10);
             Check.fails(ConstellationException.ERR_ARGUMENT, () -> st.setOption(Statement.PRIORITY, 1));
             Check.fails(ConstellationException.ERR_ARGUMENT, () -> st.setOption(99, 0));
+            Check.fails(ConstellationException.ERR_ARGUMENT, () -> st.setOption(Statement.GRAPHQL_OPERATION, "A"));
         }
         try (Result r = conn.execute("UNWIND range(1, 2500) AS i RETURN i")) {
-            // A declared type is the values' type or ANY (11-values-api.md).
+            // A declared type is either the type of the values, or ANY (11-values-api.md).
             int declared = r.columnTypes()[0];
             Check.that(declared == CnType.INT64 || declared == 0, "declared type");
             Batch first = r.next();
@@ -226,7 +273,7 @@ public final class ApiTest {
         conn.begin();
         Check.equal(0L, conn.commit());
         if (ON_STUB) {
-            // The engine cannot be made to lose a commit's outcome; the stub's marker does.
+            // The engine cannot be made to lose the outcome of a commit, but the stub's marker can do it.
             conn.begin();
             conn.prepare("RETURN $a /* stub:commit_unknown */").close();
             ConstellationException e = Check.fails(ConstellationException.COMMIT_UNKNOWN, conn::commit);
@@ -250,7 +297,7 @@ public final class ApiTest {
             }
         }
         if (ON_STUB) {
-            // COPY ... TO is not built in the engine yet.
+            // The stub's own statement; EngineTest exports a query.
             ByteArrayOutputStream sink = new ByteArrayOutputStream();
             try (Statement st = conn.prepare("COPY (x) TO $out")) {
                 st.bindSink("out", sink);
@@ -258,6 +305,7 @@ public final class ApiTest {
             }
             Check.equal("stub export\nstub export\nstub export\n", sink.toString(StandardCharsets.UTF_8));
         }
+        rebound(conn, lines.toString().getBytes(StandardCharsets.UTF_8));
         IOException broken = new IOException("disk gone");
         try (Statement st = conn.prepare("COPY Q FROM $src {key: 'id', header: true}")) {
             st.bindSource("src", new InputStream() {
@@ -270,6 +318,27 @@ public final class ApiTest {
             ConstellationException e = Check.fails(ConstellationException.ERR_IO, st::execute);
             Check.equal(broken, e.getSuppressed()[0]);
         }
+    }
+
+    /** A source bound again no longer keeps the one before it. */
+    private static void rebound(Connection conn, byte[] lines) {
+        // CN_TEST(u_java_stream_rebound)
+        try (Statement st = conn.prepare("COPY R FROM $src {key: 'id', header: true}")) {
+            WeakReference<InputStream> before = bound(st, new byte[] {'i', 'd', '\n'});
+            st.execute().close();
+            WeakReference<InputStream> after = bound(st, lines);
+            while (before.get() != null) System.gc();
+            Check.that(after.get() != null, "the bound source stays");
+            try (Result r = st.execute(); Batch b = r.next()) {
+                Check.equal(2500L, b.getLong(0, 0));
+            }
+        }
+    }
+
+    private static WeakReference<InputStream> bound(Statement st, byte[] lines) {
+        InputStream in = new ByteArrayInputStream(lines);
+        st.bindSource("src", in);
+        return new WeakReference<>(in);
     }
 
     private static void catalog(Database db, Connection conn) {
@@ -331,6 +400,29 @@ public final class ApiTest {
             }
         }
         return out;
+    }
+
+    /** A close from another thread waits until the value being read is copied. */
+    @SuppressWarnings("try")
+    private static void closeDuringRead(boolean database) {
+        // CN_TEST(u_java_close_during_read)
+        try (Database db = Database.open(null); Connection conn = db.connect();
+                Statement st = conn.prepare("RETURN $a")) {
+            st.bind("a", Collections.singletonList("stub:held_value"));
+            try (Result r = st.execute(); Batch b = r.next(); ValueReader reader = b.openReader(0, 0)) {
+                Check.equal(ValueReader.LIST_BEGIN, reader.next());
+                Thread closer = new Thread(() -> {
+                    while (conn.progress().get("state") == 0) Thread.yield();
+                    if (database) db.close();
+                    else reader.close();
+                    conn.cancel();
+                });
+                closer.start();
+                Check.equal(ValueReader.SCALAR, reader.next());
+                Check.equal("stub:held_value", reader.value());
+                Check.fails(ConstellationException.ERR_HANDLE_CLOSED, reader::next);
+            }
+        }
     }
 
     private static void closeOrder() {

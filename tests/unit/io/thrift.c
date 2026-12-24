@@ -1,5 +1,5 @@
-/* The Thrift compact reader and writer: what the writer emits reads back value for value, forms other writers emit read
- * too, and each bound refuses its input alone, with the offset. */
+/* The Thrift compact reader and writer: what the writer emits reads back value for value, forms that other writers emit
+ * are read too, and each bound alone refuses its input, with the offset. */
 #include "io_test.h"
 #include "io_thrift.h"
 
@@ -18,7 +18,6 @@ static cn_status bytes_write(void *ctx, const uint8_t *src, uint32_t n)
     return CN_OK;
 }
 
-// cppcheck-suppress constParameterCallback ; io_thrift_fetch fixes the signature
 static cn_status bytes_fetch(void *ctx, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
 {
     const struct thrift_bytes *input = ctx;
@@ -69,8 +68,8 @@ CN_TEST(u_io_thrift)
     CN_CHECK(io_thrift_write_list(&writer, IO_THRIFT_STRUCT, 20) == CN_OK);
     for (int32_t i = 0; i < 20; i++) {
         CN_CHECK(io_thrift_write_struct_begin(&writer) == CN_OK);
-        CN_CHECK(io_thrift_write_field(&writer, 1, IO_THRIFT_DOUBLE) == CN_OK);
-        CN_CHECK(io_thrift_write_double(&writer, i * 0.5) == CN_OK);
+        CN_CHECK(io_thrift_write_field(&writer, 1, IO_THRIFT_I64) == CN_OK);
+        CN_CHECK(io_thrift_write_i64(&writer, i) == CN_OK);
         CN_CHECK(io_thrift_write_struct_end(&writer) == CN_OK);
     }
     CN_CHECK(io_thrift_write_field(&writer, -3, IO_THRIFT_I32) == CN_OK); // a negative id goes back
@@ -103,10 +102,9 @@ CN_TEST(u_io_thrift)
     uint32_t count = 0;
     CN_CHECK(io_thrift_list(&reader, type, &elem, &count) == CN_OK && elem == IO_THRIFT_STRUCT && count == 20);
     for (uint32_t i = 0; i < count; i++) {
-        double value = 0;
         CN_CHECK(io_thrift_struct_begin(&reader) == CN_OK);
         CN_CHECK(io_thrift_field(&reader, &id, &type) == CN_OK && id == 1);
-        CN_CHECK(io_thrift_double(&reader, type, &value) == CN_OK && value == i * 0.5);
+        CN_CHECK(io_thrift_i64(&reader, type, &i64) == CN_OK && i64 == i);
         CN_CHECK(io_thrift_field(&reader, &id, &type) == CN_OK && type == IO_THRIFT_STOP);
     }
     io_thrift_list_end(&reader);
@@ -116,7 +114,7 @@ CN_TEST(u_io_thrift)
     CN_CHECK(reader.depth == 0 && io_thrift_pos(&reader) == out.len);
     CN_CHECK(skip_gives(&out, CN_OK, 0));
 
-    // Other writers' forms: a varint not in its shortest form, a set, a map with bool values, a bool list.
+    // Other writers' forms: a varint not in its shortest form, a set, a map with bool values, and a bool list.
     static struct thrift_bytes other = {.bytes = {0x15, 0x82, 0x80, 0x00, 0x1A, 0x21, 0x01, 0x02, 0x1B, 0x01,
                                                   0x81, 0x01, 0x78, 0x01, 0x19, 0x31, 0x01, 0x02, 0x00, 0x00},
                                         .len = 20};
@@ -125,7 +123,7 @@ CN_TEST(u_io_thrift)
     CN_CHECK(io_thrift_field(&reader, &id, &type) == CN_OK && io_thrift_i32(&reader, type, &i32) == CN_OK && i32 == 1);
     CN_CHECK(skip_gives(&other, CN_OK, 0));
 
-    // Each bound alone. Nesting: 64 structs read, 65 refused at the 65th.
+    // Each bound alone. Nesting: 64 structs are read, and 65 are refused at the 65th.
     static struct thrift_bytes deep = {0};
     for (uint32_t i = 0; i < 64; i++) deep.bytes[deep.len++] = 0x1C; // field 1, a struct
     for (uint32_t i = 0; i < 65; i++) deep.bytes[deep.len++] = 0x00;
@@ -135,7 +133,8 @@ CN_TEST(u_io_thrift)
     for (uint32_t i = 0; i < 63; i++) deep.bytes[deep.len++] = 0x1C;
     for (uint32_t i = 0; i < 64; i++) deep.bytes[deep.len++] = 0x00;
     CN_CHECK(skip_gives(&deep, CN_OK, 0));
-    // A list count above the bytes left, a binary past the end, an i32 varint out of range, a varint too long.
+    // A list count above the bytes left, a binary past the end, an i32 varint out of range, and a varint that is too
+    // long.
     static struct thrift_bytes lie = {.bytes = {0x19, 0xF5, 0x05, 0x00}, .len = 4};
     CN_CHECK(skip_gives(&lie, CN_ERR_IMPORT_CORRUPT, 1));
     static struct thrift_bytes past = {.bytes = {0x18, 0x05, 'a', 'b', 0x00}, .len = 5};
@@ -145,7 +144,7 @@ CN_TEST(u_io_thrift)
     static struct thrift_bytes endless = {.bytes = {0x16}, .len = 12};
     memset(endless.bytes + 1, 0x80, 11);
     CN_CHECK(skip_gives(&endless, CN_ERR_IMPORT_CORRUPT, 1));
-    // An unknown type, a stop with a delta, a struct cut short, a source shorter than the range it was given.
+    // An unknown type, a stop with a delta, a struct cut short, and a source shorter than the range it was given.
     static struct thrift_bytes unknown = {.bytes = {0x1D, 0x00}, .len = 2};
     CN_CHECK(skip_gives(&unknown, CN_ERR_IMPORT_CORRUPT, 0));
     static struct thrift_bytes stop = {.bytes = {0x10}, .len = 1};

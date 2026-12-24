@@ -45,7 +45,7 @@ CN_TEST(u_ckpt_commit_log_path)
 {
     struct ck_test *tst = &ck_test;
     CN_CHECK(ck_start(tst, 21, "C:\\ck.db") && ck_create(tst) && ck_recover(tst, 0) == CN_OK);
-    // The created file holds one commit, the default graph's.
+    // The created file holds one commit, that of the default graph.
     CN_CHECK(tst->ckp->root.ckpt_csn == 1);
     struct cn_commit_info info[3];
     for (uint64_t key = 0; key < 3; key++) {
@@ -62,7 +62,7 @@ CN_TEST(u_ckpt_commit_log_path)
     }
     uint64_t csn = 0;
     CN_CHECK(ck_outcome(tst, info[1].token, &csn) == CN_OUTCOME_COMMITTED && csn == 3);
-    // Crash: the three come back from the log.
+    // Crash, commit back from log, three come:
     CN_CHECK(ck_recover(tst, 0) == CN_OK && tst->info.batches >= 1 && tst->info.txns == 3);
     CN_CHECK(ck_outcome(tst, info[2].token, &csn) == CN_OUTCOME_COMMITTED && csn == 4);
     ck_stop(tst);
@@ -109,7 +109,7 @@ CN_TEST(u_ckpt_checkpoint_and_close)
     CN_CHECK(tst->ckp->root.ckpt_csn == 2 && tst->ckp->log.next_block == 0);
     txn = ck_txn_put(tst, 2, 20);
     CN_CHECK(txn != nullptr && ck_commit(tst, txn, &second) == CN_OK && second.csn == 3);
-    // Crash after the checkpoint: only the later commit is in the log, both are committed.
+    // A crash after the checkpoint: only the later commit is in the log, and both are committed.
     CN_CHECK(ck_recover(tst, 0) == CN_OK && tst->info.txns == 1);
     CN_CHECK(ck_outcome(tst, first.token, nullptr) == CN_OUTCOME_COMMITTED);
     CN_CHECK(ck_outcome(tst, second.token, nullptr) == CN_OUTCOME_COMMITTED);
@@ -124,6 +124,43 @@ CN_TEST(u_ckpt_checkpoint_and_close)
     ck_stop(tst);
 }
 
+static void intern_body(void *arg, uint32_t, int *failed)
+{
+    struct ck_test *tst = arg;
+    struct base_error error = {0};
+    mem_account account = 0;
+    struct txn *txn = nullptr;
+    uint32_t stmt = 0;
+    CN_CHECK(mem_account_open(tst->base.runtime, 2, 4, &account) == CN_OK);
+    const struct run_ctx ctx = {
+        .runtime = tst->base.runtime, .account = account, .temp = tst->temp, .pool = tst->base.pool, .error = &error};
+    struct store_wstate wst = {0};
+    struct sch_wait_desc wait = {0};
+    const val_ref name = {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)"queued", 6}};
+    uint64_t id = 0;
+    CN_CHECK(txn_begin_task(ckpt_txn_mgr(tst->ckp), 0, account, nullptr, &wait, &txn) == CN_OK);
+    CN_CHECK(txn_stmt_begin(txn, true, &stmt) == CN_OK && store_stmt_open(txn, &ctx) == CN_OK);
+    CN_CHECK(store_intern_n(txn, &wst, &wait, FMT_KS_NAMES, FMT_NAME_LABEL, 0, 0, &name, 1, &id) == CN_WAIT);
+    CN_CHECK(txn_stmt_end(txn, CN_ERR_CANCELLED) == CN_ERR_CANCELLED);
+    txn_rollback(txn);
+    mem_account_close(tst->base.runtime, account);
+}
+
+/* A statement ends while the interning task holds its name, and the database closes: the task's commit comes before the
+ * closing checkpoint, at any schedule. */
+CN_TEST(u_ckpt_close_interning)
+{
+    struct ck_test *tst = &ck_test;
+    for (uint64_t seed = 1; seed <= 32 && *failed == 0; seed++) {
+        CN_CHECK(ck_start(tst, seed, "C:\\ck.db") && ck_create(tst) && ck_recover(tst, 0) == CN_OK);
+        CN_CHECK(buf_test_run(&tst->base, 1, intern_body, tst));
+        CN_CHECK(ckpt_close_clean(tst->ckp) == CN_OK && tst->ckp->log.next_block == 0);
+        const struct store_intern *srv = ckpt_store(tst->ckp)->intern;
+        CN_CHECK(srv->head == 0 && srv->batch == 0 && srv->sys == nullptr);
+        ck_stop(tst);
+    }
+}
+
 CN_TEST(u_ckpt_small_log)
 {
     struct ck_test *tst = &ck_test;
@@ -132,7 +169,7 @@ CN_TEST(u_ckpt_small_log)
     tst->log_bytes = FMT_LOG_BYTES_MIN;
     CN_CHECK(buf_test_run(&tst->base, 1, create_body, tst) && tst->status == CN_OK && ck_recover(tst, 0) == CN_OK);
     uint64_t max = tst->ckp->batch_payload_max;
-    // One PUT with a 10-byte key: the transaction's bytes are 61 plus the value, its length taking 3 bytes.
+    // One PUT with a 10-byte key: the transaction's bytes are 61 plus the value, whose length takes 3 bytes.
     uint32_t at_max = (uint32_t)(max - FMT_TXN_BEGIN_BYTES - FMT_TXN_COMMIT_BYTES - 15);
     uint64_t generation = tst->ckp->root.generation;
     struct txn *txn = ck_txn_put(tst, 1, at_max);
@@ -176,7 +213,7 @@ CN_TEST(u_ckpt_pin_commit)
     uint64_t generation = tst->ckp->root.generation;
     CN_CHECK(txn != nullptr && ckpt_pin_add(tst->ckp, 77, txn) == CN_OK);
     CN_CHECK(ck_commit(tst, txn, nullptr) == CN_OK);
-    // A pin takes the checkpoint path: the root that holds the commit holds the pin of that very image.
+    // A pin takes the checkpoint path: the root that holds the commit also holds the pin of that very image.
     const struct fmt_root *root = &tst->ckp->root;
     CN_CHECK(root->generation == generation + 1 && root->n_pins == 1 && root->pins[0].job == 77);
     CN_CHECK(root->pins[0].csn == root->ckpt_csn && root->pins[0].epoch == root->epoch);
@@ -202,7 +239,7 @@ CN_TEST(f_ckpt_group_sync_fail)
     CN_CHECK(txn != nullptr && ck_commit(tst, txn, &info) == CN_COMMIT_UNKNOWN && ckpt_halted(tst->ckp) != CN_OK);
     struct txn *later = nullptr;
     CN_CHECK(txn_begin(ckpt_txn_mgr(tst->ckp), 0, nullptr, 0, &later) != CN_OK);
-    // No checkpoint after a halt, the clean close included: it writes nothing.
+    // No checkpoint after a halt, not even at the clean close: it writes nothing.
     uint64_t writes = ck_writes();
     CN_CHECK(ck_checkpoint(tst, CKPT_REASON_LOG) == CN_ERR_IO_HALTED);
     CN_CHECK(ckpt_close_clean(tst->ckp) != CN_OK && ck_writes() == writes);
@@ -274,7 +311,7 @@ struct ck_owners {
     uint32_t published;
 };
 
-/* Worker: the KS_OWNER rows of the meta tree. */
+/* Worker: KS_OWNER rows on the meta tree. */
 static void owners_body(void *arg, uint32_t, int *failed)
 {
     struct ck_owners *ask = arg;
@@ -302,7 +339,8 @@ CN_TEST(u_recover_large_value)
     struct ck_put more = {.txn = txn, .n = 5, .value_len = 3000};
     CN_CHECK(txn != nullptr && buf_test_run(&tst->base, 1, put_body, &more) && more.status == CN_OK);
     CN_CHECK(ck_commit(tst, txn, nullptr) == CN_OK);
-    // Crash: replay writes each value as a large one under a staging owner of its own, published with its entry.
+    // Crash: replay writes each value as a large one, under a staging owner of its own that is published with its
+    // entry.
     CN_CHECK(ck_recover(tst, 0) == CN_OK && tst->info.txns == 1);
     struct ck_lob_read ask = {.ckp = tst->ckp, .n = 4};
     CN_CHECK(buf_test_run(&tst->base, 1, lob_read_body, &ask) && ask.len == 4999 && ask.same);
@@ -323,6 +361,14 @@ static void seq_fill_body(void *arg, uint32_t, int *failed)
     struct sch_wait_desc wait = {0};
     for (uint64_t graph = 1; graph <= tst->ckp->n_seqs; graph++)
         CN_CHECK(ckpt_seq_take(tst->ckp, FMT_SEQ_NODE, graph, 1, &wait, &first) == CN_OK && first == 1);
+}
+
+static void seq_full_body(void *arg, uint32_t index, int *failed)
+{
+    struct ck_test *tst = arg;
+    uint64_t first = 0;
+    struct sch_wait_desc wait = {0};
+    seq_fill_body(arg, index, failed);
     CN_CHECK(ckpt_seq_take(tst->ckp, FMT_SEQ_NODE, 0, 1, &wait, &first) == CN_WAIT && wait.word == &tst->ckp->ended);
 }
 
@@ -332,7 +378,7 @@ static void seq_after_body(void *arg, uint32_t, int *failed)
     uint64_t first = 0;
     struct sch_wait_desc wait = {0};
     CN_CHECK(ckpt_seq_take(tst->ckp, FMT_SEQ_NODE, 0, 1, &wait, &first) == CN_OK && first == 1);
-    // An entry taken over reloads its row from KS_SEQ.
+    // An entry that is taken over reloads its row from KS_SEQ.
     CN_CHECK(ckpt_seq_take(tst->ckp, FMT_SEQ_NODE, 1, 1, &wait, &first) == CN_OK && first == 2);
 }
 
@@ -340,13 +386,178 @@ CN_TEST(u_ckpt_seq_table_full)
 {
     struct ck_test *tst = &ck_test;
     CN_CHECK(ck_start(tst, 27, "C:\\ck.db") && ck_create(tst) && ck_recover(tst, 0) == CN_OK);
-    CN_CHECK(buf_test_run(&tst->base, 1, seq_fill_body, tst));
-    // The full take asked for a checkpoint: after it ends, the take goes through.
+    CN_CHECK(buf_test_run(&tst->base, 1, seq_full_body, tst));
+    // The full take asked for a checkpoint. After the checkpoint ends, the take goes through.
     uint32_t ticket = 0;
     CN_CHECK(ckpt_request(tst->ckp, CKPT_REASON_SEQ, &ticket) == CN_OK);
     while (!ckpt_reached(atomic_load(&tst->ckp->ended), ticket))
         os_park(&tst->ckp->ended, atomic_load(&tst->ckp->ended), 100);
     CN_CHECK(tst->ckp->ended_status == CN_OK);
     CN_CHECK(buf_test_run(&tst->base, 1, seq_after_body, tst));
+    ck_stop(tst);
+}
+
+static void seq_named_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = arg;
+    uint64_t first = 0;
+    struct sch_wait_desc wait = {0};
+    CN_CHECK(txn_seq_take(txn, FMT_SEQ_NODE, 1000, 1, &wait, &first) == CN_OK && first == 1);
+}
+
+static void seq_reload_body(void *arg, uint32_t, int *failed)
+{
+    struct ck_test *tst = arg;
+    uint64_t first = 0;
+    struct sch_wait_desc wait = {0};
+    CN_CHECK(ckpt_seq_take(tst->ckp, FMT_SEQ_NODE, 1000, 1, &wait, &first) == CN_OK && first == 2);
+}
+
+/* A transaction took from a sequence that a checkpoint wrote, then as many others as the table holds moved: its commit
+ * logs the value from the row, with no slot free. */
+CN_TEST(u_ckpt_seq_commit_evicted)
+{
+    struct ck_test *tst = &ck_test;
+    CN_CHECK(ck_start(tst, 32, "C:\\ck.db") && ck_create(tst) && ck_recover(tst, 0) == CN_OK);
+    struct txn *txn = ck_txn_put(tst, 1, 100);
+    CN_CHECK(txn != nullptr && buf_test_run(&tst->base, 1, seq_named_body, txn));
+    CN_CHECK(ck_checkpoint(tst, CKPT_REASON_SEQ) == CN_OK);
+    CN_CHECK(buf_test_run(&tst->base, 1, seq_fill_body, tst));
+    CN_CHECK(ck_commit(tst, txn, nullptr) == CN_OK && ckpt_halted(tst->ckp) == CN_OK);
+    CN_CHECK(ck_recover(tst, 0) == CN_OK && buf_test_run(&tst->base, 1, seq_reload_body, tst));
+    ck_stop(tst);
+}
+
+/* A takes from G while B loads G, takes two values, flushes them and lets H take G's slot over: a switch to B at each
+ * point of A's take in turn. */
+struct seq_race {
+    struct ck_test *tst;
+    uint32_t k;
+    _Atomic uint32_t go;
+    bool a_done, b_late, evicted;
+    uint64_t a_first, b_first;
+};
+
+enum : uint64_t { SEQ_RACE_G = 1000 };
+
+/* ckpt_seq.c's home slot of a key. */
+static uint32_t seq_home(const struct ckpt *ckp, uint16_t seq, uint64_t graph)
+{
+    uint64_t hash = (graph * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)seq * 0xC2B2AE3D27D4EB4Full);
+    return (uint32_t)((hash ^ hash >> 29) % ckp->n_seqs);
+}
+
+static uint32_t seq_slot_of(struct ckpt *ckp, uint64_t graph)
+{
+    enum : uint32_t { PER_SLAB = MEM_SLAB_BYTES / CKPT_SEQ_ENTRY_BYTES };
+    for (uint32_t index = 0; index < ckp->n_seqs; index++) {
+        const struct ckpt_seq *ent = (struct ckpt_seq *)ckp->seq_slab[index / PER_SLAB].ptr + index % PER_SLAB;
+        if (ent->used && ent->seq == FMT_SEQ_NODE && ent->graph == graph) return index;
+    }
+    return UINT32_MAX;
+}
+
+static void seq_race_body(void *arg, uint32_t index, int *failed)
+{
+    struct seq_race *rc = arg;
+    struct ckpt *ckp = rc->tst->ckp;
+    struct sch_wait_desc wait = {0};
+    if (index == 0) {
+        static uint8_t points[64];
+        atomic_store(&rc->go, 1);
+        os_unpark_all(&rc->go);
+        memset(points, 0, rc->k);
+        points[rc->k] = 1;
+        os_sim_schedule(points, rc->k + 1);
+        CN_CHECK(ckpt_seq_take(ckp, FMT_SEQ_NODE, SEQ_RACE_G, 1, &wait, &rc->a_first) == CN_OK);
+        rc->a_done = true;
+        return;
+    }
+    while (atomic_load(&rc->go) == 0) os_park(&rc->go, 0, 100);
+    rc->b_late = rc->a_done;
+    CN_CHECK(ckpt_seq_take(ckp, FMT_SEQ_NODE, SEQ_RACE_G, 2, &wait, &rc->b_first) == CN_OK);
+    // Nothing else leads: B flushes the moved values as a checkpoint's C2 does.
+    CN_CHECK(ckpt_seq_upsert(ckp) == CN_OK);
+    uint32_t slot = seq_slot_of(ckp, SEQ_RACE_G);
+    if (slot == UINT32_MAX) return;
+    uint64_t h = SEQ_RACE_G + 1;
+    while (seq_home(ckp, FMT_SEQ_NODE, h) != slot) h++;
+    uint64_t first = 0;
+    CN_CHECK(ckpt_seq_take(ckp, FMT_SEQ_NODE, h, 1, &wait, &first) == CN_OK && first == 1);
+    rc->evicted = !rc->a_done && seq_slot_of(ckp, h) == slot && seq_slot_of(ckp, SEQ_RACE_G) == UINT32_MAX;
+}
+
+static void seq_next_body(void *arg, uint32_t, int *failed)
+{
+    struct seq_race *rc = arg;
+    struct sch_wait_desc wait = {0};
+    uint64_t first = 0;
+    CN_CHECK(ckpt_seq_take(rc->tst->ckp, FMT_SEQ_NODE, SEQ_RACE_G, 1, &wait, &first) == CN_OK);
+    // A and B took disjoint values, and a later take is above both.
+    const uint64_t a_end = rc->a_first + 1, b_end = rc->b_first + 2;
+    CN_CHECK(a_end <= rc->b_first || b_end <= rc->a_first);
+    CN_CHECK(first >= a_end && first >= b_end);
+}
+
+CN_TEST(u_ckpt_seq_miss_race)
+{
+    struct ck_test *tst = &ck_test;
+    struct seq_race rc = {.tst = tst};
+    uint32_t raced = 0;
+    for (rc.k = 0; rc.k < 63 && *failed == 0; rc.k++) {
+        CN_CHECK(ck_start_n(tst, 31, "C:\\ck.db", 2) && ck_create(tst) && ck_recover(tst, 0) == CN_OK);
+        rc.go = 0;
+        rc.a_done = rc.b_late = rc.evicted = false;
+        os_sim_schedule(nullptr, 0);
+        CN_CHECK(buf_test_run(&tst->base, 2, seq_race_body, &rc));
+        os_sim_schedule(nullptr, 0);
+        const bool disjoint = buf_test_run(&tst->base, 1, seq_next_body, &rc);
+        if (!disjoint)
+            printf("  switch at point %u of the take: A took %llu, B %llu\n", rc.k, (unsigned long long)rc.a_first,
+                   (unsigned long long)rc.b_first);
+        CN_CHECK(disjoint);
+        ck_stop(tst);
+        if (rc.b_late) break;
+        raced += rc.evicted;
+    }
+    // Some switch fell inside A's take, and a later one after it.
+    CN_CHECK(raced > 0 && rc.b_late);
+}
+
+/* Host thread: parks up to ms of simulated time for the checkpoint count to leave seen; whether it did. */
+static bool ended_after(struct ck_test *tst, uint32_t seen, uint32_t ms)
+{
+    uint64_t until = os_now_monotonic_ns() + (uint64_t)ms * 1000000;
+    for (uint64_t now = os_now_monotonic_ns(); now < until; now = os_now_monotonic_ns()) {
+        if (atomic_load(&tst->ckp->ended) != seen) return true;
+        os_park(&tst->ckp->ended, seen, (uint32_t)((until - now + 999999) / 1000000));
+    }
+    return atomic_load(&tst->ckp->ended) != seen;
+}
+
+/* With nothing else asking, a log that holds a commit is checkpointed 60 s after the last checkpoint, so a crash then
+ * leaves a file a read-only open takes; an empty log is never checkpointed by time. */
+CN_TEST(u_ckpt_timer)
+{
+    struct ck_test *tst = &ck_test;
+    CN_CHECK(ck_start(tst, 29, "C:\\ck.db") && ck_create(tst) && ck_recover(tst, 0) == CN_OK);
+    uint32_t seen = atomic_load(&tst->ckp->ended);
+    CN_CHECK(!ended_after(tst, seen, 120000));
+    // The open counts as a checkpoint more than 60 s ago, so the first batch's commit is checkpointed at once.
+    struct txn *txn = ck_txn_put(tst, 1, 100);
+    CN_CHECK(txn != nullptr && ck_commit(tst, txn, nullptr) == CN_OK);
+    CN_CHECK(ended_after(tst, seen, 1000) && tst->ckp->ended_status == CN_OK && tst->ckp->log.next_block == 0);
+    // A commit after that checkpoint waits the whole period.
+    const uint64_t last = tst->ckp->last_ckpt_ns;
+    seen = atomic_load(&tst->ckp->ended);
+    txn = ck_txn_put(tst, 2, 100);
+    CN_CHECK(txn != nullptr && ck_commit(tst, txn, nullptr) == CN_OK && tst->ckp->log.next_block > 0);
+    CN_CHECK(!ended_after(tst, seen, 30000) && tst->ckp->log.next_block > 0);
+    CN_CHECK(ended_after(tst, seen, 40000) && tst->ckp->ended_status == CN_OK && tst->ckp->log.next_block == 0);
+    CN_CHECK(tst->ckp->last_ckpt_ns >= last + CKPT_TIMER_NS && atomic_load(&tst->ckp->timer_due_ns) == 0);
+    seen = atomic_load(&tst->ckp->ended);
+    CN_CHECK(!ended_after(tst, seen, 120000));
+    // The process ends without closing: a read-only open finds nothing to replay.
+    CN_CHECK(ck_recover(tst, CKPT_OPEN_READ_ONLY) == CN_OK && tst->info.batches == 0);
     ck_stop(tst);
 }

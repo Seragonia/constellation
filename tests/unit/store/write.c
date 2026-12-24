@@ -1,5 +1,5 @@
 /* The write paths over a real delta and transaction manager, with a commit that stands in for ckpt's: interning,
- * graphs, nodes, relationships, properties, named graphs and the exact counts they keep. */
+ * graphs, nodes, relationships, properties, named graphs and the exact counts that they keep. */
 #include <stdio.h>
 #include <string.h>
 
@@ -12,7 +12,8 @@ enum : uint64_t { G = 100 };
 
 static struct txn_test write_test;
 
-/* The stand-in commit: COMMIT_ONCE waits once and wakes itself; COMMIT_HOLD waits until the test moves hold_word. */
+/* The stand-in commit: COMMIT_ONCE waits once and wakes itself, and COMMIT_HOLD waits until the test moves
+ * hold_word. */
 enum : uint32_t { COMMIT_NOW, COMMIT_ONCE, COMMIT_HOLD };
 static _Atomic uint32_t commit_mode, commit_calls, commit_parked, hold_word;
 
@@ -35,7 +36,7 @@ static cn_status test_commit(struct ckpt *ckpt, struct txn *txn, struct sch_wait
 /* A body runs in one turn, so it waits for the interning task, on another worker, by spinning. */
 static void spin(const struct sch_wait_desc *wait)
 {
-    while (atomic_load_explicit(wait->word, memory_order_acquire) == wait->value) SwitchToThread();
+    while (atomic_load_explicit(wait->word, memory_order_acquire) == wait->value) cn_test_yield();
 }
 
 static struct txn *begin_stmt(struct txn_test *test)
@@ -79,7 +80,7 @@ static uint64_t name_id(struct txn *txn, uint8_t kind, const char *name, uint32_
     return intern_n(txn, &wst, kind, &val, 1, &id) == CN_OK ? id : 0;
 }
 
-/* The id at idx of a set that ascends by *ctx; a step of 0 repeats its last id. */
+/* The id at idx of a set that ascends by *ctx. A step of 0 repeats its last id. */
 static cn_status stepped_id(void *ctx, uint64_t idx, uint64_t *id)
 {
     const uint64_t step = *(const uint64_t *)ctx;
@@ -149,7 +150,7 @@ static bool put_not_null(struct txn *txn, uint64_t id, uint64_t graph, uint64_t 
     return ok && store_put(txn, &wst, &wait, (cn_slice){key, sizeof key}, &val) == CN_OK;
 }
 
-/* An index double that records the old value each change reports; a large one is read back and compared. */
+/* An index double that records the old value that each change reports. A large one is read back and compared. */
 enum : uint32_t { BIG_LEN = 5000, SEEN_MAX = 4 };
 static uint8_t big[BIG_LEN];
 static uint32_t n_seen, n_prepared;
@@ -163,7 +164,6 @@ static cn_status rec_prepare(struct txn *, const struct cat_index *, const val_r
     return CN_OK;
 }
 
-// cppcheck-suppress constParameterCallback ; the index ops type fixes it
 static cn_status rec_change(struct txn *txn, const struct cat_index *, const struct store_owner *, uint64_t,
                             const val_ref *old_v, const val_ref *new_v, struct store_index_stmt *,
                             const struct run_ctx *, struct store_wstate *, struct sch_wait_desc *,
@@ -248,7 +248,7 @@ static void terms_and_ranges(struct txn_test *test, int *failed)
     uint8_t sink_buf[8];
     struct test_sink sink = {{test_write}, sink_buf, 0};
     CN_CHECK(store_term_get(txn, G, 12345, &sink.sink) == CN_ERR_ENTITY_NOT_FOUND);
-    // A stored large value claiming 2^64-1 bytes cannot gain its tag byte without wrapping.
+    // A stored large value that claims 2^64-1 bytes cannot gain its tag byte without wrapping.
     struct fmt_lob huge = {.root = {.page_id = 1}, .len = UINT64_MAX, .inner_tag = FMT_TAG_BYTES};
     uint8_t huge_val[32];
     base_wcursor huge_out = {huge_val, huge_val + sizeof huge_val};
@@ -259,7 +259,7 @@ static void terms_and_ranges(struct txn_test *test, int *failed)
     CN_CHECK(store_vsrc_open(txn_env(txn), huge_val, huge_len, true, false, 0, &vsrc) == CN_OK &&
              vsrc.src.len == UINT64_MAX);
 
-    // An equality probe's range is the key prefix up to the value, then its successor.
+    // The range of an equality probe is the key prefix up to the value, then its successor.
     uint8_t low[FMT_KEY_MAX], high[FMT_KEY_MAX];
     uint32_t low_len = 0, high_len = 0;
     const val_ref one[1] = {{.tag = FMT_TAG_INTEGER, .u.i = 7}};
@@ -283,7 +283,27 @@ static void terms_and_ranges(struct txn_test *test, int *failed)
     CN_CHECK(memcmp(low, low2, 18 + FMT_KEY_CUT_PREFIX + 2) == 0 && memcmp(low, low2, low_len) != 0);
     CN_CHECK(store_index_range(txn, G, 9, one, 0, low, &low_len, high, &high_len) == CN_ERR_ARGUMENT);
 
-    // Terms interned once, two long ones sharing their first 400 bytes apart, an inline one never stored.
+    // A span holds the type group of its ends; two groups, or a prefix that is no string, hold nothing.
+    bool any = false;
+    CN_CHECK(store_index_range(txn, G, 9, one, 1, low, &low_len, high, &high_len) == CN_OK);
+    CN_CHECK(store_index_span(txn, G, 9, one, nullptr, false, low2, &low2_len, high2, &high2_len, &any) == CN_OK &&
+             any);
+    CN_CHECK(low2_len == low_len && memcmp(low, low2, low_len) == 0 && high2_len == 19 && high2[18] == low[18] + 1);
+    CN_CHECK(store_index_span(txn, G, 9, nullptr, one, false, low2, &low2_len, high2, &high2_len, &any) == CN_OK &&
+             any);
+    CN_CHECK(low2_len == 19 && low2[18] == low[18] && high2_len == high_len && memcmp(high, high2, high_len) == 0);
+    CN_CHECK(store_index_span(txn, G, 9, one, long_a, false, low2, &low2_len, high2, &high2_len, &any) == CN_OK &&
+             !any);
+    CN_CHECK(store_index_span(txn, G, 9, one, nullptr, true, low2, &low2_len, high2, &high2_len, &any) == CN_OK &&
+             !any);
+    CN_CHECK(store_index_span(txn, G, 9, long_a, nullptr, true, low2, &low2_len, high2, &high2_len, &any) == CN_OK &&
+             any);
+    CN_CHECK(low2_len <= 18 + FMT_KEY_CUT_PREFIX && low2[18] != low[18]);
+    CN_CHECK(store_index_span(txn, G, 9, nullptr, nullptr, false, low, &low_len, high, &high_len, &any) ==
+             CN_ERR_ARGUMENT);
+
+    // Terms are interned once: two long ones that share their first 400 bytes stay apart, and an inline one is never
+    // stored.
     static uint8_t long_iri[2][600];
     memset(long_iri, 'i', sizeof long_iri);
     long_iri[1][599] = 'j';
@@ -309,7 +329,7 @@ static void terms_and_ranges(struct txn_test *test, int *failed)
         CN_CHECK(store_term_get(txn, G, ids[i], &got_sink.sink) == CN_OK && got_sink.len == want_sink.len &&
                  memcmp(got, want, got_sink.len) == 0);
     }
-    // Full-text terms of one index: strings only, long ones apart, none shared with another index.
+    // Full-text terms of one index: strings only, long ones kept apart, none shared with another index.
     const val_ref tokens[3] = {{.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)"graph", 5}},
                                {.tag = FMT_TAG_STRING, .u.s = {long_iri[0], 600}},
                                {.tag = FMT_TAG_STRING, .u.s = {long_iri[1], 600}}};
@@ -323,7 +343,7 @@ static void terms_and_ranges(struct txn_test *test, int *failed)
         CN_CHECK(store_ft_term_find(txn, G, 78, &tokens[i], &found, &id) == CN_OK && !found);
     }
     CN_CHECK(store_ft_term_find(txn, G, 77, &iri, &found, &id) == CN_ERR_TYPE);
-    // Cut keys that collide on their hash take the next disambiguators, one request at a time and in one request.
+    // Cut keys that collide on their hash take the next disambiguators, both one request at a time and in one request.
     static uint8_t long_keys[3][500];
     for (uint32_t i = 0; i < 3; i++) memset(long_keys[i], 'k', sizeof long_keys[i]);
     long_keys[0][449] = 'y', long_keys[1][499] = 'x', long_keys[2][499] = 'z';
@@ -362,7 +382,7 @@ static void terms_and_ranges(struct txn_test *test, int *failed)
     CN_CHECK(end_commit(test, txn));
 }
 
-/* A temp large value of tag whose content is LARGE_TERM bytes of fill, the last one last. */
+/* A temp large value of tag whose content is LARGE_TERM bytes of fill, except that the last one is last. */
 enum : uint32_t { LARGE_TERM = 3000 };
 static val_ref large_value(struct txn_test *test, struct val_builder *builder, uint8_t tag, uint8_t fill, uint8_t last)
 {
@@ -401,7 +421,7 @@ static void large_terms(struct txn_test *test, int *failed)
     CN_CHECK(txn != nullptr);
     void (*saved)(const uint8_t[16], struct fmt_hash_state *, cn_slice, bool, uint8_t[16]) = fmt_key_hash;
     for (uint32_t round = 0; round < 2; round++) {
-        // The second round's twins collide on their hash, so only their full terms tell them apart.
+        // The twins of the second round collide on their hash, so only their full terms tell them apart.
         if (round == 1) fmt_key_hash = constant_hash;
         const uint64_t ft_index = 90 + round;
         uint64_t ids[2] = {0}, again[2] = {0}, ft_ids[2] = {0}, ft_again[2] = {0};
@@ -420,7 +440,7 @@ static void large_terms(struct txn_test *test, int *failed)
             struct test_sink sink = {{test_write}, got, 0};
             CN_CHECK(store_term_get(txn, G, again[i], &sink.sink) == CN_OK && sink.len == 3 + LARGE_TERM);
             CN_CHECK(got[0] == FMT_TAG_IRI && got[3] == 'L' && got[sink.len - 1] == (i == 0 ? 'a' : 'b'));
-            // As a value the large term is its database large value, read in place.
+            // As a value, the large term is its large value in the database, read in place.
             uint8_t inline_buf[FMT_INLINE_VALUE_MAX + 1];
             val_ref value;
             lob_loc loc;
@@ -519,7 +539,7 @@ static cn_status hist_put(struct txn *txn, uint64_t bucket, const val_ref *value
     return status;
 }
 
-/* One statement deletes keys and puts some again, as ANALYZE does; a large value goes through store_put. */
+/* One statement deletes keys and puts some again, as ANALYZE does. A large value goes through store_put. */
 static void delete_then_put(struct txn_test *test, int *failed)
 {
     struct val_builder builder = {0};
@@ -562,9 +582,9 @@ static void delete_then_put(struct txn_test *test, int *failed)
     val_builder_close(&builder);
 }
 
-/* A large property value is set, then replaced in the same statement and removed in the next: the index sees it as
- * its LOB_REF each time. */
-/* A label change that moves a node into or out of an index, and a delete, reach the index per indexed property. */
+/* A large property value is set, then replaced in the same statement and removed in the next. The index sees it as its
+ * LOB_REF each time. */
+/* A label change that moves a node into or out of an index, and a delete, reach the index once per indexed property. */
 static void label_coverage(struct txn_test *test, uint64_t label_set, uint64_t label, uint64_t prop, int *failed)
 {
     const struct cat_index def = {.id = 901,
@@ -587,7 +607,7 @@ static void label_coverage(struct txn_test *test, uint64_t label_set, uint64_t l
     memset(&wst, 0, sizeof wst);
     CN_CHECK(prop_set(txn, &wst, &owner, prop, &text) == CN_OK);
     n_seen = n_prepared = 0;
-    // Uncovered changes and a node without the property tell nothing.
+    // Uncovered changes and a node without the property report nothing to the index.
     memset(&wst, 0, sizeof wst);
     CN_CHECK(store_node_set_labels(txn, &wst, &wait, G, other, label_set) == CN_OK && n_seen == 0);
     for (uint32_t round = 0; round < 2; round++) {
@@ -603,7 +623,7 @@ static void label_coverage(struct txn_test *test, uint64_t label_set, uint64_t l
     CN_CHECK(n_seen == 4 && n_prepared == 2);
     CN_CHECK(seen_tag[0] == 0 && seen_new[0] == FMT_TAG_STRING && seen_tag[1] == FMT_TAG_STRING && seen_new[1] == 0);
     CN_CHECK(seen_tag[2] == 0 && seen_new[2] == FMT_TAG_STRING && seen_tag[3] == FMT_TAG_STRING && seen_new[3] == 0);
-    // A relationship index sees a property set on its type, and the relationship's delete.
+    // A relationship index sees a property set on its type, and the delete of the relationship.
     const struct cat_index rdef = {.id = 902,
                                    .graph = G,
                                    .label = label,
@@ -711,7 +731,7 @@ static void large_sets(struct txn_test *test, uint64_t person, uint64_t pname, i
     struct labels_seen lseen = {.ordered = true};
     CN_CHECK(store_element_labels(txn, &owner, see_label, &lseen) == CN_OK && lseen.n == BIG_SET + 1 && lseen.ordered);
     CN_CHECK(stat(txn, STAT_NODES, labels[BIG_SET], 0) == 1);
-    // Every key added to the property set, then one removed again.
+    // Every key is added to the property set, then one is removed again.
     for (uint32_t i = 0; i < BIG_SET; i++) {
         const val_ref num = {.tag = FMT_TAG_INTEGER, .u.i = i};
         memset(&wst, 0, sizeof wst);
@@ -726,32 +746,14 @@ static void large_sets(struct txn_test *test, uint64_t person, uint64_t pname, i
     memset(&wst, 0, sizeof wst);
     CN_CHECK(store_node_set_labels(txn, &wst, &wait, G, node, fewer) == CN_OK);
     CN_CHECK(stat(txn, STAT_NODES, labels[BIG_SET], 0) == 0 && stat(txn, STAT_NODES, labels[BIG_SET - 1], 0) == 1);
-    // A row of many keys without the NOT NULL key of Person fails; with it, passes.
-    static uint8_t image[8 + BIG_SET * 10];
-    uint32_t len = 8;
-    for (uint32_t i = 0; i < 8; i++) image[i] = (uint8_t)(fewer >> (8 * i));
-    for (uint32_t i = 0; i < BIG_SET; i++) {
-        for (uint32_t byte = 0; byte < 8; byte++) image[len + byte] = (uint8_t)(keys[i] >> (8 * byte));
-        image[len + 8] = FMT_TAG_TRUE;
-        len += 9;
-    }
-    const cn_slice img = {image, len};
-    const struct base_src isrc = base_src_slice(&img);
-    CN_CHECK(store_check_row(txn, &owner, &isrc, nullptr) == CN_ERR_CONSTRAINT);
-    memmove(image + 17, image + 8, len - 8);
-    for (uint32_t byte = 0; byte < 8; byte++) image[8 + byte] = (uint8_t)(pname >> (8 * byte));
-    image[16] = FMT_TAG_TRUE;
-    const cn_slice with = {image, len + 9};
-    const struct base_src wsrc = base_src_slice(&with);
-    CN_CHECK(store_check_row(txn, &owner, &wsrc, nullptr) == CN_OK);
     memset(&wst, 0, sizeof wst);
     CN_CHECK(store_node_delete(txn, &wst, &wait, G, node, false) == CN_OK);
     CN_CHECK(stat(txn, STAT_NODES, labels[1], 0) == 0 && stat(txn, STAT_PROP_VALUES, keys[0], 1) == 0);
     CN_CHECK(end_commit(test, txn));
 }
 
-/* Strings 999, 1,000 and 3,010 bytes after their tag, built by val_builder: the first inline, the others large. Each
- * is interned, found, and read back as its tag, LEB128 length and bytes. */
+/* Strings of 999, 1,000 and 3,010 bytes after their tag, built by val_builder: the first is inline, the others large.
+ * Each is interned, found, and read back as its tag, LEB128 length and bytes. */
 static void term_sizes(struct txn_test *test, int *failed)
 {
     static const uint32_t after_tag[3] = {999, 1000, 3010};
@@ -798,8 +800,8 @@ static cn_status see_lob(void *ctx, uint64_t prop, cn_slice value, bool lob)
     return CN_OK;
 }
 
-/* A list of three 50 KB strings built by val_builder from item encodings in pieces, stored as a property and read
- * back item by item. */
+/* A list of three 50 KB strings built by val_builder from item encodings in pieces, stored as a property and read back
+ * item by item. */
 static void large_list(struct txn_test *test, const struct store_owner *owner, int *failed)
 {
     enum : uint32_t { ITEM = 50000 };
@@ -858,7 +860,8 @@ static bool put_decl(struct txn *txn, uint8_t cat, uint64_t id, uint64_t label, 
                      uint64_t parent)
 {
     const bool con = cat == CAT_CONSTRAINT;
-    const uint8_t kind = !con ? CAT_INDEX_VALUE : parent != 0 ? CAT_CONSTRAINT_FOREIGN_KEY : CAT_CONSTRAINT_UNIQUE;
+    const uint8_t rule = parent != 0 ? CAT_CONSTRAINT_FOREIGN_KEY : CAT_CONSTRAINT_UNIQUE;
+    const uint8_t kind = con ? rule : cat == CAT_VEC_INDEX ? CAT_INDEX_VEC : CAT_INDEX_VALUE;
     uint8_t body[1 + 8 * 3 + 4 + 8 + 2 + 8], key[11] = {FMT_KS_CATALOG >> 8, FMT_KS_CATALOG & 0xFF, cat};
     base_wcursor out = {body, body + sizeof body};
     bool ok = base_wr_u8(&out, 0) && base_wr_u64le(&out, G) && base_wr_u64le(&out, label) &&
@@ -872,7 +875,7 @@ static bool put_decl(struct txn *txn, uint8_t cat, uint64_t id, uint64_t label, 
     return ok && store_put(txn, &wst, &wait, (cn_slice){key, sizeof key}, &val) == CN_OK;
 }
 
-/* The visible entries of value in key_index; *node is the last one's owner. */
+/* The visible entries of value in key_index. *node is the owner of the last one. */
 static uint32_t key_count(struct txn *txn, uint64_t key_index, const val_ref *value, uint64_t *node)
 {
     static uint8_t low[FMT_KEY_MAX + 1], high[FMT_KEY_MAX], val[STORE_DVAL_MAX];
@@ -934,9 +937,9 @@ static bool refused(struct txn *txn, cn_status status, cn_status want)
     return status == want;
 }
 
-/* A foreign key from Order.member to the uniqueness constraint on Member.uid (07-mvcc.md, NO ACTION): at the
- * statement's end a visible child needs a visible parent, in whatever order the statement wrote them, and each side
- * conflicts at once with the other's active writer. */
+/* A foreign key from Order.member to the uniqueness constraint on Member.uid (07-mvcc.md, NO ACTION): at the end of the
+ * statement a visible child needs a visible parent, in whatever order the statement wrote them, and each side conflicts
+ * at once with the active writer of the other. */
 static void foreign_keys(struct txn_test *test, int *failed)
 {
     struct txn *txn = begin_stmt(test);
@@ -956,7 +959,8 @@ static void foreign_keys(struct txn_test *test, int *failed)
     CN_CHECK(member(txn, parents, &other) == CN_OK && set_uid(txn, other, uid, &val_q) == CN_OK);
     CN_CHECK(member(txn, labels, &order1) == CN_OK && set_uid(txn, order1, ref, &val_p) == CN_OK);
     CN_CHECK(store_stmt_check(txn) == CN_OK && end_commit(test, txn));
-    // A child without a parent value fails at the end; so does a parent value with a child, gone or changed.
+    // A child without a parent value fails at the end, and so does a parent value with a child when it is gone or
+    // changed.
     txn = begin_stmt(test);
     CN_CHECK(txn != nullptr && member(txn, labels, &order2) == CN_OK && set_uid(txn, order2, ref, &none) == CN_OK);
     CN_CHECK(refused(txn, store_stmt_check(txn), CN_ERR_CONSTRAINT));
@@ -968,7 +972,7 @@ static void foreign_keys(struct txn_test *test, int *failed)
     txn = begin_stmt(test);
     CN_CHECK(txn != nullptr && set_uid(txn, parent, uid, &none) == CN_OK);
     CN_CHECK(refused(txn, store_stmt_check(txn), CN_ERR_CONSTRAINT));
-    // Within one statement a child may come before its parent, and a parent may go before its children.
+    // Within one statement, a child may come before its parent, and a parent may go before its children.
     txn = begin_stmt(test);
     CN_CHECK(txn != nullptr && member(txn, labels, &order2) == CN_OK && set_uid(txn, order2, ref, &val_r) == CN_OK);
     CN_CHECK(member(txn, parents, &late) == CN_OK && set_uid(txn, late, uid, &val_r) == CN_OK);
@@ -978,7 +982,8 @@ static void foreign_keys(struct txn_test *test, int *failed)
     CN_CHECK(txn != nullptr && delete_node(txn, parent) == CN_OK && delete_node(txn, order1) == CN_OK);
     CN_CHECK(store_stmt_check(txn) == CN_OK);
     txn_rollback(txn);
-    // An active parent change conflicts with a new child of the old value, and an active child with the change.
+    // An active parent change conflicts with a new child of the old value, and an active child conflicts with the
+    // change.
     for (uint32_t round = 0; round < 2; round++) {
         struct txn *first = begin_stmt(test), *second = begin_stmt(test);
         CN_CHECK(first != nullptr && second != nullptr);
@@ -991,6 +996,53 @@ static void foreign_keys(struct txn_test *test, int *failed)
         }
         txn_rollback(first);
     }
+}
+
+/* NOT NULL Coded.code in this graph; the same rule of another graph, on a property no node has, binds nothing here. */
+static void not_null(struct txn_test *test, int *failed)
+{
+    struct txn *txn = begin_stmt(test);
+    CN_CHECK(txn != nullptr);
+    const uint64_t label = name_id(txn, FMT_NAME_LABEL, "Coded", 5), code = name_id(txn, FMT_NAME_PROPERTY, "code", 4);
+    const uint64_t here = name_id(txn, FMT_NAME_SCHEMA, "coded_code", 10);
+    const uint64_t elsewhere = name_id(txn, FMT_NAME_SCHEMA, "coded_elsewhere", 15);
+    const uint64_t labels = set_id(txn, FMT_NAME_LABEL_SET, &label, 1);
+    CN_CHECK(label != 0 && code != 0 && here != 0 && elsewhere != 0 && labels != 0);
+    CN_CHECK(put_not_null(txn, elsewhere, 999, label, 12345) && put_not_null(txn, here, G, label, code));
+    const val_ref val = text_of("a");
+    uint64_t node = 0;
+    CN_CHECK(member(txn, labels, &node) == CN_OK && set_uid(txn, node, code, &val) == CN_OK);
+    CN_CHECK(store_stmt_check(txn) == CN_OK && end_commit(test, txn));
+    txn = begin_stmt(test);
+    CN_CHECK(txn != nullptr && member(txn, labels, &node) == CN_OK);
+    CN_CHECK(refused(txn, store_stmt_check(txn), CN_ERR_CONSTRAINT));
+    const struct base_error *err = test->b.ctx.error;
+    CN_CHECK(err->name_len == 10 && memcmp(err->names[0], "coded_code", 10) == 0);
+}
+
+/* A writer without a plan maintains the search indexes its own snapshot declares: none before one is created, that one
+ * in the next transaction, once however often it registers, and none of another graph. */
+static void search_indexes(struct txn_test *test, int *failed)
+{
+    struct txn *txn = begin_stmt(test);
+    CN_CHECK(txn != nullptr);
+    const uint64_t label = name_id(txn, FMT_NAME_LABEL, "Found", 5), text = name_id(txn, FMT_NAME_PROPERTY, "text", 4);
+    const uint64_t index = name_id(txn, FMT_NAME_SCHEMA, "found_text", 10);
+    const uint64_t labels = set_id(txn, FMT_NAME_LABEL_SET, &label, 1);
+    CN_CHECK(label != 0 && text != 0 && index != 0 && labels != 0);
+    const val_ref one = text_of("one"), two = text_of("two"), three = text_of("three");
+    uint64_t node = 0;
+    n_seen = 0;
+    CN_CHECK(store_search_register(txn, &test->b.ctx, G) == CN_OK && member(txn, labels, &node) == CN_OK);
+    CN_CHECK(set_uid(txn, node, text, &one) == CN_OK && n_seen == 0);
+    CN_CHECK(put_decl(txn, CAT_VEC_INDEX, index, label, 7004, text, 0) && end_commit(test, txn));
+    txn = begin_stmt(test);
+    CN_CHECK(txn != nullptr && store_search_register(txn, &test->b.ctx, G) == CN_OK);
+    CN_CHECK(store_search_register(txn, &test->b.ctx, G) == CN_OK && set_uid(txn, node, text, &two) == CN_OK);
+    CN_CHECK(n_seen == 1 && seen_tag[0] == FMT_TAG_STRING && flush_commit(test, txn));
+    txn = begin_stmt(test);
+    CN_CHECK(txn != nullptr && store_search_register(txn, &test->b.ctx, 999) == CN_OK);
+    CN_CHECK(set_uid(txn, node, text, &three) == CN_OK && n_seen == 1 && end_commit(test, txn));
 }
 
 /* The visible KS_PMETA entries of node, up to two. */
@@ -1026,8 +1078,8 @@ static cn_status pmeta_put(struct txn *txn, uint64_t node, uint64_t ordinal, con
     return store_pmeta_put(txn, &wst, &wait, &owner, 77, ordinal, ordinal == 0 ? 78 : 0, &value);
 }
 
-/* A node's second value of a property and a meta-property of its first leave with the node; a meta write and the
- * owner's delete conflict on the owner's record in both orders, so no entry outlives its owner. */
+/* A node's second value of a property and a meta-property of its first leave with the node. A meta write and the delete
+ * of the owner conflict on the owner's record in both orders, so no entry outlives its owner. */
 static void pmeta_delete(struct txn_test *test, int *failed)
 {
     struct txn *txn = begin_stmt(test);
@@ -1095,9 +1147,74 @@ static cn_status unrelate(struct txn *txn, uint64_t src, uint64_t type, uint64_t
     return status;
 }
 
-/* OWNS runs from an Owner to a Car. At the statement's end a relationship with another end, or a node that lost a
- * ruled label and keeps such a relationship, is refused, whatever order the statement wrote them in; across writers
- * a label change and a new relationship conflict at once, and only when the type has a rule. */
+/* The first edit of an epoch copies a map page; a conflict after that still records the old page as freed. */
+static void conflict_frees(struct txn_test *test, int *failed)
+{
+    struct sm *map = test->b.s.sm;
+    struct txn *first = begin_stmt(test), *second = begin_stmt(test);
+    CN_CHECK(first != nullptr && second != nullptr && put_not_null(first, 1ull << 40, 999, 1, 1));
+    bt_test_publish(&test->b);
+    const uint64_t rows = bt_meta_freed_rows(&test->b.meta);
+    CN_CHECK(sm_frees_held(map) == 0 && !put_not_null(second, 1ull << 40, 999, 1, 1));
+    CN_CHECK(sm_frees_held(map) == 0 && bt_meta_freed_rows(&test->b.meta) > rows);
+    txn_rollback(second);
+    txn_rollback(first);
+}
+
+static uint64_t pages_used(const struct txn_test *test)
+{
+    return sm_file_pages(test->b.s.sm) - sm_free_pages(test->b.s.sm);
+}
+
+/* A large value is copied before its entry is installed: a conflict or a cancel in between gives its pages back at the
+ * statement's end, however often the write is tried again. */
+static void large_not_installed(struct txn_test *test, int *failed)
+{
+    enum : uint32_t { PARTS = 60, ROUNDS = 8, COPY_PAGES = PARTS * BIG_LEN / FMT_PAGE_SIZE };
+    struct val_builder builder = {0};
+    val_ref large;
+    CN_CHECK(val_builder_init(&builder, &test->b.ctx, FMT_TAG_STRING) == CN_OK);
+    for (uint32_t i = 0; i < PARTS; i++) CN_CHECK(val_builder_append(&builder, (cn_slice){big, BIG_LEN}) == CN_OK);
+    CN_CHECK(val_builder_finish(&builder, &large) == CN_OK && large.tag == FMT_TAG_LOB_REF);
+    const val_ref small = {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)"held", 4}};
+    struct txn *holder = begin_stmt(test);
+    CN_CHECK(holder != nullptr && hist_put(holder, 7, &small) == CN_OK);
+    const uint64_t before = pages_used(test);
+    for (uint32_t i = 0; i < ROUNDS; i++) {
+        struct txn *txn = begin_stmt(test);
+        CN_CHECK(txn != nullptr && hist_put(txn, 7, &large) == CN_ERR_CONFLICT);
+        CN_CHECK(pages_used(test) >= before + COPY_PAGES);
+        txn_rollback(txn);
+        CN_CHECK(pages_used(test) < before + COPY_PAGES);
+    }
+    for (uint32_t i = 0; i < ROUNDS; i++) {
+        struct txn *txn = begin_stmt(test);
+        CN_CHECK(txn != nullptr);
+        const struct store_key key = hist_key(8);
+        struct store_wstate wst = {0};
+        struct sch_wait_desc wait = {0};
+        store_test_install_waits = 1;
+        const cn_status status = store_put(txn, &wst, &wait, store_key_slice(&key), &large);
+        const uint32_t waits = store_test_install_waits - 1;
+        store_test_install_waits = 0;
+        CN_CHECK(status == CN_WAIT && waits == 1 && pages_used(test) >= before + COPY_PAGES);
+        CN_CHECK(txn_stmt_end(txn, CN_ERR_CANCELLED) == CN_ERR_CANCELLED);
+        CN_CHECK(pages_used(test) < before + COPY_PAGES);
+        txn_rollback(txn);
+    }
+    txn_rollback(holder);
+    // An installed value is its entry's, whatever the statement and its transaction end with.
+    struct txn *txn = begin_stmt(test);
+    CN_CHECK(txn != nullptr && hist_put(txn, 8, &large) == CN_OK);
+    CN_CHECK(txn_stmt_end(txn, CN_ERR_CANCELLED) == CN_ERR_CANCELLED && pages_used(test) >= before + COPY_PAGES);
+    txn_rollback(txn);
+    lob_drop_temp(&test->b.ctx, (const lob_loc *)(const void *)large.u.raw);
+    val_builder_close(&builder);
+}
+
+/* OWNS runs from an Owner to a Car. At the end of the statement, a relationship with another end, or a node that lost a
+ * ruled label and keeps such a relationship, is refused, whatever order the statement wrote them in. Across writers, a
+ * label change and a new relationship conflict at once, and only when the type has a rule. */
 static void endpoint_rules(struct txn_test *test, int *failed)
 {
     struct txn *txn = begin_stmt(test);
@@ -1129,7 +1246,7 @@ static void endpoint_rules(struct txn_test *test, int *failed)
     txn = begin_stmt(test);
     CN_CHECK(txn != nullptr && set_labels(txn, mini, 0) == CN_OK);
     CN_CHECK(refused(txn, store_stmt_check(txn), CN_ERR_CONSTRAINT));
-    // Within one statement an end may get its label after the relationship, and lose it before the relationship goes.
+    // Within one statement, an end may get its label after the relationship, and lose it before the relationship goes.
     txn = begin_stmt(test);
     uint64_t newcomer = 0;
     CN_CHECK(txn != nullptr && member(txn, 0, &newcomer) == CN_OK && relate(txn, newcomer, owns, mini, &late) == CN_OK);
@@ -1184,7 +1301,7 @@ static void unique_keys(struct txn_test *test, int *failed)
     const val_ref val_a = text_of("a"), val_b = text_of("b"), val_c = text_of("c");
     uint64_t member1 = 0, member2 = 0, owner = 0;
 
-    // A covered set writes the entry of the constraint and of the index; a second owner of the value is refused.
+    // A covered set writes the entry of the constraint and of the index. A second owner of the value is refused.
     txn = begin_stmt(test);
     CN_CHECK(txn != nullptr && member(txn, labels, &member1) == CN_OK && set_uid(txn, member1, uid, &val_a) == CN_OK);
     CN_CHECK(key_count(txn, KEY_UNIQUE, &val_a, &owner) == 1 && owner == member1 &&
@@ -1200,7 +1317,7 @@ static void unique_keys(struct txn_test *test, int *failed)
     CN_CHECK(txn != nullptr && member(txn, 0, &member2) == CN_OK && set_uid(txn, member2, uid, &val_a) == CN_OK);
     CN_CHECK(key_count(txn, KEY_UNIQUE, &val_a, &owner) == 1 && owner == member1);
     CN_CHECK(refused(txn, set_labels(txn, member2, labels), CN_ERR_CONSTRAINT));
-    // A change moves the entry; the freed value goes to another owner in the same transaction.
+    // A change moves the entry, and the freed value goes to another owner in the same transaction.
     txn = begin_stmt(test);
     CN_CHECK(txn != nullptr && set_uid(txn, member1, uid, &val_b) == CN_OK);
     CN_CHECK(key_count(txn, KEY_UNIQUE, &val_a, &owner) == 0 && key_count(txn, KEY_VALUE, &val_b, &owner) == 1);
@@ -1209,8 +1326,8 @@ static void unique_keys(struct txn_test *test, int *failed)
              owner == member2);
     CN_CHECK(end_commit(test, txn));
 
-    // Two writers of one value: the one that checks second conflicts while the first is active, and once the first
-    // commits after its snapshot; afterwards the value is taken.
+    // Two writers of one value: the one that checks second conflicts while the first is active, and also once the first
+    // has committed after its snapshot. Afterwards the value is taken.
     for (uint32_t round = 0; round < 2; round++) {
         struct txn *first = begin_stmt(test), *second = begin_stmt(test);
         CN_CHECK(first != nullptr && second != nullptr && set_uid(first, member1, uid, &val_c) == CN_OK);
@@ -1221,7 +1338,7 @@ static void unique_keys(struct txn_test *test, int *failed)
     txn = begin_stmt(test);
     CN_CHECK(txn != nullptr && key_count(txn, KEY_UNIQUE, &val_c, &owner) == 1 && owner == member1);
     CN_CHECK(refused(txn, set_uid(txn, member2, uid, &val_c), CN_ERR_CONSTRAINT));
-    // A delete takes its entries; label removal too.
+    // A delete takes its entries, and so does a label removal.
     txn = begin_stmt(test);
     CN_CHECK(txn != nullptr && delete_node(txn, member1) == CN_OK && key_count(txn, KEY_UNIQUE, &val_c, &owner) == 0);
     CN_CHECK(key_count(txn, KEY_VALUE, &val_c, &owner) == 0 && set_uid(txn, member2, uid, &val_c) == CN_OK);
@@ -1229,8 +1346,8 @@ static void unique_keys(struct txn_test *test, int *failed)
     CN_CHECK(set_labels(txn, member2, labels) == CN_OK && key_count(txn, KEY_UNIQUE, &val_c, &owner) == 1);
     CN_CHECK(end_commit(test, txn));
 
-    // Cut keys forced to one 400-byte prefix and hash: different values coexist, an equal one is refused, and an
-    // active writer of another value still conflicts, its retry passing after the first commits.
+    // Cut keys forced to one 400-byte prefix and hash: different values coexist, an equal one is refused, and an active
+    // writer of another value still conflicts, with its retry passing after the first commits.
     void (*saved)(const uint8_t[16], struct fmt_hash_state *, cn_slice, bool, uint8_t[16]) = fmt_key_hash;
     fmt_key_hash = constant_hash;
     static char longs[4][600];
@@ -1258,7 +1375,7 @@ static void unique_keys(struct txn_test *test, int *failed)
     // A change whose cut key keeps its bytes is still checked.
     txn = begin_stmt(test);
     CN_CHECK(txn != nullptr && refused(txn, set_uid(txn, member4, uid, &cut[2]), CN_ERR_CONSTRAINT));
-    // Large values under the same prefix and hash compare whole.
+    // Large values under the same prefix and hash are compared whole.
     struct val_builder builders[2] = {0};
     const val_ref large[2] = {large_value(test, &builders[0], FMT_TAG_STRING, 'k', 'a'),
                               large_value(test, &builders[1], FMT_TAG_STRING, 'k', 'b')};
@@ -1314,15 +1431,17 @@ static void write_body(void *arg, uint32_t, int *failed)
     uint64_t gid = 0;
     bool gfound = false;
     CN_CHECK(store_name_find(txn, FMT_NAME_GRAPH, &gsrc, &gfound, &gid) == CN_OK && gfound);
-    uint8_t desc[FMT_INLINE_VALUE_MAX + 1];
+    static uint8_t desc[FMT_INLINE_VALUE_MAX + 1];
     uint32_t desc_len = 0;
     bool desc_lob = true;
     CN_CHECK(store_catalog_read(txn, CAT_GRAPH, gid, desc, sizeof desc, &desc_len, &desc_lob) == CN_OK && !desc_lob);
     CN_CHECK(desc_len > 1 + STORE_GRAPH_DESC_BYTES && desc[0] == FMT_TAG_BYTES);
+    // The last 9 bytes are the reserved ones, then the model.
+    CN_CHECK(base_le64(desc + desc_len - 9) == 0 && desc[desc_len - 1] == STORE_MODEL_LPG);
     bool changed = true;
     CN_CHECK(store_graph_changed(txn, G, &changed) == CN_OK && !changed);
 
-    // One id per name, kept on a second interning; sets of the same ids are one set.
+    // One id per name, kept on a second interning. Sets of the same ids are one set.
     const uint64_t person = name_id(txn, FMT_NAME_LABEL, "Person", 6);
     const uint64_t city = name_id(txn, FMT_NAME_LABEL, "City", 4);
     const uint64_t knows = name_id(txn, FMT_NAME_RTYPE, "KNOWS", 5);
@@ -1334,7 +1453,7 @@ static void write_body(void *arg, uint32_t, int *failed)
     uint64_t text_len = 0;
     CN_CHECK(store_name_prefix(txn, FMT_NAME_LABEL, person, text, 4, &text_n, &text_len) == CN_OK);
     CN_CHECK(text_n == 4 && text_len == 6 && memcmp(text, "Pers", 4) == 0);
-    // A request naming one new entry twice writes it once: the next new name takes the next id.
+    // A request that names one new entry twice writes it once, so the next new name takes the next id.
     const uint64_t pre = name_id(txn, FMT_NAME_LABEL, "pre", 3);
     const val_ref dups[2] = {{.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)"dup", 3}},
                              {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)"dup", 3}}};
@@ -1353,12 +1472,12 @@ static void write_body(void *arg, uint32_t, int *failed)
     CN_CHECK(set1 != 0 && set2 != 0 && set1 != set2 && set_id(txn, FMT_NAME_LABEL_SET, one, 1) == set1);
     const uint64_t backwards[] = {two[1], two[0]};
     CN_CHECK(store_intern_set(txn, &wst, &wait, FMT_NAME_LABEL_SET, backwards, 2, &id) == CN_ERR_ARGUMENT);
-    // A set read by position has no size limit: 5,000 ids are one set, the same one when given again, and an id out of
+    // A set read by position has no size limit: 5,000 ids are one set, and the same one when given again. An id out of
     // order is refused wherever it stands.
     uint64_t stride = 3, big_set = 0, same = 0;
     status = CN_OK;
-    while ((status = store_intern_set_each(txn, &wst, &wait, FMT_NAME_LABEL_SET, 5000, stepped_id, &stride, &big_set)) ==
-           CN_WAIT)
+    while ((status = store_intern_set_each(txn, &wst, &wait, FMT_NAME_LABEL_SET, 5000, stepped_id, &stride,
+                                           &big_set)) == CN_WAIT)
         spin(&wait);
     CN_CHECK(status == CN_OK && big_set != 0 && big_set != set1 && big_set != set2);
     wst = (struct store_wstate){0};
@@ -1379,7 +1498,7 @@ static void write_body(void *arg, uint32_t, int *failed)
     const struct base_src lsrc = base_src_slice(&long_name);
     CN_CHECK(store_name_find(txn, FMT_NAME_LABEL, &lsrc, &found, &id) == CN_OK && found && id == long_b);
 
-    // Two nodes, a relationship, a property; the counts follow.
+    // Two nodes, a relationship and a property. The counts follow.
     uint64_t node_a = 0, node_b = 0, rel = 0;
     memset(&wst, 0, sizeof wst);
     CN_CHECK(store_node_create(txn, &wst, &wait, G, set1, &node_a) == CN_OK);
@@ -1393,17 +1512,19 @@ static void write_body(void *arg, uint32_t, int *failed)
     CN_CHECK(prop_set(txn, &wst, &owner_a, pname, &ann) == CN_OK);
     struct props_seen seen = {0};
     CN_CHECK(store_element_props(txn, &owner_a, see_prop, &seen) == CN_OK && seen.n == 1 && seen.prop == pname);
-    // One property read at its own key: the value, and for a key the node lacks no value and no error.
+    // One property read at its own key gives the value. A key that the node lacks gives no value and no error.
     static uint8_t single[FMT_INLINE_VALUE_MAX + 1];
     uint32_t single_len = 0;
     bool single_lob = false, single_found = false;
     val_ref single_value;
-    CN_CHECK(store_element_prop(txn, &owner_a, pname, single, &single_len, &single_lob, &single_found) == CN_OK && single_found);
+    CN_CHECK(store_element_prop(txn, &owner_a, pname, single, &single_len, &single_lob, &single_found) == CN_OK &&
+             single_found);
     base_cursor single_cur = {single, single + single_len};
     CN_CHECK(!single_lob && val_decode(&single_cur, &single_value) && single_value.tag == FMT_TAG_STRING &&
              single_value.u.s.len == 3 && memcmp(single_value.u.s.ptr, "Ann", 3) == 0);
-    CN_CHECK(store_element_prop(txn, &owner_a, person, single, &single_len, &single_lob, &single_found) == CN_OK && !single_found);
-    // A key below the set's first one goes in front, and the set stays sorted.
+    CN_CHECK(store_element_prop(txn, &owner_a, person, single, &single_len, &single_lob, &single_found) == CN_OK &&
+             !single_found);
+    // A key below the first one of the set goes in front, and the set stays sorted.
     memset(&wst, 0, sizeof wst);
     static const uint8_t nested[] = {1, 3, FMT_TAG_OBJECT_PATH, 0, 0};
     static const val_ref row = {.tag = FMT_TAG_LIST, .u.s = {nested, sizeof nested}};
@@ -1424,7 +1545,7 @@ static void write_body(void *arg, uint32_t, int *failed)
     CN_CHECK(stat(txn, STAT_NODES, 0, 0) == 2 && stat(txn, STAT_RELS, knows, 0) == 1 &&
              stat(txn, STAT_RELS, 0, 0) == 1);
     CN_CHECK(stat(txn, STAT_PROP_VALUES, pname, 1) == 1);
-    // Setting the same property again changes no count; null removes it.
+    // Setting the same property again changes no count, and null removes it.
     memset(&wst, 0, sizeof wst);
     CN_CHECK(prop_set(txn, &wst, &owner_a, pname, &ann) == CN_OK && stat(txn, STAT_PROP_VALUES, pname, 1) == 1);
     CN_CHECK(end_commit(test, txn));
@@ -1445,34 +1566,11 @@ static void write_body(void *arg, uint32_t, int *failed)
     CN_CHECK(store_element_props(txn, &owner_b, see_prop, &seen) == CN_ERR_ENTITY_NOT_FOUND);
     CN_CHECK(store_element_prop(txn, &owner_b, pname, single, &single_len, &single_lob, &single_found) ==
              CN_ERR_ENTITY_NOT_FOUND);
-    CN_CHECK(store_element_prop(txn, &owner_a, pname, single, &single_len, &single_lob, &single_found) == CN_OK && !single_found);
-    // A row with no declared constraint passes.
-    uint8_t image[8] = {0};
-    for (uint32_t i = 0; i < 8; i++) image[i] = (uint8_t)(set1 >> (8 * i));
-    const cn_slice img = {image, sizeof image};
-    const struct base_src isrc = base_src_slice(&img);
-    CN_CHECK(store_check_row(txn, &owner_a, &isrc, nullptr) == CN_OK);
-    // NOT NULL on Person.name in this graph applies; one in another graph does not.
-    const uint64_t nn_name = name_id(txn, FMT_NAME_SCHEMA, "person_name_set", 15);
-    const uint64_t nn_other = name_id(txn, FMT_NAME_SCHEMA, "elsewhere", 9);
-    CN_CHECK(nn_name != 0 && nn_other != 0);
-    CN_CHECK(put_not_null(txn, nn_name, G, person, pname) && put_not_null(txn, nn_other, 999, person, 12345));
-    CN_CHECK(store_check_row(txn, &owner_a, &isrc, nullptr) == CN_ERR_CONSTRAINT);
-    static struct base_error err;
-    CN_CHECK(store_check_row(txn, &owner_a, &isrc, &err) == CN_ERR_CONSTRAINT && err.code == CN_ERR_CONSTRAINT);
-    CN_CHECK(err.name_len == 15 && memcmp(err.names[0], "person_name_set", 15) == 0);
-    uint8_t full[64];
-    struct test_sink sink = {{test_write}, full, 0};
-    memcpy(full, image, 8);
-    for (uint32_t i = 0; i < 8; i++) full[8 + i] = (uint8_t)(pname >> (8 * i));
-    sink.len = 16;
-    CN_CHECK(val_encode(&ann, &sink.sink) == CN_OK);
-    const cn_slice fimg = {full, sink.len};
-    const struct base_src fsrc = base_src_slice(&fimg);
-    CN_CHECK(store_check_row(txn, &owner_a, &fsrc, nullptr) == CN_OK);
+    CN_CHECK(store_element_prop(txn, &owner_a, pname, single, &single_len, &single_lob, &single_found) == CN_OK &&
+             !single_found);
     CN_CHECK(end_commit(test, txn));
 
-    // Named graphs: CREATE twice fails unless SILENT; DROP removes the quads and the graph.
+    // Named graphs: CREATE twice fails unless SILENT, and DROP removes the quads and the graph.
     txn = begin_stmt(test);
     CN_CHECK(txn != nullptr);
     bool fresh = false;
@@ -1506,8 +1604,12 @@ static void write_body(void *arg, uint32_t, int *failed)
     large_list(test, &owner_a, failed);
     unique_keys(test, failed);
     foreign_keys(test, failed);
+    not_null(test, failed);
+    search_indexes(test, failed);
     pmeta_delete(test, failed);
     endpoint_rules(test, failed);
+    conflict_frees(test, failed);
+    large_not_installed(test, failed);
 }
 
 CN_TEST(u_store_write_paths)
@@ -1532,7 +1634,7 @@ CN_TEST(u_store_write_paths)
 
 enum : uint64_t { BUILT = 300, BUILD_G = 200 };
 
-/* The KS_TREEDIR rows and owner publication a checkpoint commit installs, as ckpt's leader would. */
+/* The KS_TREEDIR rows and the owner publication that a checkpoint commit installs, as ckpt's leader would. */
 static bool install_published(struct txn_test *test, struct txn *txn)
 {
     uint64_t owner = 0, n = 0;
@@ -1584,7 +1686,7 @@ static cn_status build_end(struct store_tree_build *build, struct store_tree_ref
     return status;
 }
 
-/* The pages owner's KS_STAGED runs hold, over all its builds. */
+/* The pages that the KS_STAGED runs of owner hold, over all its builds. */
 static uint64_t staged_pages(struct txn_test *test, uint64_t owner)
 {
     static bt_cursor cur;
@@ -1605,7 +1707,8 @@ static uint64_t staged_pages(struct txn_test *test, uint64_t owner)
     return pages;
 }
 
-/* A build aborted beside the transaction's other builds gives back every page it staged; theirs stay. */
+/* A build aborted beside the other builds of the transaction gives back every page that it staged, while theirs
+ * stay. */
 static void build_dropped(struct txn_test *test, struct txn *txn, int *failed)
 {
     uint64_t owner = 0, n = 0;
@@ -1623,7 +1726,7 @@ static void build_dropped(struct txn_test *test, struct txn *txn, int *failed)
         store_key_ids(&key, FMT_KS_HIST, (const uint64_t[]){BUILD_G + 1, node}, 2);
         CN_CHECK(build_add(&dropped, store_key_slice(&key), (cn_slice){bytes, sizeof bytes}) == CN_OK);
     }
-    // A large value's runs go under the build too.
+    // The runs of a large value go under the build too.
     struct val_builder builder;
     const val_ref large = large_value(test, &builder, FMT_TAG_BYTES, 'd', 'e');
     struct store_key key;
@@ -1638,8 +1741,34 @@ static void build_dropped(struct txn_test *test, struct txn *txn, int *failed)
     CN_CHECK(store_tree_build_abort(&dropped, &wait) == CN_OK);
 }
 
+/* A rollback gives back the pages of a finished build, also when the build was going to be published. */
+static void build_rolled_back(struct txn_test *test, bool publish, int *failed)
+{
+    static struct store_tree_build hist;
+    struct txn *txn = begin_stmt(test);
+    CN_CHECK(txn != nullptr && store_tree_build_open(txn, FMT_KS_HIST, BUILD_G + 2, 0, &hist) == CN_OK);
+    static uint8_t bytes[2 + 120];
+    bytes[0] = FMT_TAG_BYTES;
+    bytes[1] = 120;
+    for (uint64_t node = 1; node <= BUILT; node++) {
+        struct store_key key;
+        store_key_ids(&key, FMT_KS_HIST, (const uint64_t[]){BUILD_G + 2, node}, 2);
+        CN_CHECK(build_add(&hist, store_key_slice(&key), (cn_slice){bytes, sizeof bytes}) == CN_OK);
+    }
+    struct store_tree_ref built;
+    CN_CHECK(build_end(&hist, &built) == CN_OK);
+    if (publish) CN_CHECK(store_tree_publish(txn, &built, 1) == CN_OK);
+    uint64_t owner = 0, n = 0;
+    txn_tree_fn *tree = nullptr;
+    void *ctx = nullptr;
+    txn_publish_get(txn, &owner, &n, &tree, &ctx);
+    CN_CHECK(owner != 0 && staged_pages(test, owner) > 0);
+    txn_rollback(txn);
+    CN_CHECK(staged_pages(test, owner) == 0);
+}
+
 /* A packed KS_NPROP tree with row summaries and a slotted KS_HIST tree, built in one transaction and published by its
- * commit, read back through the merged stream. */
+ * commit, are read back through the merged stream. */
 static void build_body(void *arg, uint32_t, int *failed)
 {
     struct txn_test *test = arg;
@@ -1665,7 +1794,7 @@ static void build_body(void *arg, uint32_t, int *failed)
         const uint8_t bytes[4] = {FMT_TAG_BYTES, 2, (uint8_t)node, (uint8_t)(node >> 8)};
         CN_CHECK(build_add(&hist, store_key_slice(&key), (cn_slice){bytes, sizeof bytes}) == CN_OK);
     }
-    // A temp large value is copied into the tree; a slice that is not one is refused.
+    // A temp large value is copied into the tree, and a slice that is not one is refused.
     static struct val_builder builder;
     const val_ref large = large_value(test, &builder, FMT_TAG_BYTES, 'b', 'c');
     lob_loc temp;
@@ -1736,6 +1865,8 @@ static void build_body(void *arg, uint32_t, int *failed)
     CN_CHECK(lob_read(bt_test_pool(&test->b), test->b.s.sm, &loc, stored.len - 1, &last, 1, &n) == CN_OK && n == 1 &&
              last == 'c');
     CN_CHECK(end_commit(test, txn));
+    build_rolled_back(test, false, failed);
+    build_rolled_back(test, true, failed);
 }
 
 CN_TEST(u_store_tree_build)
@@ -1781,7 +1912,7 @@ static bool name_known(struct txn *txn, const uint8_t *name, uint32_t len)
 
 enum : uint32_t { SPILL_N = 40, SPILL_LEN = 100, LARGE_LEN = 3000, LARGE_SET = 200 };
 
-/* Names of SPILL_LEN bytes, past a ticket's inline bytes together: prefix, then the index. */
+/* Names of SPILL_LEN bytes, which together go past the inline bytes of a ticket: prefix, then the index. */
 static void spill_names(char names[SPILL_N][SPILL_LEN], val_ref *vals, char prefix)
 {
     for (uint32_t i = 0; i < SPILL_N; i++) {
@@ -1799,7 +1930,7 @@ static void intern_body(void *arg, uint32_t, int *failed)
     struct sch_wait_desc wait = {0};
     const uint64_t extents = extents_used(test);
 
-    // New ids in submission order; a name twice in one request is written once.
+    // New ids come in submission order. A name given twice in one request is written once.
     struct txn *txn = begin_stmt(test);
     CN_CHECK(txn != nullptr);
     const val_ref order[4] = {{.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)"o1", 2}},
@@ -1810,7 +1941,7 @@ static void intern_body(void *arg, uint32_t, int *failed)
     CN_CHECK(intern_n(txn, &wst, FMT_NAME_LABEL, order, 4, ids) == CN_OK);
     CN_CHECK(ids[1] == ids[0] + 1 && ids[2] == ids[0] && ids[3] == ids[0] + 2);
 
-    // A request past the inline bytes spills to a temp stream, read back in order and dropped.
+    // A request past the inline bytes spills to a temp stream, which is read back in order and dropped.
     static char names[SPILL_N][SPILL_LEN];
     val_ref vals[SPILL_N];
     spill_names(names, vals, 's');
@@ -1832,7 +1963,7 @@ static void intern_body(void *arg, uint32_t, int *failed)
     uint64_t text_len = 0;
     CN_CHECK(store_name_prefix(txn, FMT_NAME_LABEL, large_b, text, sizeof text, &text_n, &text_len) == CN_OK);
     CN_CHECK(text_n == sizeof text && text_len == LARGE_LEN && memcmp(text, large[1], sizeof text) == 0);
-    // Names read back whole by id; an unknown id is not found and a set is not a name.
+    // Names are read back whole by id. An unknown id is not found, and a set is not a name.
     static uint8_t whole[LARGE_LEN];
     struct test_sink sink = {{test_write}, whole, 0};
     CN_CHECK(store_name_get(txn, FMT_NAME_LABEL, large_b, &sink.sink) == CN_OK && sink.len == LARGE_LEN &&
@@ -1855,7 +1986,7 @@ static void intern_body(void *arg, uint32_t, int *failed)
     CN_CHECK(name_id(txn, FMT_NAME_LABEL, "w1", 2) != 0 && atomic_load(&commit_calls) == calls + 2);
     CN_CHECK(end_commit(test, txn));
 
-    // A statement dropped while its ticket is queued: the task skips and frees it, and serves the next one.
+    // A statement dropped while its ticket is queued: the task skips and frees the ticket, and serves the next one.
     struct txn *sys = nullptr;
     CN_CHECK(txn_system_begin(test->mgr, &sys) == CN_OK);
     txn = begin_stmt(test);
@@ -1870,7 +2001,8 @@ static void intern_body(void *arg, uint32_t, int *failed)
     CN_CHECK(!name_known(txn, (const uint8_t *)names[0], SPILL_LEN));
     CN_CHECK(tickets_free(test) && extents_used(test) == extents);
 
-    // One dropped while the task commits its entries: the entries stay, the ticket is freed after the commit.
+    // A statement dropped while the task commits its entries: the entries stay, and the ticket is freed after the
+    // commit.
     struct txn *dropped = begin_stmt(test);
     CN_CHECK(dropped != nullptr);
     atomic_store(&commit_parked, 0);
@@ -1878,7 +2010,7 @@ static void intern_body(void *arg, uint32_t, int *failed)
     memset(&wst, 0, sizeof wst);
     const val_ref held = {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)"held", 4}};
     CN_CHECK(store_intern_n(dropped, &wst, &wait, FMT_KS_NAMES, FMT_NAME_LABEL, 0, 0, &held, 1, ids) == CN_WAIT);
-    while (atomic_load(&commit_parked) == 0) SwitchToThread();
+    while (atomic_load(&commit_parked) == 0) cn_test_yield();
     txn_rollback(dropped);
     atomic_fetch_add(&hold_word, 1);
     sch_wake(test->env.sch, &hold_word);
@@ -1955,9 +2087,9 @@ static bool id_holder(struct txn *txn, uint8_t kind, const val_ref *id, uint64_t
     return true;
 }
 
-/* User ids (06-model.md, 07-mvcc.md): "@id" is reserved at creation; an id finds its element, moves with a change,
- * leaves with a delete and is then free; a second holder is refused and a concurrent one conflicts; cut twins are told
- * apart by their full ids; relationships keep their own ids. */
+/* User ids (06-model.md, 07-mvcc.md): "@id" is reserved at creation. An id finds its element, moves with a change,
+ * leaves with a delete and is then free. A second holder is refused and a concurrent one conflicts. Cut twins are told
+ * apart by their full ids, and relationships keep their own ids. */
 static void userid_body(void *arg, uint32_t, int *failed)
 {
     struct txn_test *test = arg;
@@ -1992,7 +2124,7 @@ static void userid_body(void *arg, uint32_t, int *failed)
     CN_CHECK(id_holder(txn, FMT_TAG_NODE, &one, &got) && got == node_a &&
              id_holder(txn, FMT_TAG_RELATIONSHIP, &one, &got) && got == rel);
     CN_CHECK(set_id_of(txn, &owner_a, &one) == CN_OK && end_commit(test, txn));
-    // A second holder is refused; a change moves the id; a delete frees it for a new element.
+    // A second holder is refused, a change moves the id, and a delete frees the id for a new element.
     txn = begin_stmt(test);
     CN_CHECK(txn != nullptr && refused(txn, set_id_of(txn, &owner_b, &one), CN_ERR_CONSTRAINT));
     txn = begin_stmt(test);

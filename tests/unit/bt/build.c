@@ -1,5 +1,5 @@
-/* Bulk builds, slotted and packed, read back and checked full; leaves-only builds spliced into a tree; trees freed from
- * the left; large values in the database and in the temp file. */
+/* Bulk builds, slotted and packed, read back and checked in full. Also leaves-only builds spliced into a tree, trees
+ * freed from the left, and large values in the database and in the temp file. */
 #include "bt_test.h"
 
 enum : uint32_t { TREE_ID = 91, KEY_BYTES = 600 };
@@ -11,8 +11,8 @@ static uint32_t rd16(const uint8_t *ptr)
     return (uint32_t)ptr[0] | (uint32_t)ptr[1] << 8;
 }
 
-/* The leaves of a tree in key order, by a walk of copies; calls leaf for each one with its next sibling's first
- * cell size, 0 for the last. */
+/* The leaves of a tree in key order, by a walk of copies. Calls leaf for each one with the size of the first cell of
+ * its next sibling, or 0 for the last leaf. */
 static uint8_t walk_copies[40][FMT_PAGE_SIZE];
 
 struct leaves {
@@ -45,7 +45,6 @@ static uint32_t first_size(const uint8_t *page, bool packed)
     return fmt_leaf_cell_decode(&cur, &cell) ? 2 + 4 + (uint32_t)cell.key.len + (uint32_t)cell.value.len : 0;
 }
 
-// NOLINTNEXTLINE(misc-no-recursion): one call per tree level
 static bool leaves_walk(struct bt_test *test, const bt_tree *tree, fmt_pref pref, uint32_t level, uint32_t height,
                         struct leaves *out)
 {
@@ -127,7 +126,7 @@ static void build_body(void *arg, uint32_t, int *failed)
         CN_CHECK(bt_next(&cur) == (id + 1 < n ? CN_OK : CN_EOF));
     }
     bt_cursor_close(&cur);
-    // A point write into the built tree splits a full leaf; publication then retirement drops every staged row.
+    // A point write into the built tree splits a full leaf. Publication, then retirement, drops every staged row.
     CN_CHECK(bt_test_put(test, &tree, bt_test_key(kbuf, 77, 1, 0), bt_test_val(vbuf, 1, 0, 100), BT_PUT_UPSERT) ==
              CN_OK);
     CN_CHECK(bt_test_publish_owner(test, owner) == CN_OK);
@@ -174,7 +173,7 @@ static void packed_body(void *arg, uint32_t, int *failed)
     CN_CHECK(bt_build_end(&bld, &tree) == CN_OK && tree.ref.n_entries == n);
     struct leaves *lvs = &leaves_scratch;
     CN_CHECK(leaves_of(test, &tree, lvs) && lvs->not_full == 0 && lvs->min_children >= 3);
-    // Every row once and in order, block by block.
+    // Every row once, in order, block-by-block.
     uint8_t zero[16] = {0};
     CN_CHECK(bt_seek(&cur, bt_test_pool(test), test->s.sm, &tree, (cn_slice){zero, 16}, BT_GE) == CN_OK);
     uint64_t id = 0;
@@ -197,7 +196,7 @@ static void packed_body(void *arg, uint32_t, int *failed)
     for (uint32_t row = 0; row < out.n_rows; row++) found = found || out.columns[1][row] == want * 3;
     CN_CHECK(found);
     bt_cursor_close(&cur);
-    // A block out of order, or of another keyspace, is refused.
+    // A block that is out of order, or of another keyspace, is refused.
     CN_CHECK(bt_build_begin(&bld, &test->ctx, &test->meta, test->s.sm, owner, FMT_KS_LABEL, FMT_PAGE_LEAF_PACKED, 2, 2,
                             TREE_ID, false) == CN_OK);
     label_block(&block, 1000, 10);
@@ -211,7 +210,7 @@ static void packed_body(void *arg, uint32_t, int *failed)
 }
 
 /* A walk that copies its leaves and their parents stands on the same leaves, in the same order, as one that descends
- * for each. The second column is random, so that the leaves need several parents. */
+ * for each leaf. The second column is random, so that the leaves need several parents. */
 static void copied_body(void *arg, uint32_t, int *failed)
 {
     struct bt_test *test = arg;
@@ -242,7 +241,7 @@ static void copied_body(void *arg, uint32_t, int *failed)
         fmt_pref want_leaf, got_leaf;
         cn_slice want_upper, got_upper;
         bool want_last = false, got_last = false;
-        // A release between step and decode must re-seek to this block, not the last key from the descent.
+        // A release between step and decode must re-seek to this block, not to the last key from the descent.
         if (id == 2 * 128) atomic_fetch_add(&test->s.sm->release_gen, 1);
         CN_CHECK(bt_block_copy(&copied, &block, &copies, nullptr) == CN_OK);
         for (uint32_t row = 0; row < block.n_rows; row++, id++) CN_CHECK(block.columns[0][row] == id);
@@ -276,7 +275,7 @@ static void check_signature(struct bt_test *test, uint16_t tag, int *failed)
     const uint8_t arity = fmt_keyspace(tag)->arity;
     CN_CHECK(bt_build_begin(&bld, &test->ctx, &test->meta, test->s.sm, owner, tag, FMT_PAGE_LEAF_PACKED, arity, 4,
                             TREE_ID, false) == CN_OK);
-    // Subject s has predicates 2s and 2s + 1 only, and spans a leaf or two.
+    // Subject s has only the predicates 2s and 2s + 1, and spans a leaf or two.
     const uint64_t n = 200000;
     for (uint64_t id = 0; id < n; id += 100) {
         memset(&block, 0, sizeof block);
@@ -344,7 +343,7 @@ static void nprop_block(struct fmt_block *block, struct fmt_summary *sums, uint6
     }
 }
 
-/* A probe for value v over the whole tree: the row holding v is never skipped. */
+/* A probe for value v over the whole tree: the row that holds v is never skipped. */
 static bool probe_value(struct bt_test *test, const bt_tree *tree, uint64_t want, uint16_t column, uint32_t *skipped)
 {
     static bt_cursor cur;
@@ -376,7 +375,7 @@ static void value_summary_body(void *arg, uint32_t, int *failed)
     static struct fmt_summary sums[FMT_BLOCK_ROWS_MAX];
     const uint64_t n = 60000;
     uint64_t owner = bt_test_owner(test);
-    // The caller's summaries are required for KS_NPROP, refused elsewhere, and must be kinds 0 to 3 that encode.
+    // The caller's summaries are required for KS_NPROP and refused elsewhere, and must be of kinds 0 to 3 that encode.
     for (uint32_t bad = 0; bad < 4; bad++) {
         uint16_t keyspace = bad == 1 ? FMT_KS_LABEL : FMT_KS_NPROP;
         CN_CHECK(bt_build_begin(&bld, &test->ctx, &test->meta, test->s.sm, owner, keyspace, FMT_PAGE_LEAF_PACKED, 2, 2,
@@ -400,12 +399,13 @@ static void value_summary_body(void *arg, uint32_t, int *failed)
     }
     bt_tree tree;
     CN_CHECK(bt_build_end(&bld, &tree) == CN_OK && tree.ref.n_entries == n && tree.ref.height >= 2);
-    // Kind 3 skips every leaf of property 1 but the one holding v, and nothing on another column.
+    // Kind 3 skips every leaf of property 1 except the one that holds v, and skips nothing on another column.
     uint32_t skipped = 0;
     CN_CHECK(probe_value(test, &tree, 31234, 2, &skipped) && skipped > 0);
     uint32_t prop1_skips = skipped;
     CN_CHECK(probe_value(test, &tree, 31234, 1, &skipped) && skipped == 0);
-    // Only the leaves of property 1 skip: kind 1 bounds are not read, and a leaf of both kinds has no summary.
+    // Only the leaves of property 1 are skipped: the bounds of kind 1 are not read, and a leaf of both kinds has no
+    // summary.
     CN_CHECK(probe_value(test, &tree, 5000, 2, &skipped) && skipped == prop1_skips + 1);
     CN_CHECK(probe_value(test, &tree, 45000, 2, &skipped) && skipped == prop1_skips + 1);
     CN_CHECK(bt_test_publish_owner(test, owner) == CN_OK);
@@ -419,7 +419,38 @@ CN_TEST(u_bt_value_summary)
     bt_test_stop(test);
 }
 
-/* KS_STAGED runs of one build of owner: their count and pages. */
+/* A freeze pending at the end of a build: the call made again after the wait returns the tree of the first. */
+static void end_wait_body(void *arg, uint32_t, int *failed)
+{
+    struct bt_test *test = arg;
+    static struct bt_builder bld;
+    static uint8_t kbuf[KEY_BYTES], vbuf[1024];
+    CN_CHECK(bt_build_begin(&bld, &test->ctx, &test->meta, test->s.sm, bt_test_owner(test), 0, FMT_PAGE_LEAF_SLOTTED, 0,
+                            0, TREE_ID, false) == CN_OK);
+    for (uint64_t id = 0; id < 60; id++)
+        CN_CHECK(bt_build_add(&bld, bt_test_key(kbuf, id, 0, 0), bt_test_val(vbuf, id, 0, 200), false) == CN_OK);
+    bt_tree tree;
+    atomic_store(&test->s.gate.freeze_pending, 1);
+    CN_CHECK(bt_build_end(&bld, &tree) == CN_WAIT && bld.wait.word == &test->s.gate.freeze_pending);
+    atomic_store(&test->s.gate.freeze_pending, 0);
+    CN_CHECK(bt_build_end(&bld, &tree) == CN_OK && tree.ref.height == 2 && tree.ref.n_entries == 60);
+    static bt_cursor cur;
+    uint32_t rows = 0;
+    cn_status status = bt_seek(&cur, bt_test_pool(test), test->s.sm, &tree, bt_test_key(kbuf, 0, 0, 0), BT_GE);
+    for (; status == CN_OK; status = bt_next(&cur)) rows++;
+    bt_cursor_close(&cur);
+    CN_CHECK(status == CN_EOF && rows == 60);
+}
+
+CN_TEST(u_bt_build_end_wait)
+{
+    struct bt_test *test = &build_test;
+    CN_CHECK(bt_test_start(test, 1, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test->s.base, 1, end_wait_body, test));
+    bt_test_stop(test);
+}
+
+/* The KS_STAGED runs of one build of owner: their count and their pages. */
 static uint64_t staged_pages(struct bt_test *test, uint64_t owner, uint64_t build, uint64_t *runs)
 {
     static bt_cursor cur;
@@ -477,9 +508,9 @@ static void build_reclaim_body(void *arg, uint32_t, int *failed)
     uint64_t runs = 0, freed = test->s.sm->free_pages - free_before;
     CN_CHECK(staged_pages(test, owner, 2, &runs) == 0 && runs == 0);
     CN_CHECK(staged_pages(test, owner, 1, &runs) == kept_pages && runs == runs_kept);
-    // Each run's edit may copy a meta path; no more than the build's pages come back.
+    // The edit of each run may copy a meta path. No more than the build's pages come back.
     CN_CHECK(freed <= gone_pages && freed + runs_gone * (test->meta.tree.ref.height + 2) >= gone_pages);
-    // The freed pages are taken again by new writes, and the kept tree still reads back.
+    // New writes take the freed pages again, and the kept tree still reads back.
     bt_tree other;
     const struct fmt_tree_ref empty = {.leaf_kind = FMT_PAGE_LEAF_SLOTTED};
     bt_tree_init(&other, &empty, TREE_ID + 1, 0);
@@ -500,9 +531,9 @@ static void build_reclaim_body(void *arg, uint32_t, int *failed)
     CN_CHECK(bt_test_publish_owner(test, owner) == CN_OK);
 }
 
-/* A forward walk reads ahead from the second leaf it leaves: at each leaf it enters after that, the next leaf of the
- * same parent is in the pool or being read before the cursor reaches it. One leaf left, or a seek, reads nothing
- * ahead. */
+/* A forward walk reads ahead from the second leaf it leaves: at each leaf that it enters after that, the next leaf of
+ * the same parent is in the pool or being read before the cursor reaches it. Leaving a single leaf, or seeking, reads
+ * nothing ahead. */
 static void ahead_body(void *arg, uint32_t, int *failed)
 {
     enum : uint32_t { LEAVES_MAX = 1024 };
@@ -553,7 +584,7 @@ static void ahead_body(void *arg, uint32_t, int *failed)
     }
     bt_cursor_close(&cur);
     CN_CHECK(status == CN_EOF && rows == n + 0u && ahead_seen > n_leaves / 2);
-    // A seek into the middle reads its own leaf alone.
+    // A seek into the middle reads only its own leaf.
     for (uint32_t i = 0; i < n_leaves; i++) CN_CHECK(buf_test_evicts(pool, slot, leaf[i]));
     CN_CHECK(bt_seek(&cur, pool, test->s.sm, &tree, bt_test_key(kbuf, n / 2, 0, 0), BT_GE) == CN_OK);
     uint32_t resident = 0;
@@ -610,7 +641,8 @@ static int key_order(cn_slice lhs, cn_slice rhs)
     return cmp != 0 ? cmp : (lhs.len < rhs.len ? -1 : lhs.len > rhs.len);
 }
 
-/* Replaces the leaves of [from, to), two old leaf boundaries, by leaves of every id step 5 in that range. */
+/* Replaces the leaves of [from, to), which are two old leaf boundaries, with leaves of every id in that range at step
+ * 5. */
 static void splice_range(struct bt_test *test, bt_tree *tree, cn_slice from, cn_slice dst, int *failed)
 {
     static struct bt_builder bld;
@@ -644,7 +676,7 @@ static void splice_body(void *arg, uint32_t, int *failed)
     static struct bt_builder bld;
     static uint8_t kbuf[KEY_BYTES], vbuf[1024], key4[KEY_BYTES], k10[KEY_BYTES], k14[KEY_BYTES];
     static bt_cursor cur;
-    // A base tree of ids 0, 10, 20, ... built whole, of one inner page.
+    // A base tree of ids 0, 10, 20, ..., built whole, with one inner page.
     uint64_t owner = bt_test_owner(test);
     CN_CHECK(bt_build_begin(&bld, &test->ctx, &test->meta, test->s.sm, owner, 0, FMT_PAGE_LEAF_SLOTTED, 0, 0, TREE_ID,
                             false) == CN_OK);
@@ -656,7 +688,7 @@ static void splice_body(void *arg, uint32_t, int *failed)
     cn_slice key_b4 = root_key(test, &tree, 4, key4), b10 = root_key(test, &tree, 10, k10),
              b14 = root_key(test, &tree, 14, k14);
     CN_CHECK(key_b4.len > 0 && b10.len > 0 && b14.len > 0);
-    // From the first entry, and from inside the page, where the first new leaf takes the old key.
+    // Splices from the first entry, and from inside the page, where the first new leaf takes the old key.
     splice_range(test, &tree, (cn_slice){kbuf, 0}, key_b4, failed);
     if (*failed) return;
     bt_test_publish(test);
@@ -721,6 +753,50 @@ CN_TEST(u_bt_splice_free)
     CN_CHECK(bt_test_start(test, 1, 0) == CN_OK);
     CN_CHECK(buf_test_run(&test->s.base, 1, splice_body, test));
     CN_CHECK(buf_test_run(&test->s.base, 1, free_body, test));
+    bt_test_stop(test);
+}
+
+/* The rows of a tree until its root splits; that tree with one row less has a root too full to take one more child. */
+static cn_status rows_put(struct bt_test *test, bt_tree *tree, uint64_t max, uint64_t *n)
+{
+    static uint8_t kbuf[KEY_BYTES], vbuf[1024];
+    const struct fmt_tree_ref empty = {.leaf_kind = FMT_PAGE_LEAF_SLOTTED};
+    bt_tree_init(tree, &empty, TREE_ID, 0);
+    for (*n = 0; *n < max && tree->ref.height < 3; ++*n)
+        CN_TRY(bt_test_put(test, tree, bt_test_key(kbuf, *n, 0, 0), bt_test_val(vbuf, *n, 0, 900), BT_PUT_UPSERT));
+    return CN_OK;
+}
+
+static void free_full_body(void *arg, uint32_t, int *failed)
+{
+    struct bt_test *test = arg;
+    static struct bt_free_plan plan;
+    bt_tree tree;
+    uint64_t split = 0, n = 0;
+    CN_CHECK(rows_put(test, &tree, UINT64_MAX, &split) == CN_OK && tree.ref.height == 3);
+    CN_CHECK(rows_put(test, &tree, split - 1, &n) == CN_OK && tree.ref.height == 2);
+    const uint64_t pages = atomic_load(&tree.n_pages);
+    uint64_t freed = 0;
+    struct sm_edit *edit = &test->s.edit;
+    for (bool done = false; !done;) {
+        CN_CHECK(bt_free_tree_plan(&test->ctx, &tree, test->s.sm, 64, &plan) == CN_OK);
+        CN_CHECK(freed != 0 || (plan.n_pages == 64 && !plan.whole));
+        CN_CHECK(bt_test_begin(test, edit, &tree, 2) == CN_OK);
+        CN_CHECK(bt_test_end(test, edit,
+                             bt_free_tree_step(bt_test_pool(test), test->s.sm, &test->meta, edit, &tree, &plan,
+                                               &done)) == CN_OK);
+        freed += plan.n_pages;
+        CN_CHECK(atomic_load(&tree.n_pages) == pages - freed);
+        bt_free_plan_drop(&plan);
+    }
+    CN_CHECK(tree.ref.root.page_id == 0 && freed == pages);
+}
+
+CN_TEST(u_bt_free_full_root)
+{
+    struct bt_test *test = &build_test;
+    CN_CHECK(bt_test_start(test, 1, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test->s.base, 1, free_full_body, test));
     bt_test_stop(test);
 }
 
@@ -807,7 +883,7 @@ static cn_status synth_lob(struct bt_test *test, uint64_t len, uint8_t depth, lo
     CN_TRY(synth_page(test, edit, FMT_PAGE_LOB_DATA, body, LOB_DATA, 0, &full[0]));
     for (uint32_t i = 0; i < tail; i++) body[i] = (uint8_t)(i * 11 + 5);
     CN_TRY(synth_page(test, edit, FMT_PAGE_LOB_DATA, body, (uint32_t)tail, 0, &last[0]));
-    // Bases of the rightmost path, top down, then the pages bottom up.
+    // The bases of the rightmost path, top down, then the pages, bottom up.
     uint64_t base[9] = {0}, span = 1, count[9] = {0};
     for (uint32_t j = 1; j < depth; j++) span *= FAN;
     for (uint32_t j = depth; j >= 1; j--) {
@@ -871,8 +947,8 @@ CN_TEST(u_lob_random_access)
     bt_test_stop(test);
 }
 
-/* Large values written for two builds of one owner stage under their build: reclaiming the aborted build frees its
- * value's runs, and the other value still reads back. */
+/* Large values written for two builds of one owner are staged under their build. Reclaiming the aborted build frees the
+ * runs of its value, and the other value still reads back. */
 static void lob_reclaim_body(void *arg, uint32_t, int *failed)
 {
     struct bt_test *test = arg;
@@ -895,7 +971,7 @@ static void lob_reclaim_body(void *arg, uint32_t, int *failed)
     uint64_t pages[3];
     for (uint64_t build = 0; build <= 2; build++) pages[build] = staged_pages(test, owner, build, &runs[build]);
     CN_CHECK(runs[0] == 0 && pages[1] * FMT_PAGE_SIZE >= len && pages[2] * FMT_PAGE_SIZE >= len);
-    // Each value's last runs were trimmed under its build: the rows count only pages written.
+    // The last runs of each value were trimmed under its build, so the rows count only the pages written.
     CN_CHECK(pages[1] < runs[1] * 64 && pages[2] < runs[2] * 64);
     bt_test_publish(test);
     uint64_t free_before = test->s.sm->free_pages;
@@ -940,7 +1016,7 @@ static void temp_body(void *arg, uint32_t, int *failed)
         tmp_space_stats(test->temp, &now);
         CN_CHECK(now.extents_used == start.extents_used);
     }
-    // Values that fill the temp file fail part way at different points; the abort gives back every extent.
+    // Values that fill the temp file fail part way, at different points. The abort gives back every extent.
     for (uint32_t i = 0; i < 4; i++) {
         CN_CHECK(lob_write_begin(&writer, &target, FMT_TAG_BYTES) == CN_OK);
         cn_status status = lob_fill(&writer, (3ull << 20) + (size_t)i * 300000, &rng);
@@ -960,7 +1036,7 @@ CN_TEST(u_lob_temp_drop)
     bt_test_stop(test);
 }
 
-/* An upsert and a delete over entries holding large values each free the old value once, in their edit; the release
+/* An upsert and a delete over entries that hold large values each free the old value once, in their edit. The release
  * then gives back every page of it. */
 static void replace_body(void *arg, uint32_t, int *failed)
 {
@@ -982,7 +1058,7 @@ static void replace_body(void *arg, uint32_t, int *failed)
         uint8_t val[32];
         base_wcursor out = {val, val + 32};
         CN_CHECK(fmt_lob_encode(&loc.lob, &out));
-        // The install and the publication of the value's owner in one edit.
+        // The install and the publication of the value's owner, in one edit.
         struct sm_edit *edit = &test->s.edit;
         CN_CHECK(bt_test_begin(test, edit, &tree, 2) == CN_OK);
         cn_status status = bt_put(bt_test_pool(test), test->s.sm, edit, &tree, bt_test_key(kbuf, 1, 0, 0),
@@ -1004,7 +1080,7 @@ static void replace_body(void *arg, uint32_t, int *failed)
         CN_CHECK(bt_test_release(test) == CN_OK);
         CN_CHECK(bt_test_freed(test, &rows, &lobs) == CN_OK && lobs == 0);
     }
-    // Every page of both values came back, short of what the trees and the map still hold.
+    // Every page of both values came back, except for what the trees and the map still hold.
     CN_CHECK(test->s.sm->free_pages + 40 >= free_start);
 }
 
@@ -1016,7 +1092,8 @@ CN_TEST(u_bt_lob_replace_frees)
     bt_test_stop(test);
 }
 
-/* Keys of cells first and last of the level-1 page that holds probe, copied; last stops at the page's last cell. */
+/* Copies the keys of cells first and last of the level-1 page that holds probe. last stops at the last cell of the
+ * page. */
 static bool level1_keys(struct bt_test *test, const bt_tree *tree, cn_slice probe, uint32_t first, uint32_t last,
                         uint8_t *from, cn_slice *lhs, uint8_t *dst, cn_slice *rhs)
 {
@@ -1046,7 +1123,7 @@ static bool level1_keys(struct bt_test *test, const bt_tree *tree, cn_slice prob
     return true;
 }
 
-/* Every id below n once, in order, with seed 1 inside [from, to) and 0 elsewhere. */
+/* Every id below n appears once, in order, with seed 1 inside [from, to) and 0 elsewhere. */
 static bool tall_reads(struct bt_test *test, const bt_tree *tree, uint64_t n, cn_slice from, cn_slice dst)
 {
     static bt_cursor cur;
@@ -1065,8 +1142,8 @@ static bool tall_reads(struct bt_test *test, const bt_tree *tree, uint64_t n, cn
     return ok;
 }
 
-/* Keys whose separators keep their full length grow a tree to heights 5 and 6, root split by root split; at each a
- * drain splice replaces two children of a level-1 page, and every key reads back. */
+/* Keys whose separators keep their full length grow a tree to heights 5 and 6, one root split after another. At each
+ * height, a drain splice replaces two children of a level-1 page, and every key reads back. */
 static void tall_body(void *arg, uint32_t, int *failed)
 {
     struct bt_test *test = arg;
@@ -1147,7 +1224,7 @@ static bool shape_reads(struct bt_test *test, const bt_tree *tree)
 }
 
 /* The level-1 page that holds probe: its number of children, the child that holds probe, and the key of the page after
- * it, empty for the last. */
+ * it, which is empty for the last page. */
 static bool level1_upper(struct bt_test *test, const bt_tree *tree, cn_slice probe, uint32_t *n_out, uint32_t *child,
                          uint8_t *buf, cn_slice *upper)
 {
@@ -1179,7 +1256,6 @@ static bool level1_upper(struct bt_test *test, const bt_tree *tree, cn_slice pro
 /* Splices that grow a level-1 page past full and that shrink it to one child, at random places of a tree of
  * full-length separators: the page splits outside the replaced range or merges with a neighbour, and the tree keeps
  * its fanout and every key. */
-// cppcheck-suppress constParameterCallback ; CN_CHECK writes it
 static void splice_shape_body(void *arg, uint32_t, int *failed)
 {
     struct bt_test *test = arg;
@@ -1201,13 +1277,13 @@ static void splice_shape_body(void *arg, uint32_t, int *failed)
     uint32_t split = 0, shrank = 0;
     for (uint32_t round = 1; round <= 160; round++) {
         bool grow = round <= 120;
-        // Growing: the child holding a key that moves slowly through one region becomes three, so the level-1 pages
+        // Growing: the child that holds a key moving slowly through one region becomes three, so the level-1 pages
         // there fill up and split. Shrinking: all children but the first become one.
         uint64_t probe_id = grow ? 4000 + 24 * round : bt_test_rand(&rng) % SHAPE_IDS;
         cn_slice probe = bt_test_key(kbuf, probe_id, 504, 0), from = {0}, dst = {0}, upper = {0};
         uint32_t n = 0, child = 0;
         if (!level1_upper(test, &tree, probe, &n, &child, up_buf, &upper) || (grow && child == 0)) continue;
-        // A range of two children puts a split's cut next to it on either side.
+        // A range of two children puts the cut of a split next to it, on either side.
         uint32_t first = grow ? child : 1, last = first + 1 + (grow && round % 3 != 0 && first + 2 <= n);
         if (!level1_keys(test, &tree, probe, first, last, from_buf, &from, to_buf, &dst)) continue;
         if (!grow || last == n) dst = (cn_slice){to_buf, 0};
@@ -1217,7 +1293,7 @@ static void splice_shape_body(void *arg, uint32_t, int *failed)
             cn_slice key = bt_test_key(kbuf, id, 504, 0);
             count += key_order(key, from) >= 0 && (end.len == 0 || key_order(key, end) < 0);
         }
-        // Three new leaves of 2 large entries spread over the range, or one leaf of a single entry.
+        // Three new leaves of 2 large entries spread over the range, or one leaf with a single entry.
         uint32_t want = grow ? 6 : 1, step = count / want > 0 ? count / want : 1, seen = 0, len = grow ? 1000 : 1;
         uint64_t owner = bt_test_owner(test);
         CN_CHECK(bt_build_begin(&bld, &test->ctx, &test->meta, test->s.sm, owner, 0, FMT_PAGE_LEAF_SLOTTED, 0, 0,
@@ -1244,7 +1320,8 @@ static void splice_shape_body(void *arg, uint32_t, int *failed)
         bt_build_abort(&bld);
         for (bool done = false; !done;)
             CN_CHECK(bt_meta_retire_step(&test->meta, test->s.sm, edit, owner, 16, &test->wait, &done) == CN_OK);
-        // More pages than the leaves added means an inner page split; fewer than removed, a merge.
+        // More new pages than the leaves added means that an inner page split. Fewer than the leaves removed means a
+        // merge.
         int64_t delta = (int64_t)atomic_load(&tree.n_pages) - (int64_t)pages, leaves = (int64_t)n_cells - removed;
         split += delta > leaves;
         shrank += delta < leaves;
@@ -1265,7 +1342,7 @@ CN_TEST(u_bt_splice_shape)
     bt_test_stop(test);
 }
 
-/* The page id of the level-1 page whose range holds key, and with kids, its children. */
+/* The page id of the level-1 page whose range holds key and, when kids is given, its children. */
 static uint64_t level1_id(struct bt_test *test, const bt_tree *tree, cn_slice key, fmt_pref *kids, uint32_t *n_kids)
 {
     fmt_pref pref = tree->ref.root;
@@ -1289,7 +1366,8 @@ static uint64_t level1_id(struct bt_test *test, const bt_tree *tree, cn_slice ke
     return pref.page_id;
 }
 
-/* Frees the tree from its left, then releases until nothing changes: the pages still in use but meta's. */
+/* Frees the tree from its left, then releases until nothing changes. Gives the pages still in use, except those of
+ * meta. */
 static void used_after_free(struct bt_test *test, bt_tree *tree, uint64_t *used, int *failed)
 {
     static struct bt_free_plan plan;
@@ -1327,10 +1405,9 @@ static void parent_tree(struct bt_test *test, bt_tree *tree, int *failed)
     bt_test_publish(test);
 }
 
-/* Splices with no cells that empty a whole level-1 page, the leftmost, the rightmost and random ones, until the tree
- * is two levels high: each removes the page from its parent and frees it, and the tree keeps its fanout and every
- * other key. */
-// cppcheck-suppress constParameterCallback ; CN_CHECK writes it
+/* Splices with no cells that each empty a whole level-1 page, first the leftmost, then the rightmost, then random ones,
+ * until the tree is two levels high. Each splice removes the page from its parent and frees it, and the tree keeps its
+ * fanout and every other key. */
 static void splice_parent_body(void *arg, uint32_t, int *failed)
 {
     struct bt_test *test = arg;
@@ -1338,7 +1415,7 @@ static void splice_parent_body(void *arg, uint32_t, int *failed)
     static bool inside[SHAPE_IDS];
     static fmt_pref kids[FMT_PAGE_SIZE / 16];
     bt_tree tree;
-    // The same tree freed with no splice: the pages left in use without a leak.
+    // The same tree freed with no splice gives the number of pages left in use when there is no leak.
     parent_tree(test, &tree, failed);
     uint64_t kept = 0, used = 0;
     used_after_free(test, &tree, &kept, failed);

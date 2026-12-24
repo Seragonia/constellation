@@ -2,11 +2,12 @@
 
 #include "store_internal.h"
 
-/* A read moved fold_gen before the key being decided was decided: start again after the last key emitted. */
+/* The cursors lost their place, by a fold that moved fold_gen or by an error: start again after last key emitted. */
 enum : cn_status { RETRY = 0x7FFF };
 
 static bool moved(struct store_merge *merge)
 {
+    if (merge->astray) return true;
     return merge->fold_gen != nullptr && atomic_load_explicit(merge->fold_gen, memory_order_acquire) != merge->gen;
 }
 
@@ -16,14 +17,15 @@ static bool in_range(const struct store_merge *merge, cn_slice key)
     return key.len >= merge->prefix_len && memcmp(key.ptr, merge->b_key, merge->prefix_len) == 0;
 }
 
-/* Past the bound: after the last key emitted, else at or after the range start. */
+/* Whether key is past the bound: after the last key emitted if there is one, otherwise at or after the start of the
+ * range. */
 static bool past_bound(const struct store_merge *merge, cn_slice key)
 {
     int cmp = store_key_cmp(key, (cn_slice){merge->last, merge->last_len});
     return merge->emitted ? cmp > 0 : cmp >= 0;
 }
 
-/* Seeks the delta cursor to key's first version, or past its versions, and returns bt_seek's status. */
+/* Seeks the delta cursor to the first version of key, or past its versions, and returns the status of bt_seek. */
 static cn_status delta_raw_seek(struct store_merge *merge, cn_slice key, bool first)
 {
     uint8_t buf[STORE_DKEY_MAX];
@@ -37,7 +39,7 @@ static cn_status delta_raw_seek(struct store_merge *merge, cn_slice key, bool fi
                    first ? BT_GE : BT_GT);
 }
 
-/* Takes the delta cursor's entry as the next group, after a read that returned status. */
+/* Takes the entry of the delta cursor as the next group, after a read that returned status. */
 static cn_status delta_take(struct store_merge *merge, cn_status status)
 {
     merge->d_has = false;
@@ -57,8 +59,8 @@ static cn_status delta_take(struct store_merge *merge, cn_status status)
             merge->d_eof = true;
             return CN_OK;
         }
-        // A seek lands on raw keys: a key below a low bound that extends it, like k + 0x00, sorts after it with its
-        // suffix, so it is passed over.
+        // A seek lands on raw keys: a key below a low bound that extends it, like k + 0x00, sorts after it because of
+        // its suffix, so it is passed over.
         if (past_bound(merge, logical)) {
             memcpy(merge->d_key, logical.ptr, logical.len);
             merge->d_len = (uint16_t)logical.len;
@@ -85,16 +87,19 @@ static cn_status packed_key(struct store_merge *merge)
     for (uint32_t col = 0; col < blk->key_cols; col++) {
         const uint32_t width = store_col_bytes(merge->tag, col);
         uint64_t value = blk->columns[col][merge->b_row];
-        if (width == 8) base_put_le64(key + key_len, __builtin_bswap64(value));
-        else if (value <= UINT8_MAX) key[key_len] = (uint8_t)value;
-        else return CN_ERR_CORRUPT_PAGE;
+        if (width == 8)
+            base_put_le64(key + key_len, __builtin_bswap64(value));
+        else if (value <= UINT8_MAX)
+            key[key_len] = (uint8_t)value;
+        else
+            return CN_ERR_CORRUPT_PAGE;
         key_len += width;
     }
     merge->b_len = (uint16_t)(merge->prefix_len + key_len);
     return CN_OK;
 }
 
-/* The base row under the cursor as a full logical key and the value bytes the delta would hold for it. */
+/* The base row under the cursor, as a full logical key and the value bytes that the delta would hold for it. */
 static cn_status base_row(struct store_merge *merge)
 {
     uint32_t val_len = 0;
@@ -128,7 +133,8 @@ static cn_status base_row(struct store_merge *merge)
                 memcpy(merge->b_val + val_len, val->body.ptr, val->body.len);
                 val_len += (uint32_t)val->body.len;
             } else if (val->tag == FMT_TAG_INTEGER || val->tag == FMT_TAG_FLOAT) {
-                for (uint32_t i = 0; i < 8; i++) merge->b_val[val_len++] = (uint8_t)(val->scalar >> (8 * i));
+                base_put_le64(merge->b_val + val_len, val->scalar);
+                val_len += 8;
             }
         }
     }
@@ -137,7 +143,7 @@ static cn_status base_row(struct store_merge *merge)
     return CN_OK;
 }
 
-/* Moves the base cursor one row; status is the cursor call that positioned it, for the first row. */
+/* Moves the base cursor by one row. For the first row, status is that of the cursor call that positioned it. */
 static cn_status base_step(struct store_merge *merge, cn_status status)
 {
     if (status == CN_OK && merge->block != nullptr) {
@@ -159,7 +165,7 @@ static cn_status base_step(struct store_merge *merge, cn_status status)
     return status;
 }
 
-/* Fills the base lookahead with the first row past the bound, from the cursor's position. */
+/* Fills the base lookahead with the first row past the bound, from the position of the cursor. */
 static cn_status base_fill(struct store_merge *merge, cn_status status)
 {
     merge->b_has = false;
@@ -178,7 +184,7 @@ static cn_status base_fill(struct store_merge *merge, cn_status status)
         }
         status = CN_OK;
         if (merge->block != nullptr) {
-            // The block's rows ascend: the first one past the bound by bisection, not row by row.
+            // The rows of the block ascend, so the first one past the bound is found by bisection, not row by row.
             uint32_t low = merge->b_row + 1, high = merge->block->n_rows;
             while (low < high) {
                 merge->b_row = low + (high - low) / 2;
@@ -199,7 +205,7 @@ static cn_status base_fill(struct store_merge *merge, cn_status status)
 
 static cn_status base_next(struct store_merge *merge)
 {
-    // A replacement consumes even a base value hidden by a newer version.
+    // A replacement consumes even a base value that a newer version hides.
     struct txn_rebuild *r = merge->retire;
     if (r && merge->b_lob && r->n_lobs <= sizeof r->lobs / sizeof *r->lobs) {
         base_cursor cur = {merge->b_val, merge->b_val + merge->b_val_len};
@@ -220,6 +226,7 @@ static cn_status reseek(struct store_merge *merge)
     for (;;) {
         if (merge->fold_gen != nullptr) merge->gen = atomic_load_explicit(merge->fold_gen, memory_order_acquire);
         merge->d_has = merge->b_has = merge->d_eof = merge->b_eof = merge->b_block = merge->b_started = false;
+        merge->astray = true;
         cn_slice bound = {merge->last, merge->last_len};
         bt_cursor_close(&merge->delta);
         bt_cursor_close(&merge->base);
@@ -241,11 +248,12 @@ static cn_status reseek(struct store_merge *merge)
             CN_TRY(base_fill(
                 merge, bt_seek(&merge->base, merge->pool, merge->sm, merge->base_tree, (cn_slice){bkey, len}, BT_GE)));
         }
+        merge->astray = false;
         if (!moved(merge)) return CN_OK;
     }
 }
 
-/* Decides the delta group at the cursor: kind 0 nothing visible, 1 a value in out_val, 2 a tombstone; a sum keyspace
+/* Decides the delta group at the cursor: kind 0 is nothing visible, 1 a value in out_val, 2 a tombstone. A sum keyspace
  * adds every visible increment newer than folded. Leaves the next group as the lookahead. */
 static cn_status resolve(struct store_merge *merge, uint64_t folded, uint8_t *kind, int64_t *sum, bool *any)
 {
@@ -267,8 +275,7 @@ static cn_status resolve(struct store_merge *merge, uint64_t folded, uint8_t *ki
         bool visible = false;
         if (merge->sum) {
             if (flag != FMT_DELTA_INCREMENT || val.len != 9 || lob) return CN_ERR_CORRUPT_PAGE;
-            int64_t add = 0;
-            for (uint32_t i = 0; i < 8; i++) add |= (int64_t)((uint64_t)val.ptr[1 + i] << (8 * i));
+            const int64_t add = (int64_t)base_le64(val.ptr + 1);
             CN_TRY(merge->vis(merge->vis_ctx, writer, stmt, &visible, &csn));
             if (visible && (csn == 0 || csn > folded)) {
                 if (ckd_add(sum, *sum, add)) return CN_ERR_CORRUPT_PAGE;
@@ -315,19 +322,17 @@ static void emit_last(struct store_merge *merge, const uint8_t *key, uint32_t le
 static void out_sum(struct store_merge *merge, int64_t sum)
 {
     merge->out_val[0] = FMT_TAG_INTEGER;
-    for (uint32_t i = 0; i < 8; i++) merge->out_val[1 + i] = (uint8_t)((uint64_t)sum >> (8 * i));
+    base_put_le64(merge->out_val + 1, (uint64_t)sum);
     merge->out_len = 9;
     merge->out_lob = false;
 }
 
-/* The base row's sum and folded commit number. */
+/* The sum of the base row and its folded commit number. */
 static cn_status base_sum(const struct store_merge *merge, int64_t *sum, uint64_t *folded)
 {
     if (merge->b_lob || merge->b_val_len != 17 || merge->b_val[0] != FMT_TAG_MERGE_SUM) return CN_ERR_CORRUPT_PAGE;
-    base_cursor cur = {merge->b_val + 1, merge->b_val + 17};
-    uint64_t total = 0;
-    if (!base_rd_u64le(&cur, &total) || !base_rd_u64le(&cur, folded)) return CN_ERR_CORRUPT_PAGE;
-    *sum = (int64_t)total;
+    *sum = (int64_t)base_le64(merge->b_val + 1);
+    *folded = base_le64(merge->b_val + 9);
     return CN_OK;
 }
 
@@ -366,7 +371,7 @@ static cn_status step(struct store_merge *merge, bool *out)
     uint8_t kind = 0;
     bool any = false;
     CN_TRY(resolve(merge, folded, &kind, &sum, &any));
-    // Its first read of the delta found the group as it is now, beside a base row decoded before.
+    // Its first read of the delta found the group as it is now, beside a base row that was decoded before.
     if (moved(merge)) return RETRY;
     if (merge->sum) {
         *out = cmp == 0 || any;
@@ -381,7 +386,6 @@ static cn_status step(struct store_merge *merge, bool *out)
         *out = true;
     }
     emit_last(merge, key, key_len);
-    merge->emitted = true;
     if (cmp == 0) CN_TRY(base_next(merge));
     return CN_OK;
 }
@@ -397,7 +401,7 @@ cn_status store_merge_open(struct store_merge *merge, buf_pool *pool, struct sm 
     const bool packed = base != nullptr && base->ref.leaf_kind == FMT_PAGE_LEAF_PACKED;
     if (low.len < prefix_len || (packed && block == nullptr)) return CN_ERR_ARGUMENT;
     if (high.len != 0 && (high.len < prefix_len || memcmp(high.ptr, low.ptr, prefix_len) != 0)) return CN_ERR_ARGUMENT;
-    // Field by field: a compound literal would put a second 9 KB copy of the state on the stack.
+    // Set field by field: a compound literal would put a second 9 KB copy of the state on the stack.
     memset(merge, 0, sizeof *merge);
     merge->pool = pool;
     merge->sm = space;
@@ -414,7 +418,7 @@ cn_status store_merge_open(struct store_merge *merge, buf_pool *pool, struct sm 
     merge->prefix_len = prefix_len;
     merge->tag = tag;
     merge->sum = sum;
-    // A sum needs every increment's base row, whatever its leaf holds.
+    // A sum needs the base row of every increment, whatever its leaf holds.
     merge->pred = sum ? nullptr : pred;
     // Base rows lack the prefix; it stays in b_key ahead of each decoded row.
     memcpy(merge->b_key, low.ptr, prefix_len);
@@ -438,9 +442,10 @@ cn_status store_merge_range(struct store_merge *merge, cn_slice low, cn_slice hi
     memcpy(merge->hi, high.ptr, high.len);
     merge->hi_len = (uint16_t)high.len;
     merge->emitted = false;
-    // The base cursor keeps its leaf only while no fold replaced the tree it was started on.
+    // The base cursor keeps its leaf only while no fold has replaced the tree on which it was started.
     if (moved(merge) || !merge->b_started) return reseek(merge);
     merge->d_has = merge->b_has = merge->d_eof = merge->b_eof = false;
+    merge->astray = true;
     CN_TRY(delta_seek(merge, low, true));
     uint8_t bkey[FMT_KEY_MAX];
     const uint32_t len = store_base_key(merge->tag, merge->block != nullptr,
@@ -450,7 +455,16 @@ cn_status store_merge_range(struct store_merge *merge, cn_slice low, cn_slice hi
     merge->b_block = same;
     merge->b_row = 0;
     CN_TRY(base_fill(merge, status));
+    merge->astray = false;
     return moved(merge) ? reseek(merge) : CN_OK;
+}
+
+/* The status of a step that gave a row or not: a refused page that only the row after it needs is the next call's. */
+static cn_status step_end(struct store_merge *merge, cn_status status, bool out)
+{
+    if (status == CN_OK || status == CN_EOF) return status;
+    merge->astray = true;
+    return out && status == CN_ERR_NO_FRAME ? CN_OK : status;
 }
 
 cn_status store_merge_next(struct store_merge *merge, cn_slice *key, cn_slice *value, bool *is_lob)
@@ -462,7 +476,7 @@ cn_status store_merge_next(struct store_merge *merge, cn_slice *key, cn_slice *v
             CN_TRY(reseek(merge));
             continue;
         }
-        CN_TRY(status);
+        CN_TRY(step_end(merge, status, out));
         if (out) {
             *key = (cn_slice){merge->last, merge->last_len};
             *value = (cn_slice){merge->out_val, merge->out_len};
@@ -478,8 +492,10 @@ cn_status store_merge_block_rest(struct store_merge *merge, uint32_t *first, uin
     if (merge->block == nullptr || merge->sum || merge->b_eof || !merge->b_block || moved(merge)) return CN_OK;
     const uint32_t row = merge->b_row, last = merge->block->n_rows - 1;
     merge->b_row = last;
-    if (merge->retire) CN_TRY(base_row(merge));
-    else CN_TRY(packed_key(merge));
+    if (merge->retire)
+        CN_TRY(base_row(merge));
+    else
+        CN_TRY(packed_key(merge));
     const cn_slice key = {merge->b_key, merge->b_len};
     const bool take = (!merge->hi_len || in_range(merge, key)) &&
                       (merge->d_eof || store_key_cmp((cn_slice){merge->d_key, merge->d_len}, key) > 0);
@@ -488,7 +504,7 @@ cn_status store_merge_block_rest(struct store_merge *merge, uint32_t *first, uin
         *n = last + 1 - row;
     } else {
         merge->b_row = row;
-        CN_TRY(base_fill(merge, CN_OK));
+        CN_TRY(step_end(merge, base_fill(merge, CN_OK), false));
     }
     return CN_OK;
 }
@@ -496,10 +512,10 @@ cn_status store_merge_block_rest(struct store_merge *merge, uint32_t *first, uin
 cn_status store_merge_block_skip(struct store_merge *merge)
 {
     emit_last(merge, merge->b_key, merge->b_len);
-    if (!merge->d_eof || merge->retire) return base_next(merge);
+    if (!merge->d_eof || merge->retire) return step_end(merge, base_next(merge), true);
     // The next block follows last. Leave its first row unmaterialized until a row read or a partial block.
     merge->b_has = merge->b_block = false;
-    return base_step(merge, bt_next(&merge->base));
+    return step_end(merge, base_step(merge, bt_next(&merge->base)), true);
 }
 
 void store_merge_close(struct store_merge *merge)

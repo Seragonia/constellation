@@ -7,11 +7,11 @@ void alg_job_key(uint8_t out[ALG_JOB_KEY_BYTES], uint64_t job)
 {
     out[0] = (uint8_t)(FMT_KS_JOB >> 8);
     out[1] = (uint8_t)FMT_KS_JOB;
-    for (uint32_t i = 0; i < 8; i++) out[2 + i] = (uint8_t)(job >> (56 - 8 * i));
+    base_put_be64(out + 2, job);
 }
 
-/* A null, list or map argument: its tag, then its body's length and bytes. Lists the operator builds may pass an
- * inline value's length, so the body is not a value encoding. */
+/* A null, list or map argument is written as its tag, then the length and the bytes of its body. Lists the operator
+ * builds may exceed the length of an inline value, so the body is not a value encoding. */
 static bool put_value(base_wcursor *cur, const val_ref *value)
 {
     if (!base_wr_u8(cur, value->tag)) return false;

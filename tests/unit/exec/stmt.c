@@ -30,9 +30,9 @@ static plan_ref plan(void)
     }
     plan_ref root = exec_test_values(&fixture, ROWS, 2, cells, row_tags);
     struct plan_filter filter = {
-        two(PLAN_EXPR_COMPARE, PLAN_CMP_NE,
-            two(PLAN_EXPR_ARITH, PLAN_ARITH_MOD, exec_test_col(&fixture, 0), exec_test_int(&fixture, 3)),
-            exec_test_int(&fixture, 0))};
+        .predicate = two(PLAN_EXPR_COMPARE, PLAN_CMP_NE,
+                         two(PLAN_EXPR_ARITH, PLAN_ARITH_MOD, exec_test_col(&fixture, 0), exec_test_int(&fixture, 3)),
+                         exec_test_int(&fixture, 0))};
     root = exec_test_node(&fixture, PLAN_OP_FILTER, root, &filter, sizeof filter, 2, row_tags);
     plan_ref doubled = two(PLAN_EXPR_ARITH, PLAN_ARITH_MUL, exec_test_col(&fixture, 0), exec_test_int(&fixture, 2));
     struct plan_project project = {.items = exec_test_list(&fixture, 1, &doubled), .keep_input = 1};
@@ -76,31 +76,43 @@ static void stage_plan_body(void *, uint32_t, int *failed)
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
     plan_ref root = plan();
     struct exec_chain chain;
-    CN_CHECK(exec_chain_plan(&fixture.arena, root, 40, &chain) == CN_OK && chain.n_ops == 6 && chain.n_stages == 1);
+    CN_CHECK(exec_chain_plan(&fixture.arena, nullptr, root, 40, &chain) == CN_OK && chain.n_ops == 6 &&
+             chain.n_stages == 1);
     /* At 16 slabs, 11 run operators: Values, Filter, Project | Sort | Limit, Result. */
-    CN_CHECK(exec_chain_plan(&fixture.arena, root, 16, &chain) == CN_OK && chain.n_stages == 3);
+    CN_CHECK(exec_chain_plan(&fixture.arena, nullptr, root, 16, &chain) == CN_OK && chain.n_stages == 3);
     const uint8_t stages[] = {0, 0, 0, 1, 2, 2};
     CN_CHECK(memcmp(chain.stage, stages, sizeof stages) == 0);
     CN_CHECK(chain.whole[1] == 1 && chain.whole[2] == 0); /* Sort cannot park during its input; Limit can */
     plan_ref list = 0;
-    CN_CHECK(exec_stage_plan(&fixture.arena, root, 16, 1, &list) == CN_OK);
+    CN_CHECK(exec_stage_plan(&fixture.arena, nullptr, root, 16, &list) == CN_OK);
     const uint64_t preorder[] = {2, 2, 1, 0, 0, 0}; /* Result first */
     for (uint32_t i = 0; i < 6; i++) {
         plan_ref stage = 0;
         CN_CHECK(plan_list_get(&fixture.arena, list, i, &stage) == CN_OK && stage == preorder[i]);
     }
-    CN_CHECK(exec_chain_plan(&fixture.arena, root, 10, &chain) == CN_ERR_MEMORY_LIMIT);
-    /* An Eager cuts a whole stage at any grant and is no operator; on top of a chain it cuts nothing. */
+    CN_CHECK(exec_chain_plan(&fixture.arena, nullptr, root, 10, &chain) == CN_ERR_MEMORY_LIMIT);
+    /* An Eager cuts a whole stage at any grant and is no operator. On top of a chain it cuts nothing. */
     plan_ref eager = exec_test_node(
         &fixture, PLAN_OP_EAGER,
         exec_test_values(&fixture, 1, 2, (plan_ref[]){exec_test_int(&fixture, 1), exec_test_str(&fixture, "a")},
                          row_tags),
         nullptr, 0, 2, row_tags);
-    CN_CHECK(exec_chain_plan(&fixture.arena, eager, 40, &chain) == CN_OK && chain.n_ops == 1 && chain.n_stages == 1);
+    CN_CHECK(exec_chain_plan(&fixture.arena, nullptr, eager, 40, &chain) == CN_OK && chain.n_ops == 1 &&
+             chain.n_stages == 1);
     root = exec_test_result(&fixture, eager, 2, row_tags);
-    CN_CHECK(exec_chain_plan(&fixture.arena, root, 40, &chain) == CN_OK && chain.n_ops == 2 && chain.n_stages == 2);
+    CN_CHECK(exec_chain_plan(&fixture.arena, nullptr, root, 40, &chain) == CN_OK && chain.n_ops == 2 &&
+             chain.n_stages == 2);
     CN_CHECK(chain.whole[1] == 1 && chain.eager[1] == 1 && chain.eager[0] == 0);
     CN_CHECK(exec_test_close(&fixture));
+}
+
+/* Every operator fits a stage of its own at the smallest grant. */
+CN_TEST(u_exec_op_slabs)
+{
+    for (uint16_t op = 1; op < PLAN_OP_COUNT; op++) {
+        const struct exec_op_decl *decl = exec_op_decl_get(op);
+        CN_CHECK(decl != nullptr && decl->min_slabs <= EXEC_OP_MIN_MAX && decl->min_slabs <= decl->want_slabs);
+    }
 }
 
 CN_TEST(u_exec_stage_plan)
@@ -145,9 +157,9 @@ static bool band_drops(uint32_t i)
     return i >= 1024 && i < 2048;
 }
 
-/* Filters that are not the last operator of their stage pass their batches on as selections: a Filter of the band
- * and one of the even numbers, then a band Filter under a Project. Every 500th row holds a large string (a temp
- * large value), dropped in some rows and kept in others. */
+/* Filters that are not the last operator of their stage pass their batches on as selections: a Filter of the band and
+ * one of the even numbers, then a band Filter under a Project. Every 500th row holds a large string (a temp large
+ * value), dropped in some rows and kept in others. */
 static void filter_chain(int *failed)
 {
     enum : uint32_t { FILTER_ROWS = 2500, LOB_EVERY = 500 };
@@ -198,7 +210,7 @@ static void filter_chain(int *failed)
     CN_CHECK(exec_lobs_live(fixture.ctx.lobs) == 0);
 }
 
-/* The same rows at the minimum grant, where every cut spools, as in one stage; every slab and extent comes back. */
+/* The same rows at the minimum grant, where every cut spools, as in one stage. Every slab and extent comes back. */
 static void stage_min_body(void *, uint32_t, int *failed)
 {
     static char want[4096], small[4096], large[4096];
@@ -251,8 +263,7 @@ static cn_status yield_push(exec_op *oper, struct exec_batch *input)
     return exec_emit(oper) == CN_PENDING ? CN_OK : CN_ERR_INTERNAL;
 }
 
-static const exec_vtab yield_vtab = {yield_open,   yield_push,     nullptr,      exec_no_park,
-                                     exec_no_park, exec_no_shrink, exec_no_close};
+static const exec_vtab yield_vtab = {yield_open, yield_push, nullptr, exec_no_park, exec_no_park, exec_no_close};
 
 static void push_yield_body(void *, uint32_t, int *failed)
 {
@@ -294,7 +305,6 @@ CN_TEST(u_exec_push_yield)
     exec_test_stop(&fixture);
     CN_CHECK(ok);
 }
-
 
 static struct {
     struct exec_stmt stmt;
@@ -382,7 +392,8 @@ CN_TEST(u_exec_wait_descriptor)
     memset(&blocked, 0, sizeof blocked);
     struct sch_task *task = nullptr;
     CN_CHECK(sch_owner_open(fixture.ctx.sch, SCH_TICKETS_DEFAULT, nullptr, &blocked.owner) == CN_OK);
-    CN_CHECK(sch_task_spawn(fixture.ctx.sch, blocked.owner, SCH_CLASS_STATEMENT, blocked_turn, nullptr, &task) == CN_OK);
+    CN_CHECK(sch_task_spawn(fixture.ctx.sch, blocked.owner, SCH_CLASS_STATEMENT, blocked_turn, nullptr, &task) ==
+             CN_OK);
     sch_owner_close(fixture.ctx.sch, blocked.owner);
     exec_test_stop(&fixture);
     store_dbl.before_create = nullptr;
@@ -413,8 +424,7 @@ static cn_status retry_finish(exec_op *)
 
 static void retry_body(void *, uint32_t, int *failed)
 {
-    static const exec_vtab vt = {retry_open, retry_push, retry_finish, exec_no_park, exec_no_park, exec_no_shrink,
-                                 exec_no_close};
+    static const exec_vtab vt = {retry_open, retry_push, retry_finish, exec_no_park, exec_no_park, exec_no_close};
     const struct exec_op_decl decl = {.min_slabs = 1, .want_slabs = 1, .flags = EXEC_OP_KEEPS_ORDER};
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
     CN_CHECK(exec_op_register(PLAN_OP_SIDE_EFFECT, &vt, &decl) == CN_OK);
@@ -439,8 +449,8 @@ CN_TEST(u_exec_no_frame_retry)
     CN_CHECK(ok);
 }
 
-/* Rows without columns: the one row of an Argument with no caller, and 1,500 from a Values, through a Sort, a
- * Limit and the stage cuts of the minimum grant; a Project gives each its only column. */
+/* Rows without columns: the one row of an Argument with no caller, and 1,500 from a Values, through a Sort, a Limit and
+ * the stage cuts of the minimum grant. A Project gives each its only column. */
 static void empty_row_body(void *, uint32_t, int *failed)
 {
     static char got[1u << 14], want[1u << 14];
@@ -466,7 +476,6 @@ static void empty_row_body(void *, uint32_t, int *failed)
     plan_ref key_ref = exec_test_object(&fixture, &key, sizeof key);
     struct plan_sort sort = {.keys = exec_test_list(&fixture, 1, &key_ref)};
     root = exec_test_node(&fixture, PLAN_OP_SORT, root, &sort, sizeof sort, 0, nullptr);
-    plan_ref ordered = root;
     struct plan_limit limit = {.limit = exec_test_int(&fixture, KEPT)};
     root = exec_test_node(&fixture, PLAN_OP_LIMIT, root, &limit, sizeof limit, 0, nullptr);
     root = exec_test_node(&fixture, PLAN_OP_PROJECT, root, &project, sizeof project, 1, row_tags);
@@ -475,14 +484,9 @@ static void empty_row_body(void *, uint32_t, int *failed)
     for (uint32_t i = 0; i < KEPT; i++) len += (size_t)snprintf(want + len, sizeof want - len, "7;");
     for (uint32_t grant = 16; grant <= 40; grant += 24)
         CN_CHECK(exec_test_rows(&fixture, root, grant, got, sizeof got, &batches) == CN_OK && strcmp(got, want) == 0);
-    limit.ties = 1;
-    root = exec_test_node(&fixture, PLAN_OP_LIMIT, ordered, &limit, sizeof limit, 0, nullptr);
-    root = exec_test_node(&fixture, PLAN_OP_PROJECT, root, &project, sizeof project, 1, row_tags);
-    root = exec_test_result(&fixture, root, 1, row_tags);
-    for (uint32_t i = KEPT; i < EMPTY_ROWS; i++) len += (size_t)snprintf(want + len, sizeof want - len, "7;");
-    CN_CHECK(exec_test_rows(&fixture, root, 16, got, sizeof got, &batches) == CN_OK && strcmp(got, want) == 0);
 
-    const plan_ref cells[] = {exec_test_int(&fixture, 3), seven, exec_test_int(&fixture, 2), exec_test_int(&fixture, 3)};
+    const plan_ref cells[] = {exec_test_int(&fixture, 3), seven, exec_test_int(&fixture, 2),
+                              exec_test_int(&fixture, 3)};
     root = exec_test_values(&fixture, 4, 1, cells, row_tags);
     key.expr = exec_test_col(&fixture, 0);
     key_ref = exec_test_object(&fixture, &key, sizeof key);
@@ -491,7 +495,7 @@ static void empty_row_body(void *, uint32_t, int *failed)
     limit.skip = limit.limit = exec_test_int(&fixture, 1);
     root = exec_test_node(&fixture, PLAN_OP_LIMIT, root, &limit, sizeof limit, 1, row_tags);
     root = exec_test_result(&fixture, root, 1, row_tags);
-    CN_CHECK(exec_test_rows(&fixture, root, 16, got, sizeof got, &batches) == CN_OK && strcmp(got, "3;3;") == 0);
+    CN_CHECK(exec_test_rows(&fixture, root, 16, got, sizeof got, &batches) == CN_OK && strcmp(got, "3;") == 0);
     CN_CHECK(exec_test_close(&fixture));
 }
 
@@ -519,10 +523,10 @@ static void long_chain_body(void *, uint32_t, int *failed)
     }
     plan_ref root = exec_test_values(&fixture, ROWS, 2, cells, row_tags);
     for (uint32_t k = 0; k < PAIRS; k++) {
-        struct plan_filter filter = {
-            two(PLAN_EXPR_COMPARE, PLAN_CMP_NE,
-                two(PLAN_EXPR_ARITH, PLAN_ARITH_MOD, exec_test_col(&fixture, 0), exec_test_int(&fixture, 3)),
-                exec_test_int(&fixture, 0))};
+        struct plan_filter filter = {.predicate = two(PLAN_EXPR_COMPARE, PLAN_CMP_NE,
+                                                      two(PLAN_EXPR_ARITH, PLAN_ARITH_MOD, exec_test_col(&fixture, 0),
+                                                          exec_test_int(&fixture, 3)),
+                                                      exec_test_int(&fixture, 0))};
         root = exec_test_node(&fixture, PLAN_OP_FILTER, root, &filter, sizeof filter, 2, row_tags);
         struct plan_sort_key key = {.expr = exec_test_col(&fixture, 0), .descending = (uint8_t)(k % 2 == 0)};
         plan_ref key_ref = exec_test_object(&fixture, &key, sizeof key);
@@ -531,7 +535,7 @@ static void long_chain_body(void *, uint32_t, int *failed)
     }
     root = exec_test_result(&fixture, root, 2, row_tags);
     struct exec_chain chain;
-    CN_CHECK(exec_chain_plan(&fixture.arena, root, 40, &chain) == CN_OK && chain.feed == 1 &&
+    CN_CHECK(exec_chain_plan(&fixture.arena, nullptr, root, 40, &chain) == CN_OK && chain.feed == 1 &&
              chain.n_ops <= EXEC_CHAIN_MAX && chain.n_stages <= EXEC_STAGES_MAX);
     size_t len = 0;
     for (uint32_t i = 0; i < ROWS; i++) {

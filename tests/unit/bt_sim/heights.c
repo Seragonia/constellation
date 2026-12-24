@@ -1,5 +1,5 @@
 /* Space-map bookkeeping at the tall end of the format: a large value with a 4-level index path released under meta
- * trees of height 4 to 7, and edits at height 35 and a drain step that free as much as one operation can. */
+ * trees of height 4 to 7, then edits at height 35 and a drain step that free as much as one operation can. */
 #include <stdlib.h>
 
 #include "bt_internal.h"
@@ -101,7 +101,7 @@ static cn_status index_page(struct bt_test *test, const fmt_pref *kids, uint32_t
     return CN_OK;
 }
 
-/* Rows of 510-byte keys below KS_FREED until meta has height rows: full-length separators keep its fan-out near 3. */
+/* Rows of 510-byte keys below KS_FREED until meta has height rows. Full-length separators keep its fan-out near 3. */
 static cn_status meta_grow(struct bt_test *test, uint32_t height, uint64_t *next_id)
 {
     static uint8_t key[FILL_KEY];
@@ -117,7 +117,7 @@ static cn_status meta_grow(struct bt_test *test, uint32_t height, uint64_t *next
     return CN_OK;
 }
 
-/* The pages on key's path, root first, written before epoch; UINT32_MAX when a page does not read. */
+/* The pages on key's path that were written before epoch, root first. UINT32_MAX when a page does not read. */
 static uint32_t old_path(struct bt_test *test, const bt_tree *tree, cn_slice key, uint64_t epoch, uint64_t *out)
 {
     fmt_pref pref = tree->ref.root;
@@ -160,9 +160,9 @@ static uint64_t lob_left(struct bt_test *test, uint64_t *n_lobs)
     return len;
 }
 
-/* The state a depth-4 value of over 60 GiB reaches once its release has come down to its first 314 data pages: root,
- * level 3 and level 2 pages of one path, level-1 pages of 254 and 60 data pages, all distinct, freed in one KS_FREED
- * row. */
+/* The state that a depth-4 value of over 60 GiB reaches once its release has come down to its first 314 data pages:
+ * root, level 3 and level 2 pages of one path, and level-1 pages of 254 and 60 data pages, all distinct, freed in one
+ * KS_FREED row. */
 static cn_status lob_build(struct bt_test *test, struct fmt_lob *out)
 {
     static fmt_pref data[LOB_LEFT + LOB_RIGHT];
@@ -212,7 +212,7 @@ static void release_pins_body(void *arg, uint32_t, int *failed)
     CN_CHECK(lob_left(test, &n_lobs) == lob.len && n_lobs == 1);
     bt_test_publish(test);
     bt_test_publish(test);
-    // The 60-page level-1 page goes first, then 64 data pages a step, then the last 62 with the whole index path.
+    // The 60-page level-1 page goes first, then 64 data pages per step, then the last 62 with the whole index path.
     static const uint64_t pages_left[LOB_STEPS] = {254, 190, 126, 62, 0};
     static const uint32_t meta_height[LOB_STEPS] = {4, 5, 6, 7, 7};
     for (uint32_t step = 0; step < LOB_STEPS; step++) {
@@ -225,8 +225,8 @@ static void release_pins_body(void *arg, uint32_t, int *failed)
             status = buf_fix(pool, slot, dummies[i], FMT_PAGE_LEAF_SLOTTED, 0, BUF_PIN, &held[i]);
         uint32_t before = pins_held(test), after = 0;
         if (status == CN_OK)
-            status = bt_meta_release_step(&test->meta, test->s.sm, &test->s.edit, buf_epoch(pool, slot) - 2, nullptr, 0,
-                                          1, &test->wait);
+            status = bt_meta_release_from(&test->meta, test->s.sm, &test->s.edit, buf_epoch(pool, slot) - 2, nullptr, 0,
+                                          1, &(struct bt_release_pos){0}, &test->wait);
         after = pins_held(test);
         for (uint32_t i = 0; i < extra; i++)
             if (held[i] != nullptr) buf_unfix(pool, held[i], BUF_PIN);
@@ -251,8 +251,8 @@ static bool row_eq(const struct fmt_freed_row *lhs, const struct fmt_freed_row *
     return pref_eq(lhs->lob.root, rhs->lob.root) && lhs->lob.len == rhs->lob.len && lhs->lob.depth == rhs->lob.depth;
 }
 
-/* A flush checked row by row: the pending frees in order, then one row per meta page the first insert copied and no
- * other, so the second round's inserts copied nothing and the flush ended there. */
+/* A flush checked row by row: the pending frees in order, then one row per meta page that the first insert copied, and
+ * no other. So the inserts of the second round copied nothing, and the flush ended there. */
 static uint32_t meta_copies;
 
 static bool flush_two_rounds(struct bt_test *test)
@@ -308,7 +308,7 @@ static uint32_t pending_pages(const struct sm_edit *edit, uint64_t *out, uint32_
     return n;
 }
 
-/* What one operation added to the pending frees, runs merged with earlier ones included: exactly want's pages, and lob
+/* What one operation added to the pending frees, including runs merged with earlier ones: exactly want's pages, and lob
  * alone when given. */
 static bool frees_match(const struct sm_edit *edit, const uint64_t *before, uint32_t n_before, uint32_t lobs_before,
                         uint64_t *want, uint32_t n_want, const fmt_pref *lob)
@@ -378,7 +378,8 @@ static cn_status tall_build(struct bt_test *test, bt_tree *tree, fmt_pref *lobs)
 static uint64_t row_pages[PAGES_MAX];
 static uint32_t n_row_pages;
 
-/* Every page KS_FREED names, a large value by its root, sorted; false when one is named twice. */
+/* Every page that KS_FREED names, with a large value named by its root, sorted. Returns false when one is named
+ * twice. */
 static bool freed_pages_unique(struct bt_test *test)
 {
     static bt_cursor cur;
@@ -420,7 +421,7 @@ static void edits_body(void *arg, uint32_t, int *failed)
     struct sm_edit *edit = &test->s.edit;
     bt_tree tall;
     uint64_t next_id = 0;
-    // A meta tree of three levels, old by the edits' epoch, so a flush has a path to copy.
+    // A meta tree of three levels, already old at the epoch of the edits, so a flush has a path to copy.
     CN_CHECK(meta_grow(test, 3, &next_id) == CN_OK);
     CN_CHECK(tall_build(test, &tall, lobs) == CN_OK);
     bt_test_publish(test);
@@ -448,7 +449,7 @@ static void edits_body(void *arg, uint32_t, int *failed)
         CN_CHECK(bt_test_end(test, edit, CN_OK) == CN_OK && n_all == TALL_PAGES && tall.ref.height == TALL);
         bt_test_publish(test);
     }
-    // The first upsert's 35 copies and its large value, each its own entry.
+    // The first upsert's 35 copies and its large value, each as its own entry.
     CN_CHECK(most >= TALL + 1 && meta_copies >= 2 * 3 && freed_pages_unique(test));
     for (uint32_t round = 0; round < 2; round++)
         for (uint32_t i = 0; i < TALL_PAGES; i++) CN_CHECK(freed_once(all_old[round][i]));
@@ -462,8 +463,8 @@ static void edits_body(void *arg, uint32_t, int *failed)
     CN_CHECK(pins_held(test) == 0 && atomic_load(&tall.n_pages) < pages && tall.ref.height == TALL);
 }
 
-/* A tree of large values whose first leaves hold more than one slab of them: a drain step's plan fills the slab and
- * its edit frees every value, flushing as the buffer fills. */
+/* A tree of large values whose first leaves hold more than one slab of them. The plan of a drain step fills the slab,
+ * and its edit frees every value, flushing as the buffer fills. */
 static void drain_body(void *arg, uint32_t, int *failed)
 {
     struct bt_test *test = arg;

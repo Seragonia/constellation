@@ -1,5 +1,5 @@
 /* KS_HIST rows: one validator for the Analyze writer and the planner's reader, the fixed-key sample, and the
- * selectivity a property comparison gets from a histogram. */
+ * selectivity that a property comparison gets from a histogram. */
 #include "opt_internal.h"
 
 #include <string.h>
@@ -59,14 +59,12 @@ cn_status opt_hist_head_decode(cn_slice bytes, struct opt_hist_head *out)
 void opt_hist_key(uint64_t graph, uint8_t stat, const uint64_t subject[3], uint32_t bucket,
                   uint8_t out[OPT_HIST_KEY_BYTES])
 {
-    uint32_t pos = 0;
-    out[pos++] = (uint8_t)(FMT_KS_HIST >> 8);
-    out[pos++] = (uint8_t)FMT_KS_HIST;
-    for (uint32_t i = 0; i < 8; i++) out[pos++] = (uint8_t)(graph >> (56 - 8 * i));
-    out[pos++] = stat;
-    for (uint32_t part = 0; part < 3; part++)
-        for (uint32_t i = 0; i < 8; i++) out[pos++] = (uint8_t)(subject[part] >> (56 - 8 * i));
-    for (uint32_t i = 0; i < 4; i++) out[pos++] = (uint8_t)(bucket >> (24 - 8 * i));
+    out[0] = (uint8_t)(FMT_KS_HIST >> 8);
+    out[1] = (uint8_t)FMT_KS_HIST;
+    base_put_be64(out + 2, graph);
+    out[10] = stat;
+    for (uint32_t part = 0; part < 3; part++) base_put_be64(out + 11 + 8 * (size_t)part, subject[part]);
+    base_put_be32(out + 35, bucket);
 }
 
 uint8_t opt_type_class(uint8_t tag)
@@ -89,13 +87,13 @@ uint64_t opt_sample_hash(cn_slice key)
 bool opt_sample_keeps(uint64_t hash, uint64_t count)
 {
     if (count <= OPT_SAMPLE_ROWS) return true;
-    // hash < floor(2^64 * SAMPLE / count) is (hash + 1) * count <= 2^64 * SAMPLE; multiplying avoids the 128-bit
-    // division the Windows runtime lacks.
+    // hash < floor(2^64 * SAMPLE / count) is equivalent to (hash + 1) * count <= 2^64 * SAMPLE. Multiplying avoids the
+    // 128-bit division that the Windows runtime lacks.
     unsigned __int128 lhs = ((unsigned __int128)hash + 1) * count;
     return lhs <= ((unsigned __int128)OPT_SAMPLE_ROWS << 64);
 }
 
-/* A literal's 40-byte key prefix in the statistic's mode, zero padded. */
+/* The 40-byte key prefix of a literal in the mode of the statistic, padded with zeros. */
 struct opt_prefix_sink {
     struct val_sink sink;
     uint8_t bytes[OPT_KEY_PREFIX];
@@ -111,14 +109,14 @@ static cn_status opt_prefix_write(struct val_sink *sink, const uint8_t *bytes, u
     return CN_OK;
 }
 
-/* Reads the literal's prefix and type class; false for a value the key does not order or a large one, which then
- * keeps the defaults. */
+/* Reads the prefix and type class of the literal. False for a value that the key does not order or for a large one,
+ * which then keeps the defaults. */
 static cn_status opt_literal_prefix(struct opt_state *state, plan_ref literal, struct opt_prefix_sink *prefix,
                                     uint8_t *type_class, bool *usable)
 {
     struct plan_expr expr;
     *usable = false;
-    CN_TRY(opt_read(state->arena, literal, &expr, sizeof expr));
+    CN_TRY(plan_arena_read(state->arena, literal, &expr, sizeof expr));
     if (expr.aux == 0 || expr.aux > FMT_INLINE_VALUE_MAX) return CN_OK;
     void *bytes = nullptr;
     CN_TRY(plan_arena_pin(state->arena, expr.arg, &bytes));
@@ -130,7 +128,7 @@ static cn_status opt_literal_prefix(struct opt_state *state, plan_ref literal, s
         status = val_key(&value, VAL_CMP_CYPHER, nullptr, &prefix->sink);
         *type_class = opt_type_class(value.tag);
         *usable = status == CN_OK;
-        // A type the mode does not order keeps the defaults; any other failure is the compile's.
+        // A type that the mode does not order keeps the defaults; any other failure is the compile's.
         if (status == CN_ERR_TYPE || status == CN_ERR_UNSUPPORTED) status = CN_OK;
     }
     plan_arena_unpin(state->arena, expr.arg);
@@ -156,8 +154,7 @@ static cn_status opt_hist_row_value(const struct store_row *row, cn_slice *out)
 static cn_status opt_hist_take(struct opt_hist_scan *scan, const struct store_row *row, const uint8_t *prefix)
 {
     if (row->key.len != OPT_HIST_KEY_BYTES) return CN_ERR_CORRUPT_PAGE;
-    const uint8_t *tail = row->key.ptr + OPT_HIST_KEY_BYTES - 4;
-    uint32_t bucket = (uint32_t)tail[0] << 24 | (uint32_t)tail[1] << 16 | (uint32_t)tail[2] << 8 | tail[3];
+    const uint32_t bucket = base_be32(row->key.ptr + OPT_HIST_KEY_BYTES - 4);
     cn_slice bytes = {0};
     CN_TRY(opt_hist_row_value(row, &bytes));
     if (bucket == 0) {
@@ -252,7 +249,7 @@ cn_status opt_hist_selectivity(struct opt_state *state, uint64_t key, uint8_t el
     bool usable = false;
     CN_TRY(opt_literal_prefix(state, literal, &prefix, &type_class, &usable));
     if (!usable || state->run == nullptr) return CN_OK;
-    // No arena page stays pinned while the iterator holds its leaf: store and buf keep the frames.
+    // No arena page stays pinned while the iterator holds its leaf, because store and buf keep the frames.
     plan_arena_unpin_all(state->arena);
     mem_slab slab = {0};
     CN_TRY(mem_slab_get(state->run->runtime, state->run->account, &slab));

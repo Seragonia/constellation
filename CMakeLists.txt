@@ -22,18 +22,29 @@ function(cn_add_test name)
   else()
     add_test(NAME ${name} COMMAND ${name})
   endif()
-  # A hang fails in minutes, not after ctest's 25-minute default.
-  set_tests_properties(${name} PROPERTIES TIMEOUT 300)
+  # A hang fails within 15 minutes; hosted CI machines run some suites several times slower than a desktop.
+  set_tests_properties(${name} PROPERTIES TIMEOUT 900)
   if(CN_SANITIZER_DLL_DIR)
     set_tests_properties(${name} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${CN_SANITIZER_DLL_DIR}")
   endif()
 endfunction()
 
+# cn_timed_test(name COMMAND ...): with -DCN_BENCH=ON only, a b_ entry that runs a suite with CN_TIMED set, so its
+# elapsed-time bounds are checked (cn_test_timed); a default run never depends on how busy the machine is.
+option(CN_BENCH "Register the b_ tests, which check elapsed-time bounds" OFF)
+function(cn_timed_test name)
+  if(CN_BENCH)
+    cn_add_test(${name} ${ARGN})
+    set_tests_properties(${name} PROPERTIES ENVIRONMENT CN_TIMED=1 RUN_SERIAL TRUE)
+  endif()
+endfunction()
+
 # Unit tests: tests/unit/<module>/*.c build one executable per module, linked to the module.
+set(CN_TEST_MAIN ${CMAKE_SOURCE_DIR}/tests/unit/cn_test.c ${CMAKE_SOURCE_DIR}/tests/unit/cn_test_os.c)
 function(cn_unit_tests module)
   file(GLOB srcs CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/unit/${module}/*.c)
   if(srcs)
-    add_executable(unit_${module} ${srcs} ${CMAKE_SOURCE_DIR}/tests/unit/cn_test.c)
+    add_executable(unit_${module} ${srcs} ${CN_TEST_MAIN})
     target_include_directories(unit_${module} PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit)
     target_link_libraries(unit_${module} PRIVATE ${module} ${ARGN})
     cn_add_test(unit_${module})

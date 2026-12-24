@@ -1,6 +1,8 @@
-/* fts.search and fts.query: the expression compiles to a postfix program in a temp stream, and each operator turns
- * temp streams of its operands into a new one, so a query of any size runs in a fixed number of slabs. Document
- * streams hold (doc, exact score sum) in doc order; position streams (doc, position); span streams (doc, low, high). */
+/* fts.search and fts.query: the expression is compiled into a postfix program that runs on a temp stream, and each
+ * operator produces a new stream from the temp streams of its operands, so a query of any length is run in a fixed
+ * number of slabs. Streams are documents (doc, weight) in doc order, a document once for each weight its score sums,
+ * position (doc, position) and span (doc, low, high). A union of a few terms has no stream: it is read from their
+ * postings, document by document. */
 #include "fts_internal.h"
 
 #include "exec.h"
@@ -9,33 +11,55 @@
 #include "store.h"
 
 enum : uint32_t {
-    DOC_REC = 8 + VAL_XACC36_BYTES,
+    DOC_REC = 16,
+    HIT_REC = DOC_REC + sizeof(struct fts_hit), /* the owner in place of the document, and the first hit it has */
     POS_REC = 16,
     SPAN_REC = 24,
     COPY_BYTES = 4096,
-    SORT_KEY = 17, /* doc, kind, position */
+    SORT_KEY = 17,  /* doc, kind, position */
+    OPEN_TERMS = 6, /* the most terms one union reads, an iterator each */
+    TOPK_SLABS = 4, /* what a ready query leaves to the caller's top k */
 };
 enum : uint8_t { OP_WORD = 1, OP_PHRASE, OP_NEAR_BEGIN, OP_NEAR_END, OP_ALL, OP_AND, OP_OR, OP_NOT };
 enum : uint8_t { PHASE_COMPILE, PHASE_EVAL, PHASE_OWNERS, PHASE_READY };
 enum : uint8_t { SORT_DOC = 0, SORT_POS = 1 };
+enum : uint8_t { IN_STREAM, IN_TERMS, IN_SORTER };
 
-/* An operand on the evaluation stack: its documents and, inside NEAR, its phrase's start positions. */
+/* An operand on the stack: where its documents are, and inside NEAR its phrase's start positions. */
 struct entry {
     uint8_t docs[TMP_SAVED_BYTES];
     uint8_t starts[TMP_SAVED_BYTES];
+    uint64_t terms[OPEN_TERMS]; /* IN_TERMS: the terms it unites */
     uint64_t len;
+    uint32_t n_terms;
+    uint8_t in; /* IN_STREAM: docs; IN_SORTER: the OR sorter, which takes more until it is read */
     bool has_starts;
-    bool or_run; /* its documents are still in the OR sorter */
-    uint8_t pad[6];
+    uint8_t pad[2];
 };
 
 struct reader {
     struct tmp_stream stream;
     struct tmp_reader reader;
     uint32_t size;
+    uint8_t in;
     bool open, eof;
-    uint8_t rec[DOC_REC];
+    uint8_t rec[HIT_REC];
 };
+
+/* One term of a union: its postings in document order, and the one it is at. The first is in the query's own slab, so
+ * a union of one term takes no slab but its iterator's. */
+struct term_walk {
+    struct store_iter iter;
+    const struct store_rows *rows;
+    uint64_t doc;
+    double idf, weight;
+    uint32_t row;
+    bool eof;
+};
+struct union_walk {
+    struct term_walk term[OPEN_TERMS - 1];
+};
+static_assert(sizeof(struct union_walk) <= MEM_SLAB_BYTES);
 
 struct qwork {
     struct run_ctx run;
@@ -44,35 +68,39 @@ struct qwork {
     struct cat_index index;
     struct fts_tok tok;
     uint64_t n_docs, total_tokens;
+    uint32_t extra;      /* the slabs it may take past the least it runs in */
+    uint32_t open_terms; /* the terms a union of this query reads at once: at most OPEN_TERMS */
     uint8_t phase;
-    bool plain, in_near, tok_open, parser_stack_open, stack_open, prog_open, prog_reader_open;
+    bool plain, counting, in_near, tok_open, parser_stack_open, stack_open, prog_open;
     /* compile */
     val_ref text;
     struct val_reader text_reader;
     struct fts_expr parser;
     struct pc_stack parser_stack;
     struct base_error *err;
-    uint64_t words, phrase_first, plain_terms, prog_len;
+    uint64_t words, phrase_first, plain_terms, prog_len, prog_at;
     /* the program and the evaluation */
     struct tmp_stream prog;
-    struct tmp_reader prog_reader;
     struct pc_stack stack;
     struct reader in[2];
     struct tmp_stream out;
     struct tmp_stream docs_out, pos_out; /* a leaf's two streams */
-    struct tmp_stream ids;
     struct sorter sorter, or_sorter;
-    bool or_open;
+    uint32_t n_walk; /* the terms of the union being read, those past the first in walk */
+    mem_slab walk;
+    bool or_open, or_parked, ids_open, point_open;
     uint64_t seq;
-    struct store_iter terms, posts, point;
+    struct store_iter terms, point;
+    struct term_walk first;
     struct reader result;
-    /* a leaf */
-    uint64_t df;
+    struct fts_hit owner; /* the document the owner grouping is at */
+    /* a leaf: the terms of its word, those past the first OPEN_TERMS on the stack */
+    uint64_t n_ids, first_ids[OPEN_TERMS];
+    struct pc_stack ids;
     uint8_t key[FMT_KEY_CUT_PREFIX + 64], key_high[FMT_KEY_CUT_PREFIX + 64];
     uint8_t word[FMT_INLINE_VALUE_MAX];
     struct val_builder word_builder;
     uint8_t copy[COPY_BYTES];
-    uint8_t value[FMT_INLINE_VALUE_MAX];
 };
 static_assert(sizeof(struct qwork) <= MEM_SLAB_BYTES);
 
@@ -84,6 +112,52 @@ static_assert(sizeof(struct qstate) <= sizeof(struct fts_query));
 static struct qwork *work_of(struct fts_query *query)
 {
     return ((struct qstate *)(void *)query->state)->work;
+}
+
+/* ---- slabs ---- */
+
+/* What a sorter's area takes of extra: the rest is the iterators of a union read into it. */
+static uint32_t or_share(const struct qwork *work)
+{
+    return work->extra > OPEN_TERMS ? work->extra - OPEN_TERMS : 0;
+}
+
+/* The slabs left to a step beside its call's, the search's, the query's own, the program's window and the OR sorter. */
+static uint32_t slabs_left(const struct qwork *work)
+{
+    const uint32_t held =
+        (work->prog_open ? 1u : 0u) + (work->or_open && !work->or_parked ? SORT_SLABS_MIN + or_share(work) : 0);
+    return FTS_SEARCH_SLABS - 3 + work->extra - held;
+}
+
+/* Room for a step of n slabs that reads no program: the OR sorter waits in its park image where both do not fit. *spare
+ * is what is left past n. */
+static cn_status make_room(struct qwork *work, uint32_t n, uint32_t *spare)
+{
+    uint32_t left = slabs_left(work);
+    if (left < n && work->prog_open) {
+        // The next read of the program takes its window again.
+        uint8_t saved[TMP_SAVED_BYTES];
+        tmp_stream_save(&work->prog, saved);
+        CN_TRY(tmp_stream_load(&work->run, saved, &work->prog));
+        left++;
+    }
+    if (left < n && work->or_open && !work->or_parked) {
+        CN_TRY(sort_park(&work->or_sorter));
+        work->or_parked = true;
+        left += SORT_SLABS_MIN + or_share(work);
+    }
+    CN_ASSERT(left >= n);
+    if (spare != nullptr) *spare = left - n;
+    return CN_OK;
+}
+
+static cn_status or_resume(struct qwork *work)
+{
+    if (!work->or_parked) return CN_OK;
+    CN_TRY(sort_unpark(&work->or_sorter, SORT_SLABS_MIN));
+    work->or_parked = false;
+    return CN_OK;
 }
 
 /* ---- streams ---- */
@@ -116,8 +190,34 @@ static void saved_drop(struct qwork *work, const uint8_t saved[TMP_SAVED_BYTES])
     if (tmp_stream_load(&work->run, saved, &stream) == CN_OK) tmp_stream_drop(&stream);
 }
 
-static cn_status reader_next(struct reader *input)
+static cn_status put_doc(struct tmp_stream *out, uint64_t doc, double weight)
 {
+    uint8_t rec[DOC_REC];
+    base_put_be64(rec, doc);
+    memcpy(rec + 8, &weight, sizeof weight);
+    return stream_put(out, rec, sizeof rec);
+}
+
+static struct term_walk *walk_term(struct qwork *work, uint32_t i)
+{
+    return i == 0 ? &work->first : &((struct union_walk *)work->walk.ptr)->term[i - 1];
+}
+
+static cn_status union_next(struct qwork *work, struct reader *input);
+
+static cn_status reader_next(struct qwork *work, struct reader *input)
+{
+    if (input->in == IN_TERMS) return union_next(work, input);
+    if (input->in == IN_SORTER) {
+        cn_slice key, payload;
+        const cn_status status = sort_next(&work->or_sorter, &key, &payload);
+        input->eof = status == CN_EOF;
+        if (status != CN_OK) return input->eof ? CN_OK : status;
+        if (key.len != 8 || payload.len != input->size - 8) return CN_ERR_CORRUPT_TEMP;
+        memcpy(input->rec, key.ptr, 8);
+        memcpy(input->rec + 8, payload.ptr, payload.len);
+        return CN_OK;
+    }
     uint32_t have = 0;
     while (have < input->size) {
         uint32_t got = 0;
@@ -133,6 +233,7 @@ static cn_status reader_next(struct reader *input)
     return CN_OK;
 }
 
+/* The saved stream goes with the reader, or here on a failure. */
 static cn_status reader_open(struct qwork *work, struct reader *input, const uint8_t saved[TMP_SAVED_BYTES],
                              uint32_t size)
 {
@@ -144,152 +245,152 @@ static cn_status reader_open(struct qwork *work, struct reader *input, const uin
         return status;
     }
     input->open = true;
-    return reader_next(input);
+    return reader_next(work, input);
 }
 
-static void reader_close(struct reader *input)
+/* Reads the finished OR sorter, which the reader then closes. */
+static cn_status sorter_read(struct qwork *work, struct reader *input, uint32_t size)
+{
+    *input = (struct reader){.size = size, .in = IN_SORTER, .open = true};
+    return reader_next(work, input);
+}
+
+static void reader_close(struct qwork *work, struct reader *input)
 {
     if (!input->open) return;
-    tmp_reader_close(&input->reader);
-    tmp_stream_drop(&input->stream);
-    input->open = false;
-}
-
-static uint64_t rec_u64(const uint8_t *rec, uint32_t offset)
-{
-    uint64_t value = 0;
-    for (uint32_t i = 0; i < 8; i++) value = value << 8 | rec[offset + i];
-    return value;
-}
-
-static void put_u64(uint8_t *rec, uint32_t offset, uint64_t value)
-{
-    for (uint32_t i = 0; i < 8; i++) rec[offset + i] = (uint8_t)(value >> (56 - 8 * i));
-}
-
-/* A document record of doc with the sum of the encoded scores left and right, either of which may be null. */
-static cn_status put_doc(struct tmp_stream *out, uint64_t doc, const uint8_t *left, const uint8_t *right)
-{
-    uint8_t rec[DOC_REC];
-    put_u64(rec, 0, doc);
-    struct val_xacc36 sum = {0}, other;
-    if (left != nullptr) val_xacc_decode(left, &sum);
-    if (right != nullptr) {
-        val_xacc_decode(right, &other);
-        val_xacc_add_acc(&sum, &other);
+    if (input->in == IN_SORTER) {
+        sort_close(&work->or_sorter);
+        work->or_open = false;
+    } else if (input->in == IN_TERMS) {
+        for (uint32_t i = 0; i < work->n_walk; i++) store_iter_close(&walk_term(work, i)->iter);
+        work->n_walk = 0;
+        if (work->walk.ptr != nullptr) mem_slab_put(work->run.runtime, work->run.account, work->walk);
+        work->walk = (mem_slab){0};
+    } else {
+        tmp_reader_close(&input->reader);
+        tmp_stream_drop(&input->stream);
     }
-    CN_ASSERT(val_xacc_encode(&sum, rec + 8));
-    return stream_put(out, rec, sizeof rec);
+    input->open = false;
 }
 
 /* ---- operators over two streams: in[0] and in[1] are open, out is begun ---- */
 
 enum : uint8_t { MERGE_AND, MERGE_OR, MERGE_NOT, MERGE_SEMI };
 
-/* Documents: AND and OR add both scores, NOT keeps the left's, SEMI keeps left documents the right (any record whose
- * first 8 bytes are a doc, repeated or not) holds. */
+/* The records of doc, passed on or dropped. */
+static cn_status doc_take(struct qwork *work, struct reader *input, uint64_t doc, bool keep)
+{
+    while (!input->eof && base_be64(input->rec) == doc) {
+        if (keep) CN_TRY(stream_put(&work->out, input->rec, DOC_REC));
+        CN_TRY(reader_next(work, input));
+    }
+    return CN_OK;
+}
+
+/* Documents: AND and OR pass on the weights of both sides, NOT the left's, SEMI the left's for the documents that the
+ * right (any record whose first 8 bytes is a doc) holds. */
 static cn_status merge_docs(struct qwork *work, uint8_t how)
 {
     struct reader *left = &work->in[0], *right = &work->in[1];
-    for (;;) {
-        if (left->eof && (how != MERGE_OR || right->eof)) return CN_OK;
+    while (!left->eof || (how == MERGE_OR && !right->eof)) {
         if (right->eof && (how == MERGE_AND || how == MERGE_SEMI)) return CN_OK;
-        uint64_t lhs = left->eof ? UINT64_MAX : rec_u64(left->rec, 0),
-                 rhs = right->eof ? UINT64_MAX : rec_u64(right->rec, 0);
-        if (lhs < rhs) {
-            if (how == MERGE_OR || how == MERGE_NOT) CN_TRY(put_doc(&work->out, lhs, left->rec + 8, nullptr));
-            CN_TRY(reader_next(left));
-        } else if (rhs < lhs) {
-            if (how == MERGE_OR) CN_TRY(put_doc(&work->out, rhs, right->rec + 8, nullptr));
-            CN_TRY(reader_next(right));
-        } else {
-            if (how == MERGE_AND || how == MERGE_OR) CN_TRY(put_doc(&work->out, lhs, left->rec + 8, right->rec + 8));
-            if (how == MERGE_SEMI) CN_TRY(put_doc(&work->out, lhs, left->rec + 8, nullptr));
-            CN_TRY(reader_next(left));
-            while (!right->eof && rec_u64(right->rec, 0) == lhs) CN_TRY(reader_next(right));
-        }
+        const uint64_t lhs = left->eof ? UINT64_MAX : base_be64(left->rec),
+                       rhs = right->eof ? UINT64_MAX : base_be64(right->rec);
+        const uint64_t doc = lhs < rhs ? lhs : rhs;
+        const bool both = lhs == rhs;
+        CN_TRY(doc_take(work, left, doc, how == MERGE_OR || (how == MERGE_NOT) != both));
+        CN_TRY(doc_take(work, right, doc, how == MERGE_OR || (how == MERGE_AND && both)));
     }
+    return CN_OK;
 }
 
-/* Phrase starts: a left start in a doc stays when the right holds the position gap after it in that doc. */
+/* Phrase starts: a left start in a doc is kept when the right stream holds, in the same doc, the position that is gap
+ * further on. */
 static cn_status merge_phrase(struct qwork *work, uint64_t gap)
 {
     struct reader *left = &work->in[0], *right = &work->in[1];
     while (!left->eof && !right->eof) {
-        uint64_t lhs = rec_u64(left->rec, 0), rhs = rec_u64(right->rec, 0);
-        uint64_t start = rec_u64(left->rec, 8), pos = rec_u64(right->rec, 8);
+        uint64_t lhs = base_be64(left->rec), rhs = base_be64(right->rec);
+        uint64_t start = base_be64(left->rec + 8), pos = base_be64(right->rec + 8);
         if (lhs < rhs || (lhs == rhs && start + gap < pos)) {
-            CN_TRY(reader_next(left));
+            CN_TRY(reader_next(work, left));
         } else if (lhs > rhs || start + gap > pos) {
-            CN_TRY(reader_next(right));
+            CN_TRY(reader_next(work, right));
         } else {
             CN_TRY(stream_put(&work->out, left->rec, POS_REC));
-            CN_TRY(reader_next(left));
+            CN_TRY(reader_next(work, left));
         }
     }
     return CN_OK;
 }
 
-/* The next merged span of a start stream widened by width: [p, p + width] joined while they overlap. */
-static cn_status span_next(struct reader *input, uint64_t width, uint64_t span[3], bool *eof)
+/* The next merged span of a start stream widened by width: spans [p, p + width] are joined while they overlap. */
+static cn_status span_next(struct qwork *work, struct reader *input, uint64_t width, uint64_t span[3], bool *eof)
 {
     *eof = input->eof;
     if (input->eof) return CN_OK;
-    span[0] = rec_u64(input->rec, 0);
-    span[1] = rec_u64(input->rec, 8);
+    span[0] = base_be64(input->rec);
+    span[1] = base_be64(input->rec + 8);
     span[2] = span[1] > UINT64_MAX - width ? UINT64_MAX : span[1] + width;
-    CN_TRY(reader_next(input));
-    while (!input->eof && rec_u64(input->rec, 0) == span[0] && rec_u64(input->rec, 8) <= span[2]) {
-        uint64_t pos = rec_u64(input->rec, 8);
+    CN_TRY(reader_next(work, input));
+    while (!input->eof && base_be64(input->rec) == span[0] && base_be64(input->rec + 8) <= span[2]) {
+        uint64_t pos = base_be64(input->rec + 8);
         uint64_t high = pos > UINT64_MAX - width ? UINT64_MAX : pos + width;
         if (high > span[2]) span[2] = high;
-        CN_TRY(reader_next(input));
+        CN_TRY(reader_next(work, input));
     }
     return CN_OK;
 }
 
-static cn_status span_read(struct reader *input, uint64_t span[3], bool *eof)
+static cn_status span_read(struct qwork *work, struct reader *input, uint64_t span[3], bool *eof)
 {
     *eof = input->eof;
     if (input->eof) return CN_OK;
-    for (uint32_t i = 0; i < 3; i++) span[i] = rec_u64(input->rec, 8 * i);
-    return reader_next(input);
+    for (uint32_t i = 0; i < 3; i++) span[i] = base_be64(input->rec + 8 * (size_t)i);
+    return reader_next(work, input);
 }
 
-/* NEAR: in[0] holds spans (or, first, starts widened by width0), in[1] starts widened by width1; out gets the
- * intersections, where some position M is within reach of an instance of every phrase so far. */
+/* NEAR: in[0] holds spans (or, when first is set, starts widened by width0), and in[1] holds starts widened by width1.
+ * out gets the intersections, where some position M is within reach of an instance of every phrase so far. */
 static cn_status merge_near(struct qwork *work, bool first, uint64_t width0, uint64_t width1)
 {
     uint64_t lhs[3], rhs[3];
     bool lhs_end = false, rhs_end = false;
     struct reader *left = &work->in[0];
-    CN_TRY(first ? span_next(left, width0, lhs, &lhs_end) : span_read(left, lhs, &lhs_end));
-    CN_TRY(span_next(&work->in[1], width1, rhs, &rhs_end));
+    CN_TRY(first ? span_next(work, left, width0, lhs, &lhs_end) : span_read(work, left, lhs, &lhs_end));
+    CN_TRY(span_next(work, &work->in[1], width1, rhs, &rhs_end));
     while (!lhs_end && !rhs_end) {
         if (lhs[0] == rhs[0] && lhs[1] <= rhs[2] && rhs[1] <= lhs[2]) {
             uint8_t rec[SPAN_REC];
-            put_u64(rec, 0, lhs[0]);
-            put_u64(rec, 8, lhs[1] > rhs[1] ? lhs[1] : rhs[1]);
-            put_u64(rec, 16, lhs[2] < rhs[2] ? lhs[2] : rhs[2]);
+            base_put_be64(rec, lhs[0]);
+            base_put_be64(rec + 8, lhs[1] > rhs[1] ? lhs[1] : rhs[1]);
+            base_put_be64(rec + 16, lhs[2] < rhs[2] ? lhs[2] : rhs[2]);
             CN_TRY(stream_put(&work->out, rec, sizeof rec));
         }
         if (lhs[0] < rhs[0] || (lhs[0] == rhs[0] && lhs[2] < rhs[2]))
-            CN_TRY(first ? span_next(left, width0, lhs, &lhs_end) : span_read(left, lhs, &lhs_end));
+            CN_TRY(first ? span_next(work, left, width0, lhs, &lhs_end) : span_read(work, left, lhs, &lhs_end));
         else
-            CN_TRY(span_next(&work->in[1], width1, rhs, &rhs_end));
+            CN_TRY(span_next(work, &work->in[1], width1, rhs, &rhs_end));
     }
     return CN_OK;
 }
 
-/* Runs one two-input operator: loads both saved streams, writes out and saves it to result, drops the inputs. */
+/* Runs one two-input operator: loads both saved streams, writes out and saves it to result, then drops the inputs. */
 typedef cn_status merge_fn(struct qwork *work, const uint64_t args[3]);
 
 static cn_status run_merge(struct qwork *work, const uint8_t *left, uint32_t left_size, const uint8_t *right,
                            uint32_t right_size, merge_fn *merge, const uint64_t args[3],
                            uint8_t result[TMP_SAVED_BYTES])
 {
-    cn_status status = reader_open(work, &work->in[0], left, left_size);
-    if (status == CN_OK) status = reader_open(work, &work->in[1], right, right_size);
+    cn_status status = make_room(work, 3, nullptr);
+    if (status == CN_OK)
+        status = reader_open(work, &work->in[0], left, left_size);
+    else
+        saved_drop(work, left);
+    if (status == CN_OK)
+        status = reader_open(work, &work->in[1], right, right_size);
+    else
+        saved_drop(work, right);
     if (status == CN_OK) status = stream_begin(work, &work->out);
     if (status == CN_OK) {
         status = merge(work, args);
@@ -298,11 +399,8 @@ static cn_status run_merge(struct qwork *work, const uint8_t *left, uint32_t lef
         else
             tmp_stream_drop(&work->out);
     }
-    // A reader that never opened leaves its saved stream behind, so it is dropped here.
-    if (!work->in[0].open) saved_drop(work, left);
-    if (!work->in[1].open) saved_drop(work, right);
-    reader_close(&work->in[0]);
-    reader_close(&work->in[1]);
+    reader_close(work, &work->in[0]);
+    reader_close(work, &work->in[1]);
     return status;
 }
 
@@ -323,16 +421,10 @@ static cn_status do_near(struct qwork *work, const uint64_t args[3])
 
 /* ---- leaves ---- */
 
-/* Reads word bytes [off, off + len) of the program at word_at. */
+/* Reads bytes [off, off + len) of the word at word_at in the program. */
 static cn_status word_read(struct qwork *work, uint64_t word_at, uint64_t off, uint8_t *dst, uint32_t len)
 {
-    for (uint32_t have = 0; have < len;) {
-        uint32_t got = 0;
-        CN_TRY(tmp_stream_read_at(&work->prog, word_at + off + have, dst + have, len - have, &got));
-        if (got == 0) return CN_ERR_CORRUPT_TEMP;
-        have += got;
-    }
-    return CN_OK;
+    return tmp_stream_read_exact(&work->prog, word_at + off, dst, len);
 }
 
 /* Whether a dictionary term begins with the word. */
@@ -367,7 +459,8 @@ static cn_status read_exact(struct val_reader *reader, uint8_t *dst, uint32_t le
     return got == len ? CN_OK : CN_ERR_CORRUPT_PAGE;
 }
 
-/* A large cut row holds a bytes value: the id, then the term's encoding; the reader is left at the term's text. */
+/* A large cut row holds a bytes value: the id, then the encoding of the term. The reader is left at the text of the
+ * term. */
 static cn_status large_term(struct qwork *work, const struct store_row *row, uint64_t *id, struct val_reader *reader)
 {
     lob_loc loc;
@@ -392,7 +485,7 @@ static cn_status large_term(struct qwork *work, const struct store_row *row, uin
     return CN_OK;
 }
 
-/* Keeps the first cap bytes of a key and counts the rest: a prefix needs at most the cut's 400. */
+/* Keeps the first cap bytes of a key and counts the rest; a prefix needs at most the 400 bytes of a cut key. */
 struct key_sink {
     struct val_sink sink;
     uint8_t *dst;
@@ -408,7 +501,8 @@ static cn_status key_write(struct val_sink *sink, const uint8_t *bytes, uint32_t
     return CN_OK;
 }
 
-/* The word as a value: inline, or past the buffer a temp large value built from the program, dropped by the caller. */
+/* The word as a value: inline or, when it is longer than the buffer, a temp large value built from the program, which
+ * the caller drops. */
 static cn_status word_value(struct qwork *work, uint64_t word_at, uint64_t word_len, val_ref *out)
 {
     if (word_len <= sizeof work->word) {
@@ -427,20 +521,35 @@ static cn_status word_value(struct qwork *work, uint64_t word_at, uint64_t word_
     return status;
 }
 
-static cn_status term_ids_of(struct qwork *work, const val_ref *word, uint64_t word_at, uint64_t word_len, bool prefix,
-                             uint64_t *n)
+static void ids_drop(struct qwork *work)
+{
+    if (work->ids_open) pc_stack_close(&work->ids);
+    work->ids_open = false;
+    work->n_ids = 0;
+}
+
+static cn_status id_put(struct qwork *work, uint64_t id)
+{
+    if (work->n_ids < OPEN_TERMS) {
+        work->first_ids[work->n_ids++] = id;
+        return CN_OK;
+    }
+    if (!work->ids_open) CN_TRY(pc_stack_open(&work->ids, &work->run, sizeof id));
+    work->ids_open = true;
+    work->n_ids++;
+    return pc_stack_push(&work->ids, &id);
+}
+
+static cn_status term_ids_of(struct qwork *work, const val_ref *word, uint64_t word_at, uint64_t word_len, bool prefix)
 {
     uint64_t id = 0;
     if (!prefix) {
         bool found = false;
         CN_TRY(store_ft_term_find(work->txn, work->index.graph, work->index.key_index, word, &found, &id));
-        if (!found) return CN_OK;
-        uint8_t bytes[8];
-        put_u64(bytes, 0, id);
-        *n = 1;
-        return stream_put(&work->ids, bytes, sizeof bytes);
+        return found ? id_put(work, id) : CN_OK;
     }
-    // The key component of a prefix, less its 0x00 0x00 end, begins every longer term's, cut at 400 bytes or not.
+    // The key component of a prefix, without its 0x00 0x00 end, begins the component of every longer term, whether or
+    // not that one is cut at 400 bytes.
     const uint32_t head = (uint32_t)fts_key_prefix(work->key, FMT_KS_FT_TERM, &work->index).len;
     struct key_sink sink = {{key_write}, work->key + head, 0, (uint32_t)(sizeof work->key - head)};
     CN_TRY(val_key(word, VAL_CMP_CYPHER, work->run.pool, &sink.sink));
@@ -471,30 +580,25 @@ static cn_status term_ids_of(struct qwork *work, const val_ref *word, uint64_t w
                 status = val_reader_open(&reader, &term, &work->run);
             }
             if (status == CN_OK && cut) status = term_matches(work, &reader, word_at, word_len, &match);
-            if (status == CN_OK && match) {
-                uint8_t bytes[8];
-                put_u64(bytes, 0, id);
-                status = stream_put(&work->ids, bytes, sizeof bytes);
-                ++*n;
-            }
+            if (status == CN_OK && match) status = id_put(work, id);
         }
     }
     store_iter_close(&work->terms);
     return status == CN_EOF ? CN_OK : status;
 }
 
-/* The ids of the terms the word names, appended to work->ids; *n their count. */
-static cn_status term_ids(struct qwork *work, uint64_t word_at, uint64_t word_len, bool prefix, uint64_t *n)
+/* The ids of the terms that this word names: n_ids, first_ids and the stack. */
+static cn_status term_ids(struct qwork *work, uint64_t word_at, uint64_t word_len, bool prefix)
 {
-    *n = 0;
+    ids_drop(work);
     val_ref word;
     CN_TRY(word_value(work, word_at, word_len, &word));
-    const cn_status status = term_ids_of(work, &word, word_at, word_len, prefix, n);
+    const cn_status status = term_ids_of(work, &word, word_at, word_len, prefix);
     if (word.tag == FMT_TAG_LOB_REF) lob_drop_temp(&work->run, (const lob_loc *)(const void *)word.u.raw);
     return status;
 }
 
-/* Positions of a posting body, inline or large, read one at a time. */
+/* The positions of a posting body, inline or large, read one at a time. */
 struct positions {
     base_cursor cur;
     struct val_reader reader;
@@ -530,13 +634,15 @@ static cn_status positions_next(struct qwork *work, struct positions *pos, uint6
     return CN_OK;
 }
 
-/* One posting row: its tf and a reader at its positions. */
+/* Opens one posting row: its tf and a reader at its positions. */
 static cn_status posting_open(struct qwork *work, const struct store_row *row, struct fmt_posting_head *head,
                               struct positions *pos)
 {
     base_cursor cur = {row->value.ptr, row->value.ptr + row->value.len};
     val_ref body = {0};
-    *pos = (struct positions){0};
+    pos->large = false;
+    pos->first = true;
+    pos->last = 0;
     if (!row->value_is_lob) {
         if (!val_decode(&cur, &body) || body.tag != FMT_TAG_BYTES) return CN_ERR_CORRUPT_PAGE;
         pos->cur = (base_cursor){body.u.s.ptr, body.u.s.ptr + body.u.s.len};
@@ -552,30 +658,127 @@ static cn_status posting_open(struct qwork *work, const struct store_row *row, s
         CN_TRY(positions_refill(work, pos));
     }
     if (!fmt_posting_head_decode(&pos->cur, head)) return CN_ERR_CORRUPT_PAGE;
-    pos->left = head->position_count;
-    pos->first = true;
+    pos->left = head->tf;
     return CN_OK;
 }
 
-/* The score of one (term, doc): BM25 with the document's own length. */
-static cn_status posting_score(struct qwork *work, uint64_t doc, uint64_t freq, uint8_t acc[VAL_XACC36_BYTES])
+/* The iterator of one term's postings, and the term's idf. */
+static cn_status postings_open(struct qwork *work, uint64_t term_id, struct store_iter *iter, double *idf)
 {
-    uint8_t key[FTS_KEY_MAX];
-    uint32_t len = 0;
-    bool found = false;
-    struct store_owner owner;
-    uint64_t owner_id = 0, tokens = 0;
-    CN_TRY(fts_point_read(&work->point, work->txn, &work->run, FMT_KS_FT_DOC, &work->index,
-                          fts_key_doc(key, &work->index, doc), work->value, sizeof work->value, &len, &found));
-    if (!found) return CN_ERR_CORRUPT_PAGE;
-    CN_TRY(fts_doc_decode(work->value, len, &owner, &owner_id, &tokens));
-    struct val_xacc36 sum = {0};
-    val_xacc_add(&sum, fts_bm25(work->n_docs, work->total_tokens, work->df, freq, tokens));
-    CN_ASSERT(val_xacc_encode(&sum, acc));
+    uint8_t low[FTS_KEY_MAX], high[FTS_KEY_MAX + 9];
+    cn_slice start = fts_key_post(low, &work->index, term_id, 0);
+    memcpy(high, low, start.len - 8);
+    memset(high + start.len - 8, 0xFF, 9);
+    *idf = 0;
+    if (!work->counting) {
+        uint64_t doc_freq = 0;
+        CN_TRY(fts_stat_read(&work->point, work->txn, &work->run, &work->index, FMT_FT_STAT_DF, term_id, &doc_freq));
+        *idf = fts_bm25_idf(work->n_docs, doc_freq);
+    }
+    return store_iter_open(iter, work->txn, &work->run, FMT_KS_FT_POST, work->index.graph, work->index.key_index, start,
+                           (cn_slice){high, start.len + 1}, nullptr);
+}
+
+static double weight_of(const struct qwork *work, double idf, const struct fmt_posting_head *head)
+{
+    return work->counting ? 0 : fts_bm25(work->n_docs, work->total_tokens, idf, head->tf, head->doc_tokens);
+}
+
+/* ---- unions of a few terms ---- */
+
+static cn_status term_step(struct qwork *work, struct term_walk *term)
+{
+    if (term->rows == nullptr || ++term->row == term->rows->n) {
+        const cn_status status = store_iter_next_rows(&term->iter, &term->rows);
+        term->row = 0;
+        term->eof = status == CN_EOF;
+        if (status != CN_OK) return term->eof ? CN_OK : status;
+    }
+    const struct store_row *row = &term->rows->row[term->row];
+    struct fmt_posting_head head;
+    struct positions pos;
+    CN_TRY(posting_open(work, row, &head, &pos));
+    term->doc = base_be64(row->key.ptr + row->key.len - 8);
+    term->weight = weight_of(work, term->idf, &head);
     return CN_OK;
 }
 
-/* One sorter record, spilling the run area first when it is full. */
+static cn_status union_next(struct qwork *work, struct reader *input)
+{
+    struct term_walk *least = nullptr;
+    for (uint32_t i = 0; i < work->n_walk; i++) {
+        struct term_walk *term = walk_term(work, i);
+        if (!term->eof && (least == nullptr || term->doc < least->doc)) least = term;
+    }
+    input->eof = least == nullptr;
+    if (input->eof) return CN_OK;
+    base_put_be64(input->rec, least->doc);
+    memcpy(input->rec + 8, &least->weight, 8);
+    return term_step(work, least);
+}
+
+/* The slabs of a union of n terms being read. */
+static uint32_t union_slabs(uint32_t n)
+{
+    return n > 1 ? n + 1 : 1;
+}
+
+static cn_status union_open(struct qwork *work, struct reader *input, const struct entry *entry)
+{
+    *input = (struct reader){.size = DOC_REC, .in = IN_TERMS};
+    work->n_walk = 0;
+    if (entry->n_terms > 1) CN_TRY(mem_slab_get(work->run.runtime, work->run.account, &work->walk));
+    input->open = true;
+    for (uint32_t i = 0; i < entry->n_terms; i++) {
+        struct term_walk *term = walk_term(work, i);
+        term->rows = nullptr;
+        CN_TRY(postings_open(work, entry->terms[i], &term->iter, &term->idf));
+        work->n_walk++;
+        CN_TRY(term_step(work, term));
+    }
+    return union_next(work, input);
+}
+
+/* Reads an operand's documents, wherever they are. */
+static cn_status entry_read(struct qwork *work, struct reader *input, const struct entry *entry)
+{
+    if (entry->in == IN_TERMS) return union_open(work, input, entry);
+    if (entry->in == IN_STREAM) return reader_open(work, input, entry->docs, DOC_REC);
+    CN_TRY(or_resume(work));
+    for (bool ready = false; !ready;) CN_TRY(sort_finish_step(&work->or_sorter, &ready));
+    return sorter_read(work, input, DOC_REC);
+}
+
+/* The rest of an open reader's records in a stream of their own. */
+static cn_status copy_out(struct qwork *work, struct reader *input, uint8_t saved[TMP_SAVED_BYTES])
+{
+    CN_TRY(stream_begin(work, &work->out));
+    cn_status status = CN_OK;
+    while (status == CN_OK && !input->eof) {
+        status = stream_put(&work->out, input->rec, input->size);
+        if (status == CN_OK) status = reader_next(work, input);
+    }
+    if (status == CN_OK) return stream_save(&work->out, saved);
+    tmp_stream_drop(&work->out);
+    return status;
+}
+
+/* Moves an operand's documents to a stream of its own. */
+static cn_status settle(struct qwork *work, struct entry *entry)
+{
+    if (entry->in == IN_STREAM) return CN_OK;
+    if (entry->in == IN_TERMS) CN_TRY(make_room(work, union_slabs(entry->n_terms) + 1, nullptr));
+    struct reader *input = &work->in[0];
+    cn_status status = entry_read(work, input, entry);
+    if (status == CN_OK) status = copy_out(work, input, entry->docs);
+    reader_close(work, input);
+    if (status == CN_OK) entry->in = IN_STREAM;
+    return status;
+}
+
+/* ---- the leaves with a stream ---- */
+
+/* Adds one sorter record, spilling the run area first when it is full. */
 static cn_status sort_put(struct qwork *work, struct sorter *sorter, const uint8_t *key, uint32_t key_len,
                           const uint8_t *payload, uint32_t payload_len)
 {
@@ -589,65 +792,54 @@ static cn_status sort_put(struct qwork *work, struct sorter *sorter, const uint8
     }
 }
 
-/* Every posting of one term: straight to the leaf's streams when it is the only term, else into the sorter. */
+static cn_status sorter_open(struct qwork *work, struct sorter *sorter, uint32_t key_len, uint32_t share)
+{
+    const struct sort_spec spec = {.slabs = SORT_SLABS_MIN, .prefix_len = key_len, .share = share, .limit = UINT64_MAX};
+    return sort_open(sorter, &work->run, &spec);
+}
+
+/* Every posting of one term: it goes straight to the leaf's streams when this is the only term, and otherwise into the
+ * sorter. */
 static cn_status term_postings(struct qwork *work, uint64_t term_id, bool sorted, bool need_pos)
 {
-    uint8_t low[FTS_KEY_MAX], high[FTS_KEY_MAX + 9];
-    cn_slice start = fts_key_post(low, &work->index, term_id, 0);
-    memcpy(high, low, start.len - 8);
-    memset(high + start.len - 8, 0xFF, 9);
-    CN_TRY(fts_stat_read(&work->point, work->txn, &work->run, &work->index, FTS_STAT_DF, term_id, &work->df));
-    CN_TRY(store_iter_open(&work->posts, work->txn, &work->run, FMT_KS_FT_POST, work->index.graph,
-                           work->index.key_index, start, (cn_slice){high, start.len + 1}, nullptr));
+    double idf = 0;
+    CN_TRY(postings_open(work, term_id, &work->first.iter, &idf));
     cn_status status = CN_OK;
     while (status == CN_OK) {
         const struct store_rows *rows = nullptr;
-        status = store_iter_next_rows(&work->posts, &rows);
+        status = store_iter_next_rows(&work->first.iter, &rows);
         for (uint32_t i = 0; status == CN_OK && i < rows->n; i++) {
             const struct store_row *row = &rows->row[i];
-            const uint64_t doc = rec_u64(row->key.ptr, (uint32_t)row->key.len - 8);
+            const uint64_t doc = base_be64(row->key.ptr + row->key.len - 8);
             struct fmt_posting_head head;
             struct positions pos;
-            uint8_t rec[SORT_KEY + VAL_XACC36_BYTES] = {0};
-            put_u64(rec, 0, doc);
+            uint8_t key[SORT_KEY] = {0};
+            base_put_be64(key, doc);
             status = posting_open(work, row, &head, &pos);
-            if (status == CN_OK) status = posting_score(work, doc, head.tf, rec + SORT_KEY);
-            if (status == CN_OK && sorted)
-                status = sort_put(work, &work->sorter, rec, SORT_KEY, rec + SORT_KEY, VAL_XACC36_BYTES);
-            if (status == CN_OK && !sorted) status = put_doc(&work->docs_out, doc, rec + SORT_KEY, nullptr);
+            if (status != CN_OK) break;
+            const double weight = weight_of(work, idf, &head);
+            status = sorted ? sort_put(work, &work->sorter, key, SORT_KEY, (const uint8_t *)&weight, sizeof weight)
+                            : put_doc(&work->docs_out, doc, weight);
             while (status == CN_OK && need_pos && pos.left > 0) {
                 uint64_t where = 0;
                 status = positions_next(work, &pos, &where);
-                rec[8] = SORT_POS;
-                put_u64(rec, 9, where);
-                if (status == CN_OK && sorted) status = sort_put(work, &work->sorter, rec, SORT_KEY, nullptr, 0);
+                key[8] = SORT_POS;
+                base_put_be64(key + 9, where);
+                if (status == CN_OK && sorted) status = sort_put(work, &work->sorter, key, SORT_KEY, nullptr, 0);
                 if (status == CN_OK && !sorted) {
                     uint8_t pair[POS_REC];
-                    put_u64(pair, 0, doc);
-                    put_u64(pair, 8, where);
+                    base_put_be64(pair, doc);
+                    base_put_be64(pair + 8, where);
                     status = stream_put(&work->pos_out, pair, sizeof pair);
                 }
             }
         }
     }
-    store_iter_close(&work->posts);
+    store_iter_close(&work->first.iter);
     return status == CN_EOF ? CN_OK : status;
 }
 
-// cppcheck-suppress constParameterCallback -- the combine callback's type takes acc_len as a non-const pointer.
-// NOLINTNEXTLINE(readability-non-const-parameter): sort_combine_fn takes non-const acc and acc_len
-static cn_status combine_scores(void *, uint8_t *acc, uint32_t *acc_len, const uint8_t *next, uint32_t next_len)
-{
-    if (*acc_len < VAL_XACC36_BYTES || next_len != *acc_len) return CN_OK;
-    struct val_xacc36 sum, other;
-    val_xacc_decode(acc, &sum);
-    val_xacc_decode(next, &other);
-    val_xacc_add_acc(&sum, &other);
-    CN_ASSERT(val_xacc_encode(&sum, acc));
-    return CN_OK;
-}
-
-/* Drains the sorter of several terms into the leaf's streams: scores of one doc added, positions once each. */
+/* Drains the sorter of several terms into the leaf's streams. */
 static cn_status leaf_sorted(struct qwork *work)
 {
     for (bool ready = false; !ready;) CN_TRY(sort_finish_step(&work->sorter, &ready));
@@ -656,64 +848,52 @@ static cn_status leaf_sorted(struct qwork *work)
         cn_status status = sort_next(&work->sorter, &key, &payload);
         if (status == CN_EOF) return CN_OK;
         CN_TRY(status);
-        if (key.len != SORT_KEY) return CN_ERR_CORRUPT_TEMP;
-        if (key.ptr[8] == SORT_DOC) {
-            if (payload.len != VAL_XACC36_BYTES) return CN_ERR_CORRUPT_TEMP;
-            CN_TRY(put_doc(&work->docs_out, rec_u64(key.ptr, 0), payload.ptr, nullptr));
-        } else {
-            uint8_t pair[POS_REC];
-            memcpy(pair, key.ptr, 8);
-            memcpy(pair + 8, key.ptr + 9, 8);
-            CN_TRY(stream_put(&work->pos_out, pair, sizeof pair));
-        }
+        uint8_t rec[DOC_REC];
+        static_assert(DOC_REC == POS_REC);
+        const bool is_doc = key.len == SORT_KEY && key.ptr[8] == SORT_DOC;
+        if (key.len != SORT_KEY || payload.len != (is_doc ? 8 : 0)) return CN_ERR_CORRUPT_TEMP;
+        memcpy(rec, key.ptr, 8);
+        memcpy(rec + 8, is_doc ? payload.ptr : key.ptr + 9, 8);
+        CN_TRY(stream_put(is_doc ? &work->docs_out : &work->pos_out, rec, sizeof rec));
     }
 }
 
-/* A word's documents and, with need_pos, its positions, into two saved streams. */
-static cn_status leaf(struct qwork *work, uint64_t word_at, uint64_t word_len, bool prefix, bool need_pos,
-                      uint8_t docs[TMP_SAVED_BYTES], uint8_t starts[TMP_SAVED_BYTES])
+/* Saves the documents of the terms found last and, unless starts is null, their positions, in two streams. */
+static cn_status leaf(struct qwork *work, uint8_t docs[TMP_SAVED_BYTES], uint8_t *starts)
 {
-    uint64_t n = 0;
-    CN_TRY(stream_begin(work, &work->ids));
-    cn_status status = term_ids(work, word_at, word_len, prefix, &n);
-    if (status == CN_OK) status = tmp_stream_seal(&work->ids);
-    struct tmp_reader ids;
-    bool ids_open = false, sorter_open = false;
-    if (status == CN_OK) {
-        status = tmp_reader_open(&work->ids, &ids);
-        ids_open = status == CN_OK;
-    }
+    const uint64_t n = work->n_ids;
+    bool sorting = false, docs_open = false, pos_open = false;
+    // An iterator, or the sorter's output, beside the sorter of several terms; one stream or two.
+    uint32_t spare = 0;
+    cn_status status = make_room(work, (n > 1 ? SORT_SLABS_MIN : 1) + (starts != nullptr ? 2 : 1), &spare);
     if (status == CN_OK && n > 1) {
-        const struct sort_spec spec = {
-            .slabs = SORT_SLABS_MIN, .prefix_len = SORT_KEY, .limit = UINT64_MAX, .combine = combine_scores};
-        status = sort_open(&work->sorter, &work->run, &spec);
-        sorter_open = status == CN_OK;
+        status = sorter_open(work, &work->sorter, SORT_KEY, spare);
+        sorting = status == CN_OK;
     }
-    bool docs_open = false, pos_open = false;
     if (status == CN_OK) {
         status = stream_begin(work, &work->docs_out);
         docs_open = status == CN_OK;
     }
-    if (status == CN_OK) {
+    if (status == CN_OK && starts != nullptr) {
         status = stream_begin(work, &work->pos_out);
         pos_open = status == CN_OK;
     }
     for (uint64_t i = 0; status == CN_OK && i < n; i++) {
-        uint8_t bytes[8];
-        uint32_t got = 0;
-        status = tmp_stream_read(&ids, bytes, sizeof bytes, &got);
-        if (status == CN_OK && got != sizeof bytes) status = CN_ERR_CORRUPT_TEMP;
-        if (status == CN_OK) status = term_postings(work, rec_u64(bytes, 0), n > 1, need_pos);
+        uint64_t id = 0;
+        if (i < OPEN_TERMS)
+            id = work->first_ids[i];
+        else
+            status = pc_stack_pop(&work->ids, &id);
+        if (status == CN_OK) status = term_postings(work, id, n > 1, starts != nullptr);
     }
+    ids_drop(work);
     if (status == CN_OK && n > 1) status = leaf_sorted(work);
-    if (sorter_open) sort_close(&work->sorter);
-    if (ids_open) tmp_reader_close(&ids);
-    tmp_stream_drop(&work->ids);
+    if (sorting) sort_close(&work->sorter);
     if (status == CN_OK)
         status = stream_save(&work->docs_out, docs);
     else if (docs_open)
         tmp_stream_drop(&work->docs_out);
-    if (status == CN_OK) {
+    if (status == CN_OK && pos_open) {
         status = stream_save(&work->pos_out, starts);
         if (status != CN_OK) saved_drop(work, docs);
     } else if (pos_open) {
@@ -734,13 +914,13 @@ static cn_status prog_put(struct qwork *work, const void *bytes, size_t len)
 static cn_status prog_op(struct qwork *work, uint8_t code, uint64_t first, uint64_t second, bool flag)
 {
     uint8_t rec[18] = {code};
-    put_u64(rec, 1, first);
-    put_u64(rec, 9, second);
+    base_put_be64(rec + 1, first);
+    base_put_be64(rec + 9, second);
     rec[17] = flag;
     return prog_put(work, rec, code == OP_PHRASE ? 18 : code == OP_NEAR_END ? 17 : 1);
 }
 
-/* OP_WORD: the token's length and bytes; plain text makes each token a term of one OR. */
+/* OP_WORD: the length and bytes of the token; plain text makes each token a term of a single OR. */
 static cn_status emit_word(void *arg, const val_ref *token, uint64_t)
 {
     struct qwork *work = arg;
@@ -748,7 +928,7 @@ static cn_status emit_word(void *arg, const val_ref *token, uint64_t)
     uint64_t len = token->u.s.len;
     struct val_reader reader;
     if (token->tag != FMT_TAG_STRING) {
-        // A large token's content carries its own length head, so its text is counted by one read first.
+        // The content of a large token starts with its own length head, so its text is counted by one read first.
         CN_TRY(val_reader_open(&reader, token, &work->run));
         len = 0;
         for (uint32_t got = 0;; len += got) {
@@ -758,7 +938,7 @@ static cn_status emit_word(void *arg, const val_ref *token, uint64_t)
         }
     }
     uint8_t head[9] = {OP_WORD};
-    put_u64(head, 1, len);
+    base_put_be64(head + 1, len);
     CN_TRY(prog_put(work, head, sizeof head));
     CN_TRY(val_reader_open(&reader, token, &work->run));
     for (;;) {
@@ -806,7 +986,8 @@ static cn_status parser_pop(void *ctx, uint64_t *word)
     return pc_stack_pop(ctx, word);
 }
 
-/* One 4 KiB piece of the expression, or the whole plain text; then the program is ready to run. */
+/* Compiles one 4 KiB piece of the expression, or the whole plain text; after the last piece the program is ready to
+ * run. */
 static cn_status compile_step(struct qwork *work)
 {
     if (work->plain) {
@@ -816,39 +997,29 @@ static cn_status compile_step(struct qwork *work)
         uint32_t got = 0;
         cn_status status = val_reader_read(&work->text_reader, work->copy + COPY_BYTES / 2, COPY_BYTES / 2, &got);
         if (status != CN_OK && status != CN_EOF) return status;
-        // Term pieces are tokenized at once, so the parser may borrow the chunk's buffer only for the call.
+        // Term pieces are tokenized at once, so the parser needs to borrow the chunk's buffer only during the call.
         CN_TRY(fts_expr_feed(&work->parser, (cn_slice){work->copy + COPY_BYTES / 2, got}, status == CN_EOF, work->err));
         if (status != CN_EOF) return CN_OK;
     }
+    fts_tok_close(&work->tok);
+    work->tok_open = false;
     CN_TRY(tmp_stream_seal(&work->prog));
-    CN_TRY(tmp_reader_open(&work->prog, &work->prog_reader));
-    work->prog_reader_open = true;
     work->phase = PHASE_EVAL;
     return CN_OK;
 }
 
 /* ---- evaluation ---- */
 
-static cn_status prog_read(struct qwork *work, uint8_t *dst, uint32_t len, bool *eof)
+static cn_status prog_read(struct qwork *work, uint8_t *dst, uint32_t len)
 {
-    *eof = false;
-    for (uint32_t have = 0; have < len;) {
-        uint32_t got = 0;
-        cn_status status = tmp_stream_read(&work->prog_reader, dst + have, len - have, &got);
-        if (status == CN_EOF && have == 0) {
-            *eof = true;
-            return CN_OK;
-        }
-        if (status == CN_EOF) return CN_ERR_CORRUPT_TEMP;
-        CN_TRY(status);
-        have += got;
-    }
+    CN_TRY(tmp_stream_read_exact(&work->prog, work->prog_at, dst, len));
+    work->prog_at += len;
     return CN_OK;
 }
 
 static void entry_drop(struct qwork *work, const struct entry *entry)
 {
-    if (!entry->or_run) saved_drop(work, entry->docs);
+    if (entry->in == IN_STREAM) saved_drop(work, entry->docs);
     if (entry->has_starts) saved_drop(work, entry->starts);
 }
 
@@ -859,15 +1030,13 @@ static cn_status push(struct qwork *work, const struct entry *entry)
     return status;
 }
 
-static cn_status or_drain(struct qwork *work, struct entry *entry);
-
-/* The top operand; an OR chain's documents leave the sorter unless the next OR adds to it. */
-static cn_status pop(struct qwork *work, struct entry *entry, bool drain)
+/* Top operand, settled except for an OR, which takes any. */
+static cn_status pop(struct qwork *work, struct entry *entry, bool settled)
 {
     cn_status status = pc_stack_pop(&work->stack, entry);
     if (status == CN_EOF) return CN_ERR_CORRUPT_TEMP;
     CN_TRY(status);
-    return entry->or_run && drain ? or_drain(work, entry) : CN_OK;
+    return settled ? settle(work, entry) : CN_OK;
 }
 
 static cn_status empty_stream(struct qwork *work, uint8_t saved[TMP_SAVED_BYTES])
@@ -883,31 +1052,53 @@ static cn_status merge2(struct qwork *work, uint8_t *left, uint32_t left_size, c
     return run_merge(work, left, left_size, right, right_size, merge, args, left);
 }
 
-/* A phrase of n words from the program at first: its documents, with every word's score where the words stand in
- * order, and inside NEAR its start positions. */
+/* The terms of the program's word at off, and the length of its bytes. */
+static cn_status word_terms(struct qwork *work, uint64_t off, bool prefix, uint64_t *len)
+{
+    uint8_t head[9];
+    CN_TRY(word_read(work, off, 0, head, sizeof head));
+    if (head[0] != OP_WORD) return CN_ERR_CORRUPT_TEMP;
+    *len = base_be64(head + 1);
+    return term_ids(work, off + sizeof head, *len, prefix);
+}
+
+/* A word on its own, or no word: its terms, read when the operand is, or their documents when they are too many. */
+static cn_status eval_word(struct qwork *work, uint64_t off, uint64_t n, bool prefix)
+{
+    struct entry entry = {.len = n, .in = IN_TERMS};
+    uint64_t len = 0;
+    if (n != 0) CN_TRY(word_terms(work, off, prefix, &len));
+    if (n != 0 && work->n_ids > work->open_terms) {
+        CN_TRY(leaf(work, entry.docs, nullptr));
+        entry.in = IN_STREAM;
+    } else if (n != 0) {
+        entry.n_terms = (uint32_t)work->n_ids;
+        memcpy(entry.terms, work->first_ids, sizeof entry.terms);
+    }
+    return push(work, &entry);
+}
+
+/* A phrase of n words, from the program at first: its documents, with the score of every word, where the words stand in
+ * order; inside NEAR, also its start positions. */
 static cn_status eval_phrase(struct qwork *work, uint64_t first, uint64_t n, bool prefix)
 {
     struct entry entry = {.len = n, .has_starts = true};
+    if (n <= 1 && !work->in_near) return eval_word(work, first, n, prefix);
     if (n == 0) {
         CN_TRY(empty_stream(work, entry.docs));
         cn_status status = empty_stream(work, entry.starts);
         if (status != CN_OK) saved_drop(work, entry.docs);
         return status == CN_OK ? push(work, &entry) : status;
     }
-    // A merge consumes both inputs whatever its outcome, so live tracks which of the entry's streams still exist.
+    // A merge consumes both inputs whatever its outcome, so live tracks which streams of the entry still exist.
     bool docs_live = false, starts_live = false;
     uint64_t off = first;
     cn_status status = CN_OK;
     for (uint64_t i = 0; status == CN_OK && i < n; i++) {
-        uint8_t head[9];
-        status = word_read(work, off, 0, head, sizeof head);
-        if (status == CN_OK && head[0] != OP_WORD) status = CN_ERR_CORRUPT_TEMP;
-        if (status != CN_OK) break;
-        const uint64_t len = rec_u64(head, 1);
+        uint64_t len = 0;
         uint8_t docs[TMP_SAVED_BYTES], starts[TMP_SAVED_BYTES];
-        const bool last = i == n - 1;
-        status = leaf(work, off + 9, len, prefix && last, n > 1 || work->in_near, i == 0 ? entry.docs : docs,
-                      i == 0 ? entry.starts : starts);
+        status = word_terms(work, off, prefix && i == n - 1, &len);
+        if (status == CN_OK) status = leaf(work, i == 0 ? entry.docs : docs, i == 0 ? entry.starts : starts);
         if (status == CN_OK && i == 0) docs_live = starts_live = true;
         if (status == CN_OK && i > 0) {
             status = merge2(work, entry.docs, DOC_REC, docs, DOC_REC, do_docs, MERGE_AND, 0, 0);
@@ -921,12 +1112,9 @@ static cn_status eval_phrase(struct qwork *work, uint64_t first, uint64_t n, boo
         }
         off += 9 + len;
     }
-    if (status == CN_OK && !work->in_near && n > 1) {
+    if (status == CN_OK && !work->in_near) {
         status = merge2(work, entry.docs, DOC_REC, entry.starts, POS_REC, do_docs, MERGE_SEMI, 0, 0);
         docs_live = status == CN_OK;
-        starts_live = false;
-    } else if (status == CN_OK && !work->in_near) {
-        saved_drop(work, entry.starts);
         starts_live = false;
     }
     if (status != CN_OK) {
@@ -938,8 +1126,8 @@ static cn_status eval_phrase(struct qwork *work, uint64_t first, uint64_t n, boo
     return push(work, &entry);
 }
 
-/* NEAR(p1 ... pk, distance): documents where some position is within len_i + distance after a start of every phrase,
- * scored as the AND of the phrases. */
+/* NEAR(p1 ... pk, distance): the documents where some position is within len_i + distance after a start of every
+ * phrase, scored as the AND of the phrases. */
 static cn_status eval_near(struct qwork *work, uint64_t distance, uint64_t count)
 {
     struct entry acc, next;
@@ -982,7 +1170,7 @@ static cn_status eval_near(struct qwork *work, uint64_t distance, uint64_t count
     return push(work, &acc);
 }
 
-/* Every visible document, scored zero: the left side of a leading NOT. */
+/* Every visible document with a score of zero: the left side of a leading NOT. */
 static cn_status eval_all(struct qwork *work)
 {
     uint8_t low[FTS_KEY_MAX], high[FTS_KEY_MAX + 9];
@@ -990,21 +1178,17 @@ static cn_status eval_all(struct qwork *work)
     memcpy(high, low, start.len);
     memset(high + start.len, 0xFF, 9);
     struct entry entry = {0};
-    // An encoded zero is not zero bytes: the encoding orders signed sums by memcmp.
-    const struct val_xacc36 none = {0};
-    uint8_t zero[VAL_XACC36_BYTES];
-    CN_ASSERT(val_xacc_encode(&none, zero));
+    CN_TRY(make_room(work, 2, nullptr));
     CN_TRY(stream_begin(work, &work->out));
-    cn_status status = store_iter_open(&work->posts, work->txn, &work->run, FMT_KS_FT_DOC, work->index.graph,
+    cn_status status = store_iter_open(&work->first.iter, work->txn, &work->run, FMT_KS_FT_DOC, work->index.graph,
                                        work->index.key_index, start, (cn_slice){high, start.len + 9}, nullptr);
     while (status == CN_OK) {
         const struct store_rows *rows = nullptr;
-        status = store_iter_next_rows(&work->posts, &rows);
+        status = store_iter_next_rows(&work->first.iter, &rows);
         for (uint32_t i = 0; status == CN_OK && i < rows->n; i++)
-            status =
-                put_doc(&work->out, rec_u64(rows->row[i].key.ptr, (uint32_t)rows->row[i].key.len - 8), zero, nullptr);
+            status = put_doc(&work->out, base_be64(rows->row[i].key.ptr + rows->row[i].key.len - 8), 0);
     }
-    store_iter_close(&work->posts);
+    store_iter_close(&work->first.iter);
     if (status != CN_EOF) {
         tmp_stream_drop(&work->out);
         return status;
@@ -1013,63 +1197,65 @@ static cn_status eval_all(struct qwork *work)
     return push(work, &entry);
 }
 
-/* Every document of a saved stream into the OR sorter, which adds the scores of equal documents. */
-static cn_status or_feed(struct qwork *work, const uint8_t saved[TMP_SAVED_BYTES])
+/* Every document of the operand goes into the OR sorter. */
+static cn_status or_feed(struct qwork *work, const struct entry *entry)
 {
     struct reader *input = &work->in[0];
-    cn_status status = reader_open(work, input, saved, DOC_REC);
-    if (!input->open) saved_drop(work, saved);
+    cn_status status = or_resume(work);
+    if (status == CN_OK)
+        status = entry_read(work, input, entry);
+    else
+        entry_drop(work, entry);
     while (status == CN_OK && !input->eof) {
-        status = sort_put(work, &work->or_sorter, input->rec, 8, input->rec + 8, VAL_XACC36_BYTES);
-        if (status == CN_OK) status = reader_next(input);
+        status = sort_put(work, &work->or_sorter, input->rec, 8, input->rec + 8, DOC_REC - 8);
+        if (status == CN_OK) status = reader_next(work, input);
     }
-    reader_close(input);
+    reader_close(work, input);
     return status;
 }
 
-/* The OR sorter's documents as the entry's stream. */
-static cn_status or_drain(struct qwork *work, struct entry *entry)
-{
-    cn_status status = CN_OK;
-    for (bool ready = false; status == CN_OK && !ready;) status = sort_finish_step(&work->or_sorter, &ready);
-    if (status == CN_OK) status = stream_begin(work, &work->out);
-    bool begun = status == CN_OK;
-    while (status == CN_OK) {
-        cn_slice key, payload;
-        status = sort_next(&work->or_sorter, &key, &payload);
-        if (status == CN_OK && (key.len != 8 || payload.len != VAL_XACC36_BYTES)) status = CN_ERR_CORRUPT_TEMP;
-        if (status == CN_OK) status = put_doc(&work->out, rec_u64(key.ptr, 0), payload.ptr, nullptr);
-    }
-    sort_close(&work->or_sorter);
-    work->or_open = false;
-    entry->or_run = false;
-    if (status == CN_EOF) return stream_save(&work->out, entry->docs);
-    if (begun) tmp_stream_drop(&work->out);
-    return status;
-}
-
-/* A chain of ORs collects into one sorter instead of rewriting the growing union at each step; one chain at a time,
- * others merge pairwise. */
+/* The union of two operands in left: their terms together while one walk reads them all, then a chain of ORs that
+ * collects into one sorter rather than rewrite the growing union at each step (one chain at a time, others merge
+ * pairwise). Both are used up. */
 static cn_status eval_or(struct qwork *work, struct entry *left, struct entry *right)
 {
-    if (!left->or_run && !right->or_run) {
-        if (work->or_open) return merge2(work, left->docs, DOC_REC, right->docs, DOC_REC, do_docs, MERGE_OR, 0, 0);
-        const struct sort_spec spec = {
-            .slabs = SORT_SLABS_MIN, .prefix_len = 8, .limit = UINT64_MAX, .combine = combine_scores};
-        CN_TRY(sort_open(&work->or_sorter, &work->run, &spec));
+    if (left->in == IN_TERMS && right->in == IN_TERMS && left->n_terms + right->n_terms <= work->open_terms) {
+        memcpy(left->terms + left->n_terms, right->terms, right->n_terms * sizeof right->terms[0]);
+        left->n_terms += right->n_terms;
+        return CN_OK;
+    }
+    if (left->in != IN_SORTER && right->in != IN_SORTER) {
+        cn_status status = CN_OK;
+        if (work->or_open) {
+            status = settle(work, right);
+            if (status == CN_OK) {
+                status = settle(work, left);
+                if (status == CN_OK)
+                    return merge2(work, left->docs, DOC_REC, right->docs, DOC_REC, do_docs, MERGE_OR, 0, 0);
+                entry_drop(work, right);
+                return status;
+            }
+            entry_drop(work, left);
+            return status;
+        }
+        status = sorter_open(work, &work->or_sorter, 8, or_share(work));
+        if (status != CN_OK) {
+            entry_drop(work, left);
+            entry_drop(work, right);
+            return status;
+        }
         work->or_open = true;
-        cn_status status = or_feed(work, left->docs);
-        left->or_run = true;
+        status = or_feed(work, left);
+        left->in = IN_SORTER;
         if (status != CN_OK) {
             entry_drop(work, right);
             return status;
         }
     }
-    if (left->or_run) return or_feed(work, right->docs);
-    uint8_t docs[TMP_SAVED_BYTES];
-    memcpy(docs, left->docs, sizeof docs);
+    if (left->in == IN_SORTER) return or_feed(work, right);
+    const struct entry fed = *left;
     *left = *right;
-    return or_feed(work, docs);
+    return or_feed(work, &fed);
 }
 
 static cn_status eval_binary(struct qwork *work, uint8_t how)
@@ -1085,55 +1271,59 @@ static cn_status eval_binary(struct qwork *work, uint8_t how)
         status = eval_or(work, &left, &right);
     else
         status = merge2(work, left.docs, DOC_REC, right.docs, DOC_REC, do_docs, how, 0, 0);
-    if (status != CN_OK && left.or_run) {
-        sort_close(&work->or_sorter);
-        work->or_open = false;
-    }
     return status == CN_OK ? push(work, &left) : status;
 }
 
-/* One operator of the program; at its end the last operand becomes the result. */
+/* What only the evaluation needed. */
+static void program_free(struct qwork *work)
+{
+    struct entry entry;
+    if (work->stack_open) {
+        while (pc_stack_pop(&work->stack, &entry) == CN_OK) entry_drop(work, &entry);
+        pc_stack_close(&work->stack);
+    }
+    if (work->parser_stack_open) pc_stack_close(&work->parser_stack);
+    if (work->prog_open) tmp_stream_drop(&work->prog);
+    if (work->tok_open) fts_tok_close(&work->tok);
+    work->stack_open = work->parser_stack_open = work->prog_open = work->tok_open = false;
+}
+
+/* Runs one operator of the program; at the end of the program, the last operand becomes the result. */
 static cn_status eval_step(struct qwork *work)
 {
-    uint8_t code = 0;
-    bool eof = false;
-    CN_TRY(prog_read(work, &code, 1, &eof));
-    if (eof) {
+    if (work->prog_at == work->prog_len) {
         struct entry entry;
-        cn_status status = pc_stack_pop(&work->stack, &entry);
-        if (status == CN_EOF) {
-            CN_TRY(empty_stream(work, entry.docs));
-        } else {
+        const cn_status status = pc_stack_pop(&work->stack, &entry);
+        if (status == CN_EOF)
+            entry = (struct entry){.in = IN_TERMS};
+        else
             CN_TRY(status);
-            if (entry.or_run) CN_TRY(or_drain(work, &entry));
-        }
-        CN_TRY(reader_open(work, &work->result, entry.docs, DOC_REC));
-        if (work->index.n_props > 1) {
-            const struct sort_spec spec = {
-                .slabs = SORT_SLABS_MIN, .prefix_len = 8, .limit = UINT64_MAX, .combine = combine_scores};
-            CN_TRY(sort_open(&work->or_sorter, &work->run, &spec));
-            work->or_open = true;
-            work->phase = PHASE_OWNERS;
-        } else work->phase = PHASE_READY;
+        program_free(work);
+        // The owners' grouping needs the sorter an OR chain is still in, and the hits an iterator and a top k.
+        const bool grouped = work->index.n_props > 1;
+        if (entry.in == IN_SORTER) CN_TRY(or_resume(work));
+        if (entry.in == IN_SORTER && (grouped || (!work->counting && slabs_left(work) < 1 + TOPK_SLABS)))
+            CN_TRY(settle(work, &entry));
+        CN_TRY(entry_read(work, &work->result, &entry));
+        if (grouped) CN_TRY(sorter_open(work, &work->or_sorter, 8, or_share(work)));
+        if (grouped) work->or_open = true;
+        work->phase = grouped ? PHASE_OWNERS : PHASE_READY;
         return CN_OK;
     }
-    uint8_t rec[17];
+    uint8_t code = 0, rec[17];
+    CN_TRY(prog_read(work, &code, 1));
     switch (code) {
     case OP_WORD:
-        CN_TRY(prog_read(work, rec, 8, &eof));
-        for (uint64_t left = rec_u64(rec, 0); left > 0;) {
-            const uint32_t take = left < COPY_BYTES ? (uint32_t)left : COPY_BYTES;
-            CN_TRY(prog_read(work, work->copy, take, &eof));
-            left -= take;
-        }
-        return eof ? CN_ERR_CORRUPT_TEMP : CN_OK;
+        // Its phrase reads it.
+        CN_TRY(prog_read(work, rec, 8));
+        if (base_be64(rec) > work->prog_len - work->prog_at) return CN_ERR_CORRUPT_TEMP;
+        work->prog_at += base_be64(rec);
+        return CN_OK;
     case OP_PHRASE:
-        CN_TRY(prog_read(work, rec, 17, &eof));
-        return eof ? CN_ERR_CORRUPT_TEMP : eval_phrase(work, rec_u64(rec, 0), rec_u64(rec, 8), rec[16] != 0);
+        CN_TRY(prog_read(work, rec, 17));
+        return eval_phrase(work, base_be64(rec), base_be64(rec + 8), rec[16] != 0);
     case OP_NEAR_BEGIN: work->in_near = true; return CN_OK;
-    case OP_NEAR_END:
-        CN_TRY(prog_read(work, rec, 16, &eof));
-        return eof ? CN_ERR_CORRUPT_TEMP : eval_near(work, rec_u64(rec, 0), rec_u64(rec, 8));
+    case OP_NEAR_END: CN_TRY(prog_read(work, rec, 16)); return eval_near(work, base_be64(rec), base_be64(rec + 8));
     case OP_ALL: return eval_all(work);
     case OP_AND: return eval_binary(work, MERGE_AND);
     case OP_OR: return eval_binary(work, MERGE_OR);
@@ -1146,22 +1336,16 @@ static cn_status eval_step(struct qwork *work)
 
 static void work_free(struct qwork *work)
 {
-    struct entry entry;
-    if (work->stack_open) {
-        while (pc_stack_pop(&work->stack, &entry) == CN_OK) entry_drop(work, &entry);
-        pc_stack_close(&work->stack);
-    }
+    program_free(work);
+    ids_drop(work);
+    reader_close(work, &work->result);
     if (work->or_open) sort_close(&work->or_sorter);
-    if (work->parser_stack_open) pc_stack_close(&work->parser_stack);
-    reader_close(&work->result);
-    if (work->prog_reader_open) tmp_reader_close(&work->prog_reader);
-    if (work->prog_open) tmp_stream_drop(&work->prog);
-    if (work->tok_open) fts_tok_close(&work->tok);
+    if (work->point_open) store_iter_close(&work->point);
     mem_slab_put(work->run.runtime, work->run.account, work->slab);
 }
 
 cn_status fts_query_open(struct fts_query *query, struct exec_ctx *exec, const struct cat_index *index,
-                         const val_ref *text, bool plain, struct base_error *err)
+                         const val_ref *text, bool plain, bool counting, uint32_t extra, struct base_error *err)
 {
     memset(query, 0, sizeof *query);
     lob_loc loc;
@@ -1180,6 +1364,10 @@ cn_status fts_query_open(struct fts_query *query, struct exec_ctx *exec, const s
     work->index = *index;
     work->index.spec = (cn_slice){0};
     work->plain = plain;
+    work->counting = counting;
+    work->extra = extra;
+    // Two terms take three slabs, one takes one.
+    work->open_terms = extra < 2 ? 1 : extra < OPEN_TERMS ? extra : OPEN_TERMS;
     work->text = *text;
     work->err = err;
     ((struct qstate *)(void *)query->state)->work = work;
@@ -1189,10 +1377,10 @@ cn_status fts_query_open(struct fts_query *query, struct exec_ctx *exec, const s
     work->prog_open = status == CN_OK;
     if (status == CN_OK) status = pc_stack_open(&work->stack, &work->run, sizeof(struct entry));
     work->stack_open = status == CN_OK;
-    if (status == CN_OK)
-        status = fts_stat_read(&work->point, work->txn, &work->run, index, FTS_STAT_DOCS, 0, &work->n_docs);
-    if (status == CN_OK)
-        status = fts_stat_read(&work->point, work->txn, &work->run, index, FTS_STAT_TOKENS, 0, &work->total_tokens);
+    if (status == CN_OK && !counting)
+        status = fts_stat_read(&work->point, work->txn, &work->run, index, FMT_FT_STAT_DOCS, 0, &work->n_docs);
+    if (status == CN_OK && !counting)
+        status = fts_stat_read(&work->point, work->txn, &work->run, index, FMT_FT_STAT_TOKENS, 0, &work->total_tokens);
     if (status == CN_OK && !plain) {
         status = pc_stack_open(&work->parser_stack, &work->run, sizeof(uint64_t));
         work->parser_stack_open = status == CN_OK;
@@ -1204,37 +1392,67 @@ cn_status fts_query_open(struct fts_query *query, struct exec_ctx *exec, const s
     return status;
 }
 
-static cn_status hit_owner(struct qwork *work, struct fts_hit *hit)
+/* The element of the hit's document. The iterator stays on its leaf for the next document. */
+static cn_status doc_owner(struct qwork *work, struct fts_hit *hit)
 {
-    uint8_t key[FTS_KEY_MAX];
-    uint32_t len = 0;
-    bool found = false;
+    uint8_t key[FTS_KEY_MAX], high[FTS_KEY_MAX + 1];
+    const cn_slice low = fts_key_doc(key, &work->index, hit->doc);
+    memcpy(high, low.ptr, low.len);
+    high[low.len] = 0;
+    const cn_slice end = {high, low.len + 1};
+    if (work->point_open) {
+        CN_TRY(store_iter_range(&work->point, low, end));
+    } else {
+        CN_TRY(store_iter_open(&work->point, work->txn, &work->run, FMT_KS_FT_DOC, work->index.graph,
+                               work->index.key_index, low, end, nullptr));
+        work->point_open = true;
+    }
+    const struct store_rows *rows = nullptr;
+    const cn_status status = store_iter_next_rows(&work->point, &rows);
+    if (status == CN_EOF || (status == CN_OK && rows->row[0].value_is_lob)) return CN_ERR_CORRUPT_PAGE;
+    CN_TRY(status);
     uint64_t tokens;
-    CN_TRY(fts_point_read(&work->point, work->txn, &work->run, FMT_KS_FT_DOC, &work->index,
-                          fts_key_doc(key, &work->index, hit->doc), work->value, sizeof work->value, &len, &found));
-    if (!found) return CN_ERR_CORRUPT_PAGE;
-    return fts_doc_decode(work->value, len, &hit->element, &hit->owner, &tokens);
+    return fts_doc_decode(rows->row[0].value.ptr, (uint32_t)rows->row[0].value.len, &hit->element, &hit->owner,
+                          &tokens);
+}
+
+static void point_rest(struct qwork *work)
+{
+    if (work->point_open) store_iter_close(&work->point);
+    work->point_open = false;
 }
 
 /* Different properties of one owner can have nonconsecutive document ids after an update. */
 static cn_status owner_step(struct qwork *work)
 {
-    for (uint32_t i = 0; i < 256 && !work->result.eof; i++) {
-        struct fts_hit hit = {.doc = rec_u64(work->result.rec, 0)};
-        CN_TRY(hit_owner(work, &hit));
-        uint8_t key[8], data[VAL_XACC36_BYTES + sizeof hit];
-        put_u64(key, 0, hit.owner);
-        memcpy(data, work->result.rec + 8, VAL_XACC36_BYTES);
-        memcpy(data + VAL_XACC36_BYTES, &hit, sizeof hit);
+    struct reader *input = &work->result;
+    for (uint32_t i = 0; i < 256 && !input->eof; i++) {
+        const uint64_t doc = base_be64(input->rec);
+        if (work->owner.element.kind == 0 || work->owner.doc != doc) {
+            work->owner = (struct fts_hit){.doc = doc};
+            CN_TRY(doc_owner(work, &work->owner));
+        }
+        uint8_t key[8], data[HIT_REC - 8];
+        base_put_be64(key, work->owner.owner);
+        memcpy(data, input->rec + 8, DOC_REC - 8);
+        memcpy(data + DOC_REC - 8, &work->owner, sizeof work->owner);
         CN_TRY(sort_put(work, &work->or_sorter, key, sizeof key, data, sizeof data));
-        CN_TRY(reader_next(&work->result));
+        CN_TRY(reader_next(work, input));
     }
-    if (work->result.eof) {
-        bool ready;
-        CN_TRY(sort_finish_step(&work->or_sorter, &ready));
-        if (ready) work->phase = PHASE_READY;
-    }
-    return CN_OK;
+    point_rest(work);
+    if (!input->eof) return CN_OK;
+    reader_close(work, input);
+    bool ready;
+    CN_TRY(sort_finish_step(&work->or_sorter, &ready));
+    if (!ready) return CN_OK;
+    work->phase = PHASE_READY;
+    if (work->counting || slabs_left(work) >= TOPK_SLABS) return sorter_read(work, input, HIT_REC);
+    uint8_t saved[TMP_SAVED_BYTES];
+    struct reader *sorted = &work->in[0];
+    cn_status status = sorter_read(work, sorted, HIT_REC);
+    if (status == CN_OK) status = copy_out(work, sorted, saved);
+    reader_close(work, sorted);
+    return status == CN_OK ? reader_open(work, input, saved, HIT_REC) : status;
 }
 
 cn_status fts_query_step(struct fts_query *query, struct sch_wait_desc *, bool *ready)
@@ -1248,26 +1466,35 @@ cn_status fts_query_step(struct fts_query *query, struct sch_wait_desc *, bool *
     return work->phase == PHASE_COMPILE ? compile_step(work) : eval_step(work);
 }
 
-cn_status fts_query_next(struct fts_query *query, struct sch_wait_desc *, struct fts_hit *out)
+cn_status fts_query_next(struct fts_query *query, struct fts_hit *out)
 {
     struct qwork *work = work_of(query);
     CN_ASSERT(work->phase == PHASE_READY);
-    struct val_xacc36 sum;
-    if (work->or_open) {
-        cn_slice key, payload;
-        CN_TRY(sort_next(&work->or_sorter, &key, &payload));
-        if (payload.len != VAL_XACC36_BYTES + sizeof *out) return CN_ERR_CORRUPT_TEMP;
-        memcpy(out, payload.ptr + VAL_XACC36_BYTES, sizeof *out);
-        val_xacc_decode(payload.ptr, &sum);
-    } else {
-        if (work->result.eof) return CN_EOF;
-        *out = (struct fts_hit){.doc = rec_u64(work->result.rec, 0)};
-        CN_TRY(hit_owner(work, out));
-        val_xacc_decode(work->result.rec + 8, &sum);
-        CN_TRY(reader_next(&work->result));
-    }
-    out->score = val_xacc_round(&sum);
+    struct reader *input = &work->result;
+    if (input->eof) return CN_EOF;
+    // The document, or the owner, whose weights stand together.
+    const uint64_t group = base_be64(input->rec);
+    *out = (struct fts_hit){.doc = group};
+    if (input->size == HIT_REC) memcpy(out, input->rec + DOC_REC, sizeof *out);
+    struct val_xacc36 sum = {0};
+    do {
+        double weight;
+        memcpy(&weight, input->rec + 8, sizeof weight);
+        if (!work->counting) val_xacc_add(&sum, weight);
+        CN_TRY(reader_next(work, input));
+    } while (!input->eof && base_be64(input->rec) == group);
+    out->score = work->counting ? 0 : val_xacc_round(&sum);
     return CN_OK;
+}
+
+cn_status fts_query_owner(struct fts_query *query, struct fts_hit *hit)
+{
+    return hit->element.kind != 0 ? CN_OK : doc_owner(work_of(query), hit);
+}
+
+void fts_query_rest(struct fts_query *query)
+{
+    point_rest(work_of(query));
 }
 
 void fts_query_close(struct fts_query *query)

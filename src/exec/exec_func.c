@@ -1,6 +1,6 @@
 #include "exec_internal.h"
 
-/* Bits by cn_lang: 1 openCypher, 2 GQL, up to 6 GraphQL. */
+/* Bits by cn_lang: 1 openCypher, 2 GQL, and so on up to 6 GraphQL. */
 enum : uint32_t {
     ALL_LANGS = 0x7Eu,
     SPARQL_LANG = 1u << 5, /* its ABS and COALESCE have SPARQL's error rule, in exec_fn_sparql.c */
@@ -43,7 +43,7 @@ static cn_status fn_coalesce(struct exec_ctx *, const val_ref *args, uint32_t n,
 
 #define SCALAR(fname, fn, lo, hi, arg0, result, extra)                                                                 \
     {.name = (fname),                                                                                                  \
-     .impl = (const void *)(uintptr_t)(fn), /* NOLINT(performance-no-int-to-ptr): a function pointer by contract */    \
+     .impl = (const void *)(uintptr_t)(fn),                                                                            \
      .name_len = sizeof(fname) - 1,                                                                                    \
      .langs = ALL_LANGS & ~SPARQL_LANG,                                                                                \
      .arg_types = {(arg0)},                                                                                            \
@@ -52,10 +52,11 @@ static cn_status fn_coalesce(struct exec_ctx *, const val_ref *args, uint32_t n,
      .argc_max = (hi),                                                                                                 \
      .kind = FUNC_SCALAR,                                                                                              \
      .error_rule = FUNC_ERR_ON_ARGUMENT,                                                                               \
-     .flags = FUNC_DETERMINISTIC | FUNC_FOLDABLE | (extra)}
+     .flags = FUNC_DETERMINISTIC | (extra)}
 
-/* CALL --list(service): the procedures the host registered (FUNC_HOSTED), by name; service keeps the one of that name.
- * The sink's state holds the registry id the next row is read from, zeroed before each input row. */
+/* CALL --list(service): the procedures that the host registered (FUNC_HOSTED), by name; service keeps only the one with
+ * that name. The sink's state holds the registry id from which the next row is read, and it is zeroed before each input
+ * row. */
 static cn_status proc_list(struct exec_ctx *ctx, const val_ref *args, uint32_t n, struct exec_proc_sink *sink)
 {
     (void)n;
@@ -79,9 +80,8 @@ static const struct func_entry builtins[] = {
     SCALAR("abs", fn_abs, 1, 1, NUMBERS | 1u | 1u << FMT_TAG_DURATION, NUMBERS | 1u | 1u << FMT_TAG_DURATION,
            FUNC_NULL_IN_NULL_OUT),
     SCALAR("coalesce", fn_coalesce, 1, UINT16_MAX, PLAN_TYPE_ANY_TAGS, PLAN_TYPE_ANY_TAGS, 0),
-    /* CALL --list(service): the procedure names of the host, the Gremlin call() that names no service. */
+    /* CALL --list(service): the procedure names of the host, for the Gremlin call() that names no service. */
     {.name = "--list",
-     // NOLINTNEXTLINE(performance-no-int-to-ptr): impl holds the procedure's pointer
      .impl = (const void *)(uintptr_t)proc_list,
      .name_len = sizeof "--list" - 1,
      .langs = CALL_LANGS,
@@ -93,7 +93,7 @@ static const struct func_entry builtins[] = {
      .outputs = list_outputs,
      .n_outputs = 1,
      .args = list_args},
-    /* CALL db.analyze(): no arguments, no output, writes KS_HIST in the calling transaction. */
+    /* CALL db.analyze(): takes no arguments, gives no output, and writes KS_HIST in the calling transaction. */
     {.name = "db.analyze",
      .name_len = sizeof "db.analyze" - 1,
      .langs = CALL_LANGS,
@@ -127,7 +127,6 @@ enum : uint32_t {
 /* Host entry i, which the caller knows to be linked. */
 static struct func_entry *host_at(const struct exec_funcs *funcs, uint32_t i)
 {
-    // NOLINTNEXTLINE(performance-no-int-to-ptr): drops const for the atomic loads and the entry a writer fills
     struct exec_funcs *own = (struct exec_funcs *)(uintptr_t)funcs;
     if (i < HOST_FIRST) return &own->host[i];
     struct host_block *block = atomic_load_explicit(&own->more, memory_order_acquire);
@@ -158,11 +157,11 @@ void exec_funcs_close(struct exec_funcs *funcs)
     mem_slab_put(funcs->runtime, funcs->account, funcs->slab);
 }
 
-/* The built-in tables in id order: this file's rows, then the builtin library's. */
+/* The built-in tables in id order: the rows of this file, then those of the builtin library. */
 static const struct func_entry *(*const tables[])(uint32_t *n) = {
     exec_fn_core_rows,  exec_fn_time_rows,    exec_fn_graphql_rows, exec_fn_sparql_rows,
     exec_agg_core_rows, exec_fn_gremlin_rows, exec_fn_element_rows, exec_effect_rows,
-    exec_fn_gtype_rows, exec_fn_gby_rows, exec_agg_gremlin_rows};
+    exec_fn_gtype_rows, exec_fn_gby_rows,     exec_agg_gremlin_rows};
 
 const struct func_entry *exec_func_get(const struct exec_funcs *funcs, uint32_t id)
 {
@@ -175,7 +174,6 @@ const struct func_entry *exec_func_get(const struct exec_funcs *funcs, uint32_t 
         id -= n;
     }
     if (funcs == nullptr) return nullptr;
-    // NOLINTNEXTLINE(performance-no-int-to-ptr): drops const for the atomic load only
     uint32_t n = atomic_load_explicit(&((struct exec_funcs *)(uintptr_t)funcs)->published, memory_order_acquire);
     return id < n ? host_at(funcs, id) : nullptr;
 }
@@ -192,7 +190,6 @@ uint32_t exec_func_id(const struct exec_funcs *funcs, const struct func_entry *e
     }
     if (entry >= funcs->host && entry < funcs->host + HOST_FIRST) return base + (uint32_t)(entry - funcs->host);
     base += HOST_FIRST;
-    // NOLINTNEXTLINE(performance-no-int-to-ptr): drops const for the atomic loads only
     struct host_block *block =
         atomic_load_explicit(&((struct exec_funcs *)(uintptr_t)funcs)->more, memory_order_acquire);
     for (; block != nullptr; block = atomic_load_explicit(&block->next, memory_order_acquire), base += HOST_BLOCK)
@@ -229,10 +226,12 @@ cn_status exec_func_find(const struct exec_funcs *funcs, uint32_t lang, cn_slice
     }
 }
 
-/* One registering thread at a time (api); readers see an entry only once it is whole. */
+/* Only one thread registers at a time (api); readers see an entry only once it is complete. */
 cn_status exec_func_register(struct exec_funcs *funcs, const struct func_entry *entry)
 {
-    if (entry->name == nullptr || entry->name_len == 0 || entry->argc_min > entry->argc_max) return CN_ERR_ARGUMENT;
+    if (entry->name == nullptr || entry->name_len == 0 || entry->argc_min > entry->argc_max ||
+        entry->min_slabs > EXEC_OP_MIN_MAX)
+        return CN_ERR_ARGUMENT;
     for (uint32_t id = 0;; id++) {
         const struct func_entry *known = exec_func_get(funcs, id);
         if (known == nullptr) break;
@@ -242,7 +241,7 @@ cn_status exec_func_register(struct exec_funcs *funcs, const struct func_entry *
     }
     uint32_t n = atomic_load_explicit(&funcs->published, memory_order_relaxed);
     if (n >= HOST_FIRST && (n - HOST_FIRST) % HOST_BLOCK == 0) {
-        // The entry starts a slab: it is linked after the last one before the entry is counted.
+        // The entry starts a slab, which is linked after the last one before the entry is counted.
         mem_slab slab;
         CN_TRY(mem_slab_get(funcs->runtime, funcs->account, &slab));
         struct host_block *block = slab.ptr;

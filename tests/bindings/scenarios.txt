@@ -7,7 +7,8 @@
 #   execute R S                  next B R ROWS               eof R
 #   value B COL ROW CANON        read B COL ROW OFFSET CANON (a lob read of a large string from OFFSET to its end)
 #   release B                    close R                     begin C | commit C | rollback C
-#   cancel C MS                  (a second thread cancels C after MS milliseconds; the next step runs meanwhile)
+#   cancel C MS                  (a second thread cancels the first statement to run on C after MS milliseconds; the next
+#                                step runs meanwhile)
 #   close X                      (any connection, statement, result or batch)
 #   labels B COL ROW CANON       properties B COL ROW CANON (of the node or relationship in the cell)
 #   template NAME TEXT           use S C NAME                templates R C | grammar R C (OpenCypher)
@@ -157,7 +158,7 @@ release b
 
 scenario cancel
 connect c
-prepare long c UNWIND range(1, 1000000000) AS i RETURN count(i)
+prepare long c UNWIND range(1, 1000000000000000) AS i RETURN count(i)
 cancel c 300
 !ERR_CANCELLED execute r long
 prepare after c RETURN 1 AS one

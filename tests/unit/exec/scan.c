@@ -12,8 +12,8 @@ enum : uint32_t {
 static struct exec_test fixture;
 static uint8_t fake_txn;
 
-/* Nodes 1 {A}, 2 {A, B}, 3 {B}, 4 {}, 5 {A}; relationships as in expand.c, ids 500 on; index entries 7 -> 2, 5 and
- * 8 -> 3. */
+/* Nodes 1 {A}, 2 {A, B}, 3 {B}, 4 {}, 5 {A}. Relationships as in expand.c, with ids from 500 on. Index entries 7 -> 2,
+ * 5 and 8 -> 3. */
 static void graph(void)
 {
     sd_reset();
@@ -49,7 +49,8 @@ static bool rows_are(plan_ref root, const char *want)
     cn_status status = exec_test_rows(&fixture, root, 40, text, sizeof text, &batches);
     bool same = status == CN_OK && store_dbl.open_iters == 0 && strcmp(text, want) == 0;
     if (!same) printf("  status %d got %s\n  want %s\n", (int)status, text, want);
-    return same;
+    // The larger graphs take minutes at one run per read.
+    return same && (store_dbl.n_nodes > 100 || exec_test_refused(&fixture, root, 40, want));
 }
 
 /* A Scan of element over child (0 for none) with n_in input columns, then Result. */
@@ -102,7 +103,7 @@ static void node_scans(int *failed)
                       "10,n2;10,n3;20,n2;20,n3;"));
 }
 
-/* A label the plan knows by name only: the scanned range is the id the name has in the database. */
+/* A label that the plan knows only by name: the scanned range is the id that the name has in the database. */
 static void named_label_scans(int *failed)
 {
     store_dbl.name[store_dbl.n_names] = (struct sd_name){.kind = FMT_NAME_LABEL, .len = 3, .text = "Tag"};
@@ -144,7 +145,7 @@ static void seeks(int *failed)
                       "2,n2;4,n4;"));
     CN_CHECK(rows_are(seek(0, 0, FMT_KS_KEY, INDEX, 1, (const plan_ref[]){exec_test_int(&fixture, 7)}, NODE_TAGS),
                       "n2;n5;"));
-    /* A unique constraint's KS_KEY entries, named by the constraint's catalog id. */
+    /* The KS_KEY entries of a unique constraint, named by the constraint's catalog id. */
     CN_CHECK(rows_are(seek(0, 0, FMT_KS_KEY, CONSTRAINT, 1, (const plan_ref[]){exec_test_int(&fixture, 9)}, NODE_TAGS),
                       "n4;"));
 }
@@ -196,7 +197,7 @@ static void quad_scans(int *failed)
     CN_CHECK(rows_are(quads("zzz", nullptr, nullptr, nullptr, 0, nullptr), ""));
 }
 
-/* 400 input rows of three matches each fill several output batches; each resumes at its kept key. */
+/* 400 input rows of three matches each fill several output batches, and each batch resumes at its kept key. */
 static void resume(int *failed)
 {
     enum : uint32_t { ROWS = 400 };
@@ -229,14 +230,15 @@ static void prop_add(uint8_t kind, uint64_t id, uint64_t key, const char *text, 
     prop->v = (val_ref){.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)prop->text, strlen(text)}};
 }
 
-/* A node Scan whose columns after the element are the values of keys; predicate reads the output row. */
+/* A node Scan whose columns after the element are the values of keys. predicate reads the output row. */
 static plan_ref prop_scan(plan_ref labels, plan_ref predicate, uint32_t n, const uint64_t *keys)
 {
     const uint32_t tags[] = {NODE_TAGS, PLAN_TYPE_ANY_TAGS, PLAN_TYPE_ANY_TAGS};
     struct plan_scan params = {.element = PLAN_ELEMENT_NODE, .graph = GRAPH, .labels = labels, .predicate = predicate};
     for (uint32_t i = 0; i < n; i++) CN_ASSERT(plan_list_append(&fixture.arena, &params.props, keys[i]) == CN_OK);
     plan_ref root = exec_test_node(&fixture, PLAN_OP_SCAN, 0, &params, sizeof params, n + 1, tags);
-    // The slabs opt gives such a Scan: its own two, the list of cursors, and per cursor its state and its iterator.
+    // The slabs that opt gives such a Scan: its own two, the list of cursors, and for each cursor its state and its
+    // iterator.
     struct plan_physical physical = {.min_slabs = (uint16_t)(2 + 1 + 2 * n)};
     struct plan_node *pinned = nullptr;
     CN_ASSERT(plan_node_pin(&fixture.arena, root, &pinned) == CN_OK);
@@ -245,8 +247,9 @@ static plan_ref prop_scan(plan_ref labels, plan_ref predicate, uint32_t n, const
     return exec_test_result(&fixture, root, n + 1, tags);
 }
 
-/* 1 {num 10, text a}, 2 {num 20}, 3 {text c}, 5 {num 50, text e}, a relationship's num, node 4's num left behind by
- * its deletion, nums of ids 6 to 8 that no node has, and node DISTANT {A, num 40} past a gap the cursor seeks over. */
+/* 1 {num 10, text a}, 2 {num 20}, 3 {text c}, 5 {num 50, text e}, the num of a relationship, node 4's num left behind
+ * by its deletion, nums of ids 6 to 8 that no node has, and node DISTANT {A, num 40} past a gap that the cursor seeks
+ * over. */
 static void prop_graph(void)
 {
     graph();
@@ -273,7 +276,7 @@ static void prop_scans(int *failed)
     plan_ref above = exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_GT, 0, 0, 2, exec_test_col(&fixture, 1),
                                     exec_test_int(&fixture, 15));
     CN_CHECK(rows_are(prop_scan(0, above, 1, num), "n2,20;n5,50;n400,40;"));
-    // Node 3's text made longer than a key: its body is copied out of the block with its tag.
+    // Node 3's text is made longer than a key: its body is copied out of the block with its tag.
     static char want[512];
     char *text = store_dbl.prop[3].text;
     memset(text, 'c', 300);
@@ -301,8 +304,8 @@ static cn_status key_write(struct val_sink *sink, const uint8_t *bytes, uint32_t
     return CN_OK;
 }
 
-/* A bound on the property gives its cursor a zone-map predicate: 15 <= num, keyed as openCypher keys the value; the
- * double keeps every row, as a base leaf the bound does not refuse would. */
+/* A bound on the property gives its cursor a zone-map predicate: 15 <= num, keyed as openCypher keys the value. The
+ * double keeps every row, as a base leaf that the bound does not refuse would. */
 static void prop_bounds(int *failed)
 {
     const struct plan_scan_bound bound = {.prop = 0, .op = PLAN_CMP_GE, .value = exec_test_int(&fixture, 15)};
@@ -327,7 +330,7 @@ static void prop_bounds(int *failed)
              memcmp(store_dbl.pred_low, want, 8) == 0);
 }
 
-/* Enough nodes for several output batches: each resumes its cursor at the next node. */
+/* Enough nodes for several output batches: each one resumes its cursor at the next node. */
 static void prop_resume(int *failed)
 {
     enum : uint64_t { NODES = 3000, EVERY = 37 };
@@ -386,8 +389,7 @@ static void cuts_body(void *, uint32_t, int *failed)
     CN_CHECK(exec_test_close(&fixture));
     for (uint32_t i = 0; i < 4; i++) {
         uint32_t rows = 0;
-        for (uint64_t id = 3; id <= 2400; id += 3)
-            rows += id >= cuts[i] && (!cuts[i + 1] || id < cuts[i + 1]);
+        for (uint64_t id = 3; id <= 2400; id += 3) rows += id >= cuts[i] && (!cuts[i + 1] || id < cuts[i + 1]);
         if (rows < 198 || rows > 202) printf("range %u got %u rows\n", i, rows);
         CN_CHECK(rows >= 198 && rows <= 202);
     }
@@ -438,8 +440,8 @@ static void prop_float(uint64_t id, uint64_t key, double value)
     prop->v = (val_ref){.tag = FMT_TAG_FLOAT, .u.f = value};
 }
 
-/* Nodes 1 to n, all {A}: an integer 2 * id on each; a float id / 2 on those not divisible by 3; a string s<id> on those
- * divisible by 5. */
+/* Nodes 1 to n, all {A}: an integer 2 * id on each, a float id / 2 on those not divisible by 3, and a string s<id> on
+ * those divisible by 5. */
 static void column_graph(uint64_t n)
 {
     sd_reset();
@@ -454,7 +456,7 @@ static void column_graph(uint64_t n)
     }
 }
 
-/* 1100 nodes {A} with integer 2 * id, except node 1001 whose value is the string q: an integer, then a string, then
+/* 1100 nodes {A} with integer 2 * id, except node 1001, whose value is the string q: an integer, then a string, then
  * integers again. */
 static uint64_t mixed_turn = 1001; /* the node whose K_NUM is a string */
 
@@ -505,7 +507,7 @@ static plan_ref column_scan(plan_ref labels, plan_ref predicate, uint32_t n, con
     return column_scan_bound(labels, predicate, n, keys, result, nullptr);
 }
 
-/* The column path's rows and the row path's rows of the same scan, equal in order and status. */
+/* The rows of the column path and those of the row path for the same scan, equal in order and status. */
 static bool same_rows(plan_ref column, plan_ref row, uint32_t *batches)
 {
     static char got[TEXT_MAX], want[TEXT_MAX];
@@ -541,8 +543,8 @@ static cn_status batches_each(plan_ref root, void (*check)(struct exec_batch *, 
 
 static uint64_t kind_rows;
 
-/* The column kinds of a label Scan over column_graph: node, integer, float and string columns, with the float null on
- * the nodes divisible by 3 and the string null off the nodes divisible by 5. */
+/* The column kinds of a label Scan over column_graph: node, integer, float and string columns. The float is null on the
+ * nodes divisible by 3, and the string is null on the nodes not divisible by 5. */
 static void kinds_check(struct exec_batch *b, int *failed)
 {
     CN_CHECK(exec_col_kind_of(b, 0) == EXEC_COL_NODE);
@@ -625,8 +627,8 @@ static void columns_mixed(int *failed)
         same_rows(column_scan(label(L_A), 0, 2, both, true), column_scan(any_label(), 0, 2, both, true), &batches));
 }
 
-/* Predicates over the columns: the batch evaluator's (integer comparison), the row interpreter's (a string), one that
- * overflows on a row, and a Scan that ends its stage, which runs the row path. */
+/* Predicates over the columns: that of the batch evaluator (integer comparison), that of the row interpreter (a
+ * string), one that overflows on a row, and a Scan that ends its stage, which runs the row path. */
 static void columns_pred(int *failed)
 {
     const uint64_t all[] = {K_NUM, K_FLT, K_TEXT};
@@ -636,14 +638,14 @@ static void columns_pred(int *failed)
     CN_CHECK(same_rows(column_scan(label(L_A), below, 3, all, true), column_scan(any_label(), below, 3, all, true),
                        &batches));
     const struct plan_scan_bound bound = {.prop = 2, .op = PLAN_CMP_EQ, .value = exec_test_str(&fixture, "s10")};
-    plan_ref text_is = exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_EQ, 0, 0, 2, exec_test_col(&fixture, 3),
-                                      bound.value);
+    plan_ref text_is =
+        exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_EQ, 0, 0, 2, exec_test_col(&fixture, 3), bound.value);
     uint32_t start = store_dbl.iter_calls;
     CN_CHECK(rows_are(column_scan(label(L_A), text_is, 3, all, true), "n10,20,5.0,s10;"));
     uint32_t full = store_dbl.iter_calls - start;
     const struct plan_scan_bound small = {.prop = 0, .op = PLAN_CMP_LT, .value = exec_test_int(&fixture, 4)};
-    plan_ref first = exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_LT, 0, 0, 2, exec_test_col(&fixture, 1),
-                                    small.value);
+    plan_ref first =
+        exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_LT, 0, 0, 2, exec_test_col(&fixture, 1), small.value);
     start = store_dbl.iter_calls;
     CN_CHECK(rows_are(column_scan_bound(label(L_A), first, 3, all, true, &small), "n1,2,0.5,-;"));
     CN_CHECK(store_dbl.iter_calls - start < full);
@@ -666,7 +668,8 @@ static void columns_pred(int *failed)
                        &batches));
 }
 
-/* Output batches that fill up and are handed on, a predicate filling some and emptying others: each row once. */
+/* Output batches that fill up and are handed on, with a predicate that fills some and empties others: each row comes
+ * once. */
 static void columns_resume_rows(int *failed)
 {
     const uint64_t num[] = {K_NUM};
@@ -676,6 +679,37 @@ static void columns_resume_rows(int *failed)
     CN_CHECK(same_rows(column_scan(label(L_A), below, 1, num, true), column_scan(any_label(), below, 1, num, true),
                        &batches));
     CN_CHECK(batches > 1);
+}
+
+/* Column scans with one of their reads refused. A third of the nodes is outside the label, so a block of a property
+ * ends within a block of the label's nodes. */
+static void columns_refused(void *, uint32_t, int *failed)
+{
+    const uint64_t all[] = {K_NUM, K_FLT, K_TEXT};
+    column_graph(200);
+    for (uint64_t id = 3; id <= 200; id += 3) sd_node_labels(GRAPH, id, (const uint64_t[]){L_B}, 1);
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    fixture.ctx.txn = (struct txn *)(void *)&fake_txn;
+    const struct plan_scan_bound bound = {.prop = 0, .op = PLAN_CMP_LT, .value = exec_test_int(&fixture, 300)};
+    plan_ref below =
+        exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_LT, 0, 0, 2, exec_test_col(&fixture, 1), bound.value);
+    const plan_ref plans[] = {column_scan(label(L_A), 0, 3, all, true), column_scan(label(L_A), below, 3, all, true),
+                              column_scan_bound(label(L_A), below, 3, all, true, &bound)};
+    for (uint32_t i = 0; i < 3; i++) {
+        static char want[8192];
+        uint32_t batches = 0;
+        CN_CHECK(exec_test_rows(&fixture, plans[i], 40, want, sizeof want, &batches) == CN_OK && want[0] != 0);
+        CN_CHECK(exec_test_refused(&fixture, plans[i], 40, want));
+    }
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_exec_scan_columns_refused)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, columns_refused);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
 }
 
 static void (*column_case)(int *failed);

@@ -10,27 +10,29 @@
 
 enum : uint32_t {
     LOG_PAYLOAD_BYTES = FMT_PAGE_SIZE - FMT_LOG_HDR_BYTES,
-    /* A record head crossing a block is reassembled: type, two LEB128 lengths of at most 10 bytes and the key. */
+    /* A record head that crosses a block is reassembled: the type, two LEB128 lengths of at most 10 bytes each, and the
+     * key. */
     LOG_HEAD_MAX = 1 + 10 + FMT_KEY_MAX + 10,
-    /* Blocks in one slab: a group buffer, and the scan's read window. */
+    /* The blocks in one slab: a group buffer, and the read window of the scan. */
     LOG_SLAB_BLOCKS = MEM_SLAB_BYTES / FMT_PAGE_SIZE,
 };
 
-/* log_scan_begin's accept_block when the open accepts no loss. */
+/* The accept_block of log_scan_begin when the open accepts no loss. */
 enum : uint64_t { LOG_SCAN_ACCEPT_NONE = UINT64_MAX };
 
-/* Plain data owned by the engine; fields are the log's, read by the caller only where stated. */
+/* Plain data owned by the engine. The fields belong to the log, and the caller reads them only where stated. */
 struct log {
     struct sch *sch;
     os_file *file;
     uint8_t *buffers[2];
     uint64_t epoch;
-    /* Low 32 bits of the epoch, then the blocks that written batches and reservations hold: any thread. */
+    /* The low 32 bits of the epoch, then the number of blocks that written batches and reservations hold. Any
+     * thread. */
     _Atomic uint64_t claim;
     uint32_t db_seed;
     uint32_t log_blocks;
     uint32_t batch_blocks_max;
-    /* First block of the next batch; 0 means the epoch holds no batch yet. */
+    /* The first block of the next batch; 0 means that the epoch holds no batch yet. */
     uint32_t next_block;
     uint32_t batch_seq;
     uint32_t prev_crc;
@@ -85,9 +87,10 @@ struct log_scan {
     uint32_t batch_first;
     uint32_t batch_blocks;
     uint32_t checked_end;
-    /* Found by log_scan_begin, read by the caller: unreadable blocks counted as invalid lie in [unreadable_first,
-     * unreadable_end); tail_blocks pass the checksum for the epoch from the first block after the complete batches;
-     * dropped_from_block is that block when an accepted loss dropped batches, else LOG_SCAN_ACCEPT_NONE. */
+    /* Found by log_scan_begin and read by the caller. The unreadable blocks, which are counted as invalid, lie in
+     * [unreadable_first, unreadable_end). tail_blocks counts the blocks that pass the checksum for the epoch, from the
+     * first block after the complete batches. dropped_from_block is that first block when an accepted loss dropped
+     * batches, else LOG_SCAN_ACCEPT_NONE. */
     uint32_t unreadable_blocks;
     uint32_t unreadable_first;
     uint32_t unreadable_end;
@@ -100,44 +103,46 @@ struct log_scan {
 };
 
 /* Starts the root's log epoch at block 0. buffers are two slabs of MEM_ACC_RES_COMMIT, borrowed until the database
- * closes; group buffer 0 is free for the root encode whenever no batch is open. */
+ * closes. Group buffer 0 is free for the root encode whenever no batch is open. */
 void log_open(struct log *log, struct sch *sch, os_file *file, const struct fmt_root *root, uint8_t *const buffers[2]);
-/* Any thread. blocks is one transaction's, at most the batch maximum. CN_ERR_LOG_FULL until a checkpoint restarts the
- * run; *epoch_tag names the epoch the blocks belong to. */
+/* Any thread. blocks is the count for one transaction, at most the batch maximum. CN_ERR_LOG_FULL until a checkpoint
+ * restarts the run. *epoch_tag names the epoch that the blocks belong to. */
 [[nodiscard]] cn_status log_reserve(struct log *log, uint32_t blocks, uint32_t *epoch_tag);
-/* Any thread. Gives back blocks no batch will use; nothing if the run restarted since they were reserved. */
+/* Any thread. Gives back blocks that no batch will use. Does nothing if the run has restarted since they were
+ * reserved. */
 void log_unreserve(struct log *log, uint32_t blocks, uint32_t epoch_tag);
-/* Worker. bytes is the sum of the batch's txn_log_bytes and reserved the blocks its entries reserved in this epoch;
- * what the batch does not use goes back to the run, and the caller must not unreserve any of reserved afterwards.
- * CN_ERR_IO_HALTED after any failed batch. */
+/* Worker. bytes is the sum of the batch's txn_log_bytes, and reserved is the number of blocks that its entries reserved
+ * in this epoch. What the batch does not use goes back to the run, and the caller must not unreserve any of reserved
+ * afterwards. CN_ERR_IO_HALTED after any failed batch. */
 [[nodiscard]] cn_status log_batch_begin(struct log *log, struct log_batch *batch, uint64_t bytes, uint32_t reserved);
-/* Worker, holding no latch: the next bytes of the record stream; a record may span calls. After a failure the caller
+/* Worker, holding no latch: the next bytes of the record stream. A record may span calls. After a failure, the caller
  * ends the batch with log_batch_abort. */
 [[nodiscard]] cn_status log_batch_append(struct log_batch *batch, cn_slice piece);
-/* Worker: after exactly bytes were appended, adds the end record and waits for durability. Any error ends the
- * batch and halts the log. */
+/* Worker: once exactly bytes have been appended, adds the end record and waits for durability. Any error ends the batch
+ * and halts the log. */
 [[nodiscard]] cn_status log_batch_write_sync(struct log_batch *batch);
-/* Worker: a redo list could not be read back. Waits for the batch's writes and halts the log. */
+/* Worker: called when a redo list could not be read back. Waits for the writes of the batch and halts the log. */
 void log_batch_abort(struct log_batch *batch);
-/* Checkpoint holding the queue, after both roots name new_epoch, the next epoch. */
+/* Called by the checkpoint while it holds the queue, after both roots name new_epoch, the next epoch. */
 void log_restart(struct log *log, uint64_t new_epoch);
 
-/* Worker: checks the whole run against root (block_buf: one slab, page-aligned, borrowed by the scan) and counts its
- * complete batches. A slab whose read fails twice is read block by block, each block twice; a block that still fails
- * is unreadable. CN_ERR_IO with the block in err when the candidate batch (the first block after the complete batches
- * and, if it starts batch k + 1, the rest of it) has an unreadable block, unless that first unreadable block is
- * accept_block: then it and every later batch are dropped. CN_ERR_CORRUPT_LOG when a synced batch is damaged, with the
- * block in err (may be nullptr); CN_ERR_IO for a run past the end of the file or a refused read. */
+/* Worker: checks the whole run against root and counts its complete batches. block_buf is one page-aligned slab that
+ * the scan borrows. A slab whose read fails twice is read block by block, each block twice; a block that still fails is
+ * unreadable. The candidate batch is the first block after the complete batches and, if that block starts batch k + 1,
+ * the rest of the batch. When it has an unreadable block, the result is CN_ERR_IO with the block in err, unless the
+ * first unreadable block is accept_block: then it and every later batch are dropped. CN_ERR_CORRUPT_LOG when a synced
+ * batch is damaged, with the block in err (may be nullptr). CN_ERR_IO for a run past the end of the file or a refused
+ * read. */
 [[nodiscard]] cn_status log_scan_begin(struct log_scan *scan, struct sch *sch, os_file *file,
                                        const struct fmt_root *root, uint8_t *block_buf, uint64_t accept_block,
                                        struct base_error *err);
 /* Worker: the next transaction, verified whole (checksum, csn chain, change count) before it is returned. CN_EOF after
- * the last; CN_ERR_CORRUPT_LOG, CN_ERR_IO. */
+ * the last one; CN_ERR_CORRUPT_LOG and CN_ERR_IO on errors. */
 [[nodiscard]] cn_status log_scan_next_txn(struct log_scan *scan, struct log_txn_view *out);
-/* Worker: the next PUT, DEL, ADD or SEQ record of that transaction, CN_EOF after its last. head->key borrows the scan;
- * a PUT's value reads its bytes block by block through block_buf. Both stay valid until the next scan call. */
+/* Worker: the next PUT, DEL, ADD or SEQ record of that transaction; CN_EOF after its last one. head->key borrows from
+ * the scan, and the value of a PUT reads its bytes block by block through block_buf. Both stay valid until the next
+ * scan call. */
 [[nodiscard]] cn_status log_scan_next_record(struct log_scan *scan, struct fmt_log_record *head,
                                              struct base_src *value);
-bool log_scan_seen(const struct log_scan *scan);
 
 #endif

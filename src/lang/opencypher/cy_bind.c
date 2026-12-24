@@ -1,5 +1,5 @@
-/* The binder's machine and shared pieces: frames, errors with their TCK names, arena records, names, variables, plan
- * contexts, plan nodes and sub-plan placement. */
+/* The binder's machine and its shared parts: frames, errors with their TCK names, arena records, names, variables, plan
+ * contexts, plan nodes, and sub-plan placement. */
 #include "cy_bind.h"
 
 #include "store.h"
@@ -52,14 +52,15 @@ static const char *detail_code(uint32_t detail)
     }
 }
 
-/* The diagnostic kind of an error the binder raises. */
+/* The kind of the diagnostic of an error that the binder raises. */
 static uint8_t diag_kind(cn_status code, uint32_t detail)
 {
     if (code == CN_ERR_UNSUPPORTED) return CN_DIAG_UNSUPPORTED;
     if (code == CN_ERR_TYPE || detail == CY_DETAIL_INVALID_ARGUMENT_TYPE) return CN_DIAG_TYPE;
     if (detail == CY_DETAIL_INVALID_NUMBER_OF_ARGUMENTS || detail == CY_DETAIL_INVALID_ARGUMENT_PASSING_MODE)
         return CN_DIAG_ARGUMENTS;
-    if (detail == LANG_DETAIL_UNDEFINED_VARIABLE || detail == CY_DETAIL_PROCEDURE_NOT_FOUND) return CN_DIAG_UNKNOWN_NAME;
+    if (detail == LANG_DETAIL_UNDEFINED_VARIABLE || detail == CY_DETAIL_PROCEDURE_NOT_FOUND)
+        return CN_DIAG_UNKNOWN_NAME;
     return CN_DIAG_SYNTAX;
 }
 
@@ -72,7 +73,6 @@ static void error_fill(struct base_error *err, cn_status code, uint32_t detail, 
     (void)snprintf(err->language_code, sizeof err->language_code, "%s", detail_code(detail));
     base_error_set_diag(err, diag_kind(code, detail), (cn_slice){0});
 }
-
 
 cn_status cy_fail(struct cy_bind *bind, cn_status code, uint32_t detail, uint64_t pos, const char *message)
 {
@@ -103,7 +103,7 @@ cn_status cy_refuse(struct cy_bind *bind, uint64_t pos, const char *message)
     return CN_OK;
 }
 
-/* The TCK name of an error the parser or the core raised with a core detail. */
+/* The TCK name of the error that was raised by the parser or by the core with a core detail. */
 cn_status cy_error_code(struct base_error *err, cn_status status)
 {
     if (status == CN_OK || status == LANG_YIELD || err == nullptr || err->language_code[0] != 0) return status;
@@ -115,20 +115,12 @@ cn_status cy_error_code(struct base_error *err, cn_status status)
 
 cn_status cy_read(struct cy_bind *bind, plan_ref ref, void *out, uint32_t bytes)
 {
-    void *ptr = nullptr;
-    CN_TRY(plan_arena_pin(bind->arena, ref, &ptr));
-    memcpy(out, ptr, bytes);
-    plan_arena_unpin(bind->arena, ref);
-    return CN_OK;
+    return plan_arena_read(bind->arena, ref, out, bytes);
 }
 
 cn_status cy_write(struct cy_bind *bind, plan_ref ref, const void *source, uint32_t bytes)
 {
-    void *ptr = nullptr;
-    CN_TRY(plan_arena_pin(bind->arena, ref, &ptr));
-    memcpy(ptr, source, bytes);
-    plan_arena_unpin(bind->arena, ref);
-    return CN_OK;
+    return plan_arena_write(bind->arena, ref, source, bytes);
 }
 
 cn_status cy_new(struct cy_bind *bind, const void *record, uint32_t bytes, plan_ref *out)
@@ -180,7 +172,7 @@ static struct lang_token leaf_token(const struct lang_ast *node)
                                .len = node->len};
 }
 
-/* The content of a name, variable, parameter or string leaf; a keyword used as a name reads as written. */
+/* The content of a name, variable, parameter, or string leaf; a keyword that is used as a name is read as written. */
 cn_status cy_text(struct cy_bind *bind, const struct lang_ast *node, uint8_t *dst, uint32_t cap, uint64_t *len)
 {
     struct lang_token token = leaf_token(node);
@@ -202,52 +194,33 @@ cn_status cy_name_bytes(struct cy_bind *bind, const uint8_t *bytes, uint64_t len
     return cy_write(bind, *out, &name, sizeof name);
 }
 
-/* The text of a leaf read in pieces: a token's content, or the source text of another node. */
-struct cy_src {
-    struct lang_scanner *scanner;
-    struct lang_token token;
-    bool raw;
-};
-
-static cn_status cy_src_read(const struct base_src *src, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
+cn_status cy_name_src(struct cy_bind *bind, uint64_t offset, uint64_t len, plan_ref *out)
 {
-    const struct cy_src *text = src->ctx;
-    if (!text->raw) return lang_token_text_at(text->scanner, &text->token, off, dst, cap, n);
-    const uint32_t want = src->len - off < cap ? (uint32_t)(src->len - off) : cap;
-    return lang_scan_read(text->scanner, text->token.offset + off, dst, want, n);
+    struct lang_token_source text = {
+        .scanner = bind->parser->scanner, .token = {.offset = offset, .len = len}, .raw = true};
+    struct base_src src;
+    CN_TRY(lang_token_src(&text, &src));
+    return bind_name_src(bind->binder, &src, out);
 }
 
-cn_status cy_name_src(struct cy_bind *bind, uint64_t offset, uint64_t len, uint8_t kind, plan_ref *out)
-{
-    struct cy_src text = {.scanner = bind->parser->scanner, .token = {.offset = offset, .len = len}, .raw = true};
-    const struct base_src src = {.len = len, .read_at = cy_src_read, .ctx = &text};
-    CN_TRY(bind_name_src(bind->binder, &src, out));
-    struct plan_name name;
-    CN_TRY(cy_read(bind, *out, &name, sizeof name));
-    name.kind = kind;
-    return cy_write(bind, *out, &name, sizeof name);
-}
-
-/* A leaf's text as a source read in pieces: a token's decoded content, or the source text of another node. */
-static cn_status cy_leaf_src(struct cy_bind *bind, const struct lang_ast *node, struct cy_src *text,
+/* The text of a leaf as a source read in pieces: the decoded content of a token, or the source text of another node. */
+static cn_status cy_leaf_src(struct cy_bind *bind, const struct lang_ast *node, struct lang_token_source *text,
                              struct base_src *src)
 {
     struct lang_token token = leaf_token(node);
     const bool decoded = token.kind == LANG_TOK_NAME || token.kind == LANG_TOK_QUOTED_NAME ||
                          token.kind == LANG_TOK_STRING || token.kind == LANG_TOK_PARAMETER;
-    uint64_t len = node->len;
-    if (decoded) CN_TRY(lang_token_text(bind->parser->scanner, &token, nullptr, 0, &len));
-    *text = (struct cy_src){.scanner = bind->parser->scanner, .token = token, .raw = !decoded};
-    *src = (struct base_src){.len = len, .read_at = cy_src_read, .ctx = text};
-    return CN_OK;
+    *text = (struct lang_token_source){.scanner = bind->parser->scanner, .token = token, .raw = !decoded};
+    return lang_token_src(text, src);
 }
 
 cn_status cy_graph_resolve(struct cy_bind *bind, const struct lang_ast *name, uint64_t *graph)
 {
-    struct cy_src source;
+    struct lang_token_source source;
     struct base_src src;
     CN_TRY(cy_leaf_src(bind, name, &source, &src));
-    const cn_status status = bind->txn != nullptr ? store_graph_resolve(bind->txn, &src, graph) : CN_ERR_ENTITY_NOT_FOUND;
+    const cn_status status =
+        bind->txn != nullptr ? store_graph_resolve(bind->txn, &src, graph) : CN_ERR_ENTITY_NOT_FOUND;
     if (status == CN_ERR_ENTITY_NOT_FOUND)
         return cy_fail(bind, CN_ERR_ENTITY_NOT_FOUND, 0, name->offset, "COPY GRAPH names a graph that does not exist");
     return status;
@@ -259,8 +232,8 @@ cn_status cy_name(struct cy_bind *bind, const struct lang_ast *node, uint8_t kin
     uint64_t len = 0;
     CN_TRY(cy_text(bind, node, text, sizeof text, &len));
     if (len <= sizeof text) return cy_name_bytes(bind, text, len, kind, out);
-    // A longer name is read again in pieces into a temp large value.
-    struct cy_src source;
+    // A longer name is read again, in pieces, into a temp large value.
+    struct lang_token_source source;
     struct base_src src;
     CN_TRY(cy_leaf_src(bind, node, &source, &src));
     CN_TRY(bind_name_src(bind->binder, &src, out));
@@ -274,23 +247,6 @@ bool cy_name_equal(struct cy_bind *bind, plan_ref lhs, plan_ref rhs)
 {
     bool equal = false;
     return bind_name_equal(bind->binder, lhs, rhs, &equal) == CN_OK && equal;
-}
-
-/* Whether a node's source text is word, ignoring ASCII case. */
-bool cy_word_is(struct cy_bind *bind, const struct lang_ast *node, const char *word)
-{
-    size_t len = strlen(word);
-    uint8_t text[64];
-    uint32_t n = 0;
-    if (node->len != len || len > sizeof text) return false;
-    if (lang_scan_read(bind->parser->scanner, node->offset, text, (uint32_t)len, &n) != CN_OK || n != len) return false;
-    for (size_t i = 0; i < len; i++) {
-        uint8_t lhs = text[i], rhs = (uint8_t)word[i];
-        if (lhs >= 'A' && lhs <= 'Z') lhs = (uint8_t)(lhs + 32);
-        if (rhs >= 'A' && rhs <= 'Z') rhs = (uint8_t)(rhs + 32);
-        if (lhs != rhs) return false;
-    }
-    return true;
 }
 
 /* Whether two leaves read the same; names and strings compare decoded. */
@@ -313,7 +269,7 @@ static cn_status leaf_equal(struct cy_bind *bind, const struct lang_ast *lhs, co
     return CN_OK;
 }
 
-/* Structural equality of two expressions, on an arena stack of node pairs. */
+/* Structural equality of two expressions, using a stack of node pairs in the arena. */
 cn_status cy_ast_equal(struct cy_bind *bind, plan_ref lhs, plan_ref rhs, bool *equal)
 {
     struct pc_stack pairs;
@@ -363,20 +319,18 @@ cn_status cy_lookup(struct cy_bind *bind, const struct lang_ast *variable, struc
 {
     plan_ref record = 0;
     struct lang_name name;
-    struct bind_sym sym;
-    *found = false;
+    uint64_t declared_at = 0;
     CN_TRY(cy_name(bind, variable, 0, &record));
     CN_TRY(lang_name_of(bind, record, &name));
-    CN_TRY(bind_resolve(bind->binder, &name, BIND_KIND_ANY, &sym));
-    if (!sym.bound) return CN_OK;
-    CN_TRY(cy_read(bind, sym.declared_at, var, sizeof *var));
-    *found = true;
+    CN_TRY(bind_resolve(bind->binder, &name, found, &declared_at));
+    if (!*found) return CN_OK;
+    CN_TRY(cy_read(bind, declared_at, var, sizeof *var));
     if (bind->watch.hi != 0 && !(var->flags & CY_VAR_LOCAL) && bind->ctx.id != bind->watch.ctx)
         CN_TRY(cy_append(bind, &bind->watch.cols, var->col | (uint64_t)var->part << 32));
     return CN_OK;
 }
 
-cn_status cy_undefined(struct cy_bind *bind, const struct lang_ast *variable, const char *message)
+cn_status cy_undefined(struct cy_bind *bind, const struct lang_ast *variable)
 {
     plan_ref record = 0;
     struct lang_name name;
@@ -386,7 +340,7 @@ cn_status cy_undefined(struct cy_bind *bind, const struct lang_ast *variable, co
                                 variable->offset, &name);
     struct base_error *err = bind->run->error;
     if (code != CN_ERR_SEMANTIC || err == nullptr) return code;
-    (void)snprintf(err->message, sizeof err->message, "%s", message);
+    (void)snprintf(err->message, sizeof err->message, "variable not defined");
     (void)snprintf(err->language_code, sizeof err->language_code, "%s", detail_code(LANG_DETAIL_UNDEFINED_VARIABLE));
     return code;
 }
@@ -418,28 +372,25 @@ cn_status cy_watch_end(struct cy_bind *bind, plan_ref saved, plan_ref *hits)
 cn_status cy_declare_name(struct cy_bind *bind, plan_ref name, const struct cy_var *var, uint64_t pos)
 {
     struct cy_var record = *var;
-    struct bind_sym sym;
+    uint64_t declared_at = 0;
     plan_ref ref = 0;
     record.name = name;
     CN_TRY(cy_new(bind, &record, sizeof record, &ref));
     bind->binder->clause = ref;
-    CN_TRY(bind_declare(bind->binder, name, BIND_KIND_VALUE, &sym));
-    if (sym.declared_at != ref)
+    CN_TRY(bind_declare(bind->binder, name, &declared_at));
+    if (declared_at != ref)
         return cy_fail(bind, CN_ERR_SEMANTIC, LANG_DETAIL_VARIABLE_ALREADY_BOUND, pos, "variable already bound");
     if (!(var->flags & CY_VAR_LOCAL)) CN_TRY(cy_append(bind, &bind->ctx.vars, ref));
     return CN_OK;
 }
 
 cn_status cy_declare(struct cy_bind *bind, const struct lang_ast *variable, uint8_t kind, struct cy_type type,
-                     uint32_t col, struct cy_var *out)
+                     uint32_t col)
 {
     plan_ref name = 0;
     CN_TRY(cy_name(bind, variable, 0, &name));
-    struct cy_var var = {.type = type, .col = col, .part = bind->ctx.part, .ctx_id = bind->ctx.id, .kind = kind};
-    CN_TRY(cy_declare_name(bind, name, &var, variable->offset));
-    var.name = name;
-    if (out != nullptr) *out = var;
-    return CN_OK;
+    const struct cy_var var = {.type = type, .col = col, .part = bind->ctx.part, .ctx_id = bind->ctx.id, .kind = kind};
+    return cy_declare_name(bind, name, &var, variable->offset);
 }
 
 cn_status cy_var_expr(struct cy_bind *bind, const struct cy_var *var, plan_ref *out)
@@ -490,8 +441,8 @@ cn_status cy_argument(struct cy_bind *bind, plan_ref *out)
     return plan_node_new(bind->arena, PLAN_OP_ARGUMENT, out);
 }
 
-/* A new level over the current row: an Argument of every column, which projections keep in front. The waiting
- * sub-plans each add a column before this one runs (cy_place), so its own columns start after theirs. */
+/* A new level over the current row: an Argument of every column, which projections keep in front. Each waiting sub-plan
+ * adds a column before this level runs (cy_place), so this level's own columns start after theirs. */
 cn_status cy_ctx_nested(struct cy_bind *bind)
 {
     uint32_t n_cols = bind->ctx.n_cols + bind->ctx.n_subs;
@@ -606,7 +557,7 @@ cn_status cy_inline_add(struct cy_bind *bind, plan_ref plan, uint8_t oper, plan_
     return CN_OK;
 }
 
-/* A comprehension waiting for its Project, and the inline sub-plans that Project holds after its input. */
+/* A comprehension that waits for its Project, and the inline sub-plans that the Project holds after its input. */
 struct cy_hoist {
     plan_ref expr;
     plan_ref plans;
@@ -652,8 +603,8 @@ static cn_status place_hoisted(struct cy_bind *bind, plan_ref record)
     return CN_OK;
 }
 
-/* Each waiting sub-plan runs per row in an Apply: EXISTS as a mark column, the others as the one column their
- * Aggregate gives; the SUBQUERY expression becomes that column. A waiting comprehension gets its Project. */
+/* Each waiting sub-plan runs once per row in an Apply. EXISTS gives a mark column and the others give the one column of
+ * their Aggregate; that column replaces the SUBQUERY expression. A waiting comprehension gets its Project. */
 cn_status cy_place(struct cy_bind *bind)
 {
     for (uint32_t i = 0; i < bind->ctx.n_subs; i++) {
@@ -723,7 +674,7 @@ cn_status cy_column(struct cy_bind *bind, uint32_t col, plan_ref *out)
     return cy_expr_new(bind, PLAN_EXPR_COLUMN, 0, col, 0, out);
 }
 
-/* Counts, then copies, the bytes of one encoded constant. */
+/* Counts the bytes of one encoded constant, then copies them. */
 struct copy_sink {
     struct val_sink sink;
     uint8_t *bytes; /* null while counting */
@@ -759,7 +710,7 @@ cn_status cy_const_built(struct cy_bind *bind, uint64_t pos, struct val_builder 
     val_ref value;
     lob_loc loc;
     cn_status status = val_builder_finish(builder, &value);
-    // Near the inline limit the encoded head can be short enough for the value to stay inline.
+    // Near the inline limit the encoded head may be short enough that the value can be kept inline.
     bool inline_value = status == CN_OK && value.tag != FMT_TAG_LOB_REF;
     if (inline_value) status = cy_const(bind, pos, &value, out);
     val_builder_close(builder);
@@ -803,8 +754,8 @@ cn_status cy_prop(struct cy_bind *bind, plan_ref subject, plan_ref key_name, pla
     return cy_expr_add(bind, *out, subject);
 }
 
-/* A label or type expression: | & ! % and names, walked in preorder on an arena stack; each expression joins its
- * parent when made, so the children keep their order. */
+/* A label or type expression, made of | & ! % and names, is walked in preorder on an arena stack. Each expression joins
+ * its parent when it is made, so the children keep their order. */
 cn_status cy_labels(struct cy_bind *bind, plan_ref labels, uint8_t name_kind, plan_ref *out)
 {
     struct pc_stack todo;
@@ -892,7 +843,7 @@ static cn_status frame_step(struct cy_bind *bind)
     }
 }
 
-/* The compile's parts move with the compile between turns, so each turn takes them again. */
+/* The parts of the compile move with it between turns, so each turn takes them again. */
 static void bind_attach(struct lang_compile *compile, struct cy_bind *bind)
 {
     bind->parser = lang_compile_parser(compile);
@@ -910,8 +861,8 @@ static cn_status schema_arg(struct cy_bind *bind, plan_ref *args, const val_ref 
     return cy_append(bind, args, expr);
 }
 
-/* A string constant appended to args: prefix (or nothing), then the text of each child of node at the indexes given,
- * joined by '_' and read in pieces, so a name of any length is held as a temp large value. */
+/* A string constant appended to args: prefix (or nothing), then the text of the children of node at the given indexes,
+ * joined by '_'. It is read in pieces, so a name of any length can be held as a temp large value. */
 static cn_status schema_name_arg(struct cy_bind *bind, const struct lang_ast *node, plan_ref *args, const char *prefix,
                                  const uint64_t *children, uint32_t n)
 {
@@ -922,7 +873,7 @@ static cn_status schema_name_arg(struct cy_bind *bind, const struct lang_ast *no
     for (uint32_t i = 0; status == CN_OK && i < n; i++) {
         plan_ref ref = 0;
         struct lang_ast part;
-        struct cy_src text;
+        struct lang_token_source text;
         struct base_src src;
         status = cy_child(bind, node, children[i], &ref);
         if (status == CN_OK) status = cy_ast(bind, ref, &part);
@@ -939,7 +890,7 @@ static cn_status schema_name_arg(struct cy_bind *bind, const struct lang_ast *no
             if (status == CN_OK) status = val_builder_append(&builder, (cn_slice){piece, got});
             off += got;
         }
-        len += src.len;
+        if (status == CN_OK) len += src.len;
     }
     plan_ref expr = 0;
     if (status != CN_OK) {
@@ -950,13 +901,13 @@ static cn_status schema_name_arg(struct cy_bind *bind, const struct lang_ast *no
     return cy_append(bind, args, expr);
 }
 
-/* CREATE or DROP of an index or constraint: one Catalog node whose arguments are constants (plan.h), but for the
- * bound OPTIONS expression of a full-text or vector index. An unnamed object is named index_, fulltext_, vector_ or
+/* CREATE or DROP of an index or constraint: one Catalog node whose arguments are constants (plan.h), except the bound
+ * OPTIONS expression of a full-text or vector index. The name of an unnamed object is index_, fulltext_, vector_ or
  * constraint_, then its label or type and its keys, joined by '_'. */
 static cn_status schema_plan(struct cy_bind *bind, const struct lang_ast *node, plan_ref options, plan_ref *out)
 {
     if (node->op == PLAN_CATALOG_CREATE_PROPERTY_GRAPH || node->op == PLAN_CATALOG_DROP_PROPERTY_GRAPH) {
-        // GQL's graphs: the name, then IF [NOT] EXISTS or OR REPLACE, then for a create the LIKE name or null.
+        // GQL's graphs: the name, then IF [NOT] EXISTS or OR REPLACE, then, for a create, the LIKE name or null.
         const uint64_t name_part[1] = {0}, like_part[1] = {1};
         plan_ref args = 0, like = 0;
         CN_TRY(schema_name_arg(bind, node, &args, nullptr, name_part, 1));
@@ -965,8 +916,8 @@ static cn_status schema_plan(struct cy_bind *bind, const struct lang_ast *node, 
             CN_TRY(schema_arg(bind, &args, &(const val_ref){.tag = if_flag ? FMT_TAG_TRUE : FMT_TAG_FALSE}));
         } else {
             const int64_t how = (node->flags & CY_FLAG_GQL_REPLACE) ? PLAN_GRAPH_OR_REPLACE
-                                : if_flag                            ? PLAN_GRAPH_IF_NOT_EXISTS
-                                                                     : PLAN_GRAPH_NEW;
+                                : if_flag                           ? PLAN_GRAPH_IF_NOT_EXISTS
+                                                                    : PLAN_GRAPH_NEW;
             CN_TRY(schema_arg(bind, &args, &(const val_ref){.tag = FMT_TAG_INTEGER, .u.i = how}));
             CN_TRY(cy_child(bind, node, 1, &like));
             if (like != 0)
@@ -1046,7 +997,7 @@ static cn_status schema_plan(struct cy_bind *bind, const struct lang_ast *node, 
     return cy_effect(bind, *out, true, PLAN_EFFECT_CATALOG);
 }
 
-/* An index or constraint command is a query of its own: its plan is made here, with no query frame. */
+/* An index or constraint command is a query by itself: its plan is made here, with no query frame. */
 static cn_status schema_query(struct cy_bind *bind, plan_ref root, bool *done)
 {
     struct lang_ast query, node;
@@ -1056,7 +1007,7 @@ static cn_status schema_query(struct cy_bind *bind, plan_ref root, bool *done)
     CN_TRY(cy_ast(bind, root, &query));
     CN_TRY(cy_count(bind, &query, &count));
     if (bind->gql && count > 0) {
-        // GQL's catalog statements, one Catalog over the one before.
+        // GQL's catalog statements: each is one Catalog over the previous one.
         plan_ref plan = 0;
         CN_TRY(cy_child(bind, &query, 0, &child));
         CN_TRY(cy_ast(bind, child, &node));
@@ -1083,7 +1034,7 @@ static cn_status schema_query(struct cy_bind *bind, plan_ref root, bool *done)
     *done = true;
     bind->has_top = false;
     if (!(node.flags & CY_SCHEMA_OPTIONS)) return schema_plan(bind, &node, 0, &bind->value.expr);
-    // The OPTIONS expression binds in a frame of its own; cy_schema_step makes the plan after it.
+    // The OPTIONS expression is bound in a frame of its own, and cy_schema_step makes the plan after it.
     plan_ref options = 0;
     CN_TRY(cy_push(bind, CY_F_SCHEMA, child, 0));
     CN_TRY(cy_child(bind, &node, bind->top.count - 1, &options));

@@ -1,8 +1,8 @@
-/* Parquet nested columns. Each nested leaf's records are keyed by row, then per list above the leaf by the list's
- * first rank and the item's index, then by the leaf's rank, and one sort puts the row group in document order. A row's
- * column is then built from its records in two walks with an explicit stack: one checks the records against the
- * schema and measures each container, the other writes. A string-keyed MAP's entries are sorted by key when the map
- * closes in the first walk; the second visits them in that order. */
+/* Parquet nested columns. The records of each nested leaf are keyed by row, then for each list above the leaf by the
+ * list's first rank and the item's index, then by the leaf's rank, and one sort puts the row group in document order.
+ * The column of a row is then built from its records in two walks with an explicit stack: one checks the records
+ * against the schema and measures each container, and the other writes. The entries of a string-keyed MAP are sorted by
+ * key when the map closes in the first walk; the second visits them in that order. */
 #include "io_parquet.h"
 #include "pc.h"
 #include "sort.h"
@@ -21,7 +21,8 @@ static_assert(SORT_KEY <= PQ_MAP_BYTES && 2 * CMP_BYTES <= PQ_KEY_BYTES);
 
 enum : uint8_t { IN_NESTED, IN_CELLS };
 enum : uint8_t { TOP_TREE, TOP_CELL, TOP_LEAF }; /* a VARIANT column's value: built here, a binary, a primitive */
-/* A frame's items: in our encoding; a raw VARIANT's, its [metadata, value] list; a Variant container's in its value. */
+/* How the items of a frame are encoded: in the engine's own encoding, as the [metadata, value] list of a raw VARIANT,
+ * or as the items of a Variant container inside its value. */
 enum : uint8_t { ENC_OURS, ENC_WRAP, ENC_VARIANT };
 
 struct level {
@@ -31,7 +32,7 @@ struct level {
 };
 enum : uint32_t { LEVELS_WIN = PQ_MAP_BYTES / sizeof(struct level) };
 
-/* The sort phase: a leaf's levels (past LEVELS_WIN paged), the key being built, and where its records go. */
+/* The sort phase: a leaf's levels (paged past LEVELS_WIN), the key being built, and where its records go. */
 struct feed {
     struct io_reader_state *reader;
     struct sorter sorter;
@@ -42,7 +43,7 @@ struct feed {
     bool levels_open;
 };
 
-/* A string-keyed MAP's entry: where its records and containers start, its index, and its key. */
+/* An entry of a string-keyed MAP: where its records and containers start, its index, and its key. */
 struct entry {
     uint64_t pos;
     uint64_t pre;
@@ -158,33 +159,12 @@ static uint64_t be(const uint8_t *src, uint32_t n)
     return value;
 }
 
-static uint64_t le(const uint8_t *src, uint32_t n)
-{
-    uint64_t value = 0;
-    for (uint32_t idx = n; idx-- > 0;) value = value << 8 | src[idx];
-    return value;
-}
-
-static void put_le(uint8_t *dst, uint64_t value, uint32_t n)
-{
-    for (uint32_t idx = 0; idx < n; idx++) dst[idx] = (uint8_t)(value >> (8 * idx));
-}
-
-static cn_status read_exact(struct tmp_stream *stream, uint64_t off, uint8_t *dst, uint32_t len)
-{
-    for (uint32_t done = 0, got = 0; done < len; done += got) {
-        CN_TRY(tmp_stream_read_at(stream, off + done, dst + done, len - done, &got));
-        if (got == 0) return CN_ERR_CORRUPT_TEMP;
-    }
-    return CN_OK;
-}
-
 static struct tmp_stream *stream_of(struct io_reader_state *reader, uint8_t src)
 {
-    return src == IN_NESTED ? &pq_of(reader)->nested.live : &pq_of(reader)->cells.live;
+    return src == IN_NESTED ? &pq_of(reader)->nested : &pq_of(reader)->cells;
 }
 
-/* seq orders equal keys: the sorter takes no two equal (key, seq). */
+/* seq orders equal keys, because the sorter does not accept two equal (key, seq) pairs. */
 static cn_status sort_put(struct sorter *sorter, const uint8_t *key, uint32_t key_len, uint64_t seq,
                           const uint8_t *payload, uint32_t len)
 {
@@ -196,12 +176,12 @@ static cn_status sort_put(struct sorter *sorter, const uint8_t *key, uint32_t ke
     return stored ? CN_OK : CN_ERR_INTERNAL;
 }
 
-/* A nested record's head, in the nested stream and the spill: key length u64, payload length u32. */
+/* The head of a nested record, in the nested stream and in the spill: key length u64, payload length u32. */
 static cn_status rec_head(struct tmp_stream *stream, uint64_t key_len, uint32_t payload_len)
 {
     uint8_t head[N_REC];
-    put_le(head, key_len, 8);
-    put_le(head + 8, payload_len, 4);
+    base_put_le_n(head, key_len, 8);
+    base_put_le_n(head + 8, payload_len, 4);
     return tmp_stream_append(stream, (cn_slice){head, sizeof(head)});
 }
 
@@ -225,7 +205,7 @@ static cn_status level_set(struct feed *feed, uint32_t idx, const struct level *
     return pc_array_set(&feed->levels, idx - LEVELS_WIN, lvl);
 }
 
-/* The key's bytes collect in the window; a deep key's full windows go to the spill. */
+/* The bytes of a key collect in the window; the full windows of a deep key go to the spill. */
 static cn_status key_put(struct feed *feed, uint64_t value, uint32_t len)
 {
     uint8_t *key = pq_win(feed->reader, PQ_WIN_KEY);
@@ -248,8 +228,8 @@ static cn_status level_error(struct io_reader_state *reader, const struct pq_slo
     return CN_ERR_IMPORT_CORRUPT;
 }
 
-/* The leaf's records in [slot->cursor, end) into the sorter, or the spill: the item index at each list comes from
- * the repetition levels, one counter per list, reset when a list above it repeats. */
+/* Puts the leaf's records in [slot->cursor, end) into the sorter or the spill. The item index at each list comes from
+ * the repetition levels: there is one counter per list, which is reset when a list above it repeats. */
 static cn_status leaf_feed(struct feed *feed, const struct pq_slot *slot, uint64_t end)
 {
     struct io_reader_state *reader = feed->reader;
@@ -276,10 +256,10 @@ static cn_status leaf_feed(struct feed *feed, const struct pq_slot *slot, uint64
     for (uint64_t pos = slot->cursor; pos < end;) {
         uint8_t head[PQ_LEVELS_HEAD + PQ_RECORD_HEAD];
         if (end - pos < sizeof(head)) return CN_ERR_CORRUPT_TEMP;
-        CN_TRY(read_exact(&pstate->cells.live, pos, head, sizeof(head)));
-        uint32_t def = (uint32_t)le(head, 4);
-        uint32_t rep = (uint32_t)le(head + 4, 4);
-        uint32_t len = (uint32_t)le(head + 9, 4);
+        CN_TRY(tmp_stream_read_exact(&pstate->cells, pos, head, sizeof(head)));
+        uint32_t def = (uint32_t)base_le_n(head, 4);
+        uint32_t rep = (uint32_t)base_le_n(head + 4, 4);
+        uint32_t len = (uint32_t)base_le_n(head + 9, 4);
         uint64_t body = pos + sizeof(head);
         if (len > end - body) return CN_ERR_CORRUPT_TEMP;
         pos = body + len;
@@ -302,17 +282,17 @@ static cn_status leaf_feed(struct feed *feed, const struct pq_slot *slot, uint64
             CN_TRY(level_set(feed, idx, &lvl));
         }
         open = deep;
-        put_le(payload, def, 4);
+        base_put_le_n(payload, def, 4);
         payload[4] = head[8];
         // A VARIANT's binaries stay in the cells stream, where its decoder reads them.
         payload[5] = len <= PQ_NEST_INLINE && !slot->leaf.vbin ? IN_NESTED : IN_CELLS;
-        put_le(payload + 6, len, 4);
+        base_put_le_n(payload + 6, len, 4);
         uint32_t payload_len = N_HEAD;
         if (payload[5] == IN_NESTED) {
-            CN_TRY(read_exact(&pstate->cells.live, body, payload + N_HEAD, len));
+            CN_TRY(tmp_stream_read_exact(&pstate->cells, body, payload + N_HEAD, len));
             payload_len += len;
         } else {
-            put_le(payload + N_HEAD, body, 8);
+            base_put_le_n(payload + N_HEAD, body, 8);
             payload_len += 8;
         }
         if (feed->deep) CN_TRY(rec_head(&feed->spill, 12 + 12 * (uint64_t)deep, payload_len));
@@ -339,7 +319,7 @@ static cn_status leaf_feed(struct feed *feed, const struct pq_slot *slot, uint64
 
 static cn_status drain(struct io_reader_state *reader, struct sorter *sorter)
 {
-    struct tmp_stream *nested = &pq_of(reader)->nested.live;
+    struct tmp_stream *nested = &pq_of(reader)->nested;
     CN_TRY(tmp_stream_create(&reader->ctx->run, TMP_REWINDABLE, nested));
     for (;;) {
         cn_slice key;
@@ -354,8 +334,8 @@ static cn_status drain(struct io_reader_state *reader, struct sorter *sorter)
     return tmp_stream_seal(nested);
 }
 
-/* One pass over the spilled records, in the order the pass before left (in spill order for the first), sorted by
- * their key's bytes from pass * PQ_KEY_BYTES. The sorter keeps that order for equal chunks. */
+/* One pass over the spilled records, in the order that the previous pass left (spill order for the first pass), sorted
+ * by the bytes of their keys from pass * PQ_KEY_BYTES. The sorter keeps that order for equal chunks. */
 static cn_status chunk_pass(struct feed *feed, struct tmp_stream *order, uint64_t *count, uint64_t pass, bool first)
 {
     struct run_ctx *run = &feed->reader->ctx->run;
@@ -366,23 +346,23 @@ static cn_status chunk_pass(struct feed *feed, struct tmp_stream *order, uint64_
     for (; first ? pos < feed->spill.length : seq < *count; seq++) {
         uint8_t head[N_REC];
         if (!first) {
-            CN_TRY(read_exact(order, 8 * seq, head, 8));
-            pos = le(head, 8);
+            CN_TRY(tmp_stream_read_exact(order, 8 * seq, head, 8));
+            pos = base_le_n(head, 8);
         }
-        CN_TRY(read_exact(&feed->spill, pos, head, N_REC));
-        uint64_t key_len = le(head, 8);
+        CN_TRY(tmp_stream_read_exact(&feed->spill, pos, head, N_REC));
+        uint64_t key_len = base_le_n(head, 8);
         uint64_t left = key_len > from ? key_len - from : 0;
         uint32_t take = left < PQ_KEY_BYTES ? (uint32_t)left : PQ_KEY_BYTES;
-        CN_TRY(read_exact(&feed->spill, pos + N_REC + from, key, take));
+        CN_TRY(tmp_stream_read_exact(&feed->spill, pos + N_REC + from, key, take));
         uint8_t place[8];
-        put_le(place, pos, 8);
+        base_put_le_n(place, pos, 8);
         CN_TRY(sort_put(&feed->sorter, key, take, seq, place, sizeof(place)));
-        if (first) pos += N_REC + key_len + le(head + 8, 4);
+        if (first) pos += N_REC + key_len + base_le_n(head + 8, 4);
     }
     *count = seq;
     for (bool ready = false; !ready;) CN_TRY(sort_finish_step(&feed->sorter, &ready));
     tmp_stream_drop(order);
-    struct tmp_stream *out = pass > 0 ? order : &pq_of(feed->reader)->nested.live;
+    struct tmp_stream *out = pass > 0 ? order : &pq_of(feed->reader)->nested;
     CN_TRY(tmp_stream_create(run, TMP_REWINDABLE, out));
     uint8_t *buf = pq_win(feed->reader, PQ_WIN_PEEK);
     for (;;) {
@@ -396,12 +376,12 @@ static cn_status chunk_pass(struct feed *feed, struct tmp_stream *order, uint64_
             CN_TRY(tmp_stream_append(out, payload));
             continue;
         }
-        pos = le(payload.ptr, 8);
+        pos = base_le_n(payload.ptr, 8);
         uint8_t head[N_REC];
-        CN_TRY(read_exact(&feed->spill, pos, head, N_REC));
-        for (uint64_t left = N_REC + le(head, 8) + le(head + 8, 4); left > 0;) {
+        CN_TRY(tmp_stream_read_exact(&feed->spill, pos, head, N_REC));
+        for (uint64_t left = N_REC + base_le_n(head, 8) + base_le_n(head + 8, 4); left > 0;) {
             uint32_t take = left < PQ_KEY_BYTES ? (uint32_t)left : PQ_KEY_BYTES;
-            CN_TRY(read_exact(&feed->spill, pos, buf, take));
+            CN_TRY(tmp_stream_read_exact(&feed->spill, pos, buf, take));
             CN_TRY(tmp_stream_append(out, (cn_slice){buf, take}));
             pos += take;
             left -= take;
@@ -410,16 +390,16 @@ static cn_status chunk_pass(struct feed *feed, struct tmp_stream *order, uint64_
     return tmp_stream_seal(out);
 }
 
-/* Keys past the window sort a chunk of it per pass, the last chunk first: each pass keeps the order of the one before
- * for equal chunks, so the first leaves the records in key order. The cells stream waits as saved bytes, so a pass
- * holds the sorter, the spill's and the order's read slabs, and the window. */
+/* Keys longer than the window are sorted by one chunk per pass, the last chunk first. Each pass keeps the order of the
+ * one before for equal chunks, so the pass over the first chunk leaves the records in key order. The cells stream waits
+ * as saved bytes, so a pass holds only the sorter, the read slabs of the spill and of the order, and the window. */
 static cn_status chunk_passes(struct feed *feed)
 {
     struct io_read_parquet *pstate = pq_of(feed->reader);
     struct run_ctx *run = &feed->reader->ctx->run;
     CN_TRY(tmp_stream_seal(&feed->spill));
     uint8_t saved[TMP_SAVED_BYTES];
-    tmp_stream_save(&pstate->cells.live, saved);
+    tmp_stream_save(&pstate->cells, saved);
     const struct sort_spec spec = {
         .slabs = SORT_SLABS_LONG_MIN, .prefix_len = SORT_PREFIX_MAX, .long_keys = true, .limit = UINT64_MAX};
     struct tmp_stream order = {0};
@@ -432,7 +412,7 @@ static cn_status chunk_passes(struct feed *feed)
         sort_close(&feed->sorter);
     }
     tmp_stream_drop(&order);
-    cn_status loaded = tmp_stream_load(run, saved, &pstate->cells.live);
+    cn_status loaded = tmp_stream_load(run, saved, &pstate->cells);
     return status != CN_OK ? status : loaded;
 }
 
@@ -453,7 +433,7 @@ cn_status pq_nested_sort(struct io_reader_state *reader)
     if (status == CN_OK) status = pq_slot_get(reader, 0, &next);
     for (uint32_t leaf = 0; leaf < pstate->n_leaves && status == CN_OK; leaf++) {
         slot = next;
-        uint64_t end = pstate->cells.live.length;
+        uint64_t end = pstate->cells.length;
         if (leaf + 1 < pstate->n_leaves) {
             status = pq_slot_get(reader, leaf + 1, &next);
             end = next.cursor;
@@ -481,31 +461,31 @@ static cn_status bad(struct nest *n, const char *reason)
 
 static const char *const disagree = "Parquet nested leaves disagree";
 
-/* The record at n->pos; *found false at the end of the stream. */
+/* The record at n->pos; *found is false at the end of the stream. */
 static cn_status peek(struct nest *n, struct rec *rec, bool *found)
 {
-    struct tmp_stream *nested = &pq_of(n->reader)->nested.live;
+    struct tmp_stream *nested = &pq_of(n->reader)->nested;
     *found = n->pos < nested->length;
     if (!*found) return CN_OK;
     uint8_t head[N_REC + N_HEAD + 8];
-    CN_TRY(read_exact(nested, n->pos, head, N_REC));
+    CN_TRY(tmp_stream_read_exact(nested, n->pos, head, N_REC));
     rec->key_at = n->pos + N_REC;
-    rec->key_len = le(head, 8);
-    uint32_t payload = (uint32_t)le(head + 8, 4);
+    rec->key_len = base_le_n(head, 8);
+    uint32_t payload = (uint32_t)base_le_n(head + 8, 4);
     if (rec->key_len > nested->length - rec->key_at || payload < N_HEAD) return CN_ERR_CORRUPT_TEMP;
     uint64_t place = rec->key_at + rec->key_len;
-    CN_TRY(read_exact(nested, place, head + N_REC, N_HEAD));
-    rec->def = (uint32_t)le(head + N_REC, 4);
+    CN_TRY(tmp_stream_read_exact(nested, place, head + N_REC, N_HEAD));
+    rec->def = (uint32_t)base_le_n(head + N_REC, 4);
     rec->tag = head[N_REC + 4];
     rec->src = head[N_REC + 5];
-    rec->len = (uint32_t)le(head + N_REC + 6, 4);
+    rec->len = (uint32_t)base_le_n(head + N_REC + 6, 4);
     if (rec->src == IN_NESTED) {
         if (payload != N_HEAD + rec->len || payload > nested->length - place) return CN_ERR_CORRUPT_TEMP;
         rec->body = place + N_HEAD;
     } else {
         if (payload != N_HEAD + 8 || rec->src != IN_CELLS) return CN_ERR_CORRUPT_TEMP;
-        CN_TRY(read_exact(nested, place + N_HEAD, head + N_REC + N_HEAD, 8));
-        rec->body = le(head + N_REC + N_HEAD, 8);
+        CN_TRY(tmp_stream_read_exact(nested, place + N_HEAD, head + N_REC + N_HEAD, 8));
+        rec->body = base_le_n(head + N_REC + N_HEAD, 8);
     }
     rec->next = place + payload;
     return CN_OK;
@@ -517,7 +497,7 @@ static void seek(struct nest *n, uint64_t pos)
     n->matched = 0;
 }
 
-/* The expected key: its first PQ_KEY_BYTES in the window, the rest paged. Its parts sit at multiples of 4. */
+/* The expected key: its first PQ_KEY_BYTES are in the window and the rest is paged. Its parts sit at multiples of 4. */
 static cn_status expect_put(struct nest *n, uint64_t off, uint64_t value, uint32_t len)
 {
     if (off < n->matched) n->matched = off;
@@ -548,16 +528,17 @@ static cn_status expect_get(struct nest *n, uint64_t off, uint8_t *dst, uint32_t
     return CN_OK;
 }
 
-/* *same when the record's key starts with the expected key's first len bytes; only the bytes past matched are read. */
+/* *same is set when the record's key starts with the first len bytes of the expected key; only the bytes past matched
+ * are read. */
 static cn_status key_match(struct nest *n, const struct rec *rec, uint64_t len, bool *same)
 {
-    struct tmp_stream *nested = &pq_of(n->reader)->nested.live;
+    struct tmp_stream *nested = &pq_of(n->reader)->nested;
     uint8_t *lhs = win(n, PQ_WIN_PEEK);
     uint8_t *rhs = lhs + CMP_BYTES;
     *same = rec->key_len >= len;
     for (uint64_t off = n->matched; *same && off < len; off += CMP_BYTES) {
         uint32_t take = len - off < CMP_BYTES ? (uint32_t)(len - off) : CMP_BYTES;
-        CN_TRY(read_exact(nested, rec->key_at + off, lhs, take));
+        CN_TRY(tmp_stream_read_exact(nested, rec->key_at + off, lhs, take));
         CN_TRY(expect_get(n, off, rhs, take));
         *same = memcmp(lhs, rhs, take) == 0;
     }
@@ -565,11 +546,11 @@ static cn_status key_match(struct nest *n, const struct rec *rec, uint64_t len, 
     return CN_OK;
 }
 
-/* The record's key part at off, big-endian; the caller checked the key is long enough. */
+/* The key part of the record at off, big-endian; the caller has checked that the key is long enough. */
 static cn_status key_part(struct nest *n, const struct rec *rec, uint64_t off, uint32_t len, uint64_t *value)
 {
     uint8_t bytes[8];
-    CN_TRY(read_exact(&pq_of(n->reader)->nested.live, rec->key_at + off, bytes, len));
+    CN_TRY(tmp_stream_read_exact(&pq_of(n->reader)->nested, rec->key_at + off, bytes, len));
     *value = be(bytes, len);
     return CN_OK;
 }
@@ -610,14 +591,14 @@ static cn_status emit_body(struct nest *n, uint8_t src, uint64_t place, uint32_t
     uint8_t *buf = area(n, PQ_VARIANT_COPY);
     for (uint32_t done = 0; done < len;) {
         uint32_t want = len - done < N_BUF ? len - done : N_BUF;
-        CN_TRY(read_exact(stream_of(n->reader, src), place + done, buf, want));
+        CN_TRY(tmp_stream_read_exact(stream_of(n->reader, src), place + done, buf, want));
         CN_TRY(emit(n, buf, want));
         done += want;
     }
     return CN_OK;
 }
 
-/* len bytes of the field names copied into the table, from place. */
+/* Reads len bytes, from place, of the field names copied into the table. */
 static cn_status name_part(struct nest *n, uint64_t place, uint8_t *dst, uint32_t len)
 {
     struct io_read_parquet *pstate = pq_of(n->reader);
@@ -666,7 +647,7 @@ static cn_status account(struct nest *n, struct frame *frm, uint64_t bytes)
     return CN_OK;
 }
 
-/* A null node or an empty list: one record for each leaf under it, at the same place, with a level in [lo, hi). */
+/* A null node or an empty list: one record for each leaf under it, at the same place, with a level in [low, high). */
 static cn_status markers(struct nest *n, const struct pq_node *node, uint64_t plen, uint32_t low, uint32_t high)
 {
     for (uint32_t step = 0; step < node->n_ranks; step++) {
@@ -686,10 +667,10 @@ static cn_status markers(struct nest *n, const struct pq_node *node, uint64_t pl
 
 static cn_status key_read(struct nest *n, const struct entry *ent, uint64_t off, uint8_t *dst, uint32_t len)
 {
-    return read_exact(stream_of(n->reader, ent->src), ent->key_at + off, dst, len);
+    return tmp_stream_read_exact(stream_of(n->reader, ent->src), ent->key_at + off, dst, len);
 }
 
-/* Keys of two entries that share their first SORT_KEY bytes, compared from there. */
+/* The order of the keys of two entries that share their first SORT_KEY bytes, compared from there. */
 static cn_status tail_order(struct nest *n, const struct entry *lhs, const struct entry *rhs, int *order)
 {
     uint8_t *lhs_buf = win(n, PQ_WIN_PEEK);
@@ -712,7 +693,8 @@ static cn_status tail_order(struct nest *n, const struct entry *lhs, const struc
     }
 }
 
-/* Entries in the window (keys there too) or in the ties array (keys equal on their first SORT_KEY bytes). */
+/* Reads an entry of the window (whose keys are there too) or of the ties array (whose keys are equal on their first
+ * SORT_KEY bytes). */
 static cn_status ent_get(struct nest *n, bool paged, uint64_t idx, struct entry *ent)
 {
     if (paged) return pc_array_get(&n->ties, idx, ent);
@@ -760,7 +742,7 @@ static cn_status sift(struct nest *n, bool paged, uint64_t root, uint64_t end)
     }
 }
 
-/* count entries sorted in place, each key once, appended to the order array. */
+/* Sorts count entries in place, checks that each key appears once, and appends them to the order array. */
 static cn_status sorted_append(struct nest *n, bool paged, uint64_t count)
 {
     for (uint64_t start = count / 2; start-- > 0;) CN_TRY(sift(n, paged, start, count));
@@ -838,8 +820,8 @@ static cn_status sorter_drain(struct nest *n)
     return CN_OK;
 }
 
-/* The count entries of the map that just closed, from the pending stack into the order array by key: in the window
- * when they fit, else through the sorter. */
+/* Moves the count entries of the map that just closed from the pending stack into the order array, sorted by key: in
+ * the window when they fit, otherwise through the sorter. */
 static cn_status map_sort(struct nest *n, uint64_t count, uint64_t *order_at)
 {
     *order_at = n->n_order;
@@ -888,14 +870,14 @@ static uint64_t leaf_size(const struct rec *rec, bool map_key)
     return (map_key ? 0 : 1) + (text ? base_leb128_size(rec->len) : 0) + rec->len;
 }
 
-/* The bytes a Variant container gives each offset or id up to value. */
+/* The number of bytes that a Variant container gives each offset or id, for values up to value. */
 static uint32_t vwidth(uint64_t value)
 {
     return value <= UINT8_MAX ? 1 : value <= UINT16_MAX ? 2 : value < 1u << 24 ? 3 : 4;
 }
 
-/* A Variant container's head: header, count, an object's field ids, then the offsets. An object's fields come in key
- * order, as the schema's are sorted and its value's merge in. */
+/* The head of a Variant container: the header, the count, the field ids of an object, then the offsets. The fields of
+ * an object come in key order, because those of the schema are sorted and those of its value are merged in. */
 static cn_status vhead(struct nest *n, const struct frame *sub, const struct size_rec *size)
 {
     bool object = (sub->node.vflags & PQ_VF_OBJECT) != 0;
@@ -905,22 +887,22 @@ static cn_status vhead(struct nest *n, const struct frame *sub, const struct siz
     uint8_t head[8];
     head[0] = (uint8_t)(object ? 2 | (off_size - 1) << 2 | (id_size - 1) << 4 | large << 6
                                : 3 | (off_size - 1) << 2 | large << 4);
-    put_le(head + 1, size->count, large != 0 ? 4 : 1);
+    base_put_le_n(head + 1, size->count, large != 0 ? 4 : 1);
     CN_TRY(emit(n, head, large != 0 ? 5 : 2));
     for (uint32_t pass = object ? 0 : 1; pass < 2; pass++) {
         uint32_t width = pass == 0 ? id_size : off_size;
         for (uint64_t k = 0; k < size->count; k++) {
             struct entry kid;
             CN_TRY(pc_array_get(&n->order, size->order_at + k, &kid));
-            put_le(head, pass == 0 ? kid.e : kid.pos, width);
+            base_put_le_n(head, pass == 0 ? kid.e : kid.pos, width);
             CN_TRY(emit(n, head, width));
         }
     }
-    put_le(head, size->body, off_size);
+    base_put_le_n(head, size->body, off_size);
     return emit(n, head, off_size);
 }
 
-/* A Variant container's size from its items' bytes, which its offsets must reach. */
+/* The size of a Variant container, from the bytes of its items, which its offsets must be able to reach. */
 static cn_status vsize(struct nest *n, const struct frame *sub, uint64_t *size)
 {
     if (sub->acc > UINT32_MAX)
@@ -930,13 +912,13 @@ static cn_status vsize(struct nest *n, const struct frame *sub, uint64_t *size)
     return CN_OK;
 }
 
-/* A typed_value leaf inside a raw VARIANT, as a Variant primitive. */
+/* A typed_value leaf inside a raw VARIANT, written as a Variant primitive. */
 static cn_status vleaf(struct nest *n, struct frame *frm, const struct rec *rec)
 {
     bool text = rec->tag == FMT_TAG_STRING || rec->tag == FMT_TAG_BYTES;
     uint8_t body[PQ_VBODY_MAX] = {0};
     if (!text && rec->len > sizeof(body)) return CN_ERR_CORRUPT_TEMP;
-    if (!text) CN_TRY(read_exact(stream_of(n->reader, rec->src), rec->body, body, rec->len));
+    if (!text) CN_TRY(tmp_stream_read_exact(stream_of(n->reader, rec->src), rec->body, body, rec->len));
     uint8_t enc[PQ_VENC_MAX];
     uint32_t len = 0;
     if (!pq_variant_encode(rec->tag, body, rec->len, enc, &len))
@@ -1004,7 +986,7 @@ static cn_status visit(struct nest *n, struct frame *frm, const struct pq_node *
     bool map_key = frm->bare && frm->child == 1;
     struct pq_node typed;
     struct rec rec;
-    // A VARIANT not null goes on as its typed_value, unless its value was written.
+    // A VARIANT that is not null goes on as its typed_value, unless its value was written.
     for (;;) {
         bool same = false;
         CN_TRY(peek(n, &rec, &same));
@@ -1043,7 +1025,7 @@ static cn_status visit(struct nest *n, struct frame *frm, const struct pq_node *
     uint8_t tag = node->kind == PQ_N_STRUCT || node->map ? FMT_TAG_MAP : FMT_TAG_LIST;
     if (node->kind == PQ_N_LIST && rec.def < node->item) {
         CN_TRY(markers(n, node, plen, node->def, node->item));
-        // A Variant array header is 3; then no items and one offset.
+        // The header of a Variant array is 3; no items and one offset follow.
         const uint8_t empty[3] = {frm->enc != ENC_OURS ? 3 : tag, 0, 0};
         if (!n->measure) CN_TRY(emit(n, empty, sizeof(empty)));
         return account(n, frm, sizeof(empty));
@@ -1051,7 +1033,7 @@ static cn_status visit(struct nest *n, struct frame *frm, const struct pq_node *
     return open_node(n, frm, node, tag);
 }
 
-/* The record of a VARIANT's binary leaf, taken: *present when it holds one. */
+/* Takes the record of a VARIANT's binary leaf; *present is set when it holds one. */
 static cn_status leaf_take(struct nest *n, uint64_t plen, const struct pq_node *leaf, struct rec *rec, bool *present)
 {
     bool same = false;
@@ -1071,12 +1053,12 @@ static cn_status nest_piece(void *ctx, cn_slice piece)
     return emit(ctx, piece.ptr, piece.len);
 }
 
-/* A VARIANT binary's value into frame f: measured, or written. */
+/* The value of a VARIANT binary into frame frm: measured or written. */
 static cn_status variant_value(struct nest *n, struct frame *frm, const struct pq_variant *cell)
 {
     uint64_t size = 0;
     if (frm->enc != ENC_OURS) {
-        // Inside a raw VARIANT its binary goes as it is.
+        // Inside a raw VARIANT, its binary is written as it is.
         size = cell->value_len;
         if (!n->measure) CN_TRY(emit_body(n, IN_CELLS, cell->value, (uint32_t)cell->value_len));
     } else if (n->measure) {
@@ -1087,7 +1069,7 @@ static cn_status variant_value(struct nest *n, struct frame *frm, const struct p
     return account(n, frm, size);
 }
 
-/* The order of a shredded object's value key against a shredded field's name. */
+/* The order of a key in a shredded object's value against the name of a shredded field. */
 static cn_status name_order(struct nest *n, uint64_t key_off, uint64_t key_len, const struct pq_node *node, int *order)
 {
     uint8_t *lhs = win(n, PQ_WIN_PEEK);
@@ -1095,7 +1077,7 @@ static cn_status name_order(struct nest *n, uint64_t key_off, uint64_t key_len, 
     uint64_t common = key_len < node->name_len ? key_len : node->name_len;
     for (uint64_t done = 0; done < common; done += CMP_BYTES) {
         uint32_t take = common - done < CMP_BYTES ? (uint32_t)(common - done) : CMP_BYTES;
-        CN_TRY(read_exact(&pq_of(n->reader)->cells.live, key_off + done, lhs, take));
+        CN_TRY(tmp_stream_read_exact(&pq_of(n->reader)->cells, key_off + done, lhs, take));
         CN_TRY(name_part(n, node->name_at + done, rhs, take));
         *order = memcmp(lhs, rhs, take);
         if (*order != 0) return CN_OK;
@@ -1104,8 +1086,8 @@ static cn_status name_order(struct nest *n, uint64_t key_off, uint64_t key_len, 
     return CN_OK;
 }
 
-/* The metadata id of shredded field node's name, which the spec puts in each VARIANT's metadata: by halves in a sorted
- * dictionary, else in turn. */
+/* The metadata id of the name of shredded field node, which the spec puts in each VARIANT's metadata: found by binary
+ * search in a sorted dictionary, and otherwise by trying each string in turn. */
 static cn_status field_id(struct nest *n, const struct frame *frm, const struct pq_node *node, uint64_t *id)
 {
     const struct io_read_parquet *pstate = pq_of(n->reader);
@@ -1130,8 +1112,8 @@ static cn_status field_id(struct nest *n, const struct frame *frm, const struct 
     return bad(n, "Parquet VARIANT metadata lacks a shredded field name");
 }
 
-/* A partially shredded object's value fields that sort before the next shredded field, or all once none is left,
- * merged into frame f. */
+/* Merges into frame frm the fields in a partially shredded object's value that sort before the next shredded field, or
+ * all of them once no shredded field is left. */
 static cn_status shred_merge(struct nest *n, struct frame *frm)
 {
     struct pq_node next;
@@ -1155,8 +1137,9 @@ static cn_status shred_merge(struct nest *n, struct frame *frm)
     return CN_OK;
 }
 
-/* A VARIANT: its metadata (the outermost's) and value taken; then its value written and *done, or its typed_value in
- * *next for visit. A shredded field set in neither is missing from its object, an element null. */
+/* A VARIANT: takes its metadata (only for the outermost) and its value, then either writes the value and sets *done, or
+ * gives its typed_value in *next for visit. A shredded field that is set in neither is missing from its object, and an
+ * element set in neither is null. */
 static cn_status variant_take(struct nest *n, struct frame *frm, const struct pq_node *node, struct pq_node *next,
                               bool *done)
 {
@@ -1173,7 +1156,7 @@ static cn_status variant_take(struct nest *n, struct frame *frm, const struct pq
         if (!present) return bad(n, "Parquet VARIANT metadata is null");
         frm->meta_at = rec.body;
         frm->meta_len = rec.len;
-        // Raw, its own frame writes the metadata, then the value in the Variant encoding.
+        // When raw, its own frame writes the metadata, then the value in the Variant encoding.
         if (n->raw) CN_TRY(open_node(n, frm, node, FMT_TAG_LIST));
     }
     struct pq_variant cell = {
@@ -1219,7 +1202,7 @@ static cn_status variant_take(struct nest *n, struct frame *frm, const struct pq
         n->top_rec = rec;
     }
     if (value) {
-        // The object's frame, which visit opens next, merges the value's fields.
+        // The object's frame, which visit opens next, merges the fields of the value.
         struct pq_vfield fields;
         CN_TRY(pq_variant_field(n->reader, &cell, UINT64_MAX, &fields));
         n->shred = cell;
@@ -1230,7 +1213,7 @@ static cn_status variant_take(struct nest *n, struct frame *frm, const struct pq
     return CN_OK;
 }
 
-/* The next item of frame f into *child, or *more false when f is complete. */
+/* Puts the next item of frame frm into *child; *more is false when the frame is complete. */
 static cn_status next_child(struct nest *n, struct frame *frm, struct pq_node *child, bool *more)
 {
     *more = false;
@@ -1254,7 +1237,7 @@ static cn_status next_child(struct nest *n, struct frame *frm, struct pq_node *c
         }
         CN_TRY(pq_node_get(n->reader, frm->node.first_child + frm->child++, child));
         *more = true;
-        // A shredded field's name goes out with its value, which may be missing; raw, its id.
+        // The name of a shredded field is written with its value, which may be missing; when raw, its id is.
         if (object && frm->enc != ENC_OURS && n->measure) CN_TRY(field_id(n, frm, child, &frm->entry.e));
         if (frm->node.kind == PQ_N_PAIR || object) return CN_OK;
         if (n->measure) {
@@ -1273,7 +1256,8 @@ static cn_status next_child(struct nest *n, struct frame *frm, struct pq_node *c
             same = same && rec.key_len >= frm->plen + 12;
             if (same) CN_TRY(key_match(n, &rec, frm->plen, &same));
             uint8_t part[12];
-            if (same) CN_TRY(read_exact(&pq_of(n->reader)->nested.live, rec.key_at + frm->plen, part, sizeof(part)));
+            if (same)
+                CN_TRY(tmp_stream_read_exact(&pq_of(n->reader)->nested, rec.key_at + frm->plen, part, sizeof(part)));
             if (!same || be(part, 4) != frm->node.first_rank || be(part + 4, 8) != idx) return CN_OK;
         }
     } else if (idx == frm->total) {
@@ -1294,7 +1278,8 @@ static cn_status next_child(struct nest *n, struct frame *frm, struct pq_node *c
     return pq_node_get(n->reader, frm->node.first_child, child);
 }
 
-/* The count items of the Variant container that just closed, from the pending stack into the order array, in order. */
+/* Moves the count items of the Variant container that just closed from the pending stack into the order array, in
+ * order. */
 static cn_status kids_order(struct nest *n, uint64_t count, uint64_t *order_at)
 {
     *order_at = n->n_order;
@@ -1309,7 +1294,7 @@ static cn_status kids_order(struct nest *n, uint64_t count, uint64_t *order_at)
     return CN_OK;
 }
 
-/* Frame f is complete: its counts recorded, its parent back in f. */
+/* Frame frm is complete: records its counts and puts its parent back in frm. */
 static cn_status close_frame(struct nest *n, struct frame *frm)
 {
     struct frame sub = *frm;
@@ -1368,20 +1353,6 @@ static cn_status nest_pieces(void *ctx, io_piece_fn *piece, void *piece_ctx)
     return CN_OK;
 }
 
-struct inline_out {
-    uint8_t *buf;
-    uint32_t len;
-};
-
-static cn_status inline_piece(void *ctx, cn_slice piece)
-{
-    struct inline_out *out = ctx;
-    if (piece.len > FMT_INLINE_VALUE_MAX - out->len) return CN_ERR_INTERNAL;
-    memcpy(out->buf + out->len, piece.ptr, piece.len);
-    out->len += (uint32_t)piece.len;
-    return CN_OK;
-}
-
 static cn_status leaf_pieces(void *ctx, io_piece_fn *piece, void *piece_ctx)
 {
     struct nest *n = ctx;
@@ -1394,7 +1365,7 @@ static cn_status leaf_pieces(void *ctx, io_piece_fn *piece, void *piece_ctx)
     return CN_OK;
 }
 
-/* A VARIANT column shredded as a primitive in this row: its value as a flat column's. */
+/* A VARIANT column that is shredded as a primitive in this row: its value is set like that of a flat column. */
 static cn_status leaf_set(struct nest *n, struct exec_batch *out)
 {
     const struct rec *rec = &n->top_rec;
@@ -1403,7 +1374,7 @@ static cn_status leaf_set(struct nest *n, struct exec_batch *out)
         return io_set_long(n->reader, out, n->col, rec->tag, leaf_pieces, n);
     }
     uint8_t *body = area(n, PQ_VARIANT_INLINE);
-    CN_TRY(read_exact(stream_of(n->reader, rec->src), rec->body, body, rec->len));
+    CN_TRY(tmp_stream_read_exact(stream_of(n->reader, rec->src), rec->body, body, rec->len));
     val_ref value;
     CN_TRY(pq_cell_ref(rec->tag, body, rec->len, &value));
     return exec_batch_cell_set(n->reader->ctx, out, n->col, &value);
@@ -1434,8 +1405,8 @@ static cn_status nest_set(struct nest *n, struct exec_batch *out)
             CN_TRY(io_set_long(n->reader, out, n->col, tag, nest_pieces, n));
         } else {
             n->skip = 1;
-            struct inline_out collected = {.buf = area(n, PQ_VARIANT_INLINE)};
-            cn_status status = nest_pieces(n, inline_piece, &collected);
+            struct pq_inline_out collected = {.buf = area(n, PQ_VARIANT_INLINE)};
+            cn_status status = nest_pieces(n, pq_inline_piece, &collected);
             n->piece_ctx = nullptr;
             CN_TRY(status);
             val_ref value = {.tag = tag, .u.s = {collected.buf, collected.len}};

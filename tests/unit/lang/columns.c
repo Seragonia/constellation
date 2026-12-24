@@ -1,9 +1,8 @@
-/* u_lang_columns_ops, u_lang_columns_shapes: lang_columns gives each operator its output columns: count, kind, type
- * tags, group and name.
- * u_lang_columns_context: an Argument sees an Apply's arguments, a Repeat body's input or an inline sub-plan's holder
- * input and arguments; Merge leaves the outer row out; columns already set stay; a gap is a value column; unbound
- * plans flag columns.
- * u_lang_columns_compile: lang_compile fills the columns before it validates. */
+/* u_lang_columns_ops, u_lang_columns_shapes: lang_columns gives each operator its output columns, with their count,
+ * kind, type tags, group and name. u_lang_columns_context: an Argument sees the arguments of an Apply, the input of a
+ * Repeat body, or the holder's input and arguments of an inline sub-plan. Merge leaves the outer row out, columns that
+ * are already set stay, a gap is a value column, and unbound plans flag their columns. u_lang_columns_compile:
+ * lang_compile fills the columns before it validates. */
 #include "exec.h"
 #include "lang_test.h"
 #include "val.h"
@@ -104,14 +103,14 @@ static cn_status fill(plan_ref root)
 static void sources_body(void *arg, uint32_t, int *failed)
 {
     fixture = arg;
-    // Argument with no caller: an empty row. Values: n_cols value columns of one group.
+    // An Argument with no caller is an empty row. Values has n_cols value columns of one group.
     plan_ref bare = node(PLAN_OP_ARGUMENT, nullptr, 0, 0, 0);
     struct plan_values values = {.n_rows = 1, .n_cols = 2};
     plan_ref vals = node(PLAN_OP_VALUES, &values, sizeof values, 0, 0);
     CN_CHECK(fill(bare) == CN_OK && width(bare) == 0);
     CN_CHECK(fill(vals) == CN_OK && width(vals) == 2 && is(vals, 0, PLAN_COL_VALUE, ANY_TAGS, 0) &&
              is(vals, 1, PLAN_COL_VALUE, ANY_TAGS, 0));
-    // Scan, Expand to a new node, Expand to a bound one, Seek of relationships.
+    // Scan, Expand to a new node, Expand to a bound one, and Seek of relationships.
     struct plan_scan scan = {.element = PLAN_ELEMENT_NODE, .out_col = 2};
     plan_ref scanned = node(PLAN_OP_SCAN, &scan, sizeof scan, vals, 0);
     struct plan_expand expand = {.from_col = 2, .rel_col = 3, .to_col = 4, .direction = PLAN_DIR_OUT};
@@ -130,7 +129,7 @@ static void sources_body(void *arg, uint32_t, int *failed)
     struct plan_scan quads = {.element = PLAN_ELEMENT_QUAD, .out_col = 0};
     plan_ref quad_scan = node(PLAN_OP_SCAN, &quads, sizeof quads, 0, 0);
     CN_CHECK(fill(quad_scan) == CN_OK && width(quad_scan) == 4 && is(quad_scan, 3, PLAN_COL_VALUE, ANY_TAGS, 0));
-    // PathSearch: to node, path, a last-element binding and a list binding.
+    // PathSearch: the to node, the path, a last-element binding and a list binding.
     plan_ref bindings[] = {PLAN_PATH_BIND_ONE | 3, 4};
     struct plan_path_search search = {
         .from_col = 0, .to_col = 1, .path_col = 2, .bindings = list_of(2, bindings), .flags = 0};
@@ -139,11 +138,11 @@ static void sources_body(void *arg, uint32_t, int *failed)
     CN_CHECK(fill(searched) == CN_OK && width(searched) == 5);
     CN_CHECK(is(searched, 1, PLAN_COL_NODE, TAG(FMT_TAG_NODE), 1) && is(searched, 2, PLAN_COL_PATH, ANY_TAGS, 1) &&
              is(searched, 3, PLAN_COL_VALUE, ANY_TAGS, 1) && is(searched, 4, PLAN_COL_VALUE, ANY_TAGS, 1));
-    // To a bound node, with no path: nothing added.
+    // to bound node, no path: nothing added.
     struct plan_path_search closing = {.from_col = 0, .to_col = 1, .path_col = PLAN_COL_NONE};
     plan_ref closing_search = node(PLAN_OP_PATH_SEARCH, &closing, sizeof closing, searched, 0);
     CN_CHECK(fill(closing_search) == CN_OK && width(closing_search) == 5);
-    // Create a node and a relationship, Merge with its mark, Unwind, Load, a procedure's yields.
+    // Create of a node and a relationship, Merge with its mark, Unwind, Load, and the yields of a procedure.
     struct plan_create_item items[] = {{.element = PLAN_ELEMENT_NODE, .out_col = 1},
                                        {.element = PLAN_ELEMENT_RELATIONSHIP, .out_col = 2}};
     plan_ref refs[] = {obj(&items[0], sizeof items[0]), obj(&items[1], sizeof items[1])};
@@ -194,22 +193,24 @@ static void shapes_body(void *arg, uint32_t, int *failed)
     plan_ref grouped = node(PLAN_OP_AGGREGATE, &agg, sizeof agg, kept, 0);
     CN_CHECK(fill(grouped) == CN_OK && width(grouped) == 2 && is(grouped, 0, PLAN_COL_NODE, TAG(FMT_TAG_NODE), 0) &&
              is(grouped, 1, PLAN_COL_VALUE, ANY_TAGS, 0));
-    // Join: both sides, the left alone (semi) or with the mark.
+    // Join and Apply: both sides, the left alone (semi), the left with a mark.
     plan_ref sides[3][2];
     static const uint8_t kinds[] = {PLAN_JOIN_INNER, PLAN_JOIN_SEMI, PLAN_JOIN_MARK};
     plan_ref joins[3];
     for (uint32_t k = 0; k < 3; k++) {
         sides[k][0] = node(PLAN_OP_SCAN, &scan, sizeof scan, 0, 0);
         sides[k][1] = node(PLAN_OP_PROJECT, &keep, sizeof keep, node(PLAN_OP_SCAN, &scan, sizeof scan, 0, 0), 0);
-        struct plan_join join = {.mark_col = 1};
-        joins[k] = node(PLAN_OP_JOIN, &join, sizeof join, sides[k][0], sides[k][1]);
+        struct plan_join join = {0};
+        struct plan_apply apply = {.mark_col = 1};
+        joins[k] = k == 0 ? node(PLAN_OP_JOIN, &join, sizeof join, sides[k][0], sides[k][1])
+                          : node(PLAN_OP_APPLY, &apply, sizeof apply, sides[k][0], sides[k][1]);
         set_join(joins[k], kinds[k]);
         CN_CHECK(fill(joins[k]) == CN_OK);
     }
     CN_CHECK(width(joins[0]) == 4 && is(joins[0], 0, PLAN_COL_NODE, TAG(FMT_TAG_NODE), 0) &&
              is(joins[0], 1, PLAN_COL_NODE, TAG(FMT_TAG_NODE), 1) && is(joins[0], 3, PLAN_COL_VALUE, ANY_TAGS, 2));
     CN_CHECK(width(joins[1]) == 1 && width(joins[2]) == 2 && is(joins[2], 1, PLAN_COL_VALUE, ANY_TAGS, 1));
-    // Union by a column map: the first branch that names a column names it.
+    // Union by a column map: the first branch that names a column gives it its name.
     plan_ref map0[] = {1, PLAN_COL_NONE}, map1[] = {0, 0};
     plan_ref maps[] = {list_of(2, map0), list_of(2, map1)};
     struct plan_set_op set = {.columns = list_of(2, maps)};
@@ -222,7 +223,7 @@ static void shapes_body(void *arg, uint32_t, int *failed)
     struct plan_result result = {.columns = list_of(1, picks), .names = list_of(1, &name)};
     plan_ref root = node(PLAN_OP_RESULT, &result, sizeof result, kept, 0);
     CN_CHECK(fill(root) == CN_OK && width(root) == 1 && column(root, 0).name == name);
-    // Catalog: no column; ConstructTree: the tree; Explain: the plan text, whatever its child.
+    // Catalog has no column, ConstructTree has the tree, and Explain has the plan text, whatever its child.
     plan_ref catalog = node(PLAN_OP_CATALOG, &(struct plan_catalog){0}, sizeof(struct plan_catalog), 0, 0);
     plan_ref tree = node(PLAN_OP_CONSTRUCT_TREE, &(struct plan_construct_tree){0}, sizeof(struct plan_construct_tree),
                          node(PLAN_OP_SCAN, &scan, sizeof scan, 0, 0), 0);
@@ -233,21 +234,18 @@ static void shapes_body(void *arg, uint32_t, int *failed)
     plan_ref graph = node(PLAN_OP_CONSTRUCT_GRAPH, &(struct plan_update_quads){0}, sizeof(struct plan_update_quads),
                           node(PLAN_OP_SCAN, &scan, sizeof scan, 0, 0), 0);
     CN_CHECK(fill(graph) == CN_OK && width(graph) == 3 && is(graph, 2, PLAN_COL_VALUE, ANY_TAGS, 0));
-    // Intersect and Except without a map, and Minus: the first child's row.
-    static const uint16_t firsts[] = {PLAN_OP_INTERSECT, PLAN_OP_EXCEPT, PLAN_OP_MINUS};
-    for (uint32_t i = 0; i < 3; i++) {
-        plan_ref set_node = node(firsts[i], &(struct plan_set_op){0}, sizeof(struct plan_set_op), kept,
-                                 node(PLAN_OP_SCAN, &scan, sizeof scan, 0, 0));
-        CN_CHECK(fill(set_node) == CN_OK && width(set_node) == 3 && is(set_node, 2, PLAN_COL_VALUE, ANY_TAGS, 1));
-    }
-    // A map that names a column its child lacks.
+    // Minus: the first child's row.
+    plan_ref minus = node(PLAN_OP_MINUS, &(struct plan_set_op){0}, sizeof(struct plan_set_op), kept,
+                          node(PLAN_OP_SCAN, &scan, sizeof scan, 0, 0));
+    CN_CHECK(fill(minus) == CN_OK && width(minus) == 3 && is(minus, 2, PLAN_COL_VALUE, ANY_TAGS, 1));
+    // A map that names a column which its child lacks.
     plan_ref past[] = {7};
     plan_ref far_maps[] = {list_of(1, past), list_of(1, past)};
     struct plan_set_op far_set = {.columns = list_of(2, far_maps)};
     plan_ref far_union =
         node(PLAN_OP_UNION, &far_set, sizeof far_set, kept, node(PLAN_OP_SCAN, &scan, sizeof scan, 0, 0));
     CN_CHECK(fill(far_union) == CN_ERR_INTERNAL && strstr(fixture->base.error.message, "set operator") != nullptr);
-    // The operators that pass their input's row through.
+    // Operators that pass input's row through.
     static const uint16_t pass[] = {
         PLAN_OP_FILTER,        PLAN_OP_LIMIT,        PLAN_OP_DISTINCT,     PLAN_OP_SORT,
         PLAN_OP_TOP_K,         PLAN_OP_EAGER,        PLAN_OP_SIDE_EFFECT,  PLAN_OP_BARRIER,
@@ -259,7 +257,7 @@ static void shapes_body(void *arg, uint32_t, int *failed)
         CN_CHECK(fill(through) == CN_OK && width(through) == 3 && is(through, 1, PLAN_COL_NODE, TAG(FMT_TAG_NODE), 1));
     }
     // The optimizer's operators have no place in a lowered plan.
-    static const uint16_t physical[] = {PLAN_OP_EXPAND_INTO, PLAN_OP_MULTIWAY_EXPAND, PLAN_OP_SPOOL, PLAN_OP_AGG_FANOUT};
+    static const uint16_t physical[] = {PLAN_OP_EXPAND_INTO, PLAN_OP_MULTIWAY_EXPAND, PLAN_OP_AGG_FANOUT};
     for (uint32_t i = 0; i < sizeof physical / sizeof physical[0]; i++) {
         fixture->base.error.message[0] = 0;
         CN_CHECK(fill(node(physical[i], zeroes, sizeof zeroes, 0, 0)) == CN_ERR_INTERNAL &&
@@ -282,7 +280,8 @@ static void context_body(void *arg, uint32_t, int *failed)
     struct plan_scan scan = {.element = PLAN_ELEMENT_NODE, .out_col = 1};
     struct plan_values values = {.n_rows = 1, .n_cols = 1};
     plan_ref outer = node(PLAN_OP_SCAN, &scan, sizeof scan, node(PLAN_OP_VALUES, &values, sizeof values, 0, 0), 0);
-    // Apply: the inner Argument takes the outer columns the arguments name; left keeps the inner ones after.
+    // Apply: the inner Argument takes the outer columns that the arguments name, and left keeps the inner columns after
+    // them.
     plan_ref inner_arg = node(PLAN_OP_ARGUMENT, nullptr, 0, 0, 0);
     plan_ref inner = node(PLAN_OP_FILTER, &(struct plan_filter){0}, sizeof(struct plan_filter), inner_arg, 0);
     plan_ref args[] = {1};
@@ -291,7 +290,7 @@ static void context_body(void *arg, uint32_t, int *failed)
     set_join(applied, PLAN_JOIN_LEFT);
     CN_CHECK(fill(applied) == CN_OK && width(inner_arg) == 1 && is(inner_arg, 0, PLAN_COL_NODE, TAG(FMT_TAG_NODE), 0));
     CN_CHECK(width(applied) == 3 && column(applied, 0).kind == PLAN_COL_VALUE && column(applied, 2).group == 2);
-    // Repeat: the body's Argument sees the input row; the output is the input's.
+    // Repeat: the body's Argument sees the input row, and the output is that of the input.
     plan_ref body_arg = node(PLAN_OP_ARGUMENT, nullptr, 0, 0, 0);
     plan_ref repeat =
         node(PLAN_OP_REPEAT, &(struct plan_repeat){0}, sizeof(struct plan_repeat),
@@ -311,7 +310,7 @@ static void context_body(void *arg, uint32_t, int *failed)
     plan_ref held = node(PLAN_OP_PROJECT, &holder, sizeof holder, input, sub_arg);
     CN_CHECK(fill(held) == CN_OK && width(sub_arg) == 2 && is(sub_arg, 1, PLAN_COL_VALUE, ANY_TAGS, 0));
     CN_CHECK(width(held) == 3);
-    // The same sub-plan held by a Filter's test and by a PathSearch's move test.
+    // The same sub-plan held by the test of a Filter and by the move test of a PathSearch.
     plan_ref filter_arg = node(PLAN_OP_ARGUMENT, nullptr, 0, 0, 0);
     struct plan_filter test = {.predicate = item};
     plan_ref tested = node(PLAN_OP_FILTER, &test, sizeof test, held, filter_arg);
@@ -330,8 +329,8 @@ static void context_body(void *arg, uint32_t, int *failed)
         node(PLAN_OP_APPLY, &far_apply, sizeof far_apply, node(PLAN_OP_VALUES, &values, sizeof values, 0, 0),
              node(PLAN_OP_ARGUMENT, nullptr, 0, 0, 0));
     CN_CHECK(fill(far_applied) == CN_ERR_INTERNAL && strstr(fixture->base.error.message, "Argument column") != nullptr);
-    // Merge under an Apply: its columns are numbered after the outer row, which its output leaves out. The match
-    // row holds the node; the relationship and the mark come after it.
+    // Merge under an Apply: its columns are numbered after the outer row, which its output leaves out. The match row
+    // holds the node, and the relationship and the mark come after it.
     struct plan_values two = {.n_rows = 1, .n_cols = 2};
     plan_ref merge_arg = node(PLAN_OP_ARGUMENT, nullptr, 0, 0, 0);
     struct plan_scan match_scan = {.element = PLAN_ELEMENT_NODE, .out_col = 2};
@@ -358,7 +357,7 @@ static void context_body(void *arg, uint32_t, int *failed)
     plan_ref gapped = node(PLAN_OP_UNWIND, &gap, sizeof gap, node(PLAN_OP_VALUES, &values, sizeof values, 0, 0), 0);
     CN_CHECK(fill(gapped) == CN_OK && width(gapped) == 4 && is(gapped, 1, PLAN_COL_VALUE, ANY_TAGS, 1) &&
              is(gapped, 2, PLAN_COL_VALUE, ANY_TAGS, 1) && is(gapped, 3, PLAN_COL_VALUE, ANY_TAGS, 1));
-    // A child no SUBQUERY names is an internal error.
+    // A child that no SUBQUERY names is an internal error.
     struct plan_project plain = {.items = list_of(1, &local), .keep_input = 1};
     plan_ref orphan = node(PLAN_OP_PROJECT, &plain, sizeof plain, node(PLAN_OP_VALUES, &values, sizeof values, 0, 0),
                            node(PLAN_OP_ARGUMENT, nullptr, 0, 0, 0));
@@ -378,7 +377,7 @@ static void context_body(void *arg, uint32_t, int *failed)
     CN_CHECK(plan_sem_set(&fixture->arena, &sem) == CN_OK);
     plan_ref unbound = node(PLAN_OP_VALUES, &values, sizeof values, 0, 0);
     CN_CHECK(fill(unbound) == CN_OK && (column(unbound, 0).type.flags & PLAN_TYPE_MAY_BE_UNBOUND) != 0);
-    // Over quads a PathSearch ends at a term and its path is a list.
+    // Over quads, a PathSearch ends at a term and its path is a list.
     sem.cmp_mode = VAL_CMP_SPARQL_TERM;
     CN_CHECK(plan_sem_set(&fixture->arena, &sem) == CN_OK);
     struct plan_path_search terms = {.from_col = 0, .to_col = 1, .path_col = 2};
@@ -399,7 +398,7 @@ CN_TEST(u_lang_columns_context)
     CN_CHECK(lang_test_stop(&test));
 }
 
-/* A front end that sets a plan without columns: the compile fills them, so it validates. */
+/* A front end that sets a plan without columns: the compile fills them, so the plan validates. */
 static cn_status plain_step(struct lang_compile *comp, bool *done)
 {
     struct plan_values values = {.n_rows = 1, .n_cols = 1};

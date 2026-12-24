@@ -1,5 +1,5 @@
-/* The meta tree's freed rows: release order, busy and in-flight runs, the view window, the pending buffer's bound, and
- * corruption records. */
+/* The meta tree's freed rows: release order, busy and in-flight runs, the view window, the bound of the pending buffer,
+ * and corruption records. */
 #include "bt_test.h"
 #include "buf_internal.h"
 
@@ -36,7 +36,8 @@ static cn_status free_page(struct bt_test *test, fmt_pref page)
 static cn_status release_once(struct bt_test *test, const uint64_t *views, uint32_t n_views)
 {
     uint64_t epoch = buf_epoch(bt_test_pool(test), test->s.file.slot);
-    return bt_meta_release_step(&test->meta, test->s.sm, &test->s.edit, epoch - 2, views, n_views, 64, &test->wait);
+    return bt_meta_release_from(&test->meta, test->s.sm, &test->s.edit, epoch - 2, views, n_views, 64,
+                                &(struct bt_release_pos){0}, &test->wait);
 }
 
 static cn_status release_all(struct bt_test *test, const uint64_t *views, uint32_t n_views)
@@ -83,10 +84,10 @@ static void skip_busy_body(void *arg, uint32_t, int *failed)
     CN_CHECK(buf_try_fix_resident(bt_test_pool(test), test->s.file.slot, lhs, BUF_PIN, &pin));
     bt_test_publish(test);
     CN_CHECK(free_page(test, lhs) == CN_OK && free_page(test, rhs) == CN_OK);
-    // Freed in the current epoch: a root slot still reaches it.
+    // Freed in the current epoch, so a root slot still reaches it.
     const uint64_t freed_at = buf_epoch(bt_test_pool(test), test->s.file.slot);
-    CN_CHECK(bt_meta_release_step(&test->meta, test->s.sm, &test->s.edit, freed_at - 1, nullptr, 0, 64, &test->wait) ==
-             CN_OK);
+    CN_CHECK(bt_meta_release_from(&test->meta, test->s.sm, &test->s.edit, freed_at - 1, nullptr, 0, 64,
+                                  &(struct bt_release_pos){0}, &test->wait) == CN_OK);
     CN_CHECK(freed_has(test, rhs.page_id));
     publish_n(test, 3);
     CN_CHECK(release_once(test, nullptr, 0) == CN_OK);
@@ -137,6 +138,36 @@ CN_TEST(u_sm_release_waits_for_io)
     bt_test_stop(test);
 }
 
+/* A staged page is being written, and the only worker is the one that reclaims its run. */
+static void reclaim_io_body(void *arg, uint32_t, int *failed)
+{
+    struct bt_test *test = arg;
+    buf_pool *pool = bt_test_pool(test);
+    const uint8_t slot = test->s.file.slot;
+    const uint64_t owner = bt_test_owner(test);
+    uint64_t first = 0;
+    CN_CHECK(bt_meta_stage_run(&test->meta, test->s.sm, &test->s.edit, owner, 0, 4, SM_ORDINARY, &test->wait, &first) ==
+             CN_OK);
+    buf_frame *frame = nullptr;
+    CN_CHECK(buf_new(pool, slot, first, FMT_PAGE_LEAF_SLOTTED, 0, &frame) == CN_OK);
+    buf_unfix(pool, frame, BUF_EXCLUSIVE);
+    buf_clean_step(pool, BUF_BATCH);
+    CN_CHECK((atomic_load(&frame->state) & BUF_IO) != 0);
+    bool done = false;
+    CN_CHECK(bt_meta_reclaim_step(&test->meta, test->s.sm, &test->s.edit, owner, 64, &test->wait, &done) == CN_OK);
+    CN_CHECK(!done && buf_test_lookup(pool, slot, first) == nullptr);
+    CN_CHECK(bt_meta_reclaim_step(&test->meta, test->s.sm, &test->s.edit, owner, 64, &test->wait, &done) == CN_OK);
+    CN_CHECK(done);
+}
+
+CN_TEST(u_sm_reclaim_waits_for_io)
+{
+    struct bt_test *test = &meta_test;
+    CN_CHECK(bt_test_start(test, 1, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test->s.base, 1, reclaim_io_body, test));
+    bt_test_stop(test);
+}
+
 static void window_body(void *arg, uint32_t, int *failed)
 {
     struct bt_test *test = arg;
@@ -155,7 +186,7 @@ static void window_body(void *arg, uint32_t, int *failed)
     }
     uint64_t rows = 0, lobs = 0;
     CN_CHECK(bt_test_freed(test, &rows, &lobs) == CN_OK && rows <= 8);
-    // A view inside [write_gen, e) holds the old copy; one before write_gen does not.
+    // A view inside [write_gen, e) holds the old copy. One before write_gen does not.
     fmt_pref old = tree.ref.root;
     bt_test_publish(test);
     CN_CHECK(bt_test_put(test, &tree, key, bt_test_val(vbuf, 1, 99, 16), BT_PUT_UPSERT) == CN_OK);
@@ -175,7 +206,8 @@ CN_TEST(u_sm_release_window)
 
 enum : uint32_t { HELD = 70, FREE = 10, PASS_STEPS_MAX = 100 };
 
-/* One pass as the maintenance task runs it, step after step from where the last stopped; false past the bound. */
+/* One pass as the maintenance task runs it, step after step from where the last one stopped. Returns false past the
+ * bound. */
 static bool release_pass(struct bt_test *test, const uint64_t *views, uint32_t n_views, uint32_t *steps)
 {
     uint64_t epoch = buf_epoch(bt_test_pool(test), test->s.file.slot);
@@ -214,8 +246,8 @@ static void held_front_body(void *arg, uint32_t, int *failed)
     for (uint32_t i = 0; i < HELD; i++) CN_CHECK(!freed_has(test, held[i].page_id));
 }
 
-/* 70 freed runs that a view still reads, in front of 10 that no view reads: a pass of 64-row steps goes on past the
- * held rows and releases the 10; once the view is gone the next pass releases the 70. */
+/* 70 freed runs that a view still reads, in front of 10 that no view reads. A pass of 64-row steps goes on past the
+ * held rows and releases the 10. Once the view is gone, the next pass releases the 70. */
 CN_TEST(u_sm_release_held_front)
 {
     struct bt_test *test = &meta_test;
@@ -238,13 +270,14 @@ static void merges_body(void *arg, uint32_t, int *failed)
     CN_CHECK(release_all(test, nullptr, 0) == CN_OK);
     CN_CHECK(!freed_has(test, pages[0].page_id) && !freed_has(test, pages[SPREAD - 1].page_id));
     const uint64_t left = atomic_load_explicit(&test->meta.tree.n_pages, memory_order_relaxed);
-    if (left * 4 > full) printf("  %llu meta pages after the release, %llu before\n", (unsigned long long)left,
-                                (unsigned long long)full);
+    if (left * 4 > full)
+        printf("  %llu meta pages after the release, %llu before\n", (unsigned long long)left,
+               (unsigned long long)full);
     CN_CHECK(left * 4 <= full);
 }
 
-/* 1,500 freed runs, each its own row, released: the leaves their rows emptied merge as the rows go, so the meta tree
- * shrinks back and no seek across the released keys walks empty leaves. */
+/* 1,500 freed runs, each with its own row, are released. The leaves that their rows emptied merge as the rows go, so
+ * the meta tree shrinks back and no seek across the released keys walks empty leaves. */
 CN_TEST(u_sm_release_merges)
 {
     struct bt_test *test = &meta_test;
@@ -341,7 +374,7 @@ static void corruption_body(void *arg, uint32_t, int *failed)
     lob_loc data, freed;
     CN_CHECK(write_lob(test, owner, 3000, &data) == CN_OK && data.lob.depth == 0);
     CN_CHECK(write_lob(test, owner, 6000, &freed) == CN_OK && freed.lob.depth == 1);
-    // The second value goes into a tree, is published, then deleted: its row is a freed large value.
+    // The second value goes into a tree, is published and then deleted, so its row is a freed large value.
     uint8_t val[32];
     base_wcursor out = {val, val + 32};
     CN_CHECK(fmt_lob_encode(&freed.lob, &out));
@@ -361,14 +394,14 @@ static void corruption_body(void *arg, uint32_t, int *failed)
     uint32_t n = 0;
     CN_CHECK(lob_read(bt_test_pool(test), map, &data, 0, buf, sizeof buf, &n) == CN_ERR_CORRUPT_PAGE);
     CN_CHECK(sm_corruption_mark(map) == records + 2);
-    // A freed large value's index page: the release skips it.
+    // The index page of a freed large value: the release skips it.
     CN_CHECK(flip(test, freed.lob.root));
     publish_n(test, 2);
     CN_CHECK(release_once(test, nullptr, 0) == CN_OK);
     uint64_t rows = 0, lobs = 0;
     CN_CHECK(bt_test_freed(test, &rows, &lobs) == CN_OK && lobs == 1);
     CN_CHECK(sm_corruption_mark(map) == records + 3);
-    // A KS_FREED row whose first write generation is past its epoch: kept and recorded, beside the value again.
+    // A KS_FREED row whose first write generation is past its epoch is kept and recorded, again beside the value.
     const uint64_t now = buf_epoch(bt_test_pool(test), test->s.file.slot);
     uint8_t bad_key[18] = {0x80, 0x04}, bad_val[40];
     for (uint32_t i = 0; i < 8; i++) {
@@ -383,11 +416,11 @@ static void corruption_body(void *arg, uint32_t, int *failed)
                          (cn_slice){bad_val, (uint64_t)(bad_out.p - bad_val)}, BT_PUT_UPSERT) == CN_OK);
     CN_CHECK(release_once(test, nullptr, 0) == CN_OK);
     CN_CHECK(freed_has(test, leaf.page_id) && sm_corruption_mark(map) == records + 5);
-    // The first record stays and the next root carries it.
+    // The first record stays, and the next root carries it.
     struct fmt_root root = {0};
     sm_capture(map, &root);
     CN_CHECK(root.corruption_page == leaf.page_id && sm_corruption_page(map) == leaf.page_id);
-    // A full check that began before the last record does not clear it; one that began after does.
+    // A full check that began before the last record does not clear it. One that began after it does.
     sm_corruption_clear(map, records);
     CN_CHECK(sm_corruption_page(map) == leaf.page_id);
     sm_corruption_clear(map, sm_corruption_mark(map));
@@ -402,8 +435,8 @@ CN_TEST(u_tree_corruption_seen)
     bt_test_stop(test);
 }
 
-/* A two-level large value released step by step under a meta tree of height 3 or more; every pin a step takes stays
- * below the cap that buf_fix traps on. */
+/* A two-level large value is released step by step under a meta tree of height 3 or more. Every pin that a step takes
+ * stays below the cap that buf_fix traps on. */
 static void pins_body(void *arg, uint32_t, int *failed)
 {
     struct bt_test *test = arg;
@@ -429,7 +462,7 @@ static void pins_body(void *arg, uint32_t, int *failed)
     CN_CHECK(bt_test_publish_owner(test, owner) == CN_OK);
     CN_CHECK(bt_test_del(test, &tree, key) == CN_OK);
     const uint64_t lob_epoch = buf_epoch(bt_test_pool(test), test->s.file.slot);
-    // Rows of a later epoch, every other page of a run, grow the meta tree.
+    // Rows of a later epoch, for every other page of a run, grow the meta tree.
     bt_test_publish(test);
     for (uint32_t round = 0; round < 400 && test->meta.tree.ref.height < 3; round++) {
         uint64_t pages[64];
@@ -445,10 +478,11 @@ static void pins_body(void *arg, uint32_t, int *failed)
     publish_n(test, 2);
     uint64_t free_before = test->s.sm->free_pages, rows = 0, lobs = 1;
     for (uint32_t step = 0; step < 40 && lobs > 0; step++) {
-        CN_CHECK(bt_meta_release_step(&test->meta, test->s.sm, edit, lob_epoch, nullptr, 0, 1, &test->wait) == CN_OK);
+        CN_CHECK(bt_meta_release_from(&test->meta, test->s.sm, edit, lob_epoch, nullptr, 0, 1,
+                                      &(struct bt_release_pos){0}, &test->wait) == CN_OK);
         CN_CHECK(bt_test_freed(test, &rows, &lobs) == CN_OK);
     }
-    // 262 pages come back, less the meta copies the steps made.
+    // 262 pages come back, less the meta copies that the steps made.
     CN_CHECK(lobs == 0 && test->s.sm->free_pages >= free_before + 240);
     CN_CHECK(bt_meta_freed_rows(&test->meta) == rows);
 }

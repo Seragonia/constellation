@@ -29,7 +29,7 @@ static void add_text(struct bytes *out, const char *text)
     out->len += len;
 }
 
-/* tag, count and byte length heads around a body of items. */
+/* The tag, count and byte length heads around a body of items. */
 static void add_container(struct bytes *out, uint8_t tag, uint64_t count, const struct bytes *body)
 {
     uint8_t head[24];
@@ -41,7 +41,7 @@ static void add_container(struct bytes *out, uint8_t tag, uint64_t count, const 
     add(out, body->b, body->len);
 }
 
-/* A string-like value: tag, length, then the bytes as given. */
+/* A string-like value: the tag, the length, then the bytes as given. */
 static void add_raw_string(struct bytes *out, uint8_t tag, const char *content, uint32_t len)
 {
     add_byte(out, tag);
@@ -103,7 +103,7 @@ CN_TEST(u_val_path_body)
     list.len = 0;
     add_container(&list, FMT_TAG_LIST, 1, &fewer);
     CN_CHECK(!decodes(&list));
-    // Relationships that do not join their neighbours, or leave the path's graph, or a bad direction byte.
+    // Relationships that do not join their neighbours or leave the graph of the path, or a bad direction byte.
     static const char *const broken[] = {
         "P(N(1,1) R(1,1,7,2,0) N(1,3))", "P(N(1,1) R(1,2,7,1,0) N(1,2))", "P(N(1,1) <R(1,1,7,2,0) N(1,2))",
         "P(N(1,1) R(2,1,7,2,0) N(1,2))", "P(N(1,1) R(1,1,7,2,0) N(2,2))", "P(N(1,1) R(1,5,7,2,0) N(1,2))",
@@ -156,7 +156,7 @@ CN_TEST(u_val_nested_items)
         add_raw_string(&item, tags[i], "a\xC3", 2);
         CN_CHECK(!nested_decodes(&item));
     }
-    // RDF literals: lexical form and language tag must be UTF-8; a direction needs a language tag.
+    // RDF literals: the lexical form and the language tag must be UTF-8, and a direction needs a language tag.
     item.len = 0;
     add_rdf_literal(&item, "chat", 4, "fr", 2, FMT_DIR_LTR);
     CN_CHECK(nested_decodes(&item));
@@ -172,7 +172,7 @@ CN_TEST(u_val_nested_items)
     item.len = 0;
     add_rdf_literal(&item, "chat", 4, "", 0, FMT_DIR_NONE);
     CN_CHECK(nested_decodes(&item));
-    // Maps: keys in content order, each once, each UTF-8; nested maps too.
+    // Maps: keys in content order, each once and each UTF-8, in nested maps too.
     static const struct {
         const char *text;
         bool good;
@@ -191,7 +191,7 @@ CN_TEST(u_val_nested_items)
     CN_CHECK(nested_decodes(&item));
     item.b[item.len - 10] = 0xFF;
     CN_CHECK(!nested_decodes(&item));
-    // Decimals only in canonical form; MERGE_SUM only at the top.
+    // Decimals are accepted only in canonical form, and MERGE_SUM only at the top.
     static const uint8_t five[] = {FMT_TAG_DECIMAL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 5, 0, 0, 0};
     static const uint8_t top_zero[] = {FMT_TAG_DECIMAL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 5, 0, 0, 0, 0, 0, 0, 0};
     static const uint8_t signed_zero[] = {FMT_TAG_DECIMAL, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
@@ -211,7 +211,7 @@ CN_TEST(u_val_nested_items)
     CN_CHECK(decodes(&item));
     add_container(&merge_list, FMT_TAG_LIST, 1, &item);
     CN_CHECK(!decodes(&merge_list));
-    // An inline value is at most 1,000 bytes; a longer one comes as a large-value reference.
+    // An inline value is at most 1,000 bytes. A longer one comes as a large-value reference.
     for (uint32_t content = 996; content <= 998; content++) {
         item.len = 0;
         add_byte(&item, FMT_TAG_STRING);

@@ -9,7 +9,7 @@
 
 enum run_phase : uint8_t { PH_OPEN = 0, PH_LANG, PH_OPT, PH_FRESH, PH_START, PH_EXEC, PH_COMMIT, PH_DELIVER };
 
-/* Device and row constants until the database settings carry measured ones. */
+/* Device and row constants, used until the database settings carry measured ones. */
 static const struct opt_costs run_costs = {100, 3221.225472, 2147.483648, 0.05, 0.2};
 
 static_assert(sizeof(struct lang_compile) <= MEM_CHUNK_ALLOC_MAX);
@@ -20,7 +20,16 @@ static struct api_engine *conn_engine(struct api_runtime *runtime, const struct 
     return ((struct api_db *)api_slot_at(runtime, conn->db_slot)->object)->engine;
 }
 
-/* A leading EXPLAIN or PROFILE word of an openCypher text, as its cn_prepare flag; the word becomes blanks, so the
+/* The slabs a new execution asks for. The parked floor stays free where it can: a statement that took all there is
+ * could not get its grant back while another result is parked. */
+static uint32_t run_want(mem_runtime *mem)
+{
+    const uint32_t most = mem_admit_preview(mem, MEM_STATEMENT_MIN_SLABS, API_RUN_WANT + MEM_PARKED_FLOOR_SLABS);
+    return most < MEM_STATEMENT_MIN_SLABS + MEM_PARKED_FLOOR_SLABS ? MEM_STATEMENT_MIN_SLABS
+                                                                   : most - MEM_PARKED_FLOOR_SLABS;
+}
+
+/* A leading EXPLAIN or PROFILE word of an openCypher text, as its cn_prepare flag. The word becomes blanks, so the
  * offsets of errors stay those of the text given. */
 static uint32_t text_prefix_flag(uint8_t *text, uint64_t len)
 {
@@ -71,10 +80,52 @@ static cn_status spilled_read(const struct base_src *src, uint64_t off, uint8_t 
     return CN_OK;
 }
 
+/* A failed commit's error, the same for cn_commit, an autocommit statement and GQL's COMMIT: CN_COMMIT_UNKNOWN keeps
+ * the token, since the transaction may have committed and only cn_commit_outcome after a reopen tells. */
+static cn_status commit_error(struct base_error *error, cn_status status, bool open, const uint8_t token[32])
+{
+    base_error_set(error, status, 0,
+                   open ? "the commit could not start and the transaction is still open"
+                   : status == CN_COMMIT_UNKNOWN
+                       ? "the engine halted during the commit: ask cn_commit_outcome after reopening"
+                   : status == CN_ERR_TXN_ABORTED ? "the transaction was abort-only or expired and rolled back"
+                                                  : "the commit failed and the transaction rolled back");
+    error->phase = CN_PHASE_COMMIT;
+    if (status == CN_COMMIT_UNKNOWN) memcpy(error->token, token, sizeof error->token);
+    return status;
+}
+
+/* A connection's read-only transaction stays the view of its runs' batches after it ends: the connection and those
+ * runs form a ring, and whichever leaves last ends the transaction. */
+static void view_join(struct api_runtime *runtime, struct api_link *ring, struct api_link *link)
+{
+    os_mutex_lock(&runtime->lock);
+    if (ring->next == nullptr) ring->next = ring->prev = ring;
+    link->prev = ring;
+    link->next = ring->next;
+    ring->next->prev = link;
+    ring->next = link;
+    os_mutex_unlock(&runtime->lock);
+}
+
+/* True when no other member keeps the transaction. */
+static bool view_leave(struct api_runtime *runtime, struct api_link *link)
+{
+    os_mutex_lock(&runtime->lock);
+    bool last = link->next == nullptr || link->next == link;
+    if (link->next != nullptr) {
+        link->prev->next = link->next;
+        link->next->prev = link->prev;
+        link->next = link->prev = nullptr;
+    }
+    os_mutex_unlock(&runtime->lock);
+    return last;
+}
+
 /* The run's error for status: what the failing layer wrote, or a plain sentence when it wrote none. */
 static cn_status run_error(struct api_run *run, cn_status status, uint32_t phase)
 {
-    // The grant statuses never reach the host: a shortage no layer put into words is the limit's.
+    // The grant statuses never reach the host: a shortage that no layer put into words comes from the limit.
     cn_status raw = status;
     if (status == CN_ERR_NO_GRANT || status == CN_ERR_NO_FRAME) status = CN_ERR_MEMORY_LIMIT;
     if (status == CN_ERR_DISK_FULL && run->engine->in_memory) status = CN_ERR_TEMP_FULL;
@@ -90,7 +141,15 @@ static cn_status run_error(struct api_run *run, cn_status status, uint32_t phase
         case CN_ERR_CORRUPT_PAGE: message = "a database page is corrupt"; break;
         case CN_ERR_CORRUPT_LOG: message = "the database log is corrupt"; break;
         case CN_ERR_TYPE: message = "a value has the wrong type"; break;
+        case CN_ERR_TXN_ABORTED: message = "an earlier statement of the transaction failed: roll it back"; break;
+        case CN_ERR_DISK_FULL: message = "the disk that holds the database file is full"; break;
         default: message = "the statement failed"; break;
+        }
+        char full[96];
+        if (status == CN_ERR_DISK_FULL && run->engine->options.max_file_bytes != 0) {
+            snprintf(full, sizeof full, "the database file reached max_file_bytes (%llu bytes) or its disk is full",
+                     (unsigned long long)run->engine->options.max_file_bytes);
+            message = full;
         }
         base_error_set(&run->error, status, 0, message);
     }
@@ -98,7 +157,7 @@ static cn_status run_error(struct api_run *run, cn_status status, uint32_t phase
     return status;
 }
 
-/* The sentence of a runtime error whose raising layer and language map wrote none. */
+/* The sentence of a runtime error for which neither the raising layer nor the language map wrote one. */
 static const char *const detail_text[EXEC_DETAIL_COUNT] = {
     [EXEC_DETAIL_INT_OVERFLOW] = "integer overflow",
     [EXEC_DETAIL_DIV_ZERO] = "division by zero",
@@ -139,6 +198,8 @@ static const char *const detail_text[EXEC_DETAIL_COUNT] = {
 static void run_error_map(struct api_run *run)
 {
     const struct lang_frontend *frontend = lang_frontend_find(run->stmt->lang);
+    // A file refusal's detail is a CN_DETAIL_* of the API, not an operator's situation.
+    if (run->error.code == CN_ERR_FILE_ACCESS_DENIED) return;
     if (run->error.detail == 0 || run->error.detail >= EXEC_DETAIL_COUNT) return;
     if (run->error.message[0] == 0 && detail_text[run->error.detail] != nullptr)
         snprintf(run->error.message, sizeof run->error.message, "%s", detail_text[run->error.detail]);
@@ -166,7 +227,7 @@ static void run_error_map(struct api_run *run)
     memcpy(run->error.message, text, len + 1);
 }
 
-/* An error no table row named takes the language's own code for its class, as GQL's GQLSTATUS. */
+/* An error that no table row named takes the language's own code for its class, such as GQL's GQLSTATUS. */
 static void run_status_code(struct api_run *run)
 {
     const struct lang_frontend *frontend = lang_frontend_find(run->stmt->lang);
@@ -181,13 +242,16 @@ static cn_status run_param(void *ctx, uint32_t index, val_ref *out)
         cn_status status = exec_error(&run->ctx, CN_ERR_ARGUMENT, EXEC_DETAIL_PARAMETER_MISSING, nullptr, 0);
         // The statement cannot be compiled without the value, as openCypher's ParameterMissing says.
         run->error.phase = CN_PHASE_COMPILE;
-        // The parameter's name is the offending name: its first piece holds the 64 bytes kept.
+        // The parameter's name is the offending name. Its first piece holds the 64 bytes kept.
         const struct api_piece *first = index < run->n_params ? API_PARAM(run, index).name.first : nullptr;
-        if (first != nullptr)
-            base_error_set_diag(&run->error, CN_DIAG_UNKNOWN_NAME,
-                                (cn_slice){(const uint8_t *)(first + 1), API_PARAM(run, index).name.len < first->len
-                                                                               ? API_PARAM(run, index).name.len
-                                                                               : first->len});
+        if (first != nullptr) {
+            const cn_slice name = {(const uint8_t *)(first + 1), API_PARAM(run, index).name.len < first->len
+                                                                     ? API_PARAM(run, index).name.len
+                                                                     : first->len};
+            base_error_set_diag(&run->error, CN_DIAG_UNKNOWN_NAME, name);
+            snprintf(run->error.message, sizeof run->error.message, "the parameter $%.*s has no bound value",
+                     (int)run->error.name_len, run->error.names[0]);
+        }
         return status;
     }
     struct api_param *param = &API_PARAM(run, index);
@@ -197,8 +261,8 @@ static cn_status run_param(void *ctx, uint32_t index, val_ref *out)
     return api_writer_decode(&run->ctx.run, &cur, out);
 }
 
-/* Host thread: the handoff slab filled from the host source being read, *len 0 at its end; or given to the host sink
- * being written, or that sink finished. */
+/* Host thread: the handoff slab is filled from the host source being read, with *len 0 at its end, or given to the host
+ * sink being written, or that sink is finished. */
 static cn_status run_host_provide(void *ctx, uint8_t *slab, uint32_t *len)
 {
     struct api_run *run = ctx;
@@ -216,7 +280,7 @@ static cn_status run_host_provide(void *ctx, uint8_t *slab, uint32_t *len)
     return run->host.failed;
 }
 
-/* Worker: the host source's bytes, a slab at a time through the handoff slot; CN_WAIT while the host fills it. */
+/* Worker: the bytes of the host source, a slab at a time through the handoff slot. CN_WAIT while the host fills it. */
 static cn_status run_host_read(void *ctx, uint8_t *dst, uint32_t cap, uint32_t *n)
 {
     struct api_run *run = ctx;
@@ -229,7 +293,8 @@ static cn_status run_host_read(void *ctx, uint8_t *dst, uint32_t cap, uint32_t *
             return sch_handoff(&run->handoff, SCH_HANDOFF_FROM_HOST, run->ctx.wait);
         }
         host->asked = false;
-        // A failed host read gives the slab back empty and cancels: it must not read as the source's end.
+        // A failed host read gives the slab back empty and cancels, because it must not be taken for the end of the
+        // source.
         if (run->host.failed != CN_OK)
             return base_error_set(&run->error, run->host.failed, 0, "a host source's read failed");
         if (sch_cancelled(run->owner)) return CN_ERR_CANCELLED;
@@ -247,7 +312,7 @@ static cn_status run_host_read(void *ctx, uint8_t *dst, uint32_t cap, uint32_t *
     return CN_OK;
 }
 
-/* Worker: hands n bytes, or the finish, to the host sink: CN_WAIT, then the host's answer on the next call. */
+/* Worker: hands n bytes, or the finish, to the host sink. Returns CN_WAIT, then the host's answer on the next call. */
 static cn_status run_sink_hand(struct api_host_sink *sink, const uint8_t *src, uint32_t n, bool finishing, bool commit)
 {
     struct api_run *run = sink->run;
@@ -279,7 +344,8 @@ static cn_status run_sink_finish(void *ctx, bool commit)
     return run_sink_hand(ctx, nullptr, 0, true, commit);
 }
 
-/* Worker: parameter index as a sink, when cn_bind_sink bound it. Up to two are written per statement, each once. */
+/* Worker: parameter index as a sink, when cn_bind_sink bound it. Up to two sinks are written per statement, each
+ * once. */
 static cn_status run_host_sink(void *ctx, uint32_t index, struct io_sink *out)
 {
     struct api_run *run = ctx;
@@ -294,7 +360,7 @@ static cn_status run_host_sink(void *ctx, uint32_t index, struct io_sink *out)
     return CN_OK;
 }
 
-/* Host thread: a sink the statement took and did not finish discards what it got. */
+/* Host thread: a sink the statement took and did not finish discards what it received. */
 static void run_sink_abandon(struct api_run *run)
 {
     for (uint32_t i = 0; i < 2; i++) {
@@ -351,8 +417,6 @@ static void run_drain(struct api_run *run)
         struct api_batch *batch = list;
         list = batch->next;
         slab_drop(run, &batch->slab);
-        if (batch->aux.ptr != nullptr) mem_slab_put(run->runtime->mem, run->account, batch->aux);
-        batch->aux.ptr = nullptr;
         api_texts_free(&batch->vc.texts, true);
         batch->next = run->free_batches;
         run->free_batches = batch;
@@ -362,7 +426,7 @@ static void run_drain(struct api_run *run)
 }
 
 /* Ends the statement in its transaction and gives back everything but the large-value table, which released and
- * outstanding batches still count in. Worker; idempotent. */
+ * outstanding batches still count in. Worker. Idempotent. */
 /* STMT_END, once per execution: at its end, its failure or its close, whichever comes first. Its execution id is the
  * address of the statement's error record, which every run_ctx of the statement carries, so a SPILL names the same
  * execution. */
@@ -371,16 +435,15 @@ static void run_event_end(struct api_run *run, cn_status status)
     if (run->end_emitted || run->phase < PH_START) return;
     run->end_emitted = true;
     const uint64_t now = os_now_monotonic_ns();
-    struct base_event event = {.version = 1,
-                               .kind = CN_EVENT_STMT_END,
-                               .outcome = (uint16_t)status,
-                               .exec_id = (uint64_t)(uintptr_t)&run->error,
-                               .time_ns = now,
-                               .counters = {run->summary.rows,
-                                            atomic_load_explicit(&run->obs.n[BASE_OBS_PAGES_READ], memory_order_relaxed),
-                                            atomic_load_explicit(&run->obs.n[BASE_OBS_TEMP_WRITTEN], memory_order_relaxed),
-                                            (now - run->start_ns) / 1000,
-                                            (uint64_t)run->grant * MEM_SLAB_BYTES}};
+    struct base_event event = {
+        .version = 1,
+        .kind = CN_EVENT_STMT_END,
+        .outcome = (uint16_t)status,
+        .exec_id = (uint64_t)(uintptr_t)&run->error,
+        .time_ns = now,
+        .counters = {run->summary.rows, atomic_load_explicit(&run->obs.n[BASE_OBS_PAGES_READ], memory_order_relaxed),
+                     atomic_load_explicit(&run->obs.n[BASE_OBS_TEMP_WRITTEN], memory_order_relaxed),
+                     (now - run->start_ns) / 1000, (uint64_t)run->grant * MEM_SLAB_BYTES}};
     base_event_emit(run->ctx.run.events, &event);
 }
 
@@ -418,8 +481,8 @@ static uint64_t phase_us(struct api_run *run)
     return us;
 }
 
-/* A parameter or column name of any length, copied in pieces into chunk: a long name is the compile's temp large
- * value, which this execution gives back. */
+/* A parameter or column name of any length, copied in pieces into chunk. A long name is the compile's temp large value,
+ * which this execution gives back. */
 static cn_status run_name(struct api_run *run, plan_ref ref, mem_chunk *chunk, struct api_pieces *out)
 {
     void *pinned = nullptr;
@@ -455,7 +518,7 @@ static cn_status run_name(struct api_run *run, plan_ref ref, mem_chunk *chunk, s
     return CN_OK;
 }
 
-/* After a prepare's compile: the parameter names, into the statement's own memory. */
+/* After a prepare's compile: puts the parameter names into the statement's own memory. */
 static cn_status run_params_learn(struct api_run *run)
 {
     struct api_stmt *stmt = run->stmt;
@@ -487,7 +550,7 @@ cn_status api_table_alloc(mem_runtime *runtime, mem_chunk *chunk, uint64_t n, ui
 {
     *out = (struct api_table){.per_page = MEM_CHUNK_ALLOC_MAX / size, .size = size};
     const uint64_t n_pages = (n + out->per_page - 1) / out->per_page;
-    // A page list past one allocation would mean billions of records, more than the memory holds anyway.
+    // A page list larger than one allocation would mean billions of records, more than the memory holds anyway.
     if (n > UINT32_MAX || n_pages > MEM_CHUNK_ALLOC_MAX / sizeof(void *)) return CN_ERR_MEMORY_LIMIT;
     CN_TRY(api_chunk_alloc(runtime, chunk, (uint32_t)(n_pages * sizeof(void *)), (void **)&out->pages));
     for (uint64_t page = 0; page < n_pages; page++) {
@@ -498,7 +561,7 @@ cn_status api_table_alloc(mem_runtime *runtime, mem_chunk *chunk, uint64_t n, ui
     return CN_OK;
 }
 
-/* The plan's type of result column i and of its list items, any when the plan has none. */
+/* The plan's type of result column i and of its list items, or any when the plan has none. */
 static cn_status run_column_type(struct api_run *run, plan_ref columns, uint64_t i, struct api_column *out)
 {
     uint64_t count = 0;
@@ -551,8 +614,8 @@ static cn_status run_columns(struct api_run *run)
     return CN_OK;
 }
 
-/* The key of a kept plan: the types of the bound values, and the values themselves when the plan's shape depends
- * on them. */
+/* The key of a kept plan: the types of the bound values, and the values themselves when the plan's shape depends on
+ * them. */
 static uint64_t run_plan_key(const struct api_run *run, bool with_values)
 {
     uint64_t hash = 0xcbf29ce484222325ull;
@@ -569,15 +632,15 @@ static uint64_t run_plan_key(const struct api_run *run, bool with_values)
     return hash;
 }
 
-/* Whether a count check of this execution holds for every transaction at its snapshot: not once the transaction
- * has written, since its own writes move the counts it reads. */
+/* Whether a count check of this execution holds for every transaction at its snapshot. It does not once the transaction
+ * has written, because its own writes move the counts it reads. */
 static bool run_reads_snapshot(const struct api_run *run)
 {
     return txn_id(run->txn) == 0;
 }
 
-/* Loads the statement's kept plan into the arena when it serves this execution: the same catalog version, graph
- * and key. */
+/* Loads the statement's kept plan into the arena when it serves this execution: the catalog version, graph and key must
+ * be the same. */
 static cn_status run_plan_load(struct api_run *run, bool *loaded)
 {
     const struct api_plan *plan = &run->stmt->plan;
@@ -587,9 +650,11 @@ static cn_status run_plan_load(struct api_run *run, bool *loaded)
     run->graph = 1;
     cn_status status = store_graph_default(run->txn, &run->graph, &catalog_id);
     if (status != CN_OK && status != CN_ERR_ENTITY_NOT_FOUND) return status;
-    // A GQL plan kept on the default graph does not serve a session that set another graph since.
-    if (run->stmt->lang == CN_LANG_GQL && (run->conn->gql_graph.len || run->stmt->gql.session == LANG_SESSION_SET_GRAPH)) return CN_OK;
-    // A transaction that changed the catalog sees a catalog no version names: it compiles, and keeps nothing.
+    // A GQL plan kept on the default graph does not serve a session that has since set another graph.
+    if (run->stmt->lang == CN_LANG_GQL &&
+        (run->conn->gql_graph.len || run->stmt->gql.session == LANG_SESSION_SET_GRAPH))
+        return CN_OK;
+    // A transaction that changed the catalog sees a catalog that no version names, so it compiles and keeps nothing.
     if (!plan->valid || txn_catalog_changed(run->txn) || plan->catalog_version != txn_catalog_version(run->txn) ||
         plan->graph != run->graph || plan->key != run_plan_key(run, plan->value_keyed))
         return CN_OK;
@@ -598,10 +663,11 @@ static cn_status run_plan_load(struct api_run *run, bool *loaded)
     plan_arena_image_set(&run->arena, &plan->image);
     run->logical = plan->logical;
     run->physical = plan->physical;
-    // The counts are those of the last check when the snapshot is the same and this transaction wrote nothing.
+    // The counts are those of the last check when the snapshot is the same and this transaction has written nothing.
     bool same = plan->fresh_known && run_reads_snapshot(run) && plan->fresh_snapshot == txn_snapshot(run->txn);
-    // A writing transaction moves the counts it reads, and reading them walks every version it wrote: its checks
-    // run at its 1st, 2nd, 4th, 8th ... execution of the statement. A plan with stale counts is slower, never wrong.
+    // A writing transaction moves the counts it reads, and reading them walks every version it wrote. Its checks
+    // therefore run only at its 1st, 2nd, 4th, 8th ... execution of the statement. A plan with stale counts is slower,
+    // never wrong.
     struct api_plan *kept = &run->stmt->plan;
     if (!same && kept->fresh_left > 0 && kept->fresh_txn == txn_id(run->txn)) {
         kept->fresh_left--;
@@ -612,7 +678,7 @@ static cn_status run_plan_load(struct api_run *run, bool *loaded)
     return CN_OK;
 }
 
-/* Statement memory for the kept plan; the statement's grant grows by the slab a full chunk needs. */
+/* Statement memory for the kept plan. The statement's grant grows by the slab a full chunk needs. */
 static void *stmt_alloc(struct api_run *run, uint32_t bytes)
 {
     struct api_stmt *stmt = run->stmt;
@@ -623,9 +689,9 @@ static void *stmt_alloc(struct api_run *run, uint32_t bytes)
     return status == CN_OK ? out : nullptr;
 }
 
-/* Keeps the plan just made for the statement's next executions, when it fits the statement's memory. A literal
- * above 1,000 bytes lives in this execution's large-value table, which the next one does not have: such a plan is
- * compiled each time. */
+/* Keeps the plan just made for the statement's next executions, when it fits the statement's memory. A literal above
+ * 1,000 bytes lives in this execution's large-value table, which the next one does not have, so such a plan is compiled
+ * each time. */
 static void run_plan_keep(struct api_run *run, bool read_only)
 {
     struct api_plan *plan = &run->stmt->plan;
@@ -671,7 +737,7 @@ static void run_plan_keep(struct api_run *run, bool read_only)
                               .read_only = read_only};
 }
 
-/* The temp large values of the parameters belong to the statement: the run's table never counts them. */
+/* The temp large values of the parameters belong to the statement, so the run's table never counts them. */
 static cn_status run_params_foreign(struct api_run *run)
 {
     for (uint32_t i = 0; i < run->n_params; i++) {
@@ -712,8 +778,10 @@ static cn_status phase_open(struct api_run *run)
     }
     if (run->op == API_OP_PREPARE) run->ctx.param = nullptr; // a prepare has no values: front ends that need them defer
     CN_TRY(lang_compile_open(run->compile, &run->ctx, run->stmt->lang, &text,
-                             run->op == API_OP_EXECUTE ? &run->types : nullptr, run->stmt->flags));
+                             run->op == API_OP_EXECUTE ? &run->types : nullptr));
     run->compile->gql_graph = (struct base_src){run->conn->gql_graph.len, text_read, run->conn->gql_graph.pieces};
+    run->compile->graphql_operation =
+        (struct base_src){run->stmt->operation.len, text_read, run->stmt->operation.pieces};
     run->compile_open = true;
     run->phase = PH_LANG;
     return CN_OK;
@@ -725,12 +793,20 @@ static bool run_profiling(const struct api_run *run)
     return (run->stmt->flags & CN_PROFILE) != 0 && !run->profiled;
 }
 
-/* Whether the transaction takes the plan: a write under a read-only autocommit transaction is run again in a
- * read-write one. */
+/* Whether the transaction takes the plan. A write under a read-only autocommit transaction is run again in a read-write
+ * one. */
 static cn_status run_access(struct api_run *run, bool read_only)
 {
+    if (!read_only && run->engine->read_only)
+        return base_error_set(&run->error, CN_ERR_NOT_ALLOWED, 0, "the database is open read-only");
+    // A prepare without the values cannot always tell that a statement writes: these two promises are kept here.
+    if (!read_only && run->stmt->from_template)
+        return base_error_set(&run->error, CN_ERR_NOT_ALLOWED, 0, "a template must be read-only");
+    if (!read_only && (atomic_load_explicit(&run->conn->restrict_mode, memory_order_acquire) & CN_CONN_READ_ONLY) != 0)
+        return base_error_set(&run->error, CN_ERR_NOT_ALLOWED, 0, "this connection runs read-only statements only");
     if (!read_only && run->read_only) {
-        // The prepare proved less than this compile needs: the host begins a read-write transaction and runs again.
+        // The access the prepare proved is less than this compile needs: the host begins a read-write transaction and
+        // runs again.
         if (!run->own_txn)
             return base_error_set(&run->error, CN_ERR_NOT_ALLOWED, 0, "a write in a read-only transaction");
         run->retry_writes = true;
@@ -748,16 +824,16 @@ static cn_status run_access(struct api_run *run, bool read_only)
     return CN_OK;
 }
 
-static cn_status gql_save_name(struct api_run *run)
+/* A name of len bytes that fill gives, held in an account of its own until api_graph_clear, also after an error. */
+static cn_status name_save(struct api_runtime *runtime, uint32_t busy_timeout_ms, uint64_t len, api_text_fill_fn *fill,
+                           void *ctx, struct api_graph_name *name)
 {
-    struct api_graph_name *name = &run->gql_set;
-    struct lang_scanner *scan = lang_compile_scanner(run->compile);
-    const struct lang_token *token = &run->compile->gql_set;
-    CN_TRY(lang_token_text(scan, token, nullptr, 0, &name->len));
-    const uint32_t count = (uint32_t)((name->len + API_TEXT_PIECE - 1) / API_TEXT_PIECE);
+    if (len > (uint64_t)MEM_CHUNK_ALLOC_MAX / sizeof *name->pieces * API_TEXT_PIECE) return CN_ERR_MEMORY_LIMIT;
+    name->len = len;
+    const uint32_t count = (uint32_t)((len + API_TEXT_PIECE - 1) / API_TEXT_PIECE);
     mem_account account;
-    CN_TRY(api_account_open(run->runtime, 1, count + 1, &account));
-    mem_runtime *mem = run->runtime->mem;
+    CN_TRY(api_account_open(runtime, busy_timeout_ms, nullptr, 1, count + 1, &account));
+    mem_runtime *mem = runtime->mem;
     cn_status status = mem_chunk_init(mem, account, &name->chunk);
     if (status != CN_OK) {
         mem_account_close(mem, account);
@@ -768,14 +844,20 @@ static cn_status gql_save_name(struct api_run *run)
     name->pieces = ptr;
     for (uint32_t i = 0; i < count; i++) {
         const uint64_t off = (uint64_t)i * API_TEXT_PIECE;
-        const uint32_t len = name->len - off < API_TEXT_PIECE ? (uint32_t)(name->len - off) : API_TEXT_PIECE;
-        uint32_t got;
-        CN_TRY(api_chunk_alloc(mem, &name->chunk, len, &ptr));
-        CN_TRY(lang_token_text_at(scan, token, off, ptr, len, &got));
-        if (got != len) return CN_ERR_INTERNAL;
+        const uint32_t part = len - off < API_TEXT_PIECE ? (uint32_t)(len - off) : API_TEXT_PIECE;
+        CN_TRY(api_chunk_alloc(mem, &name->chunk, part, &ptr));
+        CN_TRY(fill(ctx, off, ptr, part));
         name->pieces[i] = ptr;
     }
     return CN_OK;
+}
+
+static cn_status gql_name_fill(void *ctx, uint64_t offset, uint8_t *dst, uint32_t n)
+{
+    struct lang_compile *compile = ctx;
+    uint32_t got = 0;
+    CN_TRY(lang_token_text_at(lang_compile_scanner(compile), &compile->gql_set, offset, dst, n, &got));
+    return got == n ? CN_OK : CN_ERR_INTERNAL;
 }
 
 static cn_status phase_lang(struct api_run *run, bool *done)
@@ -792,10 +874,15 @@ static cn_status phase_lang(struct api_run *run, bool *done)
         memcpy(&run->stmt->gql, sem.pad, sizeof run->stmt->gql);
         if (run->op == API_OP_EXECUTE) {
             run->graph = run->stmt->gql.graph;
-            if (run->stmt->gql.session == LANG_SESSION_SET_GRAPH) CN_TRY(gql_save_name(run));
+            if (run->stmt->gql.session == LANG_SESSION_SET_GRAPH) {
+                uint64_t len = 0;
+                CN_TRY(lang_token_text(lang_compile_scanner(run->compile), &run->compile->gql_set, nullptr, 0, &len));
+                CN_TRY(name_save(run->runtime, run->engine->busy_timeout_ms, len, gql_name_fill, run->compile,
+                                 &run->gql_set));
+            }
         }
     }
-    // EXPLAIN runs only the rows that describe the plan.
+    // EXPLAIN only the rows describing the plan.
     bool read_only =
         run->logical == 0 || plan_readonly(&run->arena, run->logical) || (run->stmt->flags & CN_EXPLAIN) != 0;
     if (run->op == API_OP_PREPARE) {
@@ -809,17 +896,21 @@ static cn_status phase_lang(struct api_run *run, bool *done)
     run->stmt->compiles++;
     if (run->logical == 0) return base_error_set(&run->error, CN_ERR_UNSUPPORTED, 0, "the statement has no plan");
     CN_TRY(run_access(run, read_only));
-    struct opt_env env = {
-        .txn = run->txn, .run = &run->ctx.run, .graph = run->graph, .costs = &run_costs, .funcs = run->ctx.funcs};
+    struct opt_env env = {.txn = run->txn,
+                          .run = &run->ctx.run,
+                          .graph = run->graph,
+                          .costs = &run_costs,
+                          .flags = atomic_load_explicit(&run->engine->opt_flags, memory_order_relaxed),
+                          .funcs = run->ctx.funcs};
     CN_TRY(opt_open(&run->opt, &run->arena, run->logical, &env));
     run->opt_open = true;
     run->phase = PH_OPT;
     return CN_OK;
 }
 
-/* EXPLAIN: the rows of plan_explain over the plan the statement would run, under a Result over Values, then the
- * stage of each operator at the grant of the first row. PROFILE adds the actual figures of each operator of the root
- * frame after the shared columns. Both end with the detail a procedure gives of how it runs. */
+/* EXPLAIN: the rows of plan_explain over the plan the statement would run, under a Result over Values, then the stage
+ * of each operator at the grant of the first row. PROFILE adds the actual figures of each operator of the root frame
+ * after the shared columns. Both end with the detail a procedure gives of how it runs. */
 enum : uint32_t {
     EXPLAIN_COLS = 8,
     EXPLAIN_STAGE_COLS = 2,
@@ -866,8 +957,8 @@ static cn_status run_object(struct api_run *run, const void *bytes, uint32_t n, 
     return CN_OK;
 }
 
-/* The counts of the row's plan node, from the root frame or summed over a sub-plan frame's runs; an operator that never
- * ran, or an Eager cut, has none. */
+/* The counts of the row's plan node, from the root frame or summed over the runs of a sub-plan frame. An operator that
+ * never ran, or an Eager cut, has none. */
 static cn_status explain_actual(const struct explain_build *build, const struct plan_explain_row *row,
                                 struct exec_op_stats *out, bool *found)
 {
@@ -955,7 +1046,7 @@ static cn_status explain_node(struct api_run *run, uint16_t op, plan_ref child, 
     return CN_OK;
 }
 
-/* The kept plan stays the statement's own; only this execution runs the rows. */
+/* The kept plan stays the statement's own. Only this execution runs the rows. */
 static cn_status run_explain(struct api_run *run, struct pc_array *stats, uint64_t n_stats)
 {
     static const char *const names[EXPLAIN_CELLS] = {
@@ -969,12 +1060,12 @@ static cn_status run_explain(struct api_run *run, struct pc_array *stats, uint64
     struct explain_build build = {.run = run, .stats = stats, .n_stats = n_stats};
     plan_ref stages = 0;
     if (stats == nullptr) {
-        // The dry run's grant: the statement's option, else what an admission would give now.
+        // The grant of the dry run: the statement's option, else what an admission would give now.
         uint32_t slabs = run->stmt->explain_grant_slabs;
-        if (slabs == 0) slabs = mem_admit_preview(run->runtime->mem, MEM_STATEMENT_MIN_SLABS, API_RUN_WANT);
+        if (slabs == 0) slabs = run_want(run->runtime->mem);
         if (slabs < MEM_STATEMENT_MIN_SLABS) slabs = MEM_STATEMENT_MIN_SLABS;
         build.grant_bytes = (uint64_t)slabs * MEM_SLAB_BYTES;
-        CN_TRY(exec_stage_plan(&run->arena, run->physical, slabs, run->runtime->threads, &stages));
+        CN_TRY(exec_stage_plan(&run->arena, run->ctx.funcs, run->physical, slabs, &stages));
     }
     CN_TRY(plan_explain(&run->arena, run->physical, stages, explain_row, &build));
     const uint32_t n_cols = explain_cols(stats);
@@ -1015,7 +1106,7 @@ static cn_status profile_collect(void *ctx, const struct exec_op_stats *row)
     return CN_OK;
 }
 
-/* The first run went to its end: its counts are read before its runner closes, and the plan the next run executes
+/* The first run went to its end. Its counts are read before its runner closes, and the plan the next run executes
  * becomes the EXPLAIN rows with those counts. */
 static cn_status run_profile(struct api_run *run)
 {
@@ -1042,7 +1133,7 @@ static cn_status run_profile(struct api_run *run)
     return CN_OK;
 }
 
-/* The plan is in the arena: the result's columns, then the execution. */
+/* Plan in arena: result's columns then execution. */
 static cn_status run_planned(struct api_run *run)
 {
     if (run->stmt->flags & CN_EXPLAIN) CN_TRY(run_explain(run, nullptr, 0));
@@ -1078,8 +1169,8 @@ static cn_status phase_opt(struct api_run *run)
     return run_planned(run);
 }
 
-/* A kept plan: the counts it was costed with are read again, and when one moved or a name it did not know now has
- * an id, the statement compiles again and keeps the new plan. */
+/* A kept plan: reads the counts it was costed with again. When one has moved, or a name it did not know now has an id,
+ * the statement is compiled again and the new plan kept. */
 static cn_status phase_fresh(struct api_run *run)
 {
     bool stale = false;
@@ -1110,13 +1201,13 @@ static cn_status phase_start(struct api_run *run)
     uint32_t stmt_seq = 0;
     CN_TRY(txn_stmt_begin(run->txn, !(run->own_txn ? run->read_only : run->plan_read_only), &stmt_seq));
     run->stmt_begun = true;
-    CN_TRY(exec_stmt_open(&run->exec, &run->ctx, run->physical, run->grant - API_RUN_OVERHEAD));
+    CN_TRY(exec_stmt_open(&run->exec, &run->ctx, run->physical, run->grant));
     run->exec_open = true;
     run->phase = PH_EXEC;
     return CN_OK;
 }
 
-/* A result batch of a statement whose rows wait for its end: in memory while few, then in the spool. */
+/* A result batch of a statement whose rows wait for its end: kept in memory while there are few, then in the spool. */
 static cn_status run_hold(struct api_run *run, mem_slab slab)
 {
     if (!run->spooled && run->n_held < API_HELD_MAX) {
@@ -1154,7 +1245,7 @@ static cn_status run_end(struct api_run *run, bool *done)
         return CN_OK;
     }
     if (run->own_txn) {
-        // A read-only transaction ends this way, or stays as its batches' view until the run is destroyed.
+        // A read-only transaction ends this way, or stays as the view of its batches until the run is destroyed.
         if (run->txn != run->view) txn_rollback(run->txn);
         run->txn = nullptr;
     }
@@ -1187,7 +1278,7 @@ static cn_status phase_exec(struct api_run *run, bool *done)
     return CN_OK;
 }
 
-/* COMMIT: a commit's end, committed or not; its outcome is the commit's status. */
+/* COMMIT: the end of a commit, committed or not. Its outcome is the commit's status. */
 static void commit_event(struct base_events *events, cn_status status, const struct cn_commit_info *info)
 {
     struct base_event event = {.version = 1,
@@ -1220,16 +1311,14 @@ static cn_status phase_commit(struct api_run *run, bool *done)
     if (status == CN_COMMIT_UNKNOWN) {
         txn_abandon(txn);
         run->txn_unknown = true;
-    } else {
-        txn_rollback(txn);
+        return commit_error(&run->error, status, false, run->commit.token);
     }
-    status = run_error(run, status, CN_PHASE_COMMIT);
-    if (status == CN_COMMIT_UNKNOWN) memcpy(run->error.token, run->commit.token, sizeof run->error.token);
-    return status;
+    txn_rollback(txn);
+    return run_error(run, status, CN_PHASE_COMMIT);
 }
 
-/* exec_ctx.commit_point: the writes so far commit as an autocommit statement's would, and the statement goes on in a
- * new transaction of its own. */
+/* exec_ctx.commit_point: the writes so far commit as those of an autocommit statement would, and the statement goes on
+ * in a new transaction of its own. */
 static cn_status run_commit_point(void *ctx)
 {
     struct api_run *run = ctx;
@@ -1248,7 +1337,7 @@ static cn_status run_commit_point(void *ctx)
     if (status == CN_COMMIT_UNKNOWN) {
         txn_abandon(txn);
         run->txn_unknown = true;
-        memcpy(run->error.token, run->commit.token, sizeof run->error.token);
+        (void)commit_error(&run->error, status, false, run->commit.token);
         return status;
     }
     if (status != CN_OK) {
@@ -1257,7 +1346,9 @@ static cn_status run_commit_point(void *ctx)
     }
     txn_end(txn);
     api_engine_maintain(run->engine);
-    status = txn_begin(ckpt_txn_mgr(run->engine->ckpt), TXN_AUTOCOMMIT, nullptr, run->engine->busy_timeout_ms, &run->txn);
+    // A gate would park this worker until the drain or the cleaner ran, which may need it: the statement goes on as
+    // its transactions already begun do.
+    status = api_engine_begin(run->engine, TXN_AUTOCOMMIT | TXN_CONTINUES, nullptr, &run->txn);
     if (status != CN_OK) {
         run->txn = nullptr;
         return base_error_set(&run->error, status, 0, "the statement's next transaction could not begin");
@@ -1269,7 +1360,7 @@ static cn_status run_commit_point(void *ctx)
     return exec_stmt_commit_resume(&run->exec);
 }
 
-/* The next batch for the host into ready; CN_EOF after the last. */
+/* Puts the next batch for the host into ready. CN_EOF after the last. */
 static cn_status run_deliver(struct api_run *run, bool *done)
 {
     if (run->ready.ptr == nullptr && run->streaming && !run->finished) return phase_exec(run, done);
@@ -1320,9 +1411,9 @@ static cn_status run_batch_out(struct api_run *run)
     return CN_OK;
 }
 
-/* Whether a request that has a batch for the host makes one more, so the next requests need no task. It doubles what a
- * request makes, stops once the request has taken AHEAD_NS, and holds more than the credit only in memory nobody
- * else asked for. */
+/* Whether a request that has a batch for the host makes one more, so that the next requests need no task. It doubles
+ * what a request makes, stops once the request has taken AHEAD_NS, and holds more than the credit only in memory nobody
+ * else has asked for. */
 static bool run_more(struct api_run *run)
 {
     enum : uint32_t { AHEAD_MAX = 8, AHEAD_NS = 200000 };
@@ -1352,9 +1443,31 @@ static cn_status run_next(struct api_run *run, bool *done)
     }
 }
 
+/* The values of a batch the host holds and the last batches of an ended statement take memory from the grant, and
+ * nothing resumes it for them. */
+static uint32_t run_keep(const struct api_run *run)
+{
+    return run->outstanding == 0 && (run->exec_open || run->spool_open) ? 0 : MEM_PARKED_SLABS;
+}
+
+/* Between two requests: the operators' memory to temp pages, then the unused grant to whoever waits. A failure is the
+ * next request's answer. */
+static void run_park(struct api_run *run)
+{
+    mem_runtime *mem = run->runtime->mem;
+    const uint32_t before = mem_grant_of(mem, run->account);
+    cn_status status = CN_OK;
+    for (bool done = !run->exec_open || run->late != CN_OK; !done && status == CN_OK;)
+        status = exec_stmt_park_step(&run->exec, &done);
+    if (status != CN_OK && status != CN_ERR_NO_FRAME) run->late = status;
+    // Under a shrink request a put takes its slab off the grant: the statement needs that one again too.
+    const uint32_t after = mem_grant_of(mem, run->account);
+    run->parked += (before > after ? before - after : 0) + mem_grant_park(mem, run->account, run_keep(run));
+}
+
 static enum sch_turn_result run_turn_body(void *state, struct sch_wait_desc *wait, cn_status *out);
 
-/* A turn of the statement, which buf and tmp charge their reads and temp writes to. */
+/* A turn of the statement, to which buf and tmp charge their reads and temp writes. */
 static enum sch_turn_result run_turn(void *state, struct sch_wait_desc *wait, cn_status *out)
 {
     struct base_obs *outer = base_obs_now;
@@ -1373,10 +1486,11 @@ static enum sch_turn_result run_turn_body(void *state, struct sch_wait_desc *wai
     bool done = false;
     cn_status status = CN_OK;
     run->ctx.wait = wait;
-    // A close, a release and the end of the result run whatever was cancelled.
+    // A close, a release, and the termination of the result run what was cancelled. A park serves another call: the
+    // cancel of that one is not this result's.
     if (run->op >= API_OP_CLOSE)
         atomic_store_explicit(&run->cancelled, 0, memory_order_release);
-    else if (sch_cancelled(run->owner))
+    else if (run->op != API_OP_PARK && sch_cancelled(run->owner))
         atomic_store_explicit(&run->cancelled, 1, memory_order_release);
     run_drain(run);
     switch (run->op) {
@@ -1402,10 +1516,14 @@ static enum sch_turn_result run_turn_body(void *state, struct sch_wait_desc *wai
     case API_OP_DESTROY:
         run_finish(run, CN_ERR_CANCELLED);
         run_drain(run);
-        if (run->view != nullptr) txn_rollback(run->view);
+        if (run->view != nullptr && view_leave(run->runtime, &run->view_link)) txn_rollback(run->view);
         run->view = nullptr;
         if (run->ctx.lobs != nullptr) exec_lobs_close(run->ctx.lobs);
         run->ctx.lobs = nullptr;
+        done = true;
+        break;
+    case API_OP_PARK:
+        run_park(run);
         done = true;
         break;
     case API_OP_CLOSE: run_finish(run, CN_ERR_CANCELLED); [[fallthrough]];
@@ -1415,11 +1533,15 @@ static enum sch_turn_result run_turn_body(void *state, struct sch_wait_desc *wai
     if (run->arena_open) plan_arena_unpin_all(&run->arena);
     if (status == CN_WAIT) return SCH_WAIT;
     if (status == CN_OK && !done) return SCH_AGAIN;
+    // Only a cancelled run goes on without the grant it gave back (run_unpark).
+    if (status == CN_ERR_NO_GRANT && run->op == API_OP_NEXT && run->parked != 0) status = CN_ERR_CANCELLED;
     if (status != CN_OK && status != CN_EOF && !(run->op == API_OP_NEXT && status == CN_ERR_RESULT_CREDIT)) {
         uint32_t phase = run->phase < PH_START     ? CN_PHASE_COMPILE
                          : run->phase == PH_COMMIT ? CN_PHASE_COMMIT
                                                    : CN_PHASE_RUNTIME;
         (void)run_error(run, status, phase);
+        // A position is a byte of the statement text; a reader's offset in its source is already in the message.
+        if (phase != CN_PHASE_COMPILE) run->error.position = UINT64_MAX;
         if (phase == CN_PHASE_RUNTIME) run_error_map(run);
         run_status_code(run);
         status = run->error.code;
@@ -1460,33 +1582,162 @@ static uint32_t conn_poll(void *ctx)
     return answer;
 }
 
-/* The statement's deadline, then the host's poll when its period is due: nonzero cancels the run. */
-static uint32_t run_poll(void *ctx)
+uint64_t api_deadline_ns(uint64_t start_ns, uint64_t timeout_ms)
 {
-    struct api_run *run = ctx;
+    if (timeout_ms == 0) return 0;
+    return timeout_ms >= (UINT64_MAX - start_ns) / 1000000u ? UINT64_MAX : start_ns + timeout_ms * 1000000u;
+}
+
+uint32_t api_poll_period(const struct api_conn *conn, uint64_t deadline_ns)
+{
+    const uint32_t period = conn->poll != nullptr ? conn->interrupt_ms : 50;
+    return deadline_ns != 0 && period > 10 ? 10 : period;
+}
+
+uint32_t api_poll(struct api_conn *conn, const struct sch_owner *owner, uint64_t deadline_ns, uint64_t *host_poll_ns,
+                  _Atomic uint32_t *cancelled)
+{
     const uint64_t now = os_now_monotonic_ns();
     uint32_t stop = 0;
-    if (run->deadline_ns != 0 && now >= run->deadline_ns) {
-        run->timed_out = true;
-        stop = 1;
-    } else if (run->conn->poll != nullptr && now >= run->host_poll_ns) {
-        run->host_poll_ns = now + (uint64_t)run->conn->interrupt_ms * 1000000u;
-        stop = conn_poll(run->conn);
+    if (deadline_ns != 0 && now >= deadline_ns) {
+        stop = API_POLL_TIMEOUT;
+    } else if (conn->poll != nullptr && now >= *host_poll_ns) {
+        *host_poll_ns = now + (uint64_t)conn->interrupt_ms * 1000000u;
+        if (conn_poll(conn) != 0) stop = 1;
     }
     // cn_cancel sets the owner's word, which a turn reads only when it starts.
-    if (sch_cancelled(run->owner)) stop = 1;
+    if (stop == 0 && sch_cancelled(owner)) stop = 1;
     // The turn in progress reads this word, so one long step (a function building a large value) ends too.
-    if (stop != 0) atomic_store_explicit(&run->cancelled, 1, memory_order_release);
+    if (stop != 0) atomic_store_explicit(cancelled, 1, memory_order_release);
     return stop;
 }
 
-/* Host thread: one operation of the run as a worker task; then the slabs of batches released meanwhile go back. */
+static uint32_t run_poll(void *ctx)
+{
+    struct api_run *run = ctx;
+    const uint32_t stop = api_poll(run->conn, run->owner, run->deadline_ns, &run->host_poll_ns, &run->cancelled);
+    if (stop == API_POLL_TIMEOUT) run->timed_out = true;
+    return stop;
+}
+
+/* Whether a park could take slabs: a parked result has some again once the host releases its batches. */
+static bool run_has_spare(struct api_run *run)
+{
+    if (run->parked == 0) return true;
+    lists_lock(run);
+    const bool released = run->released != nullptr;
+    lists_unlock(run);
+    mem_runtime *mem = run->runtime->mem;
+    return released || mem_grant_of(mem, run->account) > mem_used_of(mem, run->account) + run_keep(run);
+}
+
+enum park_sweep : uint8_t { SWEEP_GAVE, SWEEP_NOTHING, SWEEP_UNSURE };
+
+/* Parks the first idle result that gives slabs back; SWEEP_NOTHING if no idle result of conn has any left. One sweep at
+ * a time. */
+static enum park_sweep api_results_park(struct api_runtime *runtime, const struct api_conn *conn)
+{
+    uint32_t turn = atomic_load_explicit(&runtime->park_turn, memory_order_relaxed);
+    if ((turn & 1) != 0 || !atomic_compare_exchange_strong_explicit(&runtime->park_turn, &turn, turn + 1,
+                                                                    memory_order_acquire, memory_order_relaxed))
+        return SWEEP_UNSURE;
+    struct api_run *run = nullptr;
+    enum park_sweep sweep = SWEEP_NOTHING;
+    for (uint32_t slot = 0; sweep != SWEEP_GAVE && (run = api_acquire_from(runtime, CN_KIND_RESULT, &slot)) != nullptr;
+         slot++) {
+        if (run_try_lock(run)) {
+            if (run_has_spare(run)) {
+                struct sch_request request = {.turn = run_turn, .state = run, .owner = run->owner};
+                const uint32_t parked = run->parked;
+                run->op = API_OP_PARK;
+                if (sch_request_run(runtime->sch, &request, 0, nullptr, nullptr) != CN_OK)
+                    sweep = SWEEP_UNSURE;
+                else if (run->parked != parked)
+                    sweep = SWEEP_GAVE;
+            }
+            run_unlock(run);
+        } else if (run->conn == conn) {
+            sweep = SWEEP_UNSURE;
+        }
+        api_release(runtime, slot);
+    }
+    atomic_store_explicit(&runtime->park_turn, turn + 2, memory_order_release);
+    os_unpark_all(&runtime->park_turn);
+    return sweep;
+}
+
+bool api_admission_wait(struct api_runtime *runtime, const struct api_conn *conn, const struct mem_admission *queue,
+                        uint64_t since_ns)
+{
+    enum : uint64_t { ADMIT_PARK_NS = 10000000 };
+    enum park_sweep sweep = SWEEP_UNSURE;
+    if (os_now_monotonic_ns() - since_ns >= ADMIT_PARK_NS) sweep = api_results_park(runtime, conn);
+    if (sweep == SWEEP_GAVE) return false;
+    os_park(queue->word, queue->value, 10);
+    return sweep == SWEEP_NOTHING;
+}
+
+static const char *admit_text(cn_status status)
+{
+    return status == CN_ERR_BUSY ? "other statements hold the memory: read or close their results"
+                                 : "no memory grant for the statement";
+}
+
+static cn_status run_admit(struct api_runtime *runtime, const struct api_conn *conn, struct base_events *events,
+                           uint32_t exact, mem_account *account, uint32_t *grant);
+
+/* Under the run's lock, which the wait gives up: the grant a parked run gave back, admitted as a new statement's is. */
+static cn_status run_unpark(struct api_run *run)
+{
+    mem_runtime *mem = run->runtime->mem;
+    while (run->parked != 0 && (run->exec_open || run->spool_open)) {
+        const uint32_t missing = run->parked;
+        mem_account account = 0;
+        uint32_t grant = 0;
+        run_unlock(run);
+        const cn_status status = run_admit(run->runtime, run->conn, run->engine->events, missing, &account, &grant);
+        run_lock(run);
+        // A cancelled run answers through its task, which needs none.
+        if (status == CN_ERR_CANCELLED) return CN_OK;
+        if (status != CN_OK) return base_error_set(&run->error, status, 0, admit_text(status));
+        // Another call may have resumed, parked or closed it meanwhile.
+        if (run->parked == missing && (run->exec_open || run->spool_open)) {
+            mem_grant_join(mem, run->account, account);
+            run->parked = 0;
+        } else {
+            mem_account_close(mem, account);
+        }
+    }
+    return CN_OK;
+}
+
+cn_status api_run_resume(struct api_run *run)
+{
+    run_lock(run);
+    return run_unpark(run);
+}
+
+void api_run_unlock(struct api_run *run)
+{
+    run_unlock(run);
+}
+
+/* Host thread: runs one operation of the run as a worker task, then gives back the slabs of the batches released
+ * meanwhile. */
 static cn_status run_task(struct api_run *run, uint8_t op, bool interruptible)
 {
     struct api_conn *conn = run->conn;
     struct sch_request request = {.turn = run_turn, .state = run, .owner = run->owner};
     run_lock(run);
-    // The last request closed the slot; its slab and the bytes not yet taken stay (0 is the slab with the worker).
+    if (op == API_OP_NEXT) {
+        const cn_status resumed = run_unpark(run);
+        if (resumed != CN_OK) {
+            run_unlock(run);
+            return resumed;
+        }
+    }
+    // The last request closed the slot. Its slab and the bytes not yet taken stay (0 means the slab is with the
+    // worker).
     if (run->handoff.slab.ptr != nullptr) {
         atomic_store_explicit(&run->handoff.word, 0, memory_order_relaxed);
         request.handoff = &run->handoff;
@@ -1495,21 +1746,18 @@ static cn_status run_task(struct api_run *run, uint8_t op, bool interruptible)
     }
     run->op = op;
     run->request_ns = os_now_monotonic_ns();
-    // A timeout polls at most every 10 ms, or at the host's period when that is shorter; cn_cancel reaches a long
-    // turn through the poll within 50 ms.
-    uint32_t period = conn->poll != nullptr ? conn->interrupt_ms : 50;
-    if (run->deadline_ns != 0 && period > 10) period = 10;
+    const uint32_t period = api_poll_period(conn, run->deadline_ns);
     cn_status status = interruptible && period != 0
                            ? sch_request_run(run->runtime->sch, &request, period, run_poll, run)
                            : sch_request_run(run->runtime->sch, &request, 0, nullptr, nullptr);
-    // Cleanup must run even when task admission was temporarily full.
+    // Cleanup even if admission was temporarily full.
     while (!interruptible && status == CN_ERR_BUSY && atomic_load(&request.host_word) == 0)
         status = sch_request_run(run->runtime->sch, &request, 0, nullptr, nullptr);
     if (status == CN_ERR_BUSY && atomic_load(&request.host_word) == 0)
         base_error_set(&run->error, status, 0, "no scheduler slot for the statement");
     if (status == CN_ERR_CANCELLED && run->timed_out)
         base_error_set(&run->error, CN_ERR_CANCELLED, 0, "the statement ran past its CN_STMT_TIMEOUT_MS");
-    // A failed host read cancels the task; the statement fails with the host's error.
+    // A failed host read cancels the task, and the statement fails with the host's error.
     if (status != CN_OK && run->host.failed != CN_OK) {
         status = run->host.failed;
         base_error_set(&run->error, status, 0, "a host source's read failed");
@@ -1529,7 +1777,7 @@ static cn_status run_task(struct api_run *run, uint8_t op, bool interruptible)
     return status;
 }
 
-/* GRANT_WAIT: an admission that waited, once it is given or refused. */
+/* GRANT_WAIT: an admission that waited, reported once it is given or refused. */
 static void grant_wait_event(struct base_events *events, uint64_t waited_from, uint32_t want, cn_status status)
 {
     const uint64_t now = os_now_monotonic_ns();
@@ -1543,25 +1791,27 @@ static void grant_wait_event(struct base_events *events, uint64_t waited_from, u
     base_event_emit(events, &event);
 }
 
-/* A grant for one execution, waiting in the admission queue on the host thread. */
+/* A grant for one execution, of exact slabs unless 0; waits in the admission queue on host thread. */
 static cn_status run_admit(struct api_runtime *runtime, const struct api_conn *conn, struct base_events *events,
-                           mem_account *account, uint32_t *grant)
+                           uint32_t exact, mem_account *account, uint32_t *grant)
 {
     struct mem_admission queue = {0};
     uint64_t waited_from = 0;
-    uint32_t want = mem_admit_preview(runtime->mem, MEM_STATEMENT_MIN_SLABS, API_RUN_WANT);
-    if (want < API_RUN_WANT) {
+    bool swept = false;
+    const uint32_t busy_ms = conn_engine(runtime, conn)->busy_timeout_ms;
+    uint32_t want = exact != 0 ? exact : run_want(runtime->mem);
+    if (exact == 0 && want < API_RUN_WANT) {
         exec_adj_evict(&conn_engine(runtime, conn)->adjacency);
-        want = mem_admit_preview(runtime->mem, MEM_STATEMENT_MIN_SLABS, API_RUN_WANT);
+        want = run_want(runtime->mem);
     }
-    if (want < MEM_STATEMENT_MIN_SLABS) want = MEM_STATEMENT_MIN_SLABS;
     for (;;) {
-        cn_status status = mem_admit(runtime->mem, want, want, 0, &queue, account);
-        if (status == CN_ERR_MEMORY_LIMIT && want > MEM_STATEMENT_MIN_SLABS) {
+        cn_status status = mem_admit(runtime->mem, want, want, exact != 0 ? MEM_ADMIT_RESUME : 0, &queue, account);
+        if (status == CN_ERR_MEMORY_LIMIT && exact == 0 && want > MEM_STATEMENT_MIN_SLABS) {
             want = MEM_STATEMENT_MIN_SLABS; // other holders took what the preview saw
             continue;
         }
         *grant = want;
+        if (status == CN_OK) mem_account_owner(runtime->mem, *account, conn);
         if (status != CN_WAIT && waited_from != 0) grant_wait_event(events, waited_from, want, status);
         if (status != CN_WAIT) return status;
         if (waited_from == 0) waited_from = os_now_monotonic_ns();
@@ -1570,7 +1820,19 @@ static cn_status run_admit(struct api_runtime *runtime, const struct api_conn *c
             if (waited_from != 0) grant_wait_event(events, waited_from, want, CN_ERR_CANCELLED);
             return CN_ERR_CANCELLED;
         }
-        os_park(queue.word, queue.value, 10);
+        // The thread that waits here is the one that reads or closes the results of its connection.
+        const bool blocked = swept && mem_admit_blocked(runtime->mem, &queue, want, conn);
+        if (blocked && exact == 0 && want > MEM_STATEMENT_MIN_SLABS) {
+            want = MEM_STATEMENT_MIN_SLABS;
+            continue;
+        }
+        // Results the host neither reads nor closes keep the slabs they are parked on, so the wait is bounded.
+        if (blocked || (busy_ms != UINT32_MAX && os_now_monotonic_ns() - waited_from >= (uint64_t)busy_ms * 1000000)) {
+            mem_admit_cancel(runtime->mem, &queue);
+            grant_wait_event(events, waited_from, want, CN_ERR_BUSY);
+            return CN_ERR_BUSY;
+        }
+        swept = api_admission_wait(runtime, conn, &queue, waited_from);
     }
 }
 
@@ -1597,7 +1859,7 @@ static void run_free(struct api_run *run)
     if (!retired) mem_account_close(runtime->mem, account); // a retired account closed at its last put
 }
 
-/* A run of stmt with its account, owner and statement context; no task has run yet. */
+/* A run of stmt with its account, owner and statement context. No task has run yet. */
 static cn_status run_new(struct api_runtime *runtime, struct api_stmt *stmt, struct api_run **out,
                          struct base_error *error)
 {
@@ -1606,8 +1868,8 @@ static cn_status run_new(struct api_runtime *runtime, struct api_stmt *stmt, str
     mem_chunk chunk = {0};
     void *object = nullptr;
     *out = nullptr;
-    cn_status status = run_admit(runtime, stmt->conn, stmt->engine->events, &account, &grant);
-    if (status != CN_OK) return base_error_set(error, status, 0, "no memory grant for the statement");
+    cn_status status = run_admit(runtime, stmt->conn, stmt->engine->events, 0, &account, &grant);
+    if (status != CN_OK) return base_error_set(error, status, 0, admit_text(status));
     status = mem_chunk_init(runtime->mem, account, &chunk);
     if (status == CN_OK) status = mem_chunk_alloc(&chunk, sizeof(struct api_run), 16, &object);
     if (status != CN_OK) {
@@ -1638,6 +1900,7 @@ static cn_status run_new(struct api_runtime *runtime, struct api_stmt *stmt, str
                 .cancel = &run->cancelled,
                 .error = &run->error,
                 .events = run->engine->events},
+        .counts = run->counts,
         .sch = runtime->sch,
         .arena = &run->arena,
         .vals = &run->vals,
@@ -1646,7 +1909,7 @@ static cn_status run_new(struct api_runtime *runtime, struct api_stmt *stmt, str
         .host_source = run_host_source,
         .host_sink = run_host_sink,
         .param_ctx = run,
-        // A host vetted a template's text; a restricted connection's own text reaches no file.
+        // A host vetted the text of a template, while a restricted connection's own text reaches no file.
         .fs = atomic_load_explicit(&stmt->conn->restrict_mode, memory_order_acquire) != 0 && !stmt->from_template
                   ? &run->engine->no_fs
                   : &run->engine->fs,
@@ -1667,7 +1930,8 @@ static cn_status run_new(struct api_runtime *runtime, struct api_stmt *stmt, str
     return CN_OK;
 }
 
-/* The values bound now, copied so a later bind changes only the next execution, and their types for the compile. */
+/* The values bound now, copied so that a later bind changes only the next execution, and their types for the
+ * compile. */
 static cn_status run_params_snapshot(struct api_run *run)
 {
     const struct api_stmt *stmt = run->stmt;
@@ -1678,9 +1942,9 @@ static cn_status run_params_snapshot(struct api_run *run)
     run->n_params = stmt->n_params;
     for (uint32_t i = 0; i < stmt->n_params; i++) {
         API_PARAM(run, i) = API_PARAM(stmt, i);
-        // The run takes a bound Arrow stream: it is read once.
+        // The run takes a bound Arrow stream, because it can be read only once.
         if (API_PARAM(stmt, i).host_kind == API_HOST_ARROW) API_PARAM(run->stmt, i).host.arrow.release = nullptr;
-        // Parameter i has entry i; an unbound one has no type.
+        // Parameter i has entry i. An unbound one has no type.
         *(struct lang_param *)api_table_at(&run->param_types, i) = (struct lang_param){0};
         run->types.n = i + 1;
         if (API_PARAM(stmt, i).value == nullptr) continue;
@@ -1696,47 +1960,9 @@ static cn_status run_params_snapshot(struct api_run *run)
     run->types.pages = (const struct lang_param *const *)run->param_types.pages;
     run->types.per_page = run->param_types.per_page;
     for (uint32_t i = 0; i < stmt->n_params; i++)
-        if (API_PARAM(stmt, i).host_kind != API_HOST_NONE) {
-            run->ctx.handoff = &run->handoff;
+        if (API_PARAM(stmt, i).host_kind != API_HOST_NONE)
             return sch_handoff_init(run->runtime->mem, run->account, &run->handoff);
-        }
     return CN_OK;
-}
-
-/* Entry of a call on a statement or result handle: the runtime, a reference, and the connection's one call. */
-struct call {
-    struct api_runtime *runtime;
-    void *object;
-    struct api_conn *conn;
-    uint32_t slot;
-};
-
-static cn_status call_begin(struct call *call, uint64_t handle, uint8_t kind, struct base_error *error)
-{
-    *call = (struct call){.slot = api_slot_of(handle)};
-    cn_status status = api_enter(&call->runtime);
-    if (status != CN_OK)
-        return base_error_set(error, status, 0, "no open database runs in this process, or a wrong thread called");
-    status = api_acquire(call->runtime, handle, kind, &call->object);
-    if (status == CN_OK) {
-        call->conn = kind == CN_KIND_CONN   ? call->object
-                     : kind == CN_KIND_STMT ? ((struct api_stmt *)call->object)->conn
-                                            : ((struct api_run *)call->object)->conn;
-        status = api_call_begin(call->conn);
-        if (status != CN_OK) api_release(call->runtime, call->slot);
-    }
-    if (status == CN_OK) return CN_OK;
-    api_leave();
-    return base_error_set(error, status, 0,
-                          status == CN_ERR_BUSY_CONNECTION ? "another call runs on this connection"
-                                                           : "the handle is closed");
-}
-
-static void call_end(struct call *call)
-{
-    api_call_end(call->conn);
-    api_release(call->runtime, call->slot);
-    api_leave();
 }
 
 cn_status api_text_copy(void *ctx, uint64_t offset, uint8_t *dst, uint32_t n)
@@ -1746,8 +1972,8 @@ cn_status api_text_copy(void *ctx, uint64_t offset, uint8_t *dst, uint32_t n)
     return CN_OK;
 }
 
-cn_status api_stmt_compile(struct api_runtime *runtime, struct api_conn *conn, uint32_t conn_slot, uint32_t lang,
-                           uint32_t flags, uint64_t len, api_text_fill_fn *fill, void *fill_ctx, struct tmp_stream *tail,
+cn_status api_stmt_compile(struct api_runtime *runtime, struct api_conn *conn, uint32_t lang, uint32_t flags,
+                           uint64_t len, api_text_fill_fn *fill, void *fill_ctx, struct tmp_stream *tail,
                            struct api_stmt **out, struct base_error *error)
 {
     *out = nullptr;
@@ -1762,14 +1988,14 @@ cn_status api_stmt_compile(struct api_runtime *runtime, struct api_conn *conn, u
     cn_status status = pieces > MEM_CHUNK_ALLOC_MAX / sizeof(uint8_t *) ? CN_ERR_MEMORY_LIMIT : CN_OK;
     if (status != CN_OK) base_error_set(error, status, 0, "the statement text is larger than the memory limit allows");
     if (status == CN_OK) {
-        status = api_account_open(runtime, 1, want, &account);
+        status = api_account_open(runtime, conn_engine(runtime, conn)->busy_timeout_ms, conn, 1, want, &account);
+        if (status == CN_OK) mem_account_owner(runtime->mem, account, conn);
         if (status == CN_OK) status = mem_chunk_init(runtime->mem, account, &chunk);
         if (status == CN_OK) status = mem_chunk_alloc(&chunk, sizeof *stmt, 8, &object);
         if (status == CN_OK) {
             stmt = object;
             *stmt = (struct api_stmt){.conn = conn,
                                       .engine = conn_engine(runtime, conn),
-                                      .conn_slot = conn_slot,
                                       .lang = lang,
                                       .flags = flags,
                                       .account = account,
@@ -1791,7 +2017,10 @@ cn_status api_stmt_compile(struct api_runtime *runtime, struct api_conn *conn, u
         }
         if (status != CN_OK)
             status = base_error_set(error, status == CN_ERR_NO_GRANT ? CN_ERR_MEMORY_LIMIT : status, 0,
-                                    "no memory for the statement");
+                                    status == CN_ERR_BUSY        ? "other statements hold the memory: read or close "
+                                                                   "their results"
+                                    : status == CN_ERR_CANCELLED ? "the statement was cancelled"
+                                                                 : "no memory for the statement");
     }
     if (status == CN_OK) {
         if (tail) {
@@ -1802,7 +2031,7 @@ cn_status api_stmt_compile(struct api_runtime *runtime, struct api_conn *conn, u
         status = run_new(runtime, stmt, &run, error);
     }
     if (status == CN_OK) {
-        // Names bind against the open transaction's snapshot, or a snapshot of their own.
+        // Names bind against the snapshot of the open transaction, or against a snapshot of their own.
         run->txn = conn->txn;
         if (run->txn == nullptr) {
             status = txn_begin(ckpt_txn_mgr(stmt->engine->ckpt), TXN_READ_ONLY, nullptr, stmt->engine->busy_timeout_ms,
@@ -1835,7 +2064,7 @@ cn_status cn_prepare(cn_conn handle, uint32_t lang, const char *text, uint64_t l
                      cn_error *err)
 {
     struct base_error error;
-    struct call call;
+    struct api_call call;
     base_error_set(&error, CN_OK, 0, nullptr);
     if (out == nullptr || (text == nullptr && len != 0) || (flags & ~(CN_EXPLAIN | CN_PROFILE)) != 0) {
         base_error_set(&error, CN_ERR_ARGUMENT, 0,
@@ -1843,7 +2072,7 @@ cn_status cn_prepare(cn_conn handle, uint32_t lang, const char *text, uint64_t l
         return api_error_out(err, &error);
     }
     out->v = 0;
-    if (call_begin(&call, handle.v, CN_KIND_CONN, &error) != CN_OK) return api_error_out(err, &error);
+    if (api_call_open(&call, handle.v, CN_KIND_CONN, &error) != CN_OK) return api_error_out(err, &error);
     struct api_runtime *runtime = call.runtime;
     struct api_conn *conn = call.conn;
     atomic_store_explicit(&conn->state, CN_PROGRESS_COMPILING, memory_order_relaxed);
@@ -1858,7 +2087,7 @@ cn_status cn_prepare(cn_conn handle, uint32_t lang, const char *text, uint64_t l
     struct api_stmt *stmt = nullptr;
     struct api_text source = {.bytes = text};
     if (status == CN_OK)
-        status = api_stmt_compile(runtime, conn, call.slot, lang, flags, len, api_text_copy, &source, nullptr, &stmt, &error);
+        status = api_stmt_compile(runtime, conn, lang, flags, len, api_text_copy, &source, nullptr, &stmt, &error);
     if (status == CN_OK) {
         status = api_handle_new(runtime, CN_KIND_STMT, stmt, call.slot, &out->v);
         if (status != CN_OK) {
@@ -1866,7 +2095,7 @@ cn_status cn_prepare(cn_conn handle, uint32_t lang, const char *text, uint64_t l
             base_error_set(&error, status, 0, "the handle table is full");
         }
     }
-    call_end(&call);
+    api_call_close(&call);
     return api_error_out(err, &error);
 }
 
@@ -1876,10 +2105,9 @@ void api_stmt_destroy(struct api_runtime *runtime, void *object)
     mem_account account = stmt->account;
     mem_chunk chunk = stmt->chunk;
     api_text_drop(stmt->engine, &stmt->tail);
+    api_graph_clear(runtime, &stmt->operation);
     api_writer_stmt_destroy(runtime, stmt);
-    for (uint32_t i = 0; i < stmt->n_params; i++)
-        if (API_PARAM(stmt, i).host_kind == API_HOST_ARROW && API_PARAM(stmt, i).host.arrow.release != nullptr)
-            API_PARAM(stmt, i).host.arrow.release(&API_PARAM(stmt, i).host.arrow);
+    for (uint32_t i = 0; i < stmt->n_params; i++) api_param_unhost(&API_PARAM(stmt, i));
     mem_chunk_deinit(&chunk);
     mem_account_close(runtime->mem, account);
 }
@@ -1889,49 +2117,69 @@ cn_status cn_stmt_close(cn_stmt stmt)
     return api_handle_close(stmt.v, CN_KIND_STMT, nullptr);
 }
 
+cn_status cn_stmt_set_text(cn_stmt handle, uint32_t option, const char *text, uint64_t len, cn_error *err)
+{
+    struct base_error error;
+    struct api_call call;
+    base_error_set(&error, CN_OK, 0, nullptr);
+    if (option != CN_STMT_GRAPHQL_OPERATION || (text == nullptr && len != 0)) {
+        base_error_set(&error, CN_ERR_ARGUMENT, 0, "the option is unknown, or text is null with a length");
+        return api_error_out(err, &error);
+    }
+    if (api_call_open(&call, handle.v, CN_KIND_STMT, &error) != CN_OK) return api_error_out(err, &error);
+    struct api_stmt *stmt = call.object;
+    if (stmt->lang != CN_LANG_GRAPHQL) {
+        base_error_set(&error, CN_ERR_ARGUMENT, 0, "only a GraphQL statement has an operation to name");
+    } else {
+        struct api_graph_name name = {0};
+        struct api_text source = {.bytes = text};
+        cn_status status =
+            len == 0 ? CN_OK
+                     : name_save(call.runtime, stmt->engine->busy_timeout_ms, len, api_text_copy, &source, &name);
+        if (status == CN_OK) {
+            api_graph_clear(call.runtime, &stmt->operation);
+            stmt->operation = name;
+            stmt->plan.valid = false;
+        } else {
+            api_graph_clear(call.runtime, &name);
+            base_error_set(&error, status, 0, "no memory for the operation's name");
+        }
+    }
+    api_call_close(&call);
+    return api_error_out(err, &error);
+}
+
 cn_status api_stmt_plan_has(cn_stmt handle, uint16_t op, bool *out)
 {
     struct api_runtime *runtime = nullptr;
     void *object = nullptr;
-    CN_TRY(api_enter(&runtime));
-    cn_status status = api_acquire(runtime, handle.v, CN_KIND_STMT, &object);
-    if (status == CN_OK) {
-        const uint64_t *ops = ((struct api_stmt *)object)->ops;
-        *out = op < 128 && (ops[op / 64] >> (op % 64) & 1) != 0;
-        api_release(runtime, api_slot_of(handle.v));
-    }
-    api_leave();
-    return status;
+    CN_TRY(api_object_begin(handle.v, CN_KIND_STMT, nullptr, &runtime, &object, nullptr));
+    const uint64_t *ops = ((struct api_stmt *)object)->ops;
+    *out = op < 128 && (ops[op / 64] >> (op % 64) & 1) != 0;
+    api_object_end(runtime, handle.v);
+    return CN_OK;
 }
 
 cn_status api_stmt_compiles(cn_stmt handle, uint64_t *out)
 {
     struct api_runtime *runtime = nullptr;
     void *object = nullptr;
-    CN_TRY(api_enter(&runtime));
-    cn_status status = api_acquire(runtime, handle.v, CN_KIND_STMT, &object);
-    if (status == CN_OK) {
-        *out = ((struct api_stmt *)object)->compiles;
-        api_release(runtime, api_slot_of(handle.v));
-    }
-    api_leave();
-    return status;
+    CN_TRY(api_object_begin(handle.v, CN_KIND_STMT, nullptr, &runtime, &object, nullptr));
+    *out = ((struct api_stmt *)object)->compiles;
+    api_object_end(runtime, handle.v);
+    return CN_OK;
 }
 
 cn_status api_stmt_temp_extents(cn_stmt handle, uint64_t *out)
 {
     struct api_runtime *runtime = nullptr;
     void *object = nullptr;
-    CN_TRY(api_enter(&runtime));
-    cn_status status = api_acquire(runtime, handle.v, CN_KIND_STMT, &object);
-    if (status == CN_OK) {
-        struct tmp_stats stats;
-        tmp_space_stats(((struct api_stmt *)object)->engine->temp, &stats);
-        *out = stats.extents_used;
-        api_release(runtime, api_slot_of(handle.v));
-    }
-    api_leave();
-    return status;
+    CN_TRY(api_object_begin(handle.v, CN_KIND_STMT, nullptr, &runtime, &object, nullptr));
+    struct tmp_stats stats;
+    tmp_space_stats(((struct api_stmt *)object)->engine->temp, &stats);
+    *out = stats.extents_used;
+    api_object_end(runtime, handle.v);
+    return CN_OK;
 }
 
 cn_status cn_stmt_param_count(cn_stmt handle, uint32_t *n)
@@ -1940,14 +2188,10 @@ cn_status cn_stmt_param_count(cn_stmt handle, uint32_t *n)
     void *object = nullptr;
     if (n == nullptr) return CN_ERR_ARGUMENT;
     *n = 0;
-    CN_TRY(api_enter(&runtime));
-    cn_status status = api_acquire(runtime, handle.v, CN_KIND_STMT, &object);
-    if (status == CN_OK) {
-        *n = ((struct api_stmt *)object)->n_params;
-        api_release(runtime, api_slot_of(handle.v));
-    }
-    api_leave();
-    return status;
+    CN_TRY(api_object_begin(handle.v, CN_KIND_STMT, nullptr, &runtime, &object, nullptr));
+    *n = ((struct api_stmt *)object)->n_params;
+    api_object_end(runtime, handle.v);
+    return CN_OK;
 }
 
 cn_status cn_stmt_param_name(cn_stmt handle, uint32_t index, uint64_t offset, char *buf, uint32_t cap, uint32_t *n,
@@ -1958,19 +2202,16 @@ cn_status cn_stmt_param_name(cn_stmt handle, uint32_t index, uint64_t offset, ch
     if (n == nullptr || (buf == nullptr && cap != 0)) return CN_ERR_ARGUMENT;
     *n = 0;
     if (len != nullptr) *len = 0;
-    CN_TRY(api_enter(&runtime));
-    cn_status status = api_acquire(runtime, handle.v, CN_KIND_STMT, &object);
-    if (status == CN_OK) {
-        const struct api_stmt *stmt = object;
-        if (index >= stmt->n_params || offset > API_PARAM(stmt, index).name.len) {
-            status = CN_ERR_ARGUMENT;
-        } else {
-            *n = api_pieces_copy(&API_PARAM(stmt, index).name, offset, (uint8_t *)buf, cap);
-            if (len != nullptr) *len = API_PARAM(stmt, index).name.len;
-        }
-        api_release(runtime, api_slot_of(handle.v));
+    cn_status status = api_object_begin(handle.v, CN_KIND_STMT, nullptr, &runtime, &object, nullptr);
+    if (status != CN_OK) return status;
+    const struct api_stmt *stmt = object;
+    if (index >= stmt->n_params || offset > API_PARAM(stmt, index).name.len) {
+        status = CN_ERR_ARGUMENT;
+    } else {
+        *n = api_pieces_copy(&API_PARAM(stmt, index).name, offset, (uint8_t *)buf, cap);
+        if (len != nullptr) *len = API_PARAM(stmt, index).name.len;
     }
-    api_leave();
+    api_object_end(runtime, handle.v);
     return status;
 }
 
@@ -1989,14 +2230,14 @@ static cn_status bind_write(struct val_sink *sink, const uint8_t *bytes, uint32_
     return CN_OK;
 }
 
-/* Stores the encoding of value, or what encode writes, as the bound value of the parameter name, or of the parameter
- * at index when index is not API_PARAM_BY_NAME. */
-static cn_status stmt_bind(cn_stmt handle, const char *name, uint64_t name_len, uint32_t index, const val_ref *value,
+/* What encode writes becomes the bound value of the parameter name (or at index if
+ * index is not API_PARAM_BY_NAME), or the parameter at index. */
+static cn_status stmt_bind(cn_stmt handle, const char *name, uint64_t name_len, uint32_t index,
                            cn_status (*encode)(void *ctx, struct val_sink *sink), void *encode_ctx)
 {
-    struct call call;
+    struct api_call call;
     if (name == nullptr && name_len != 0) return CN_ERR_ARGUMENT;
-    CN_TRY(call_begin(&call, handle.v, CN_KIND_STMT, nullptr));
+    CN_TRY(api_call_open(&call, handle.v, CN_KIND_STMT, nullptr));
     struct api_stmt *stmt = call.object;
     cn_status status = CN_ERR_ARGUMENT;
     for (uint32_t i = 0; i < stmt->n_params; i++) {
@@ -2005,7 +2246,7 @@ static cn_status stmt_bind(cn_stmt handle, const char *name, uint64_t name_len, 
             continue;
         uint8_t staged[API_PARAM_BYTES];
         struct bind_sink sink = {.base.write = bind_write, .bytes = staged};
-        status = encode != nullptr ? encode(encode_ctx, &sink.base) : val_encode(value, &sink.base);
+        status = encode(encode_ctx, &sink.base);
         if (status != CN_OK) break;
         if (param->value == nullptr) {
             void *room = nullptr;
@@ -2013,30 +2254,21 @@ static cn_status stmt_bind(cn_stmt handle, const char *name, uint64_t name_len, 
             if (status != CN_OK) break;
             param->value = room;
         }
+        api_param_unhost(param);
         api_lobs_rebind(call.runtime, stmt, i);
         memcpy(param->value, staged, sink.len);
         param->value_len = sink.len;
         param->n_literals = 0;
         break;
     }
-    call_end(&call);
+    api_call_close(&call);
     return status;
 }
 
 enum : uint32_t { BIND_PIECE = 65536 };
 
-cn_status api_stmt_account(cn_stmt handle, mem_runtime **runtime, mem_account *account)
-{
-    struct call call;
-    CN_TRY(call_begin(&call, handle.v, CN_KIND_STMT, nullptr));
-    *runtime = call.runtime->mem;
-    *account = ((struct api_stmt *)call.object)->account;
-    call_end(&call);
-    return CN_OK;
-}
-
-/* A string or bytes above the inline limit, or a decimal or vector that may pass it: its encoding would not fit the
- * staged bind, so the statement's value writer takes it, a string or bytes in pieces. */
+/* A value whose encoding would not fit in the staged bind, or an RDF literal, whose datatype id the writer locates: the
+ * statement's value writer takes it, a string or bytes in pieces. */
 static cn_status bind_streamed(cn_stmt handle, const char *name, uint64_t name_len, uint32_t index,
                                const cn_value *value)
 {
@@ -2057,17 +2289,6 @@ static cn_status bind_streamed(cn_stmt handle, const char *name, uint64_t name_l
     return status;
 }
 
-/* An RDF literal goes through the statement's value writer, which records where its datatype id goes. */
-static cn_status bind_literal(cn_stmt handle, const char *name, uint64_t name_len, const cn_value *literal)
-{
-    cn_value_writer writer;
-    CN_TRY(cn_bind_value_begin(handle, name, name_len, &writer));
-    cn_status status = cn_value_writer_scalar(writer, literal);
-    if (status == CN_OK) status = cn_value_writer_end(writer);
-    if (status != CN_OK) (void)cn_value_writer_close(writer);
-    return status;
-}
-
 static cn_status value_encode(void *ctx, struct val_sink *sink)
 {
     return api_value_encode(ctx, sink);
@@ -2079,13 +2300,14 @@ cn_status cn_bind_value(cn_stmt handle, const char *name, uint64_t name_len, con
     bool text = value->type == CN_TYPE_STRING || value->type == CN_TYPE_BYTES;
     if (text && !(value->flags & CN_VALUE_LARGE) && value->u.bytes.len > FMT_INLINE_VALUE_MAX)
         return bind_streamed(handle, name, name_len, API_PARAM_BY_NAME, value);
-    // 2,000 digits take 223 limbs, 892 bytes; a vector's head takes 5.
+    // 2,000 digits take 223 limbs, or 892 bytes. The head of a vector takes 5.
     if (value->flags == 0 && ((value->type == CN_TYPE_DECIMAL && value->u.decimal.digits_len > 2000) ||
                               (value->type == CN_TYPE_VECTOR && (uint64_t)value->u.vector.dim * 8 > 990)))
         return bind_streamed(handle, name, name_len, API_PARAM_BY_NAME, value);
-    if (value->type == CN_TYPE_RDF_TERM && value->u.term.kind == CN_RDF_LITERAL)
-        return bind_literal(handle, name, name_len, value);
-    return stmt_bind(handle, name, name_len, API_PARAM_BY_NAME, nullptr, value_encode, (void *)(uintptr_t)value);
+    if (value->type == CN_TYPE_RDF_TERM &&
+        (value->u.term.kind == CN_RDF_LITERAL || value->u.term.lexical_len > FMT_INLINE_VALUE_MAX))
+        return bind_streamed(handle, name, name_len, API_PARAM_BY_NAME, value);
+    return stmt_bind(handle, name, name_len, API_PARAM_BY_NAME, value_encode, (void *)(uintptr_t)value);
 }
 
 struct bind_text {
@@ -2135,7 +2357,7 @@ static cn_status bind_text_encode(void *ctx, struct val_sink *sink)
         const uint8_t *p = bind->text.ptr;
         for (unsigned i = 0; i < 16; i++) {
             if ((i == 4 || i == 6 || i == 8 || i == 10) && *p++ != '-') return CN_ERR_ARGUMENT;
-            int hi = api_hex_digit(p[0]), lo = api_hex_digit(p[1]);
+            int hi = base_hex_digit(p[0]), lo = base_hex_digit(p[1]);
             if (hi < 0 || lo < 0) return CN_ERR_ARGUMENT;
             value.u.raw[i] = (uint8_t)(hi * 16 + lo);
             p += 2;
@@ -2166,13 +2388,17 @@ static cn_status bind_text_at(cn_stmt handle, const char *name, uint64_t name_le
                        : type == CN_TYPE_JSON      ? api_bind_json(handle, name, name_len, index, bind.text.ptr, len)
                        : type == CN_TYPE_STRING && len > FMT_INLINE_VALUE_MAX - 16
                            ? bind_streamed(handle, name, name_len, index, &string)
-                           : stmt_bind(handle, name, name_len, index, nullptr, bind_text_encode, &bind);
-    base_error_set(&error, status, 0,
-                   status == CN_OK ? nullptr
-                   : status == CN_ERR_HANDLE_CLOSED ? "the statement handle is closed or invalid"
-                   : status == CN_ERR_UNSUPPORTED
-                       ? "this type or a value this long cannot be bound yet"
-                       : "the text is not a value of that type, or no parameter has the name");
+                           : stmt_bind(handle, name, name_len, index, bind_text_encode, &bind);
+    base_error_set(
+        &error, status, 0,
+        status == CN_OK                    ? nullptr
+        : status == CN_ERR_HANDLE_CLOSED   ? "the statement handle is closed or invalid"
+        : status == CN_ERR_BUSY_CONNECTION ? "another call runs on this connection"
+        : status == CN_ERR_MEMORY_LIMIT    ? "no memory for the value"
+        : status == CN_ERR_BUSY            ? "no memory or scheduler slot came free in time"
+        : status == CN_ERR_CANCELLED       ? "the bind was cancelled, or ran past the statement's CN_STMT_TIMEOUT_MS"
+        : status == CN_ERR_UNSUPPORTED     ? "this type or a value this long cannot be bound yet"
+                                           : "the text is not a value of that type, or no parameter has the name");
     return api_error_out(err, &error);
 }
 
@@ -2218,8 +2444,7 @@ static cn_status execute_txn(struct api_run *run, struct api_stmt *stmt, struct 
     if (run->own_txn) {
         uint32_t flags = TXN_AUTOCOMMIT | (run->read_only ? TXN_READ_ONLY : 0);
         if (!run->read_only && conn->retry_edits) flags |= TXN_EDIT_ONLY;
-        cn_status status = txn_begin(ckpt_txn_mgr(run->engine->ckpt), flags, &conn->cancel,
-                                     run->engine->busy_timeout_ms, &run->txn);
+        cn_status status = api_engine_begin(run->engine, flags, &conn->cancel, &run->txn);
         if (status != CN_OK) return base_error_set(error, status, 0, "the statement's transaction could not begin");
         if (flags & TXN_EDIT_ONLY) conn->retry_edits = false;
         // Its batches read elements at its view while they live (11-values-api.md, Batch lease).
@@ -2228,6 +2453,10 @@ static cn_status execute_txn(struct api_run *run, struct api_stmt *stmt, struct 
     } else {
         run->snapshot_deadline_ns = conn->snapshot_deadline_ns;
         run->txn_seq = conn->txn_seq;
+        if (run->read_only) {
+            run->view = run->txn;
+            view_join(run->runtime, &conn->views, &run->view_link);
+        }
     }
     run->ctx.txn = run->txn;
     run->ctx.autocommit = run->own_txn;
@@ -2246,8 +2475,8 @@ static cn_status gql_error(struct base_error *error, cn_status status, const cha
     return status;
 }
 
-/* GQL: START TRANSACTION, or a COMMIT or ROLLBACK with no transaction open, begins one on the connection, which the
- * program's body runs in. */
+/* GQL: START TRANSACTION, or a COMMIT or ROLLBACK with no transaction open, begins a transaction on the connection, and
+ * the program's body runs in it. */
 static cn_status gql_begin(struct api_runtime *runtime, struct api_conn *conn, const struct lang_actions *act,
                            bool *began, struct base_error *error)
 {
@@ -2255,14 +2484,12 @@ static cn_status gql_begin(struct api_runtime *runtime, struct api_conn *conn, c
     if (act->begin != 0 && conn->txn != nullptr)
         return gql_error(error, CN_ERR_MISUSE, "25G01", "a transaction is already open on this connection");
     if (conn->txn != nullptr || (act->begin == 0 && act->end == 0)) return CN_OK;
-    const bool restricted =
-        (atomic_load_explicit(&conn->restrict_mode, memory_order_acquire) & CN_CONN_READ_ONLY) != 0;
+    const bool restricted = (atomic_load_explicit(&conn->restrict_mode, memory_order_acquire) & CN_CONN_READ_ONLY) != 0;
     if (restricted && act->begin == LANG_TXN_READ_WRITE)
         return gql_error(error, CN_ERR_NOT_ALLOWED, "25G03", "this connection begins read-only transactions only");
     const bool read_only = act->begin == LANG_TXN_READ_ONLY || restricted;
-    const struct api_engine *engine = conn_engine(runtime, conn);
-    cn_status status = txn_begin(ckpt_txn_mgr(engine->ckpt), read_only ? TXN_READ_ONLY : 0, nullptr,
-                                 engine->busy_timeout_ms, &conn->txn);
+    struct api_engine *engine = conn_engine(runtime, conn);
+    cn_status status = api_engine_begin(engine, read_only ? TXN_READ_ONLY : 0, nullptr, &conn->txn);
     if (status != CN_OK) return base_error_set(error, status, 0, "the transaction could not begin");
     conn->txn_read_only = read_only;
     conn->snapshot_deadline_ns = snapshot_deadline(engine, read_only);
@@ -2273,8 +2500,8 @@ static cn_status gql_begin(struct api_runtime *runtime, struct api_conn *conn, c
 
 /* GQL, once the body ran: a failure rolls back the transaction the program began; else COMMIT or ROLLBACK ends the
  * connection's transaction and the session commands take effect. */
-static cn_status gql_end(struct api_runtime *runtime, struct api_conn *conn, struct api_stmt *stmt,
-                         struct api_run *run, cn_status status, bool began, struct base_error *error)
+static cn_status gql_end(struct api_runtime *runtime, struct api_conn *conn, struct api_stmt *stmt, struct api_run *run,
+                         cn_status status, bool began, struct base_error *error)
 {
     const struct lang_actions *act = &stmt->gql;
     if (status != CN_OK) {
@@ -2288,13 +2515,16 @@ static cn_status gql_end(struct api_runtime *runtime, struct api_conn *conn, str
         status = conn_txn_end(runtime, conn, act->end == LANG_TXN_COMMIT, &info);
         if (status == CN_COMMIT_UNKNOWN) conn->dead = true;
         if (status != CN_OK) {
-            (void)gql_error(error, status, "40000", "the commit failed and the transaction rolled back");
-            error->phase = CN_PHASE_COMMIT;
+            (void)commit_error(error, status, conn->txn != nullptr, info.token);
+            // GQLSTATUS 40003: statement completion unknown.
+            (void)snprintf(error->language_code, sizeof error->language_code, "%s",
+                           status == CN_COMMIT_UNKNOWN ? "40003" : "40000");
             return status;
         }
         run->summary.csn = info.csn;
-        // Its batches read elements at a view begun right after the commit, as an autocommit write's do.
-        if (run->summary.rows != 0)
+        // Its batches read elements at a view begun right after the commit, as an autocommit write's do; a read-only
+        // transaction's run keeps that transaction as its view.
+        if (run->summary.rows != 0 && run->view == nullptr)
             (void)txn_begin(ckpt_txn_mgr(run->engine->ckpt), TXN_READ_ONLY, nullptr, run->engine->busy_timeout_ms,
                             &run->view);
     }
@@ -2310,14 +2540,14 @@ static cn_status gql_end(struct api_runtime *runtime, struct api_conn *conn, str
 cn_status cn_execute(cn_stmt handle, cn_result *out, cn_error *err)
 {
     struct base_error error;
-    struct call call;
+    struct api_call call;
     base_error_set(&error, CN_OK, 0, nullptr);
     if (out == nullptr) {
         base_error_set(&error, CN_ERR_ARGUMENT, 0, "out is null");
         return api_error_out(err, &error);
     }
     out->v = 0;
-    if (call_begin(&call, handle.v, CN_KIND_STMT, &error) != CN_OK) return api_error_out(err, &error);
+    if (api_call_open(&call, handle.v, CN_KIND_STMT, &error) != CN_OK) return api_error_out(err, &error);
     struct api_stmt *stmt = call.object;
     struct api_conn *conn = call.conn;
     struct api_run *run = nullptr;
@@ -2329,16 +2559,19 @@ cn_status cn_execute(cn_stmt handle, cn_result *out, cn_error *err)
         status = expiry_error(&error, conn->txn_read_only);
     else if (atomic_load_explicit(&stmt->result_open, memory_order_acquire) != 0)
         status = base_error_set(&error, CN_ERR_MISUSE, 0, "the statement has an open result: close it first");
+    // The result's slot is taken before anything runs: once a write commits, only its outcome can be reported.
+    uint32_t slot = UINT32_MAX;
+    if (status == CN_OK && api_slot_reserve(call.runtime, &slot) != CN_OK)
+        status = base_error_set(&error, CN_ERR_BUSY, 0, "the handle table is full");
     bool began = false;
-    if (status == CN_OK && stmt->lang == CN_LANG_GQL) status = gql_begin(call.runtime, conn, &stmt->gql, &began, &error);
+    if (status == CN_OK && stmt->lang == CN_LANG_GQL)
+        status = gql_begin(call.runtime, conn, &stmt->gql, &began, &error);
     const uint64_t start_ns = os_now_monotonic_ns();
     for (uint32_t attempt = 0; status == CN_OK && attempt < 2; attempt++) {
         status = run_new(call.runtime, stmt, &run, &error);
         if (status != CN_OK) break;
         run->host_poll_ns = start_ns + (uint64_t)conn->interrupt_ms * 1000000u;
-        if (stmt->timeout_ms != 0)
-            run->deadline_ns =
-                stmt->timeout_ms >= (UINT64_MAX - start_ns) / 1000000u ? UINT64_MAX : start_ns + stmt->timeout_ms * 1000000u;
+        run->deadline_ns = api_deadline_ns(start_ns, stmt->timeout_ms);
         status = run_params_snapshot(run);
         if (status != CN_OK) base_error_set(&error, CN_ERR_MEMORY_LIMIT, 0, "no memory for the parameter values");
         if (status == CN_OK) status = execute_txn(run, stmt, &error);
@@ -2347,7 +2580,7 @@ cn_status cn_execute(cn_stmt handle, cn_result *out, cn_error *err)
             if (status != CN_OK) error = run->error;
         }
         if (status == CN_OK) break;
-        // A host source read once cannot be read again from its start.
+        // A host source that has been read once cannot be read again from its start.
         bool again = run->retry_writes && run->handoff.slab.ptr == nullptr;
         bool unknown = run->txn_unknown;
         if (run->own_txn && run->txn != nullptr) {
@@ -2373,27 +2606,30 @@ cn_status cn_execute(cn_stmt handle, cn_result *out, cn_error *err)
             run = nullptr;
         }
     }
-    // An autocommit write that returned rows: its batches read elements at a view begun right after its commit; with
-    // none, those reads are CN_ERR_HANDLE_CLOSED.
+    // An autocommit write that returned rows: its batches read elements at a view begun right after its commit. Without
+    // such a view, those reads are CN_ERR_HANDLE_CLOSED.
     if (status == CN_OK && run->own_txn && !run->read_only && run->summary.rows != 0)
         (void)txn_begin(ckpt_txn_mgr(run->engine->ckpt), TXN_READ_ONLY, nullptr, run->engine->busy_timeout_ms,
                         &run->view);
     if (status == CN_OK) {
-        status = api_handle_new(call.runtime, CN_KIND_RESULT, run, call.slot, &out->v);
+        status = api_handle_publish(call.runtime, slot, CN_KIND_RESULT, run, call.slot, &out->v);
         if (status != CN_OK) {
-            base_error_set(&error, status, 0, "the handle table is full");
+            base_error_set(&error, status, 0, "the database was closed during the call");
             (void)run_task(run, API_OP_DESTROY, false);
             run_free(run);
         } else {
             atomic_store_explicit(&stmt->result_open, 1, memory_order_release);
+            atomic_fetch_add_explicit(&stmt->results, 1, memory_order_relaxed);
         }
+    } else if (slot != UINT32_MAX) {
+        api_slot_unreserve(call.runtime, slot);
     }
-    call_end(&call);
+    api_call_close(&call);
     return api_error_out(err, &error);
 }
 
-/* The batch an Arrow stream gave back, else the next one made ahead; null when none. The credit bounds what the host
- * holds, made ahead or not. */
+/* The batch an Arrow stream gave back, else the next one made ahead, or null when there is none. The credit bounds what
+ * the host holds, whether made ahead or not. */
 static struct api_batch *run_take(struct api_run *run, cn_status *status)
 {
     lists_lock(run);
@@ -2434,14 +2670,21 @@ static void run_drop_ahead(struct api_run *run)
 void api_result_destroy(struct api_runtime *, void *object)
 {
     struct api_run *run = object;
+    struct api_stmt *stmt = run->stmt;
     run_drop_ahead(run);
     (void)run_task(run, API_OP_DESTROY, false);
     run_free(run);
+    atomic_fetch_sub_explicit(&stmt->results, 1, memory_order_release);
 }
 
-static void result_on_close(struct api_runtime *, void *object)
+static void result_on_close(struct api_runtime *runtime, void *object)
 {
     struct api_run *run = object;
+    // A sweep may hold a reference taken before the handle closed: the last one must be the closer's, whose cn_close
+    // returns with the file closed. A later sweep passes the handle over.
+    const uint32_t turn = atomic_load_explicit(&runtime->park_turn, memory_order_acquire);
+    while ((turn & 1) != 0 && atomic_load_explicit(&runtime->park_turn, memory_order_acquire) == turn)
+        os_park(&runtime->park_turn, turn, 10);
     lists_lock(run);
     run->closing = true;
     lists_unlock(run);
@@ -2449,7 +2692,7 @@ static void result_on_close(struct api_runtime *, void *object)
     // A task still running for this result ends at its next turn.
     atomic_store_explicit(&run->cancelled, 1, memory_order_release);
     (void)run_task(run, API_OP_CLOSE, false);
-    // Batches the host still holds keep only their own slabs: the rest of the grant serves the next statement.
+    // Batches the host still holds keep only their own slabs. The rest of the grant serves the next statement.
     if (run->outstanding != 0) {
         mem_account_retire(run->runtime->mem, run->account);
         run->retired = true;
@@ -2465,19 +2708,26 @@ cn_status cn_result_close(cn_result result)
 cn_status cn_result_next(cn_result handle, cn_batch *out, cn_error *err)
 {
     struct base_error error;
-    struct call call;
+    struct api_call call;
     base_error_set(&error, CN_OK, 0, nullptr);
     if (out == nullptr) {
         base_error_set(&error, CN_ERR_ARGUMENT, 0, "out is null");
         return api_error_out(err, &error);
     }
     out->v = 0;
-    if (call_begin(&call, handle.v, CN_KIND_RESULT, &error) != CN_OK) return api_error_out(err, &error);
+    if (api_call_open(&call, handle.v, CN_KIND_RESULT, &error) != CN_OK) return api_error_out(err, &error);
     struct api_run *run = call.object;
     atomic_store_explicit(&call.conn->state, CN_PROGRESS_RUNNING, memory_order_relaxed);
     if (!run->finished && snapshot_expired(run->snapshot_deadline_ns)) {
         expiry_error(&error, run->read_only);
-        call_end(&call);
+        api_call_close(&call);
+        return api_error_out(err, &error);
+    }
+    // The batch's slot is taken before a batch leaves the queue, so a full table leaves the rows where they were.
+    uint32_t slot = UINT32_MAX;
+    if (api_slot_reserve(call.runtime, &slot) != CN_OK) {
+        base_error_set(&error, CN_ERR_BUSY, 0, "the handle table is full");
+        api_call_close(&call);
         return api_error_out(err, &error);
     }
     cn_status status = CN_OK;
@@ -2490,28 +2740,32 @@ cn_status cn_result_next(cn_result handle, cn_batch *out, cn_error *err)
     if (status == CN_ERR_RESULT_CREDIT)
         base_error_set(&run->error, status, 0, "release earlier batches of this result first");
     if (status == CN_OK) {
-        status = api_handle_new(call.runtime, CN_KIND_BATCH, batch, call.slot, &out->v);
+        status = api_handle_publish(call.runtime, slot, CN_KIND_BATCH, batch, call.slot, &out->v);
         if (status != CN_OK) {
-            base_error_set(&error, status, 0, "the handle table is full");
+            base_error_set(&error, status, 0, "the database was closed during the call");
             api_batch_destroy(call.runtime, batch);
         }
-    } else if (status == CN_EOF) {
-        error.code = CN_EOF;
     } else {
-        error = run->error;
+        api_slot_unreserve(call.runtime, slot);
+        if (status == CN_EOF)
+            error.code = CN_EOF;
+        else
+            error = run->error;
     }
-    call_end(&call);
+    api_call_close(&call);
     return api_error_out(err, &error);
 }
 
-/* The batch goes on its run's released list; a task gives its slab back, now when no other call uses the run. */
+/* The batch goes on its run's released list. A task gives its slab back, and does so now when no other call uses the
+ * run. */
 void api_batch_destroy(struct api_runtime *runtime, void *object)
 {
     struct api_batch *batch = object;
     struct api_run *run = batch->vc.run;
     lists_lock(run);
-    if (batch->resume) {
-        batch->resume = false;
+    const bool resume = batch->resume && !run->closing;
+    batch->resume = false;
+    if (resume) {
         run->resumed = batch;
         lists_unlock(run);
         return;
@@ -2521,7 +2775,7 @@ void api_batch_destroy(struct api_runtime *runtime, void *object)
     run->n_released++;
     const bool closing = run->closing;
     lists_unlock(run);
-    // An open result's next request, or its close, gives the slab back: no task for it alone.
+    // An open result's next request, or its close, gives the slab back, so no task runs for that alone.
     if (!closing || !run_try_lock(run)) return;
     struct sch_request request = {.turn = run_turn, .state = run, .owner = run->owner};
     run->op = API_OP_DRAIN;
@@ -2533,33 +2787,19 @@ void api_batch_resume(cn_batch handle, uint32_t row)
 {
     struct api_runtime *runtime = nullptr;
     void *object = nullptr;
-    if (api_enter(&runtime) != CN_OK) return;
-    if (api_acquire(runtime, handle.v, CN_KIND_BATCH, &object) == CN_OK) {
-        struct api_batch *batch = object;
-        batch_lock(batch);
-        batch->first += row;
-        batch->aux_cols = batch->aux_used = 0;
-        batch->resume = true;
-        batch_unlock(batch);
-        api_release(runtime, api_slot_of(handle.v));
-    }
-    api_leave();
+    if (api_object_begin(handle.v, CN_KIND_BATCH, nullptr, &runtime, &object, nullptr) != CN_OK) return;
+    struct api_batch *batch = object;
+    batch_lock(batch);
+    batch->first += row;
+    batch->typed = nullptr;
+    batch->resume = true;
+    batch_unlock(batch);
+    api_object_end(runtime, handle.v);
 }
 
 static cn_status result_begin(cn_result handle, struct api_runtime **runtime, struct api_run **run)
 {
-    void *object = nullptr;
-    CN_TRY(api_enter(runtime));
-    cn_status status = api_acquire(*runtime, handle.v, CN_KIND_RESULT, &object);
-    if (status != CN_OK) api_leave();
-    *run = object;
-    return status;
-}
-
-static void result_end(struct api_runtime *runtime, cn_result handle)
-{
-    api_release(runtime, api_slot_of(handle.v));
-    api_leave();
+    return api_object_begin(handle.v, CN_KIND_RESULT, nullptr, runtime, (void **)run, nullptr);
 }
 
 cn_status cn_result_column_count(cn_result handle, uint32_t *n)
@@ -2570,7 +2810,7 @@ cn_status cn_result_column_count(cn_result handle, uint32_t *n)
     *n = 0;
     CN_TRY(result_begin(handle, &runtime, &run));
     *n = run->n_cols;
-    result_end(runtime, handle);
+    api_object_end(runtime, handle.v);
     return CN_OK;
 }
 
@@ -2584,7 +2824,7 @@ cn_status cn_result_column(cn_result handle, uint32_t index, uint64_t *name_len,
     cn_status status = index < run->n_cols ? CN_OK : CN_ERR_ARGUMENT;
     if (status == CN_OK && name_len != nullptr) *name_len = API_COL(run, index).name.len;
     if (status == CN_OK && declared_type != nullptr) *declared_type = api_value_column_type(API_COL(run, index).tags);
-    result_end(runtime, handle);
+    api_object_end(runtime, handle.v);
     return status;
 }
 
@@ -2597,7 +2837,7 @@ cn_status cn_result_column_name(cn_result handle, uint32_t index, uint64_t offse
     CN_TRY(result_begin(handle, &runtime, &run));
     cn_status status = index < run->n_cols && offset <= API_COL(run, index).name.len ? CN_OK : CN_ERR_ARGUMENT;
     if (status == CN_OK) *n = api_pieces_copy(&API_COL(run, index).name, offset, (uint8_t *)buf, cap);
-    result_end(runtime, handle);
+    api_object_end(runtime, handle.v);
     return status;
 }
 
@@ -2608,13 +2848,21 @@ cn_status cn_result_summary(cn_result handle, cn_summary *out)
     uint32_t size = 0;
     CN_TRY(api_out_begin(out, &size));
     CN_TRY(result_begin(handle, &runtime, &run));
-    // The summary is whole once the statement ended: a streaming result's at its last batch.
+    // The summary is whole once the statement has ended, which for a streaming result is at its last batch.
     cn_status status = run->finished ? CN_OK : CN_ERR_MISUSE;
     if (status == CN_OK) {
+        cn_summary *sum = &run->summary;
+        uint64_t n[BASE_COUNTS];
+        for (uint32_t i = 0; i < BASE_COUNTS; i++) n[i] = atomic_load_explicit(&run->counts[i], memory_order_relaxed);
+        sum->nodes_created = n[BASE_NODES_CREATED], sum->nodes_deleted = n[BASE_NODES_DELETED];
+        sum->relationships_created = n[BASE_RELS_CREATED], sum->relationships_deleted = n[BASE_RELS_DELETED];
+        sum->properties_set = n[BASE_PROPS_SET];
+        sum->labels_added = n[BASE_LABELS_ADDED], sum->labels_removed = n[BASE_LABELS_REMOVED];
+        sum->triples_added = n[BASE_TRIPLES_ADDED], sum->triples_removed = n[BASE_TRIPLES_REMOVED];
         if (size > sizeof run->summary) size = sizeof run->summary;
         memcpy((uint8_t *)out + sizeof size, (const uint8_t *)&run->summary + sizeof size, size - sizeof size);
     }
-    result_end(runtime, handle);
+    api_object_end(runtime, handle.v);
     return status;
 }
 
@@ -2652,21 +2900,33 @@ static enum sch_turn_result txn_end_turn(void *state, struct sch_wait_desc *wait
 static cn_status conn_txn_end(struct api_runtime *runtime, struct api_conn *conn, bool commit,
                               struct cn_commit_info *info)
 {
+    if (conn->txn_read_only && !view_leave(runtime, &conn->views)) {
+        // Batches still read at it: the last of their runs ends it.
+        conn->txn = nullptr;
+        if (info != nullptr) *info = (struct cn_commit_info){0};
+        return CN_OK;
+    }
     bool expired = commit && !conn->txn_read_only && snapshot_expired(conn->snapshot_deadline_ns);
     if (expired) commit = false;
-    // A transaction without an id never wrote: it ends like a read-only one, with nothing to log.
+    // A transaction without an id never wrote, so it ends like a read-only one, with nothing to log.
     bool rebuilt = commit && txn_rebuild_get(conn->txn);
     struct txn_end end = {.engine = conn_engine(runtime, conn),
                           .txn = conn->txn,
                           .commit = commit && !conn->txn_read_only && txn_id(conn->txn) != 0};
-    struct sch_request request = {.turn = txn_end_turn, .state = &end};
-    CN_TRY(sch_owner_open(runtime->sch, SCH_TICKETS_DEFAULT, commit ? &conn->cancel : nullptr, &request.owner));
+    struct sch_request request = {.turn = txn_end_turn, .state = &end, .owner = api_engine_owner(end.engine)};
+    // A commit that cannot start leaves the transaction open; an end without one always runs.
+    if (end.commit) CN_TRY(sch_owner_open(runtime->sch, SCH_TICKETS_DEFAULT, &conn->cancel, &request.owner));
     end.owner = request.owner;
     conn->txn = nullptr;
     cn_status status = end.commit && conn->poll != nullptr
                            ? sch_request_run(runtime->sch, &request, conn->interrupt_ms, conn_poll, conn)
                            : sch_request_run(runtime->sch, &request, 0, nullptr, nullptr);
-    sch_owner_close(runtime->sch, request.owner);
+    // No free task slot: nothing ran, and the transaction must still end.
+    while (status == CN_ERR_BUSY && atomic_load(&request.host_word) == 0) {
+        os_park(&request.host_word, 0, 1);
+        status = sch_request_run(runtime->sch, &request, 0, nullptr, nullptr);
+    }
+    if (end.commit) sch_owner_close(runtime->sch, request.owner);
     if (rebuilt && status == CN_ERR_CONFLICT) conn->retry_edits = true;
     if (info != nullptr) *info = end.info;
     return expired && status == CN_OK ? CN_ERR_TXN_ABORTED : status;
@@ -2675,13 +2935,13 @@ static cn_status conn_txn_end(struct api_runtime *runtime, struct api_conn *conn
 cn_status cn_begin(cn_conn handle, uint32_t flags, cn_error *err)
 {
     struct base_error error;
-    struct call call;
+    struct api_call call;
     base_error_set(&error, CN_OK, 0, nullptr);
     if (flags & ~(CN_TXN_READ_ONLY | CN_TXN_SERIALIZABLE)) {
         base_error_set(&error, CN_ERR_ARGUMENT, 0, "flags holds an unknown CN_TXN_ bit");
         return api_error_out(err, &error);
     }
-    if (call_begin(&call, handle.v, CN_KIND_CONN, &error) != CN_OK) return api_error_out(err, &error);
+    if (api_call_open(&call, handle.v, CN_KIND_CONN, &error) != CN_OK) return api_error_out(err, &error);
     struct api_conn *conn = call.conn;
     uint32_t restricted = atomic_load_explicit(&conn->restrict_mode, memory_order_acquire);
     if (conn->dead || conn->txn != nullptr) {
@@ -2691,33 +2951,32 @@ cn_status cn_begin(cn_conn handle, uint32_t flags, cn_error *err)
     } else if ((restricted & CN_CONN_READ_ONLY) && !(flags & CN_TXN_READ_ONLY)) {
         base_error_set(&error, CN_ERR_NOT_ALLOWED, 0, "this connection begins read-only transactions only");
     } else {
-        const struct api_engine *engine = conn_engine(call.runtime, conn);
+        struct api_engine *engine = conn_engine(call.runtime, conn);
         uint32_t txn_flags =
             (flags & CN_TXN_READ_ONLY ? TXN_READ_ONLY : 0) | (flags & CN_TXN_SERIALIZABLE ? TXN_SERIALIZABLE : 0);
         if (conn->retry_edits && !(txn_flags & TXN_READ_ONLY)) txn_flags |= TXN_EDIT_ONLY;
-        cn_status status =
-            txn_begin(ckpt_txn_mgr(engine->ckpt), txn_flags, &conn->cancel, engine->busy_timeout_ms, &conn->txn);
+        cn_status status = api_engine_begin(engine, txn_flags, &conn->cancel, &conn->txn);
         if (status == CN_OK && (txn_flags & TXN_EDIT_ONLY)) conn->retry_edits = false;
         if (status != CN_OK) base_error_set(&error, status, 0, "the transaction could not begin");
         conn->txn_read_only = (flags & CN_TXN_READ_ONLY) != 0;
         conn->snapshot_deadline_ns = snapshot_deadline(engine, conn->txn_read_only);
         conn->txn_seq++;
     }
-    call_end(&call);
+    api_call_close(&call);
     return api_error_out(err, &error);
 }
 
 cn_status cn_commit(cn_conn handle, cn_commit_info *info, cn_error *err)
 {
     struct base_error error;
-    struct call call;
+    struct api_call call;
     uint32_t size = 0;
     base_error_set(&error, CN_OK, 0, nullptr);
     if (info != nullptr && api_out_begin(info, &size) != CN_OK) {
         base_error_set(&error, CN_ERR_ARGUMENT, 0, "info has a struct_size below 4");
         return api_error_out(err, &error);
     }
-    if (call_begin(&call, handle.v, CN_KIND_CONN, &error) != CN_OK) return api_error_out(err, &error);
+    if (api_call_open(&call, handle.v, CN_KIND_CONN, &error) != CN_OK) return api_error_out(err, &error);
     struct api_conn *conn = call.conn;
     atomic_store_explicit(&conn->state, CN_PROGRESS_COMMITTING, memory_order_relaxed);
     if (conn->dead || conn->txn == nullptr) {
@@ -2727,36 +2986,25 @@ cn_status cn_commit(cn_conn handle, cn_commit_info *info, cn_error *err)
     } else {
         struct cn_commit_info filled = {0};
         cn_status status = conn_txn_end(call.runtime, conn, true, &filled);
-        if (status != CN_OK) {
-            base_error_set(&error, status, 0,
-                           status == CN_ERR_TXN_ABORTED ? "the transaction was abort-only or expired and rolled back"
-                                                        : "the commit failed and the transaction rolled back");
-            error.phase = CN_PHASE_COMMIT;
-        }
-        if (status == CN_COMMIT_UNKNOWN) {
-            base_error_set(&error, status, 0,
-                           "the engine halted during the commit: ask cn_commit_outcome after reopening");
-            error.phase = CN_PHASE_COMMIT;
-            memcpy(error.token, filled.token, sizeof error.token);
-            conn->dead = true;
-        }
+        if (status != CN_OK) (void)commit_error(&error, status, conn->txn != nullptr, filled.token);
+        if (status == CN_COMMIT_UNKNOWN) conn->dead = true;
         if (info != nullptr && (status == CN_OK || status == CN_COMMIT_UNKNOWN)) {
             filled.struct_size = sizeof filled;
             if (size > sizeof filled) size = sizeof filled;
             memcpy((uint8_t *)info + sizeof size, (const uint8_t *)&filled + sizeof size, size - sizeof size);
         }
     }
-    call_end(&call);
+    api_call_close(&call);
     return api_error_out(err, &error);
 }
 
 cn_status cn_rollback(cn_conn handle)
 {
-    struct call call;
-    CN_TRY(call_begin(&call, handle.v, CN_KIND_CONN, nullptr));
+    struct api_call call;
+    CN_TRY(api_call_open(&call, handle.v, CN_KIND_CONN, nullptr));
     cn_status status = CN_OK;
     if (call.conn->txn != nullptr) status = conn_txn_end(call.runtime, call.conn, false, nullptr);
-    call_end(&call);
+    api_call_close(&call);
     return status;
 }
 

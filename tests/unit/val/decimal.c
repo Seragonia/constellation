@@ -1,4 +1,4 @@
-/* Decimal parse, text, sum, difference, product and order against Python's decimal; scales past 2^32. */
+/* Decimal parse, text, sum, difference, product and order against Python's decimal, and scales past 2^32. */
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -146,7 +146,7 @@ static void division_checks(int *failed)
     memset(long_left + 1, '9', 2223);
     memset(long_right + 2, '0', 2000);
     CN_CHECK(divide(long_left, long_right, 3000) == CN_ERR_UNSUPPORTED);
-    // The estimated quotient limb is one too large and the divisor is added back.
+    // The estimated quotient limb is one too large, and the divisor is added back.
     CN_CHECK(quotient_is("520601109511752620327497145228649402", "572136254611178002999999999", 0, VAL_ROUND_DOWN,
                          "909925048e0"));
     CN_CHECK(quotient_is("520601109511752620327497145228649402", "572136254611178002999999999", 0, VAL_ROUND_HALF_UP,
@@ -164,7 +164,7 @@ static void division_checks(int *failed)
         quotient_is("1e-9223372036854775807", "1e-1", 9223372036854775807, VAL_ROUND_DOWN, "10e-9223372036854775807"));
     CN_CHECK(quotient_is("1e-9223372036854775807", "1e9223372036854775807", -9223372036854775807, VAL_ROUND_HALF_UP,
                          "0e9223372036854775807"));
-    // Zero divisors, other roundings and scales, other types.
+    // Zero divisors, other roundings and scales, and other types.
     CN_CHECK(divide("1", "d0.00", 2) == CN_ERR_ARGUMENT);
     CN_CHECK(divide("1", "2", INT64_MIN) == CN_ERR_ARGUMENT);
     CN_CHECK(divide("'1'", "2", 0) == CN_ERR_TYPE);
@@ -175,13 +175,11 @@ static void division_checks(int *failed)
     CN_CHECK(val_dec_div(&one, &one, 0, VAL_ROUND_HALF_EVEN + 1, &sink.sink) == CN_ERR_ARGUMENT);
 }
 
-typedef cn_status operation(const val_ref *, const val_ref *, struct val_sink *);
-
-static bool result_is(operation *operate, const val_ref *first, const val_ref *second, const char *want)
+static bool result_is(uint8_t op, const val_ref *first, const val_ref *second, const char *want)
 {
     static uint8_t bytes[LIT_BYTES];
     struct test_sink sink = test_sink_of(bytes, sizeof bytes);
-    if (operate(first, second, &sink.sink) != CN_OK) return false;
+    if (val_dec_eval(nullptr, op, first, second, 0, 0, &sink.sink) != CN_OK) return false;
     val_ref result = decode(bytes, sink.len);
     return result.tag == FMT_TAG_DECIMAL && text_is(&result, want);
 }
@@ -199,42 +197,42 @@ CN_TEST(u_val_decimal)
         val_ref first = decode(left_bytes, left_len);
         val_ref second = decode(right_bytes, right_len);
         CN_CHECK(text_is(&first, test_case->left_text) && text_is(&second, test_case->right_text));
-        CN_CHECK(result_is(val_dec_add, &first, &second, test_case->sum));
-        CN_CHECK(result_is(val_dec_sub, &first, &second, test_case->difference));
-        CN_CHECK(result_is(val_dec_mul, &first, &second, test_case->product));
+        CN_CHECK(result_is(VAL_DEC_ADD, &first, &second, test_case->sum));
+        CN_CHECK(result_is(VAL_DEC_SUB, &first, &second, test_case->difference));
+        CN_CHECK(result_is(VAL_DEC_MUL, &first, &second, test_case->product));
         int8_t ord = 0;
         int8_t tri = 0;
         uint8_t rel = 0;
         CN_CHECK(val_compare(&first, &second, VAL_CMP_CYPHER, &ctx, &ord, &rel) == CN_OK && ord == test_case->order);
         CN_CHECK(val_equal(&first, &second, VAL_CMP_CYPHER, &ctx, &tri) == CN_OK && tri == (test_case->order == 0));
     }
-    // Integers mix with decimals, the int64 ends included.
+    // Integers mix with decimals, int64 ends included.
     val_ref low = lit("-9223372036854775808");
     val_ref half = lit("d0.5");
     CN_CHECK(text_is(&low, "-9223372036854775808"));
-    CN_CHECK(result_is(val_dec_add, &low, &half, "-9223372036854775807.5"));
-    CN_CHECK(result_is(val_dec_mul, &low, &low, "85070591730234615865843651857942052864"));
-    CN_CHECK(result_is(val_dec_sub, &half, &half, "0.0"));
+    CN_CHECK(result_is(VAL_DEC_ADD, &low, &half, "-9223372036854775807.5"));
+    CN_CHECK(result_is(VAL_DEC_MUL, &low, &low, "85070591730234615865843651857942052864"));
+    CN_CHECK(result_is(VAL_DEC_SUB, &half, &half, "0.0"));
     val_ref nines = lit("d0.999999999");
     val_ref tick = lit("d0.000000001");
     val_ref billion_less = lit("999999999");
     val_ref one = lit("1");
-    CN_CHECK(result_is(val_dec_add, &nines, &tick, "1.000000000"));
-    CN_CHECK(result_is(val_dec_add, &billion_less, &one, "1000000000"));
-    CN_CHECK(result_is(val_dec_sub, &tick, &nines, "-0.999999998"));
+    CN_CHECK(result_is(VAL_DEC_ADD, &nines, &tick, "1.000000000"));
+    CN_CHECK(result_is(VAL_DEC_ADD, &billion_less, &one, "1000000000"));
+    CN_CHECK(result_is(VAL_DEC_SUB, &tick, &nines, "-0.999999998"));
     // Zero limbs between the operands: crossed by a borrow, or left zero.
     val_ref high = lit("d1e20");
     val_ref low_part = lit("d1e-20");
-    CN_CHECK(result_is(val_dec_sub, &high, &low_part, "99999999999999999999.99999999999999999999"));
-    CN_CHECK(result_is(val_dec_add, &high, &low_part, "100000000000000000000.00000000000000000001"));
-    CN_CHECK(result_is(val_dec_sub, &low_part, &high, "-99999999999999999999.99999999999999999999"));
+    CN_CHECK(result_is(VAL_DEC_SUB, &high, &low_part, "99999999999999999999.99999999999999999999"));
+    CN_CHECK(result_is(VAL_DEC_ADD, &high, &low_part, "100000000000000000000.00000000000000000001"));
+    CN_CHECK(result_is(VAL_DEC_SUB, &low_part, &high, "-99999999999999999999.99999999999999999999"));
     val_ref limb_high = lit("d1e18");
     val_ref limb_low = lit("d1e-18");
-    CN_CHECK(result_is(val_dec_sub, &limb_high, &limb_low, "999999999999999999.999999999999999999"));
+    CN_CHECK(result_is(VAL_DEC_SUB, &limb_high, &limb_low, "999999999999999999.999999999999999999"));
     val_ref text = lit("'1'");
     static uint8_t out[64];
     struct test_sink sink = test_sink_of(out, sizeof out);
-    CN_CHECK(val_dec_add(&text, &half, &sink.sink) == CN_ERR_TYPE);
+    CN_CHECK(val_dec_eval(nullptr, VAL_DEC_ADD, &text, &half, 0, 0, &sink.sink) == CN_ERR_TYPE);
     CN_CHECK(val_dec_text(&text, &sink.sink) == CN_ERR_TYPE);
     // Text outside the grammar.
     static const char *const bad[] = {"",   "+",   ".",    "e5",  "1e",  "1e+",  "1.2.3", "1x",
@@ -267,16 +265,16 @@ CN_TEST(u_val_decimal)
     CN_CHECK(parse("1e9223372036854775807", huge_bytes, sizeof huge_bytes, &len) == CN_OK);
     val_ref huge = decode(huge_bytes, len);
     sink = test_sink_of(out, sizeof out);
-    CN_CHECK(val_dec_mul(&tiny, &half, &sink.sink) == CN_ERR_ARGUMENT);
-    CN_CHECK(val_dec_mul(&tiny, &huge, &sink.sink) == CN_OK);
+    CN_CHECK(val_dec_eval(nullptr, VAL_DEC_MUL, &tiny, &half, 0, 0, &sink.sink) == CN_ERR_ARGUMENT);
+    CN_CHECK(val_dec_eval(nullptr, VAL_DEC_MUL, &tiny, &huge, 0, 0, &sink.sink) == CN_OK);
     val_ref ten = lit("d1e1");
-    CN_CHECK(val_dec_mul(&huge, &ten, &sink.sink) == CN_ERR_ARGUMENT);
-    CN_CHECK(val_dec_add(&tiny, &huge, &sink.sink) == CN_ERR_ARGUMENT);
-    CN_CHECK(val_dec_add(&tiny, &half, &sink.sink) == CN_ERR_ARGUMENT);
+    CN_CHECK(val_dec_eval(nullptr, VAL_DEC_MUL, &huge, &ten, 0, 0, &sink.sink) == CN_ERR_ARGUMENT);
+    CN_CHECK(val_dec_eval(nullptr, VAL_DEC_ADD, &tiny, &huge, 0, 0, &sink.sink) == CN_ERR_ARGUMENT);
+    CN_CHECK(val_dec_eval(nullptr, VAL_DEC_ADD, &tiny, &half, 0, 0, &sink.sink) == CN_ERR_ARGUMENT);
     division_checks(failed);
 }
 
-/* "0." then 2,147,483,647 zeros then "1", made as it is read. */
+/* "0." followed by 2,147,483,647 zeros followed by "1", constructed as it is read. */
 enum : uint64_t { ZEROS = 2147483647, LONG_TEXT = ZEROS + 3 };
 
 static cn_status long_read(const struct base_src *src, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
@@ -341,14 +339,15 @@ CN_TEST(u_val_decimal_scale_past_2_32)
     CN_CHECK(counter.len == LONG_TEXT && memcmp(counter.first, "0.00", 4) == 0 && counter.last == '1');
     // A scale of 2^63 is refused.
     CN_CHECK(parse("1e-9223372036854775808", bytes, sizeof bytes, &len) == CN_ERR_ARGUMENT);
-    // A sum 2^32 limbs long stops at once on a sink error, as nothing runs over the gap before the first write.
+    // A sum 2^32 limbs long stops on a sink error; under b_val at once, as nothing runs over the gap before the first
+    // write.
     CN_CHECK(parse("1e-38654705000", bytes, sizeof bytes, &len) == CN_OK);
     val_ref far = decode(bytes, len);
     val_ref one = lit("1");
     struct val_sink refusing = {refusing_write};
     clock_t start = clock();
-    CN_CHECK(val_dec_add(&one, &far, &refusing) == CN_ERR_MEMORY_LIMIT);
-    CN_CHECK(val_dec_sub(&far, &one, &refusing) == CN_ERR_MEMORY_LIMIT);
+    CN_CHECK(val_dec_eval(nullptr, VAL_DEC_ADD, &one, &far, 0, 0, &refusing) == CN_ERR_MEMORY_LIMIT);
+    CN_CHECK(val_dec_eval(nullptr, VAL_DEC_SUB, &far, &one, 0, 0, &refusing) == CN_ERR_MEMORY_LIMIT);
     CN_CHECK(val_dec_text(&far, &refusing) == CN_ERR_MEMORY_LIMIT);
-    CN_CHECK(clock() - start < CLOCKS_PER_SEC);
+    CN_CHECK(!cn_test_timed() || clock() - start < CLOCKS_PER_SEC);
 }

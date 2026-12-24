@@ -1,5 +1,5 @@
 /* Helpers for the exec tests: a statement context over the tmp test space, hand-built plans and expressions, and a
- * driver that runs a statement to its end collecting rows as text. */
+ * driver that runs a statement to its end and collects the rows as text. */
 #ifndef CN_EXEC_TEST_H
 #define CN_EXEC_TEST_H
 
@@ -37,7 +37,7 @@ static inline cn_status exec_test_start(struct exec_test *t, uint64_t temp_max_b
     return exec_test_start_n(t, temp_max_bytes, 1);
 }
 
-/* Worker: the arena, the large-value table and the registry. */
+/* Worker: arena, large-value table, and registry. */
 static inline cn_status exec_test_open(struct exec_test *t)
 {
     t->open = true;
@@ -52,7 +52,7 @@ static inline cn_status exec_test_open(struct exec_test *t)
     return CN_OK;
 }
 
-/* Worker: closes what open made; true when every extent went back. */
+/* Worker: closes what open made. Returns true when every extent went back. */
 static inline bool exec_test_close(struct exec_test *t)
 {
     t->open = false;
@@ -72,15 +72,15 @@ static inline void exec_test_close_body(void *arg, uint32_t, int *)
     (void)exec_test_close(arg);
 }
 
-/* A body that failed a check returned before its close: what it left open is given back here, so the temp space and
- * the account close instead of waiting for it. */
+/* A body that failed a check returned before its close. What it left open is given back here, so the temp space and the
+ * account close instead of waiting for it. */
 static inline void exec_test_stop(struct exec_test *t)
 {
     if (t->open) (void)buf_test_run(&t->base.base, 1, exec_test_close_body, t);
     tmp_test_stop(&t->base);
 }
 
-/* Runs body on one worker; the body opens and closes. */
+/* Runs body on one worker. The body opens and closes. */
 static inline bool exec_test_run(struct exec_test *t, buf_test_body *body)
 {
     return buf_test_run(&t->base.base, 1, body, t);
@@ -101,7 +101,7 @@ static inline cn_status exec_test_sink_write(struct val_sink *sink, const uint8_
     return CN_OK;
 }
 
-/* An arena object holding bytes, and its reference. */
+/* An arena object that holds bytes, and its reference. */
 static inline plan_ref exec_test_object(struct exec_test *t, const void *bytes, uint32_t n)
 {
     plan_ref ref = 0;
@@ -112,7 +112,7 @@ static inline plan_ref exec_test_object(struct exec_test *t, const void *bytes, 
     return ref;
 }
 
-/* An expression node with its children as plan_refs. */
+/* An expression node, with children as plan_refs. */
 static inline plan_ref exec_test_expr(struct exec_test *t, uint8_t kind, uint8_t op, uint64_t arg, uint64_t aux,
                                       uint32_t n_children, ...)
 {
@@ -180,7 +180,7 @@ static inline plan_ref exec_test_node(struct exec_test *t, uint16_t op, plan_ref
     return node;
 }
 
-/* A Values node of n_rows rows of n_cols expressions, cells row by row. */
+/* A Values node of n_rows rows of n_cols expressions, with the cells row by row. */
 static inline plan_ref exec_test_values(struct exec_test *t, uint32_t n_rows, uint32_t n_cols, const plan_ref *cells,
                                         const uint32_t *tags)
 {
@@ -190,7 +190,7 @@ static inline plan_ref exec_test_values(struct exec_test *t, uint32_t n_rows, ui
     return exec_test_node(t, PLAN_OP_VALUES, 0, &p, sizeof p, n_cols, tags);
 }
 
-/* A Result node passing columns 0 to n - 1 of its child. */
+/* A Result node that passes columns 0 to n - 1 of its child. */
 static inline plan_ref exec_test_result(struct exec_test *t, plan_ref child, uint32_t n, const uint32_t *tags)
 {
     struct plan_result p = {0};
@@ -208,7 +208,7 @@ static inline void exec_test_put(char *out, size_t cap, size_t *len, const char 
     if (n > 0 && (size_t)n < cap - *len) *len += (size_t)n;
 }
 
-/* One value as text; a float always with a fraction (1.0), a list as [a,b] and a map as {k:a}, nested at most three
+/* One value as text: a float always with a fraction (1.0), a list as [a,b] and a map as {k:a}, nested at most three
  * deep. depth is 0 for a cell. */
 static inline void exec_test_value(struct exec_ctx *ctx, const val_ref *v, uint32_t depth, char *out, size_t cap,
                                    size_t *len)
@@ -228,7 +228,9 @@ static inline void exec_test_value(struct exec_ctx *ctx, const val_ref *v, uint3
         exec_test_put(out, cap, len, "-");
     else if (v->tag == FMT_TAG_TRUE || v->tag == FMT_TAG_FALSE)
         exec_test_put(out, cap, len, "%s", v->tag == FMT_TAG_TRUE ? "t" : "f");
-    else if ((v->tag == FMT_TAG_LIST || v->tag == FMT_TAG_SET || v->tag == FMT_TAG_MAP || v->tag == FMT_TAG_OBJECT_PATH) && depth < 4) {
+    else if (((v->tag == FMT_TAG_LOB_REF ? depth == 0 && fn_tag(v) == FMT_TAG_LIST : v->tag == FMT_TAG_LIST) ||
+              v->tag == FMT_TAG_SET || v->tag == FMT_TAG_MAP || v->tag == FMT_TAG_OBJECT_PATH) &&
+             depth < 4) {
         struct val_items *items = &nest[depth];
         val_ref key, item;
         bool map = v->tag == FMT_TAG_MAP, first = true;
@@ -248,7 +250,7 @@ static inline void exec_test_value(struct exec_ctx *ctx, const val_ref *v, uint3
 }
 
 /* Appends one row of a result batch as text: integers, floats, strings, n<id> nodes, r<rel_id> relationships, t and f,
- * lists, maps and - for null, comma separated, rows by ';'. */
+ * lists, maps and - for null. Cells are separated by commas and rows end with ';'. */
 static inline void exec_test_text(struct exec_ctx *ctx, const struct exec_batch *b, char *out, size_t cap, size_t *len)
 {
     for (uint32_t row = 0; row < b->rows; row++)
@@ -261,7 +263,7 @@ static inline void exec_test_text(struct exec_ctx *ctx, const struct exec_batch 
         }
 }
 
-/* Runs the plan at grant_slabs to its end; the rows as text, the number of result batches and the status. */
+/* Runs the plan at grant_slabs to its end. Gives the rows as text, the number of result batches and the status. */
 static inline cn_status exec_test_rows(struct exec_test *t, plan_ref root, uint32_t grant_slabs, char *out, size_t cap,
                                        uint32_t *batches)
 {
@@ -270,7 +272,7 @@ static inline cn_status exec_test_rows(struct exec_test *t, plan_ref root, uint3
     out[0] = 0;
     *batches = 0;
     cn_status status = exec_stmt_open(&stmt, &t->ctx, root, grant_slabs);
-    /* No descriptor is armed under the test doubles: a wait is turned again at once. */
+    /* No descriptor is armed under the test doubles, so a wait is turned again at once. */
     while (status == CN_OK || status == CN_PENDING || status == CN_WAIT) {
         status = exec_stmt_turn(&stmt);
         if (status != CN_PENDING) continue;
@@ -285,5 +287,28 @@ static inline cn_status exec_test_rows(struct exec_test *t, plan_ref root, uint3
     exec_stmt_close(&stmt);
     return status == CN_EOF ? CN_OK : status;
 }
+
+#ifdef EXEC_TEST_STORE_DOUBLE
+/* The plan with one of the store's reads refused, the first ones each in turn and then ever fewer: the rows are want,
+ * each given once. A statement refused at its open ends there. */
+static inline bool exec_test_refused(struct exec_test *t, plan_ref root, uint32_t grant_slabs, const char *want)
+{
+    static struct store_double before;
+    static char text[8192];
+    memcpy(&before, &store_dbl, sizeof before);
+    bool same = true, refused = true;
+    for (uint32_t at = 1; same && refused; at += 1 + at / 4) {
+        uint32_t batches = 0;
+        store_dbl.refuse_at = at;
+        const cn_status status = exec_test_rows(t, root, grant_slabs, text, sizeof text, &batches);
+        refused = store_dbl.refuse_at == 0;
+        same = store_dbl.open_iters == before.open_iters &&
+               (status == CN_ERR_NO_FRAME || (status == CN_OK && strcmp(text, want) == 0));
+        if (!same) printf("  read %u refused: status %d got %s\n  want %s\n", at, (int)status, text, want);
+        memcpy(&store_dbl, &before, sizeof before);
+    }
+    return same;
+}
+#endif
 
 #endif

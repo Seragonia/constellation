@@ -6,7 +6,7 @@
 
 enum : uint32_t { API_BUILDER_PREPARE = 1, API_BUILDER_TEMPLATE = 2 };
 
-/* A reader of a list from its start: piece is the piece the last read ended in, start the offset of its first byte. */
+/* Reads a list from its start. piece is the piece the last read ended in, and start is the offset of its first byte. */
 struct api_pieces_cursor {
     const struct api_piece *first, *piece;
     uint64_t start;
@@ -27,16 +27,17 @@ struct api_builder {
     bool failed; /* an append failed: the end refuses */
 };
 
-/* A builder of kind with empty lists, in a chunk of its own; *out is null on failure. */
+/* A builder of kind with empty lists, in a chunk of its own. *out is null on failure. */
 [[nodiscard]] cn_status api_builder_new(struct api_runtime *runtime, struct api_engine *engine, uint32_t kind,
                                         struct api_builder **out, struct base_error *error);
-/* Appends bytes to list in pieces of at most API_TEXT_PIECE; a failure leaves the builder failed. */
+/* Appends bytes to list in pieces of at most API_TEXT_PIECE. A failure leaves the builder failed. */
 [[nodiscard]] cn_status api_builder_append(struct api_builder *b, struct api_pieces *list, const uint8_t *bytes,
                                            uint64_t len, struct base_error *error);
 void api_pieces_cursor_init(struct api_pieces_cursor *cur, const struct api_pieces *list);
 /* An api_text_fill_fn over an api_pieces_cursor: fills dst with n bytes of the list from offset, in order. */
 cn_status api_pieces_fill(void *ctx, uint64_t offset, uint8_t *dst, uint32_t n);
-/* Frees the builder's chunk and account; the object is the handle's, given back when its last reference goes. */
+/* Frees the builder's chunk and account. The object belongs to the handle and is given back when its last reference
+ * goes. */
 void api_builder_destroy(struct api_runtime *runtime, void *object);
 
 #endif

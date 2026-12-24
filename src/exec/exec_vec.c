@@ -6,7 +6,7 @@ enum : uint8_t { VPROG_NULL = 1, VPROG_INT, VPROG_FLOAT, VPROG_BOOL };
 
 enum : uint64_t { VPROG_EXACT_INT = 1ull << 53 };
 
-/* Booleans keep their lanes in truth and known; valid is the same as known for them. */
+/* Booleans keep their lanes in truth and known; for them, valid is the same as known. */
 struct vreg {
     uint64_t num[EXEC_VPROG_CHUNK];
     uint64_t valid, truth, known;
@@ -216,7 +216,7 @@ static uint64_t int_hits(uint8_t oper, const uint64_t *lhs, const uint64_t *rhs)
     return hits;
 }
 
-/* NaN is unordered: every relation but NE is false on it. */
+/* NaN is unordered: every relation except NE is false for it. */
 static uint64_t real_hits(uint8_t oper, const uint64_t *lhs, bool lhs_int, const uint64_t *rhs, bool rhs_int)
 {
     uint64_t hits = 0;
@@ -228,7 +228,7 @@ static uint64_t real_hits(uint8_t oper, const uint64_t *lhs, bool lhs_int, const
     return hits;
 }
 
-/* A wider integer does not convert to a double exactly, so it cannot be compared with one. */
+/* A wider integer does not convert exactly to a double, so it cannot be compared with one. */
 static uint64_t wide_lanes(const uint64_t *num)
 {
     uint64_t wide = 0;
@@ -257,7 +257,7 @@ static bool compare(struct vreg *dst, const struct vreg *lhs, const struct vreg 
     return true;
 }
 
-/* Lanes without a value get a safe divisor here; they are masked out by the caller. */
+/* Lanes without a value get a safe divisor here; the caller masks them out. */
 static uint64_t int_arith(uint8_t oper, uint64_t *out, const uint64_t *lhs, const uint64_t *rhs)
 {
     uint64_t fail = 0;

@@ -6,8 +6,8 @@
 
 static struct exec_test fixture;
 
-/* A batch of the six columns holds 551 rows (its heap reserve), so the 1,000 rows are two batches; the chunk test's
- * two integer columns hold 1,024. */
+/* A batch of the six columns holds 551 rows (its heap reserve), so the 1,000 rows are two batches. The two integer
+ * columns of the chunk test hold 1,024. */
 enum : uint32_t {
     VPROG_COLS = 6,
     VPROG_INT_COLS = 2,
@@ -19,7 +19,7 @@ enum : uint32_t {
     VPROG_SEED = 2026,
 };
 
-/* Columns: integers a and b, floats c and d, boolean e, node n (id(n) is its id). */
+/* Columns: integers a, b; floats c, d; boolean e; node n (id(n) = n->id); */
 static const struct exec_col_def vprog_cols[VPROG_COLS] = {
     {EXEC_COL_FIXED8, FMT_TAG_INTEGER << EXEC_COL_TAG_SHIFT, 0},
     {EXEC_COL_FIXED8, FMT_TAG_INTEGER << EXEC_COL_TAG_SHIFT, 1},
@@ -350,8 +350,8 @@ static uint64_t vprog_bits[VPROG_ROWS_ALL];
 static uint64_t vprog_valid[VPROG_ROWS_ALL / 64];
 static struct vprog_case vprog_cases[VPROG_CASES];
 
-/* The row interpreter over rows (nullptr: 0 to n - 1): tri for a predicate, the value otherwise. True when a row
- * raised an error. */
+/* The row interpreter over rows (nullptr: 0 to n - 1): tri for a predicate, the value otherwise. True when a row raised
+ * an error. */
 static bool vprog_interp(struct exec_expr *compiled, struct exec_batch *batch, const uint16_t *rows, uint32_t n,
                          bool predicate)
 {
@@ -423,8 +423,8 @@ static void vprog_check_rows(struct exec_expr *compiled, const struct exec_vprog
     CN_CHECK(same);
 }
 
-/* The case over every selection of the batch: all rows as nullptr and as an array, every third row, none, and the last
- * row only. */
+/* The case over every selection of the batch: all rows as nullptr and as an array, every third row, none, and only the
+ * last row. */
 static void vprog_check_case(struct exec_batch *batch, const struct vprog_case *c, bool must, int *failed)
 {
     struct exec_expr compiled;
@@ -446,7 +446,7 @@ static void vprog_check_case(struct exec_batch *batch, const struct vprog_case *
     exec_expr_close(&compiled);
 }
 
-/* Expressions the batch evaluator must not take: a string, a CASE, a function other than id, POW, XOR and a node
+/* Expressions that the batch evaluator must not take: a string, a CASE, a function other than id, POW, XOR and a node
  * column read as a value. */
 static void vprog_refused(int *failed)
 {
@@ -578,8 +578,8 @@ CN_TEST(u_exec_vprog_chunks)
 }
 
 /* Project: the batch path against the row path. Each plan runs over the same data twice: as FIXED8 vectors (a Values
- * node of integer, float and boolean tags) and as cell columns (the same Values with a string tag added, which the
- * row path reads), plain and under a Filter that leaves every third row. */
+ * node of integer, float and boolean tags) and as cell columns (the same Values with a string tag added, which the row
+ * path reads), both plain and under a Filter that leaves every third row. */
 enum : uint32_t {
     PROJ_ROWS = 3000,
     PROJ_CASES = 10,
@@ -593,7 +593,7 @@ enum : uint32_t {
     PROJ_NODE = 1u << FMT_TAG_NODE,
 };
 
-/* Cells by row, four to a row (a, b, c, d); edge 1 adds a zero divisor and an overflowing sum. */
+/* Cells by row, four to a row (a, b, c, d). edge 1 adds a zero divisor and an overflowing sum. */
 static plan_ref proj_cell[2][PROJ_ROWS * 4];
 static char proj_got[PROJ_TEXT], proj_want[PROJ_TEXT];
 static uint8_t proj_want_flags[2];
@@ -633,7 +633,7 @@ static plan_ref proj_input(uint32_t edge, bool cells, bool filter)
     plan_ref root = exec_test_values(&fixture, PROJ_ROWS, 4, proj_cell[edge], tags);
     if (!filter) return root;
     plan_ref mod = vprog_bin(PLAN_EXPR_ARITH, PLAN_ARITH_MOD, vprog_col(0), vprog_int(3));
-    struct plan_filter params = {vprog_bin(PLAN_EXPR_COMPARE, PLAN_CMP_EQ, mod, vprog_int(0))};
+    struct plan_filter params = {.predicate = vprog_bin(PLAN_EXPR_COMPARE, PLAN_CMP_EQ, mod, vprog_int(0))};
     return exec_test_node(&fixture, PLAN_OP_FILTER, root, &params, sizeof params, 4, tags);
 }
 
@@ -644,9 +644,9 @@ static plan_ref proj_over(plan_ref child, bool keep, const plan_ref *items, uint
     return exec_test_node(&fixture, PLAN_OP_PROJECT, child, &params, sizeof params, n_cols, tags);
 }
 
-/* The Project of case over child. 0 swaps the columns; 1 is a and a + b; 2 a * 2 > b; 3 -a; 4 a / b (a zero divisor
- * on edge data); 5 a + b (an overflow on edge data); 6 keeps the input and adds a * b; 7 c + 1.5 and c > a; 8 d and
- * NOT d; 9 a and a string function, which the batch evaluator refuses. */
+/* The Project of case over child. 0 swaps the columns. 1 is a and a + b. 2 is a * 2 > b. 3 is -a. 4 is a / b (a zero
+ * divisor on edge data). 5 is a + b (an overflow on edge data). 6 keeps the input and adds a * b. 7 is c + 1.5 and c >
+ * a. 8 is d and NOT d. 9 is a and a string function, which the batch evaluator refuses. */
 static plan_ref proj_case(uint32_t which, plan_ref child)
 {
     const plan_ref a = vprog_col(0), b = vprog_col(1), c = vprog_col(2), d = vprog_col(3);
@@ -716,7 +716,7 @@ static uint32_t proj_edge(uint32_t which)
     return proj_fails(which) ? 1 : 0;
 }
 
-/* root's rows as text, its status, and the error it raised (code, detail, position). */
+/* The rows of root as text, its status, and the error it raised (code, detail, position). */
 static cn_status proj_run(plan_ref root, char *text, struct base_error *error)
 {
     uint32_t batches = 0;
@@ -726,8 +726,9 @@ static cn_status proj_run(plan_ref root, char *text, struct base_error *error)
     return status;
 }
 
-/* The two plans give the same status, error and rows; status is the first one's. A failed statement has delivered
- * only the rows before its error, and how many depends on the batches, so its rows must be a prefix of the other's. */
+/* The two plans give the same status, error and rows, and status is that of the first one. A failed statement has
+ * delivered only the rows before its error, and how many depends on the batches, so its rows must be a prefix of the
+ * other's. */
 static bool proj_same(plan_ref batch_root, plan_ref row_root, cn_status *status)
 {
     struct base_error batch_error = {0}, row_error = {0};
@@ -741,7 +742,7 @@ static bool proj_same(plan_ref batch_root, plan_ref row_root, cn_status *status)
            batch_error.detail == row_error.detail && batch_error.position == row_error.position;
 }
 
-/* Runs root as exec_test_rows does, handing each output batch to check. */
+/* Runs root as exec_test_rows does, with each output batch handed over to check. */
 static cn_status proj_batches(plan_ref root, void (*check)(struct exec_batch *, int *), int *failed, uint32_t *batches)
 {
     struct exec_stmt stmt;
@@ -814,8 +815,8 @@ static void proj_prop(uint64_t id, uint64_t key, const char *text, int64_t num)
     prop->v = (val_ref){.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)prop->text, strlen(text)}};
 }
 
-/* Nodes 1 to 1100, all {A}, with an integer 7 * id and an integer 2 * id, except node 1001 whose 2 * id is the string
- * q: the integer column is FIXED8 in the first batch and a cell column from the second on. */
+/* Nodes 1 to 1100, all {A}, with an integer 7 * id and an integer 2 * id, except node 1001, whose 2 * id is the string
+ * q. The integer column is FIXED8 in the first batch and a cell column from the second on. */
 static void proj_mixed_graph(void)
 {
     sd_reset();
@@ -846,7 +847,7 @@ static plan_ref proj_scan(plan_ref labels)
     return root;
 }
 
-/* A Limit that passes every row over child: the Project under it keeps its output batch from one input batch to the
+/* A Limit over child that passes every row: the Project under it keeps its output batch from one input batch to the
  * next, as an operator in the middle of a stage does. */
 static plan_ref proj_limit(plan_ref child, uint32_t n_cols, const uint32_t *tags)
 {
@@ -880,7 +881,7 @@ static void proj_scan_body(void *, uint32_t, int *failed)
     CN_CHECK(proj_same(proj_limit(proj_over(proj_scan(label), true, ids, 1, id_tags, 4), 4, id_tags),
                        proj_limit(proj_over(proj_scan(any), true, ids, 1, id_tags, 4), 4, id_tags), &status));
     CN_CHECK(status == CN_OK && store_dbl.open_iters == 0);
-    /* An output row much wider than the input's: one input batch goes out by columns in several parts. */
+    /* An output row much wider than that of the input: one input batch goes out by columns in several parts. */
     plan_ref wide[8];
     uint32_t wide_tags[11] = {PROJ_NODE, PLAN_TYPE_ANY_TAGS, PLAN_TYPE_ANY_TAGS};
     for (uint32_t i = 0; i < 8; i++) {

@@ -111,7 +111,7 @@ def sign(a: Fraction, b: Fraction) -> int:
 
 
 def main() -> None:
-    rng = random.Random(1806)  # noqa: S311 - a fixed seed keeps the cases reproducible; nothing here is secret
+    rng = random.Random(1806)
     coords: list[int] = []
     groups: list[str] = []
     rows: list[str] = []

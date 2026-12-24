@@ -1,10 +1,29 @@
+# Build output and local work
+/out/
+/build/*/
+/tmp/
+/Testing/
+CTestTestfile.cmake
+
+# Downloads, reference sources and the fetched toolchain
 /downloads/
 /refs/
 /tools/llvm/
 /tools/cmake/
 /tools/ninja/
 /tools/cppcheck/
-/tmp/
-out/
-__pycache__/
+/tools/fetch/
+
+# Scratch databases and engine directories
 /cn-*/
+*.cndb
+*.db
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Crash logs
+hs_err_pid*.log

@@ -1,5 +1,6 @@
-/* libFuzzer: cn_prepare of any bytes in the language the first byte picks, on an in-memory database: the statement
- * compiles, or fails with a public status whose error names it, and no handle but the connection stays open. */
+/* libFuzzer: cn_prepare of any bytes, in the language that the first byte picks, on an in-memory database. The
+ * statement compiles, or fails with a public status whose error names it, and no handle but the connection stays
+ * open. */
 #include "fuzz_api.h"
 
 // NOLINTNEXTLINE(readability-identifier-naming,misc-use-internal-linkage): libFuzzer names its entry point

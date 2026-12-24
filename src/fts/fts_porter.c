@@ -50,7 +50,7 @@ static bool m_eq1(const uint8_t *stem, uint32_t n)
     return first != 0 && gobble_vc(stem + first, n - first, true) == 0;
 }
 
-/* (*o): ends consonant-vowel-consonant, the last not w, x or y. */
+/* (*o): the stem ends consonant-vowel-consonant, and the last consonant is not w, x or y. */
 static bool o_star(const uint8_t *stem, uint32_t n)
 {
     uint8_t last = stem[n - 1];
@@ -87,8 +87,8 @@ struct porter_rule {
     bool (*condition)(const uint8_t *stem, uint32_t n);
 };
 
-/* The first rule whose suffix ends a longer word decides: its output replaces the suffix when the condition holds on
- * what precedes it. Returns the rule applied, or nullptr. */
+/* The first rule whose suffix ends a longer word decides: its output replaces the suffix when the condition holds for
+ * what precedes it. Returns the rule that was applied, or nullptr. */
 static const struct porter_rule *apply(uint8_t *buf, uint32_t *len, const struct porter_rule *rules)
 {
     for (const struct porter_rule *rule = rules; rule->suffix != nullptr; rule++) {
@@ -140,7 +140,7 @@ void fts_porter_stem(uint8_t *buf, uint32_t *len)
     if (*len < FTS_PORTER_MIN || *len > FTS_PORTER_MAX) return;
     step1a(buf, len);
     uint32_t n = *len;
-    // Only removing "ed" or "ing" leads on; "eed" to "ee" does not.
+    // Only the removal of "ed" or "ing" leads to the next step; "eed" to "ee" does not.
     const struct porter_rule *removed = apply(buf, &n, step1b);
     if (removed != nullptr && removed->output[0] == 0 && apply(buf, &n, step1b2) == nullptr) {
         uint8_t last = buf[n - 1];

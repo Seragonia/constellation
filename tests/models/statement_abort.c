@@ -73,7 +73,7 @@ static void clear_log(model_state *state)
     memset(&state->log_entry_count, 0, sizeof *state - offsetof(model_state, log_entry_count));
 }
 
-/* Returns true when the action is enabled; writes the successor state to next. */
+/* Returns true when the action is enabled, and writes the successor state to next. */
 static bool step(const model_state *current, uint32_t action, model_state *next)
 {
     *next = *current;
@@ -160,7 +160,7 @@ static bool step(const model_state *current, uint32_t action, model_state *next)
         else if (current->stmt_put_values[0] != 0)
             new_put_value = current->stmt_put_values[0];
         if (current->txn_is_big) {
-            /* Transactions past BATCH_PAYLOAD_MAX take the checkpoint path; their records are not logged. */
+            /* Transactions past BATCH_PAYLOAD_MAX take the checkpoint path, so their records are not logged. */
             next->checkpoint_put_value = new_put_value;
             next->checkpoint_add_total = new_add_total;
             clear_log(next);

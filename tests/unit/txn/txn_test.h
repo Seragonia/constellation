@@ -1,5 +1,5 @@
 /* Helpers for the txn tests, on the real OS and on os_sim: a manager over the bt fixture, a commit that stands in for
- * the checkpoint layer's leader (status row, COMMITTING, publish), and installs run under their key guard. */
+ * the leader of the checkpoint layer (status row, COMMITTING, publish), and installs run under their key guard. */
 #ifndef CN_TXN_TEST_H
 #define CN_TXN_TEST_H
 
@@ -8,7 +8,7 @@
 
 enum : uint32_t { TXN_TEST_KEY = 18, TXN_TEST_WORKERS = 4 };
 
-/* The calling worker's edit and cursor, for threaded tests. */
+/* The edit and cursor of the calling worker, for threaded tests. */
 static _Thread_local uint32_t txn_test_worker;
 
 struct txn_test {
@@ -42,7 +42,7 @@ static inline struct txn_config txn_test_config(struct txn_test *test)
                                .batch_payload_max = FMT_BATCH_PAYLOAD_MAX};
 }
 
-/* A new database with an empty delta; temp_max_bytes 0 is the largest temp file. */
+/* A new database with an empty delta. A temp_max_bytes of 0 means the largest temp file. */
 static inline cn_status txn_test_start_n(struct txn_test *test, uint32_t n_workers, uint64_t temp_max_bytes)
 {
     struct bt_test *fix = &test->b;
@@ -53,13 +53,13 @@ static inline cn_status txn_test_start_n(struct txn_test *test, uint32_t n_worke
     const struct fmt_tree_ref empty = {.leaf_kind = FMT_PAGE_LEAF_SLOTTED};
     bt_meta_init(&fix->meta, fix->s.sm, &empty, 0);
     CN_TRY(mem_account_open(fix->s.base.runtime, BT_TEST_SLABS, BT_TEST_SLABS, &fix->account));
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
 #ifdef BUF_TEST_SIM
-    snprintf(path, MAX_PATH, "C:\\txn.tmp");
+    snprintf(path, CN_TEST_PATH, "C:\\txn.tmp");
 #else
-    GetCurrentDirectoryA(MAX_PATH, path);
+    cn_test_cwd(path, sizeof path);
     size_t len = strlen(path);
-    snprintf(path + len, MAX_PATH - len, "\\txn_%lu.tmp", GetCurrentProcessId());
+    snprintf(path + len, CN_TEST_PATH - len, "/txn_%lu.tmp", cn_test_pid());
 #endif
     CN_TRY(os_file_open(path, OS_READ | OS_WRITE | OS_TEMP | OS_DIRECT, &fix->temp_file.file, nullptr));
     CN_TRY(tmp_space_open(fix->s.base.runtime, fix->account, fix->s.base.sch, fix->s.base.pool, fix->temp_file.file,
@@ -119,7 +119,7 @@ static inline cn_status txn_test_status_row(struct txn_test *test, uint64_t id, 
                        BT_PUT_UPSERT);
 }
 
-/* Worker: P1 to P6 of one transaction, without the log; the caller ends it. */
+/* Worker: P1 to P6 of one transaction, without the log. The caller ends it. */
 static inline cn_status txn_test_publish(struct txn_test *test, struct txn *txn)
 {
     CN_TRY(txn_commit_prepare(txn));
@@ -139,7 +139,7 @@ static inline cn_status txn_test_commit(struct txn_test *test, struct txn *txn)
     return CN_OK;
 }
 
-/* Writes every dirty page, then drops page's frame, so its next fix misses. */
+/* Writes every dirty page, then drops the frame of page, so that its next fix misses. */
 static inline bool txn_test_evict(struct txn_test *test, fmt_pref page)
 {
     buf_pool *pool = bt_test_pool(&test->b);
@@ -148,7 +148,7 @@ static inline bool txn_test_evict(struct txn_test *test, fmt_pref page)
     return buf_test_evicts(pool, test->b.s.file.slot, page.page_id);
 }
 
-/* Worker: one install under its guard, with the redo record first; retries after a miss. */
+/* Worker: one install under its guard, with the redo record first. Retries after a miss. */
 static inline cn_status txn_test_install(struct txn_test *test, struct txn *txn, cn_slice key, cn_slice value,
                                          uint32_t flags)
 {
@@ -183,7 +183,7 @@ static inline cn_status txn_test_write(struct txn_test *test, struct txn *txn, u
     return txn_stmt_end(txn, txn_test_install(test, txn, txn_test_key(key, node), (cn_slice){val, 2}, 0));
 }
 
-/* The newest version of node visible to x, its fill byte, or -1 when none is. */
+/* The newest version of node visible to txn, given as its fill byte, or -1 when none is. */
 static inline int txn_test_read(struct txn_test *test, struct txn *txn, uint64_t node)
 {
     uint8_t key[TXN_TEST_KEY];

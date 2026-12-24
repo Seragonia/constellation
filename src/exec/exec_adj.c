@@ -19,7 +19,7 @@ cn_status exec_adj_block(struct exec_ctx *ctx, struct store_iter *iter, struct f
     return CN_OK;
 }
 
-/* The statement's adjacency sets: one slab of them, taken at the first build and kept until the statement closes. */
+/* The statement's adjacency sets: one slab, taken at the first build and held until the statement closes. */
 enum : uint32_t { SETS_MAX = MEM_SLAB_BYTES / sizeof(struct exec_adj) };
 
 static bool set_is(const struct exec_adj *adj, uint64_t graph, uint32_t side, const uint64_t *types, uint32_t n_types)
@@ -183,19 +183,19 @@ void exec_adj_return(struct exec_ctx *ctx)
 {
     struct exec_adj *sets = exec_stmt_adj(ctx)->ptr;
     ctx->adj_team = nullptr;
-    // No set has this many types: the slot is never found again.
+    // No set has this many types, so the slot is never found again.
     for (uint32_t idx = 0; sets != nullptr && idx < SETS_MAX && sets[idx].built; idx++)
         if (sets[idx].borrowed) sets[idx].n_types = UINT32_MAX;
 }
 
-/* A zero start denotes an unseen source. Publish even empty ranges, only after their last block. */
+/* A zero start denotes an unseen source. Publish even empty ranges, but only after their last block. */
 cn_status exec_adj_span_of(struct exec_ctx *ctx, struct exec_adj *adj, uint64_t node, struct store_iter *iter,
                            struct fmt_block *block, struct exec_adj_span *span)
 {
     CN_TRY(pc_array_get(&adj->spans, node, span));
     const uint16_t tag = adj->side ? FMT_KS_IN : FMT_KS_OUT;
     while (!span->start && !adj->full) {
-        // A seek costs about as much as reading SEEK_ROWS rows in order: past that many seeks, one pass reads the rest.
+        // A seek costs about as much as reading SEEK_ROWS rows in order. Past that many seeks, one pass reads the rest.
         enum : uint32_t { SEEK_ROWS = 512 };
         const bool around = exec_adj_entries_resident(adj);
         bool all = false;

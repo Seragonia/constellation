@@ -1,5 +1,5 @@
-/* The Parquet reader: one row group at a time, its zstd pages decompressed first into one kept stream, then each
- * column decoded into one stream of cell records, which batches zip with a cursor per column. */
+/* The Parquet reader: one row group at a time. Its zstd pages are first decompressed into one kept stream, then each
+ * column is decoded into one stream of cell records, and the batches zip these with a cursor per column. */
 #include "io_parquet.h"
 
 #include <string.h>
@@ -131,8 +131,8 @@ static cn_status lz4_variant(struct io_reader_state *reader, uint64_t body, uint
         uint32_t got = 0;
         CN_TRY(reader->src->read_at(reader->src->ctx, body + where, head, 8, &got));
         if (got != 8) return CN_OK;
-        uint64_t decoded = (uint64_t)head[0] << 24 | (uint64_t)head[1] << 16 | (uint64_t)head[2] << 8 | head[3];
-        uint64_t stored = (uint64_t)head[4] << 24 | (uint64_t)head[5] << 16 | (uint64_t)head[6] << 8 | head[7];
+        uint64_t decoded = base_be32(head);
+        uint64_t stored = base_be32(head + 4);
         if (stored == 0 || stored > len - where - 8) return CN_OK;
         where += 8 + stored;
         total += decoded;
@@ -141,8 +141,9 @@ static cn_status lz4_variant(struct io_reader_state *reader, uint64_t body, uint
     return CN_OK;
 }
 
-/* Source bytes [body, body + len) through codec, its output appended to out when not null. finish: the input ends
- * there and the codec must come to its end; else more input follows (the row group's kept zstd decoder). */
+/* Runs source bytes [body, body + len) through codec, and appends its output to out when out is not null. finish: the
+ * input ends there and the codec must come to its end; otherwise more input follows (the row group's kept zstd
+ * decoder). */
 static cn_status run_codec(struct io_reader_state *reader, struct io_codec *codec, uint64_t body, uint64_t len,
                            struct tmp_stream *out, bool finish)
 {
@@ -181,7 +182,7 @@ static uint64_t kept_length(const struct io_codec *codec)
     return io_hist_length(&((struct io_codec_state *)codec->state)->hist);
 }
 
-/* What of a page goes through the codec: its body, or a v2 page's values when compressed. */
+/* The part of a page that goes through the codec: its body, or the values of a v2 page when they are compressed. */
 static void codec_part(const struct page_header *header, uint64_t body, uint64_t *off, uint64_t *len, uint64_t *size)
 {
     uint64_t levels = header->type == PAGE_DATA_V2 ? (uint64_t)header->def_len + (uint64_t)header->rep_len : 0;
@@ -190,7 +191,7 @@ static void codec_part(const struct page_header *header, uint64_t body, uint64_t
     *size = (uint64_t)header->uncompressed - levels;
 }
 
-/* Every zstd page of the row group through one kept decoder; each column's start noted in PAGED. */
+/* Runs every zstd page of the row group through one kept decoder, and notes where each column starts in PAGED. */
 static cn_status zstd_pages(struct io_reader_state *reader, uint8_t saved[TMP_SAVED_BYTES], bool *any)
 {
     const struct io_read_parquet *pstate = pq_of(reader);
@@ -225,6 +226,7 @@ static cn_status zstd_pages(struct io_reader_state *reader, uint8_t saved[TMP_SA
             uint64_t len = 0;
             uint64_t size = 0;
             codec_part(&header, body, &off, &len, &size);
+            if (size == 0) continue;
             uint64_t before = kept_length(codec);
             status = run_codec(reader, codec, off, len, nullptr, false);
             if (status == CN_OK && kept_length(codec) - before != size)
@@ -244,12 +246,13 @@ struct chunk_walk {
     struct tmp_stream paged; /* the row group's zstd pages, loaded for a zstd column */
     struct tmp_stream page;  /* one page of another codec, decompressed */
     struct tmp_stream dict;
+    struct io_hist_cache dict_cache;
     uint64_t dict_n;
     uint64_t dict_stride;
     uint64_t paged_pos;
 };
 
-/* The page's values (and a v2 page's levels) located; another codec's page decompressed into walk->page. */
+/* Locates the page's values (and the levels of a v2 page); a page of another codec is decompressed into walk->page. */
 static cn_status locate(struct io_reader_state *reader, const struct pq_chunk *chunk, const struct page_header *header,
                         uint64_t pos, struct chunk_walk *walk, struct pq_page *page)
 {
@@ -271,11 +274,13 @@ static cn_status locate(struct io_reader_state *reader, const struct pq_chunk *c
                              .rep_encoding = (uint32_t)header->rep_encoding,
                              .v2 = page_v2,
                              .dictionary = header->type == PAGE_DICTIONARY};
-    if (chunk->codec == IO_CODEC_NONE || (page_v2 && !header->values_compressed)) {
-        if (len != size) return corrupt(reader, pos, "Parquet uncompressed page sizes differ");
+    bool stored = chunk->codec == IO_CODEC_NONE || (page_v2 && !header->values_compressed);
+    if (stored && len != size) return corrupt(reader, pos, "Parquet uncompressed page sizes differ");
+    // A page of nulls only has no values, and writers differ on what they compress nothing to.
+    if (stored || size == 0) {
         page->values = (struct pq_bytes){.src = reader->src};
         page->values_off = off;
-        page->values_end = off + len;
+        page->values_end = off + size;
         return CN_OK;
     }
     if (chunk->codec == IO_CODEC_ZSTD) {
@@ -326,6 +331,7 @@ static cn_status decode_column(struct io_reader_state *reader, const struct pq_s
     walk->paged_pos = slot->paged;
     for (uint64_t pos = chunk->start; pos < end;) {
         struct page_header header;
+        CN_TRY(io_cancelled(&reader->ctx->run));
         CN_TRY(page_header(reader, pos, end, &header));
         uint64_t body = pos + header.length;
         if (header.has_crc) CN_TRY(check_crc(reader, body, (uint64_t)header.compressed, header.crc));
@@ -338,9 +344,10 @@ static cn_status decode_column(struct io_reader_state *reader, const struct pq_s
                 if (values + page.num_values > chunk->num_values)
                     return corrupt(reader, pos, "Parquet pages hold more values than their column chunk");
                 struct pq_dict dict = {.stream = walk->dict_n > 0 ? &walk->dict : nullptr,
+                                       .cache = &walk->dict_cache,
                                        .n = walk->dict_n,
                                        .stride = walk->dict_stride};
-                struct pq_sink sink = {.stream = &pstate->cells.live, .length = pstate->cells.live.length};
+                struct pq_sink sink = {.stream = &pstate->cells, .length = pstate->cells.length};
                 CN_TRY(pq_decode_page(reader, leaf, &page, &dict, &sink));
                 values += page.num_values;
             }
@@ -355,12 +362,12 @@ static cn_status decode_column(struct io_reader_state *reader, const struct pq_s
 static cn_status decode_group(struct io_reader_state *reader)
 {
     struct io_read_parquet *pstate = pq_of(reader);
-    struct tmp_stream *cells = &pstate->cells.live;
+    struct tmp_stream *cells = &pstate->cells;
     CN_TRY(pq_group_load(reader, pstate->group, &pstate->group_rows));
     uint8_t zstd_saved[TMP_SAVED_BYTES] = {0};
     bool any_zstd = false;
     CN_TRY(zstd_pages(reader, zstd_saved, &any_zstd));
-    struct chunk_walk walk = {0};
+    struct chunk_walk walk = {.dict_cache.ctx = &reader->ctx->run};
     cn_status status = tmp_stream_create(&reader->ctx->run, TMP_REWINDABLE, cells);
     for (uint32_t leaf = 0; leaf < pstate->n_leaves && status == CN_OK; leaf++) {
         struct pq_slot slot;
@@ -375,19 +382,20 @@ static cn_status decode_group(struct io_reader_state *reader)
         if (zstd && walk.paged.length > 0) tmp_stream_save(&walk.paged, zstd_saved);
         tmp_stream_drop(&walk.page);
         tmp_stream_drop(&walk.dict);
-        walk = (struct chunk_walk){0};
+        io_cache_close(&walk.dict_cache);
+        walk = (struct chunk_walk){.dict_cache.ctx = &reader->ctx->run};
     }
     if (status == CN_OK) status = tmp_stream_seal(cells);
     if (any_zstd) io_drop_saved(&reader->ctx->run, zstd_saved);
     if (status == CN_OK && pstate->has_nested) status = pq_nested_sort(reader);
     if (status != CN_OK) {
         tmp_stream_drop(cells);
-        tmp_stream_drop(&pstate->nested.live);
+        tmp_stream_drop(&pstate->nested);
     }
     return status;
 }
 
-/* A large cell's content from the cells stream, through the scratch area. */
+/* The content of a large cell from the cells stream, through the scratch area. */
 struct cell_source {
     struct io_reader_state *reader;
     uint64_t off;
@@ -402,7 +410,7 @@ static cn_status cell_pieces(void *ctx, io_piece_fn *piece, void *piece_ctx)
     for (uint64_t done = 0; done < source->len;) {
         uint32_t got = 0;
         uint32_t want = source->len - done < PQ_WORK_NAME ? (uint32_t)(source->len - done) : PQ_WORK_NAME;
-        CN_TRY(tmp_stream_read_at(&pq_of(reader)->cells.live, source->off + done, scratch, want, &got));
+        CN_TRY(tmp_stream_read_at(&pq_of(reader)->cells, source->off + done, scratch, want, &got));
         if (got == 0) return CN_ERR_CORRUPT_TEMP;
         CN_TRY(piece(piece_ctx, (cn_slice){scratch, got}));
         done += got;
@@ -412,8 +420,8 @@ static cn_status cell_pieces(void *ctx, io_piece_fn *piece, void *piece_ctx)
 
 enum : uint32_t { AHEAD_HEAD = 16 }; /* a share starts with the offset u64 and length u32 of the bytes it holds */
 
-/* The zip takes one cell of each leaf in turn, from places far apart in the cells stream, which the stream's one
- * window would load again from disk for nearly every cell: each leaf reads ahead into its own share of one slab. */
+/* The zip takes one cell of each leaf in turn, from places far apart in the cells stream, whose single window would be
+ * loaded again from disk for nearly every cell. Each leaf therefore reads ahead into its own share of one slab. */
 static cn_status ahead_open(struct io_reader_state *reader)
 {
     struct io_read_parquet *pstate = pq_of(reader);
@@ -438,12 +446,12 @@ static void ahead_close(struct io_reader_state *reader)
     pstate->ahead_open = false;
 }
 
-/* min(cap, bytes left) of the cells stream from where, through the leaf's share when they fit in it. */
+/* Reads min(cap, bytes left) of the cells stream from where, through the leaf's share when they fit in it. */
 static cn_status cells_read(struct io_reader_state *reader, uint32_t leaf, uint64_t where, uint8_t *dst, uint32_t cap,
                             uint32_t *got)
 {
     struct io_read_parquet *pstate = pq_of(reader);
-    struct tmp_stream *cells = &pstate->cells.live;
+    struct tmp_stream *cells = &pstate->cells;
     if (!pstate->ahead_open) CN_TRY(ahead_open(reader));
     uint32_t want = cells->length - where < cap ? (uint32_t)(cells->length - where) : cap;
     if (pstate->ahead_share == 0 || want > pstate->ahead_share - AHEAD_HEAD)
@@ -464,8 +472,8 @@ static cn_status cells_read(struct io_reader_state *reader, uint32_t leaf, uint6
     return CN_OK;
 }
 
-/* The leaf's next cell record: its body's place in the cells stream and its head, with an inline body, in the scratch
- * area. */
+/* The leaf's next cell record: the place of its body in the cells stream, and its head, with an inline body, in the
+ * scratch area. */
 static cn_status cell_head(struct io_reader_state *reader, uint32_t leaf, struct pq_slot *slot, uint32_t *got,
                            uint64_t *body, uint32_t *len)
 {
@@ -473,7 +481,7 @@ static cn_status cell_head(struct io_reader_state *reader, uint32_t leaf, struct
     uint64_t where = slot->cursor;
     CN_TRY(cells_read(reader, leaf, where, scratch, PQ_RECORD_HEAD, got));
     if (*got < PQ_RECORD_HEAD) return CN_ERR_CORRUPT_TEMP;
-    *len = (uint32_t)scratch[1] | (uint32_t)scratch[2] << 8 | (uint32_t)scratch[3] << 16 | (uint32_t)scratch[4] << 24;
+    *len = base_le32(scratch + 1);
     *body = where + PQ_RECORD_HEAD;
     if (*len <= FMT_INLINE_VALUE_MAX) {
         uint32_t more = 0;
@@ -484,7 +492,7 @@ static cn_status cell_head(struct io_reader_state *reader, uint32_t leaf, struct
     return CN_OK;
 }
 
-/* A VARIANT's two leaves from first into column col: null when the group is. */
+/* Puts a VARIANT's two leaves, from first, into column col: null when the group is null. */
 static cn_status zip_variant(struct io_reader_state *reader, struct exec_batch *out, uint32_t first, uint32_t col)
 {
     const struct io_read_parquet *pstate = pq_of(reader);
@@ -520,7 +528,7 @@ static cn_status zip_variant(struct io_reader_state *reader, struct exec_batch *
     return pq_variant_set(reader, out, &cell);
 }
 
-/* The leaf's next cell into column col of out. */
+/* An inline cell body of tag, as the value that exec takes. */
 cn_status pq_cell_ref(uint8_t tag, const uint8_t *body, uint32_t len, val_ref *value)
 {
     *value = (val_ref){.tag = tag};
@@ -579,7 +587,7 @@ static cn_status zip_row(struct io_reader_state *reader, struct exec_batch *out)
     return CN_OK;
 }
 
-/* A row that did not fit: every cursor back where the row began, for the next batch. */
+/* A row that did not fit: every cursor goes back to where the row began, for the next batch. */
 static cn_status unzip_row(struct io_reader_state *reader, uint64_t nested_pos)
 {
     struct io_read_parquet *pstate = pq_of(reader);
@@ -602,7 +610,7 @@ static cn_status zip(struct io_reader_state *reader, struct exec_batch *out)
         cn_status status = exec_batch_row_begin(out);
         if (status == CN_PENDING) return CN_PENDING;
         CN_TRY(status);
-        // Rows count from 1: the loader's sequence 0 is a node the graph already holds.
+        // Rows count from 1: the loader's sequence 0 is a node that the graph already holds.
         val_ref sequence = {.tag = FMT_TAG_INTEGER, .u.i = (int64_t)(pstate->record + pstate->row + 1)};
         CN_TRY(exec_batch_cell_set(reader->ctx, out, 0, &sequence));
         CN_TRY(zip_row(reader, out));
@@ -618,11 +626,11 @@ static cn_status zip(struct io_reader_state *reader, struct exec_batch *out)
         reader->counts.rows_read++;
         reader->counts.rows_emitted++;
     }
-    if (pstate->has_nested && pstate->nested_pos != pstate->nested.live.length)
+    if (pstate->has_nested && pstate->nested_pos != pstate->nested.length)
         return corrupt(reader, 0, "Parquet nested leaves hold more values than their rows");
     ahead_close(reader);
-    tmp_stream_drop(&pstate->cells.live);
-    tmp_stream_drop(&pstate->nested.live);
+    tmp_stream_drop(&pstate->cells);
+    tmp_stream_drop(&pstate->nested);
     pstate->nested_pos = 0;
     pstate->record += pstate->group_rows;
     pstate->group++;
@@ -633,8 +641,6 @@ static cn_status zip(struct io_reader_state *reader, struct exec_batch *out)
 
 cn_status io_parquet_open(struct io_reader_state *reader)
 {
-    if (reader->range.begin != 0 || reader->range.end != UINT64_MAX)
-        return base_error_set(reader->ctx->run.error, CN_ERR_ARGUMENT, 0, "a Parquet source is read whole");
     if (reader->src->read_at == nullptr || reader->src->size == nullptr)
         return base_error_set(reader->ctx->run.error, CN_ERR_ARGUMENT, 0, "a Parquet source must be seekable");
     struct io_read_parquet *pstate = pq_of(reader);
@@ -710,72 +716,13 @@ cn_status io_parquet_schema(struct io_reader_state *reader, struct io_schema *ou
     return CN_OK;
 }
 
-static void stream_drop(struct io_reader_state *reader, union pq_stream *stream)
-{
-    if (pq_of(reader)->parked)
-        io_drop_saved(&reader->ctx->run, stream->saved);
-    else
-        tmp_stream_drop(&stream->live);
-}
-
 void io_parquet_close(struct io_reader_state *reader)
 {
     struct io_read_parquet *pstate = pq_of(reader);
     ahead_close(reader);
-    stream_drop(reader, &pstate->cells);
-    stream_drop(reader, &pstate->nested);
+    tmp_stream_drop(&pstate->cells);
+    tmp_stream_drop(&pstate->nested);
     io_drop_saved(&reader->ctx->run, pstate->meta_saved);
     if (pstate->table_open) pc_array_close(&pstate->table);
     pstate->table_open = false;
-}
-
-/* A sealed stream to its saved bytes, in place; a closed one stays zero. */
-static void stream_save(union pq_stream *stream)
-{
-    uint8_t saved[TMP_SAVED_BYTES] = {0};
-    if (stream->live.sealed) tmp_stream_save(&stream->live, saved);
-    memset(stream, 0, sizeof(*stream));
-    memcpy(stream->saved, saved, sizeof(saved));
-}
-
-static cn_status stream_load(struct io_reader_state *reader, union pq_stream *stream)
-{
-    uint8_t saved[TMP_SAVED_BYTES];
-    memcpy(saved, stream->saved, sizeof(saved));
-    memset(stream, 0, sizeof(*stream));
-    static const uint8_t none[TMP_SAVED_BYTES] = {0};
-    if (memcmp(saved, none, sizeof(saved)) == 0) return CN_OK;
-    cn_status status = tmp_stream_load(&reader->ctx->run, saved, &stream->live);
-    if (status != CN_OK) {
-        memcpy(stream->saved, saved, sizeof(saved));
-        return status;
-    }
-    return CN_OK;
-}
-
-/* Between batches only the zip is in flight: its streams go to their saved bytes; the table is paged already. */
-cn_status io_parquet_park(struct io_reader_state *reader)
-{
-    struct io_read_parquet *pstate = pq_of(reader);
-    if (pstate->parked) return CN_OK;
-    CN_TRY(pc_array_park(&pstate->table));
-    ahead_close(reader);
-    stream_save(&pstate->cells);
-    stream_save(&pstate->nested);
-    pstate->parked = true;
-    return CN_OK;
-}
-
-cn_status io_parquet_unpark(struct io_reader_state *reader)
-{
-    struct io_read_parquet *pstate = pq_of(reader);
-    if (!pstate->parked) return CN_OK;
-    CN_TRY(stream_load(reader, &pstate->cells));
-    cn_status status = stream_load(reader, &pstate->nested);
-    if (status != CN_OK) {
-        stream_save(&pstate->cells);
-        return status;
-    }
-    pstate->parked = false;
-    return CN_OK;
 }

@@ -1,4 +1,4 @@
-/* Host registrations: table procedures and scalar functions called from statements. */
+/* Host registrations: table procedures and scalar functions, called from statements. */
 #include <stdlib.h>
 
 #include "engine_test.h"
@@ -9,7 +9,7 @@
         if (try_status != CN_OK) return try_status;                                                                    \
     } while (0)
 
-/* Every row of a query as text, cells joined by | and rows ended by ;. A large cell is written as its length. */
+/* Every row of a query as text, with cells joined by | and rows ended by ;. A large cell is written as its length. */
 static cn_status rows_text(cn_conn conn, const char *text, char *out, size_t cap)
 {
     cn_stmt stmt;
@@ -75,11 +75,11 @@ static cn_status add_procedure(cn_db database, const char *signature, const cn_v
     return cn_register_table_procedure(database, &def, err);
 }
 
-/* The openCypher TCK's procedure forms: rows matched on the arguments in table order, null matching null, a VOID
- * procedure passing its input rows, a 100,000-byte output cell, and the refusals of a registration. */
+/* The procedure forms of the openCypher TCK: rows matched on the arguments in table order, null matching null, a VOID
+ * procedure that passes its input rows, a 100,000-byte output cell, and the refusals of a registration. */
 CN_TEST(u_api_engine_host_procedure)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     char out[512];
@@ -132,10 +132,10 @@ CN_TEST(u_api_engine_host_procedure)
     CN_CHECK(add_procedure(database, "test.scalar(in :: INTEGER) :: STRING", nullptr, 0, &err) == CN_ERR_ARGUMENT);
 
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }
 
-/* The argument twice, read in pieces when it is large, the result appended in pieces. */
+/* The argument repeated twice. It is read in pieces when it is large, and the result is appended in pieces. */
 static cn_status twice(cn_fn_ctx *ctx, const cn_value *args, uint32_t n, cn_value *out)
 {
     (void)out;
@@ -156,7 +156,7 @@ static cn_status twice(cn_fn_ctx *ctx, const cn_value *args, uint32_t n, cn_valu
     return CN_OK;
 }
 
-/* a + b, b defaulting to the user's number; a negative a fails with the host's message. */
+/* a + b, with b defaulting to the user's number. A negative a fails with the host's message. */
 static cn_status add(cn_fn_ctx *ctx, const cn_value *args, uint32_t n, cn_value *out)
 {
     const int64_t *fallback = cn_fn_user(ctx);
@@ -174,9 +174,8 @@ static cn_status wrong_type(cn_fn_ctx *ctx, const cn_value *args, uint32_t n, cn
     return CN_OK;
 }
 
-static cn_status add_function(cn_db database, const char *signature, cn_status (*call)(cn_fn_ctx *, const cn_value *,
-                                                                                      uint32_t, cn_value *),
-                              void *user)
+static cn_status add_function(cn_db database, const char *signature,
+                              cn_status (*call)(cn_fn_ctx *, const cn_value *, uint32_t, cn_value *), void *user)
 {
     const cn_function_def def = {.struct_size = sizeof def,
                                  .flags = CN_FN_DETERMINISTIC,
@@ -187,12 +186,12 @@ static cn_status add_function(cn_db database, const char *signature, cn_status (
     return cn_register_function(database, &def, nullptr);
 }
 
-/* Scalar functions: a 100,000-byte argument read in pieces and a 200,000-byte result
- * appended, a default argument, the user pointer, null in and out, a failure with the host's message, a result of an
- * undeclared type, and a name registered twice. */
+/* Scalar functions: a 100,000-byte argument read in pieces and a 200,000-byte result appended, a default argument, the
+ * user pointer, null in and out, a failure with the host's message, a result of an undeclared type, and a name
+ * registered twice. */
 CN_TEST(u_api_engine_host_function)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     char out[512];
@@ -236,11 +235,11 @@ CN_TEST(u_api_engine_host_function)
     CN_CHECK(rows_text(conn, "RETURN test.wrong() AS w", out, sizeof out) == CN_ERR_TYPE);
 
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }
 
-/* test.series(n): rows (i, s) for i in 0..n-1, s a 2,000-byte string at i = 3 and "x" elsewhere; a row given back
- * with CN_EOF is offered again on the next call. A negative n fails in open, n = 13 fails in next. */
+/* test.series(n): rows (i, s) for i in 0..n-1, where s is a 2,000-byte string at i = 3 and "x" elsewhere. A row given
+ * back with CN_EOF is offered again on the next call. A negative n fails in open, and n = 13 fails in next. */
 struct series {
     int64_t next, n;
 };
@@ -307,12 +306,12 @@ static cn_status add_table(cn_db database, const char *signature, uint32_t state
     return cn_register_table_function(database, &def, nullptr);
 }
 
-/* Table functions: rows across many batches, a large cell, a call per input row, a call stopped by LIMIT, failures
- * in open and next with the host's message, a row of the wrong width, cn_fn_row outside a table function, and the
- * refusals of a registration; every opened call is closed. */
+/* Table functions: rows across many batches, a large cell, a call per input row, a call stopped by LIMIT, failures in
+ * open and next with the host's message, a row of the wrong width, cn_fn_row outside a table function, and the refusals
+ * of a registration. Every opened call is closed. */
 CN_TEST(u_api_engine_host_table_function)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     char out[512];
@@ -353,8 +352,8 @@ CN_TEST(u_api_engine_host_table_function)
                        narrow_next) == CN_OK);
     CN_CHECK(rows_text(conn, "CALL test.narrow(1) YIELD a RETURN a", out, sizeof out) == CN_ERR_ARGUMENT);
     CN_CHECK(opens == 7 && closes == 7);
-    CN_CHECK(add_table(database, "test.badtype(n :: INTEGER) :: (a :: STRING)", sizeof(struct series),
-                       narrow_next) == CN_OK);
+    CN_CHECK(add_table(database, "test.badtype(n :: INTEGER) :: (a :: STRING)", sizeof(struct series), narrow_next) ==
+             CN_OK);
     CN_CHECK(rows_text(conn, "CALL test.badtype(1) YIELD a RETURN a", out, sizeof out) == CN_ERR_TYPE);
     CN_CHECK(add_function(database, "test.rowfn() :: INTEGER", row_in_scalar, nullptr) == CN_OK);
     CN_CHECK(rows_text(conn, "RETURN test.rowfn() AS r", out, sizeof out) == CN_ERR_MISUSE);
@@ -366,10 +365,10 @@ CN_TEST(u_api_engine_host_table_function)
     CN_CHECK(add_table(database, series, sizeof(struct series), series_next) == CN_ERR_ARGUMENT);
 
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }
 
-/* [n, {k: 'v'}, [..n items..]] through the result writer; n of -1 leaves the list open. */
+/* [n, {k: 'v'}, [..n items..]] through the result writer. An n of -1 leaves the list open. */
 static cn_status nest(cn_fn_ctx *ctx, const cn_value *args, uint32_t n, cn_value *out)
 {
     (void)n, (void)out;
@@ -399,7 +398,7 @@ static cn_status nest(cn_fn_ctx *ctx, const cn_value *args, uint32_t n, cn_value
 /* A container result: small, large (100,000 items) and unfinished. */
 CN_TEST(u_api_engine_host_result_writer)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     char out[512];
@@ -414,5 +413,5 @@ CN_TEST(u_api_engine_host_result_writer)
              strcmp(out, "100000|99999|v;") == 0);
     CN_CHECK(rows_text(conn, "RETURN test.nest(-1) AS l", out, sizeof out) == CN_ERR_MISUSE);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }

@@ -15,6 +15,8 @@ if(TARGET unit_store)
   target_include_directories(unit_store PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit/buf ${CMAKE_SOURCE_DIR}/tests/unit/sm
                                                 ${CMAKE_SOURCE_DIR}/tests/unit/bt ${CMAKE_SOURCE_DIR}/src/buf
                                                 ${CMAKE_SOURCE_DIR}/tests/unit/txn ${CMAKE_SOURCE_DIR}/src/txn)
+  # The suite syncs its files thousands of times, which takes most of an hour on a virtual disk.
+  set_tests_properties(unit_store PROPERTIES TIMEOUT 7200)
   # The threaded test alone, for ctest --repeat.
   cn_add_test(unit_store_claim_race COMMAND unit_store u_store_claim_race)
   cn_add_test(unit_store_intern_tickets COMMAND unit_store u_store_intern_tickets)

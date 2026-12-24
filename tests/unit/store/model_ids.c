@@ -1,7 +1,5 @@
 /* Ids at their limits and past 2^32, counters summed once and without guards, and reads across a fold, over the real
  * delta, transaction manager and store. */
-#include <windows.h>
-
 #include <string.h>
 
 #include "store_internal.h"
@@ -19,7 +17,7 @@ static void lock_commits(void)
     uint32_t free = 0;
     while (!atomic_compare_exchange_weak_explicit(&commit_lock, &free, 1, memory_order_acquire, memory_order_relaxed)) {
         free = 0;
-        SwitchToThread();
+        cn_test_yield();
     }
 }
 
@@ -37,7 +35,8 @@ static cn_status test_commit(struct ckpt *ckpt, struct txn *txn, struct sch_wait
     return status;
 }
 
-/* The fixture's sequences with ckpt_seq_take's bound: nothing past 2^63 - 1, and a refused take moves nothing. */
+/* The sequences of the fixture, with the bound of ckpt_seq_take: nothing past 2^63 - 1, and a refused take moves
+ * nothing. */
 static cn_status seq_take(struct ckpt *ckpt, uint16_t seq, uint64_t graph, uint64_t n, struct sch_wait_desc *wait,
                           uint64_t *first)
 {
@@ -49,7 +48,7 @@ static cn_status seq_take(struct ckpt *ckpt, uint16_t seq, uint64_t graph, uint6
 /* A body runs in one turn, so it waits for the interning task, on another worker, by spinning. */
 static void spin(const struct sch_wait_desc *wait)
 {
-    while (atomic_load_explicit(wait->word, memory_order_acquire) == wait->value) SwitchToThread();
+    while (atomic_load_explicit(wait->word, memory_order_acquire) == wait->value) cn_test_yield();
 }
 
 static bool stmt_open(struct txn_test *test, struct txn *txn)
@@ -171,7 +170,7 @@ static uint64_t delta_entries(const struct txn_test *test)
     return test->mgr->delta.ref.n_entries;
 }
 
-/* A statement refused with want left the delta as it was; its end gives the refusal back, and the transaction rolls
+/* A statement refused with want left the delta as it was. Its end gives the refusal back, and the transaction rolls
  * back. */
 static bool refused_whole(const struct txn_test *test, struct txn *txn, cn_status got, cn_status want, uint64_t entries)
 {
@@ -207,7 +206,7 @@ static void near_body(void *arg, uint32_t, int *failed)
     txn = begin_stmt(test);
     CN_CHECK(txn != nullptr);
     CN_CHECK(refused_whole(test, txn, node_create(txn, G, labels, &id), CN_ERR_ID_SPACE, delta_entries(test)));
-    // A relationship takes the last id; the one after is refused.
+    // A relationship takes the last id, and the one after it is refused.
     txn = begin_stmt(test);
     CN_CHECK(txn != nullptr && rel_create(txn, G, node_b, knows, node_a, &rel) == CN_OK && rel == ID_TOP - 1);
     CN_CHECK(txn_stmt_end(txn, CN_OK) == CN_OK && stmt_open(test, txn));
@@ -221,7 +220,7 @@ static void near_body(void *arg, uint32_t, int *failed)
     CN_CHECK(txn != nullptr);
     CN_CHECK(refused_whole(test, txn, set_status(txn, &knows, 1, &id), CN_ERR_ID_SPACE, delta_entries(test)));
 
-    // What committed is whole: two nodes and one relationship, both nodes in the label's set.
+    // What committed is whole: two nodes and one relationship, with both nodes in the set of the label.
     txn = begin_stmt(test);
     CN_CHECK(txn != nullptr);
     CN_CHECK(stat(txn, G, STAT_NODES, 0, 0) == 2 && stat(txn, G, STAT_NODES, person, 0) == 2);
@@ -233,7 +232,7 @@ static void near_body(void *arg, uint32_t, int *failed)
     }
     CN_CHECK(end_commit(test, txn));
 
-    // The catalog's last id is @id's, so a new label is refused and never interned.
+    // The catalog's last id is that of @id, so a new label is refused and never interned.
     txn = begin_stmt(test);
     CN_CHECK(txn != nullptr);
     CN_CHECK(refused_whole(test, txn, name_status(txn, FMT_NAME_LABEL, "City", &id), CN_ERR_CATALOG_FULL,
@@ -248,8 +247,8 @@ static void near_body(void *arg, uint32_t, int *failed)
 }
 
 /* With the node, rel_id and label-set sequences at 2^63 - 2, a CREATE of two nodes and one relationship takes their
- * last ids; the next create of each is refused with CN_ERR_ID_SPACE, and with the catalog sequence at 2^63 - 1 a new
- * label with CN_ERR_CATALOG_FULL, nothing installed, and each transaction rolls back. */
+ * last ids. The next create of each is refused with CN_ERR_ID_SPACE, and, with the catalog sequence at 2^63 - 1, a new
+ * label is refused with CN_ERR_CATALOG_FULL. Nothing is installed, and each transaction rolls back. */
 CN_TEST(u_model_ids_near_limit)
 {
     struct txn_test *test = &ids_test;
@@ -318,7 +317,7 @@ static cn_status add(struct txn *txn, cn_slice key, int64_t delta)
     return store_add(txn, &wst, &wait, key, delta);
 }
 
-/* The nodes of label in graph's KS_LABEL range, in key order; 0 past n. */
+/* The nodes of label in the KS_LABEL range of graph, in key order, or 0 past n. */
 static uint32_t label_scan(struct txn_test *test, struct txn *txn, uint64_t graph, uint64_t label, uint64_t *nodes,
                            uint32_t n)
 {
@@ -449,7 +448,7 @@ CN_TEST(u_model_ids_past_2_32)
 
 /* ---- counters ---- */
 
-/* The KS_TREEDIR rows and owner publication a checkpoint commit installs, as ckpt's leader would. */
+/* The KS_TREEDIR rows and the owner publication that a checkpoint commit installs, as ckpt's leader would. */
 static bool install_published(struct txn_test *test, struct txn *txn)
 {
     uint64_t owner = 0, n = 0;
@@ -474,7 +473,7 @@ static bool install_published(struct txn_test *test, struct txn *txn)
     return bt_test_publish_owner(&test->b, owner) == CN_OK;
 }
 
-/* A committed base tree of graph's KS_STATDELTA holding one counter: (sum, folded_csn). */
+/* A committed base tree of the KS_STATDELTA of graph that holds one counter: (sum, folded_csn). */
 static bool publish_sum(struct txn_test *test, cn_slice key, uint64_t graph, int64_t sum, uint64_t folded)
 {
     struct txn *txn = begin_stmt(test);
@@ -515,13 +514,13 @@ static void no_double_body(void *arg, uint32_t, int *failed)
     const uint64_t folded = test->next_csn;
     txn = begin_stmt(test);
     CN_CHECK(txn != nullptr && sum_of(txn, G) == 11 && end_commit(test, txn));
-    // The state a drain leaves before its trim: the base holds the increment, folded at its commit, and the delta
+    // The state that a drain leaves before its trim: the base holds the increment, folded at its commit, and the delta
     // still holds it too.
     const uint64_t entries = delta_entries(test);
     CN_CHECK(publish_sum(test, store_key_slice(&key), G, 11, folded));
     txn = begin_stmt(test);
     CN_CHECK(txn != nullptr && delta_entries(test) >= entries && sum_of(txn, G) == 11);
-    // Increments after the fold, the reader's own uncommitted one included, still count once.
+    // Increments after the fold, including the reader's own uncommitted one, still count once.
     CN_CHECK(add(txn, store_key_slice(&key), 2) == CN_OK && sum_of(txn, G) == 13);
     txn_rollback(txn);
     txn = begin_stmt(test);
@@ -530,8 +529,8 @@ static void no_double_body(void *arg, uint32_t, int *failed)
     CN_CHECK(txn != nullptr && sum_of(txn, G) == 16 && end_commit(test, txn));
 }
 
-/* A counter's base (10, folded 0) and a committed +1 read 11; once the base holds (11, the increment's csn) while the
- * delta keeps the increment, as before a trim, it still reads 11, and later increments add once. */
+/* The base (10, folded 0) of a counter and a committed +1 read 11. Once the base holds (11, the increment's csn) while
+ * the delta keeps the increment, as before a trim, it still reads 11, and later increments add once. */
 CN_TEST(u_store_sum_no_double)
 {
     struct txn_test *test = &ids_test;
@@ -543,7 +542,7 @@ CN_TEST(u_store_sum_no_double)
 
 enum : uint32_t { WRITERS = 16 };
 static struct store_key guard_key;
-/* 1 while the holder has the counter's key guard, 2 once it let it go. */
+/* 1 while the holder has the key guard of the counter, 2 once it has let it go. */
 static _Atomic uint32_t held, added, added_held;
 
 static void sum_key(void)
@@ -574,14 +573,13 @@ static void writer_body(void *arg, uint32_t index, int *failed)
     CN_CHECK(end_commit(test, txn));
 }
 
-/* Holds the counter's key guard until every writer added, or 20 s pass: a writer that needs the guard waits it out. */
-static DWORD WINAPI hold_guard(void *arg)
+/* Holds the counter's key guard until every writer added: a writer that needs the guard waits it out. */
+static int hold_guard(void *arg)
 {
     struct txn_test *test = arg;
     txn_key_guard(test->mgr, store_key_slice(&guard_key));
     atomic_store(&held, 1);
-    const ULONGLONG deadline = GetTickCount64() + 20000;
-    while (atomic_load(&added) < WRITERS && GetTickCount64() < deadline) SwitchToThread();
+    while (atomic_load(&added) < WRITERS) cn_test_yield();
     atomic_store(&held, 2);
     txn_key_unguard(test->mgr, store_key_slice(&guard_key));
     return 0;
@@ -610,15 +608,14 @@ CN_TEST(u_store_sum_no_guard)
     CN_CHECK(buf_test_run(&test->b.s.base, 1, open_writers_body, test));
     static struct os_counters before, after;
     os_counters_read(&before);
-    HANDLE holder = CreateThread(nullptr, 0, hold_guard, test, 0, nullptr);
+    cn_test_thread *holder = cn_test_thread_start(hold_guard, test);
     CN_CHECK(holder != nullptr);
-    while (atomic_load(&held) == 0) SwitchToThread();
+    while (atomic_load(&held) == 0) cn_test_yield();
     const bool ran = buf_test_run(&test->b.s.base, WRITERS, writer_body, test);
-    WaitForSingleObject(holder, INFINITE);
-    CloseHandle(holder);
+    (void)cn_test_thread_wait(holder, UINT32_MAX, nullptr);
     os_counters_read(&after);
     CN_CHECK(ran && atomic_load(&added) == WRITERS && atomic_load(&added_held) == WRITERS);
-    // Sixteen writers on four workers would wait on any guard they shared; the rank checker counts none.
+    // Sixteen writers on four workers would wait on any guard that they shared, and the rank checker counts none.
     CN_CHECK(after.lock_waits[OS_RANK_KEY_GUARD - 1] == before.lock_waits[OS_RANK_KEY_GUARD - 1]);
     CN_CHECK(buf_test_run(&test->b.s.base, 1, sum_read_body, test));
     stop(test, store);
@@ -648,7 +645,7 @@ static struct store_key fold_key(uint64_t id)
     return key;
 }
 
-/* An integer value encoding, behind the delta's flag byte when flagged. */
+/* The encoding of an integer value, behind the flag byte of the delta when flagged is set. */
 static cn_slice fold_value(uint8_t *buf, int64_t value, bool flagged)
 {
     uint32_t len = 0;
@@ -679,8 +676,9 @@ static struct store_key fold_dkey(uint64_t id, uint64_t writer)
     return key;
 }
 
-/* One point of the script: the drain's splice (fold_gen first, then the base gets k = 1 in a new epoch, or the tree
- * directory names the folded base) and the trim (fold_gen first, then the delta entry goes), each at its own point. */
+/* One point of the script: the splice of the drain (fold_gen first, then the base gets k = 1 in a new epoch, or the
+ * tree directory names the folded base) and the trim (fold_gen first, then the delta entry goes), each at its own
+ * point. */
 static void fold_tick(struct fold_run *run)
 {
     const uint32_t tick = run->tick++;
@@ -703,8 +701,8 @@ static void fold_tick(struct fold_run *run)
     }
 }
 
-/* Snapshot S: the writers of j and k committed at or below it, i's is still active. Each status read is a point of the
- * script. */
+/* Snapshot S: the writers of j and k committed at or below it, and that of i is still active. Each status read is a
+ * point of the script. */
 static cn_status fold_vis(void *ctx, uint64_t writer, uint32_t, bool *visible, uint64_t *csn)
 {
     struct fold_run *run = ctx;
@@ -716,7 +714,7 @@ static cn_status fold_vis(void *ctx, uint64_t writer, uint32_t, bool *visible, u
     return CN_OK;
 }
 
-/* The tree directory's lookup: the base it names when read, then a point of the script. */
+/* The lookup of the tree directory: the base that it names when read, then a point of the script. */
 static cn_status fold_rebase(void *ctx, const bt_tree **base)
 {
     struct fold_run *run = ctx;
@@ -727,7 +725,7 @@ static cn_status fold_rebase(void *ctx, const bt_tree **base)
 
 static struct fold_run script;
 
-/* One scripted run over fresh trees; false when the rows differ from a, j, k = 1, z or an edit failed. With lookup the
+/* One scripted run over fresh trees. False when the rows differ from a, j, k = 1, z or an edit failed. With lookup, the
  * merge finds its base through the tree directory, and the splice names a new base there. */
 static bool fold_once(struct bt_test *test, uint32_t splice_at, uint32_t trim_at, bool lookup)
 {
@@ -785,7 +783,7 @@ static void fold_body(void *arg, uint32_t, int *failed)
     CN_CHECK(fold_once(test, UINT32_MAX, UINT32_MAX, fold_lookup));
     const uint32_t ticks = script.tick;
     uint32_t in_read = 0;
-    // The splice and the trim at every pair of points, the trim never before the splice; past the last point an edit
+    // The splice and the trim at every pair of points, the trim never before the splice. Past the last point an edit
     // does not happen, which leaves the state between the two, or before both.
     for (uint32_t splice_at = 0; splice_at <= ticks; splice_at++)
         for (uint32_t trim_at = splice_at; trim_at <= ticks; trim_at++) {
@@ -798,9 +796,9 @@ static void fold_body(void *arg, uint32_t, int *failed)
     CN_CHECK(ticks > 6 && in_read > 0);
 }
 
-/* At snapshot S the base holds k = 0 and the delta a visible k = 1; a drain's splice folds k = 1 into the base and its
- * trim removes the delta entry, each at every point of a read-write scan, between calls and between the base row's
- * decode and the delta read inside one: the scan returns k = 1 exactly once. */
+/* At snapshot S the base holds k = 0 and the delta a visible k = 1. The splice of a drain folds k = 1 into the base and
+ * its trim removes the delta entry, each at every point of a read-write scan, between calls and, inside one call,
+ * between the decode of the base row and the delta read. The scan returns k = 1 exactly once. */
 CN_TEST(u_store_iter_fold_resume)
 {
     struct bt_test *test = &fold_test;
@@ -810,8 +808,8 @@ CN_TEST(u_store_iter_fold_resume)
     bt_test_stop(test);
 }
 
-/* The same with the base found through the tree directory, as on the current view, the splice naming a new base:
- * the splice and the trim also fall between that lookup and the open's first read of fold_gen, and the scan still
+/* The same with the base found through the tree directory, as on the current view, where the splice names a new base.
+ * The splice and the trim also fall between that lookup and the first read of fold_gen by the open, and the scan still
  * returns k = 1 exactly once. */
 CN_TEST(u_store_iter_open_fold)
 {
@@ -879,7 +877,7 @@ static bool range_scan(struct txn_test *test, struct txn *txn, uint64_t key_inde
     return ok && status == CN_EOF;
 }
 
-/* The rows of the equality probe on value. */
+/* The rows of equality probe over value. */
 static bool probe_scan(struct txn_test *test, struct txn *txn, uint64_t key_index, const val_ref *value,
                        struct range_rows *out)
 {
@@ -935,7 +933,7 @@ static void cut_body(void *arg, uint32_t, int *failed)
     CN_CHECK(put_index(txn, idx_a, label, HASHED_INDEX, hashed) && put_index(txn, idx_b, label, CUT_INDEX, cut));
     CN_CHECK(end_commit(test, txn));
 
-    // Six values sharing their first 300 bytes: four of 600, one of 300 that is never cut, and one of 401.
+    // Six values that share their first 300 bytes: four of 600 bytes, one of 300 that is never cut, and one of 401.
     // Owners 0 and 1 share value 0.
     static uint8_t text[CUT_N][600];
     static val_ref values[CUT_N];
@@ -954,7 +952,7 @@ static void cut_body(void *arg, uint32_t, int *failed)
         CN_CHECK(node_create(txn, G, labels, &nodes[i]) == CN_OK);
         const struct store_owner who = {.kind = FMT_TAG_NODE, .graph = G, .node = nodes[i]};
         CN_CHECK(prop_set(txn, &who, hashed, &values[value_of[i]]) == CN_OK);
-        // The second index's keys are written with one hash for every value, so its cut values form one group.
+        // The keys of the second index are written with one hash for every value, so its cut values form one group.
         fmt_key_hash = constant_hash;
         const cn_status status = prop_set(txn, &who, cut, &values[value_of[i]]);
         fmt_key_hash = saved;
@@ -966,7 +964,7 @@ static void cut_body(void *arg, uint32_t, int *failed)
     CN_CHECK(txn != nullptr);
     static struct range_rows rows;
     uint64_t found[CUT_N + 2] = {0};
-    // With the real hash, a cut value's range holds exactly its own owners.
+    // With the real hash, the range of a cut value holds exactly its own owners.
     CN_CHECK(probe_scan(test, txn, HASHED_INDEX, &values[0], &rows) && rows.n == 2);
     CN_CHECK(rows.owner[0] == nodes[0] && rows.owner[1] == nodes[1]);
     CN_CHECK(matches(txn, &rows, hashed, &values[0], found) == 2);
@@ -981,7 +979,7 @@ static void cut_body(void *arg, uint32_t, int *failed)
     CN_CHECK(probed && rows.n == 5);
     for (uint32_t i = 0; i < rows.n; i++) CN_CHECK(rows.owner[i] == nodes[i < 4 ? i : 5]);
     CN_CHECK(matches(txn, &rows, cut, &values[1], found) == 1 && found[0] == nodes[2]);
-    // Bounds that fall between the group's entries return exactly the entries between them.
+    // Bounds that fall between the entries of the group return exactly the entries between them.
     static struct range_rows group, inner;
     group = rows;
     CN_CHECK(range_scan(test, txn, CUT_INDEX, store_key_slice(&group.key[1]), store_key_slice(&group.key[3]), &inner));

@@ -1,17 +1,14 @@
 #include "exec_internal.h"
 #include "pc.h"
-#include <stdlib.h>
 
-/* PathSearch: per input row, a search over (node, automaton state) pairs of the graph or, under a SPARQL plan, of the
- * quads. A breadth-first search with predecessor edges serves reachability, the shortest selectors and the WALK k
- * selectors; walks it rebuilds that break the mode send their end to a length-ordered depth-first search, which also
- * serves the selectors where a path's history matters. ALL is a plain depth-first search. Every structure that grows
- * with the graph or the paths is a paged container. */
+/* PathSearch: for each input row, a search over (node, automaton state) pairs of the graph or, under a SPARQL plan, of
+ * the quads. A breadth-first search with predecessor edges serves reachability, the shortest selectors and the WALK k
+ * selectors. When a walk that it rebuilds breaks the mode, the end of that walk goes to a length-ordered depth-first
+ * search, which also serves the selectors where the history of a path matters. ALL is a plain depth-first search. Every
+ * structure that grows with the graph or the paths is a paged container. */
 
 enum : uint32_t {
     KEY_BYTES = EXEC_KEY_HEAD + 32,
-    PROG_MAX = 1024,
-    TYPES_MAX = 256,
     TERM_BYTES = FMT_INLINE_VALUE_MAX + 64,
     NODE_RAW = 16,
     REL_RAW = 40,
@@ -36,7 +33,7 @@ struct move_def {
     plan_ref node_bindings;
 };
 
-/* A path element: the node (or term) reached and the state after the move, with the relationship it took. */
+/* A path element: the node (or term) reached and the state after the move, with the relationship that the move took. */
 struct step {
     uint64_t node;
     uint64_t src, type, dst, rel_id; /* quads: s, p, o, g */
@@ -46,7 +43,7 @@ struct step {
     uint8_t pad[6];
 };
 
-/* Where an adjacency walk resumes: the range and the key after the last one taken. */
+/* Where an adjacency walk resumes: the range, and the key after the last one taken. */
 struct adj_cursor {
     uint32_t range;
     uint8_t key_len;
@@ -54,7 +51,7 @@ struct adj_cursor {
     uint8_t pad[2];
 };
 
-/* A depth-first frame; the backward walk of the predecessor edges uses pair, level and edge. */
+/* A depth-first frame; the backward walk over the predecessor edges uses pair, level and edge. */
 struct frame {
     struct step step;
     uint64_t len;  /* relationships so far */
@@ -73,7 +70,7 @@ struct pair {
     uint64_t edges; /* head edge index + 1 */
 };
 
-/* A predecessor edge into a pair at level, from pair from. */
+/* A predecessor edge into a pair at level, coming from pair from. */
 struct edge {
     uint64_t from, level, next;
     uint64_t src, type, dst, rel_id;
@@ -92,7 +89,7 @@ struct end_rec {
     uint32_t pad;
 };
 
-/* Open addressing over a paged array; slots of an older generation are empty, so a new row costs no clearing. */
+/* Open addressing over a paged array. Slots of an older generation count as empty, so a new row needs no clearing. */
 struct hslot {
     uint64_t key1, key2, id1, gen;
 };
@@ -101,14 +98,14 @@ struct htab {
     uint64_t cap, count;
 };
 
-/* The paged containers' handles come first: a park keeps them, up to iter, and rebuilds the rest. */
+/* The handles of the paged containers come first: a park keeps them, up to iter, and rebuilds the rest. */
 struct path_area {
     struct pc_array moves, heads, accept, pairs, edges, queue, accepts, ends, frames, bframes, keys;
     struct htab pair_tab, end_tab, excl_tab, set_tab, dup_tab, side_tab, side_ids, walk_tab, walk_ids;
     struct store_iter iter;
-    struct exec_label_insn prog[PROG_MAX];
-    bool stack[PROG_MAX];
-    uint64_t types[TYPES_MAX];
+    struct exec_label_insn prog[EXEC_LABEL_PROG_MAX];
+    bool stack[EXEC_LABEL_PROG_MAX];
+    uint64_t types[EXEC_TYPES_MAX];
     struct exec_col_def defs[EXEC_COLS_MAX];
     uint8_t terms[3][TERM_BYTES];
     uint8_t value[FMT_INLINE_VALUE_MAX + 64];
@@ -127,11 +124,14 @@ struct path_state {
     struct exec_inline *inl; /* the path predicate's subqueries */
     uint64_t graph, row_graph, k, gen, start, target, round, n_pairs, n_edges, n_queue, n_accepts, n_ends, ai, n_open,
         depth, n_key_words, side_gen, walk_gen, min_hops, max_hops;
-    uint32_t from_col, to_col, path_col, n_out, n_bind, n_moves, start_state, path_pred, graph_pred;
+    uint64_t given; /* paths of the row given */
+    uint64_t skip;  /* those of them that a search begun again has yet to pass */
+    uint32_t from_col, to_col, path_col, n_out, n_bind, n_moves, path_pred, graph_pred;
     uint32_t pos, row, row_at, n_types, n_prog;
     uint8_t mode, selector, to_bound, rdf, phase, live, types_ready, typed, negated, graph_mode, graph_any;
     uint8_t all_edges, need_edges, known, reached, bfs_k_walk, ambiguous, parked, side_on;
     uint8_t iter_kept; /* the iterator is open between ranges of one push */
+    uint8_t end_pred;  /* the path predicate is a test of the end */
     uint16_t iter_tag;
     uint8_t image[TMP_SAVED_BYTES];
 };
@@ -182,7 +182,7 @@ static cn_status h_open(struct run_ctx *run, struct htab *tab)
     return pc_array_open(&tab->slots, run, sizeof(struct hslot), PC_HINT_GROW);
 }
 
-/* The slot of (key1, key2): found with its id, or the empty slot where it goes. */
+/* The slot of (key1, key2): either found, with its id, or the empty slot where it goes. */
 static cn_status h_find(struct htab *tab, uint64_t gen, uint64_t key1, uint64_t key2, uint64_t *slot, uint64_t *id)
 {
     *id = NONE;
@@ -201,7 +201,7 @@ static cn_status h_find(struct htab *tab, uint64_t gen, uint64_t key1, uint64_t 
     }
 }
 
-/* Puts (key1, key2) -> id at the empty slot h_find gave, doubling the table at half full. */
+/* Puts (key1, key2) -> id into the empty slot that h_find gave, and doubles the table when it is half full. */
 static cn_status h_put(struct run_ctx *run, struct htab *tab, uint64_t gen, uint64_t slot, uint64_t key1, uint64_t key2,
                        uint64_t id)
 {
@@ -232,7 +232,7 @@ static cn_status h_put(struct run_ctx *run, struct htab *tab, uint64_t gen, uint
     return CN_OK;
 }
 
-/* A set over (key1, key2) in tab, valid while gen is. */
+/* A set over (key1, key2) in tab, valid as long as gen is. */
 static cn_status set_has(struct htab *tab, uint64_t gen, uint64_t key1, uint64_t key2, bool *has)
 {
     uint64_t slot = 0, id = 0;
@@ -250,8 +250,8 @@ static cn_status set_add(struct run_ctx *run, struct htab *tab, uint64_t gen, ui
 
 /* Expressions. */
 
-/* A copy of expr whose path columns read the evaluation row: a move predicate's columns 0 and 1 (its relationship and
- * target), or a row predicate's PLAN_PATH_COL_*, become the three columns after the output's. */
+/* A copy of expr whose path columns read the evaluation row: columns 0 and 1 of a move predicate (its relationship and
+ * target), or the PLAN_PATH_COL_* columns of a row predicate, become the three columns after those of the output. */
 static cn_status remap_copy(struct exec_ctx *ctx, plan_ref expr, bool row_pred, uint32_t base, plan_ref *out)
 {
     struct work {
@@ -304,8 +304,7 @@ static cn_status remap_copy(struct exec_ctx *ctx, plan_ref expr, bool row_pred, 
     return status;
 }
 
-/* The term id of a constant expression; found false when the store holds no such term. */
-static cn_status term_of(struct exec_ctx *ctx, uint64_t graph, plan_ref expr, bool *found, uint64_t *id)
+cn_status exec_term_find(struct exec_ctx *ctx, uint64_t graph, plan_ref expr, bool *found, uint64_t *id)
 {
     struct exec_expr prog;
     val_ref value;
@@ -351,7 +350,7 @@ static cn_status moves_open(exec_op *oper, const struct plan_path_search *params
             *(j == 0 ? &def.pred : &def.row_pred) = ++n_exprs;
         }
         CN_TRY(pc_array_get(&area->heads, def.from, &def.next));
-        // Two moves out of one state, or a move without relationship, can reach one match twice.
+        // Two moves out of one state, or a move without a relationship, can reach the same match twice.
         if (def.next != 0 || def.direction == 0) state->ambiguous = 1;
         CN_TRY(pc_array_set(&area->moves, i, &def));
         CN_TRY(pc_array_set(&area->heads, def.from, &(uint64_t){(uint64_t)i + 1}));
@@ -359,6 +358,7 @@ static cn_status moves_open(exec_op *oper, const struct plan_path_search *params
     if (params->predicate != 0) {
         if (build) CN_TRY(plan_list_append(ctx->arena, list, params->predicate));
         state->path_pred = ++n_exprs;
+        state->end_pred = params->end_predicate;
     }
     if (params->graph_expr != 0) {
         struct plan_expr graph;
@@ -416,7 +416,7 @@ static cn_status dataset_open(struct exec_ctx *ctx, struct path_state *state, pl
         bool found = false;
         uint64_t id = 0;
         CN_TRY(plan_list_get(ctx->arena, dataset, i, &expr));
-        CN_TRY(term_of(ctx, state->graph, expr, &found, &id));
+        CN_TRY(exec_term_find(ctx, state->graph, expr, &found, &id));
         if (found) CN_TRY(set_add(&ctx->run, &area_of(state)->set_tab, 1, id, SET_GRAPH));
     }
     return CN_OK;
@@ -445,7 +445,6 @@ static cn_status path_open(exec_op *oper, struct exec_ctx *ctx)
                                  .from_col = params.from_col,
                                  .to_col = params.to_col,
                                  .path_col = params.path_col,
-                                 .start_state = params.start_state,
                                  .bindings = params.bindings,
                                  .bound_rels = params.bound_rels,
                                  .n_bind = (uint32_t)n_bind,
@@ -493,8 +492,8 @@ static cn_status path_open(exec_op *oper, struct exec_ctx *ctx)
     return CN_OK;
 }
 
-/* Relationship types of a move: listed ids read as ranges (typed), or one range tested by the label program or, for
- * quads, against the negated ids. */
+/* The relationship types of a move: either listed ids, read as ranges (typed), or one range tested by the label program
+ * or, for quads, against the negated ids. */
 static cn_status types_load(exec_op *oper, plan_ref types)
 {
     struct path_state *state = path_of(oper);
@@ -527,7 +526,7 @@ static cn_status types_load(exec_op *oper, plan_ref types)
             bool found = false;
             uint64_t id = 0;
             if (state->negated) CN_TRY(plan_list_get(ctx->arena, list, i, &expr));
-            CN_TRY(term_of(ctx, state->graph, expr, &found, &id));
+            CN_TRY(exec_term_find(ctx, state->graph, expr, &found, &id));
             if (!found) continue;
             if (state->negated)
                 CN_TRY(set_add(&ctx->run, &area->set_tab, 1, id, SET_TYPES + types));
@@ -535,19 +534,9 @@ static cn_status types_load(exec_op *oper, plan_ref types)
                 area->types[state->n_types++] = id;
         }
     } else if (types != 0) {
-        uint32_t n = 0;
-        CN_TRY(exec_labels_compile(ctx, types, area->prog, PROG_MAX, &n));
-        bool plain = n == 1 ? area->prog[0].kind == PLAN_EXPR_LABEL
-                            : area->prog[n - 1].kind == PLAN_EXPR_OR && area->prog[n - 1].n_children == n - 1;
-        for (uint32_t i = 0; i + 1 < n && plain; i++) plain = area->prog[i].kind == PLAN_EXPR_LABEL;
-        if (!plain || n > TYPES_MAX) {
-            state->n_prog = n;
-        } else {
-            state->typed = 1;
-            for (uint32_t i = 0; i < n; i++)
-                if (area->prog[i].kind == PLAN_EXPR_LABEL && area->prog[i].id != PLAN_ID_ANY)
-                    area->types[state->n_types++] = area->prog[i].id;
-        }
+        bool typed = false;
+        CN_TRY(exec_types_compile(ctx, types, area->prog, &state->n_prog, area->types, &state->n_types, &typed));
+        state->typed = typed;
     }
     state->types_ready = 1;
     return CN_OK;
@@ -555,7 +544,7 @@ static cn_status types_load(exec_op *oper, plan_ref types)
 
 /* Values of elements. */
 
-/* A node (or term) as a value; a term borrows buf. The start reads back as the input's value. */
+/* A node (or term) as a value; a term borrows from buf. The start reads back as the value from the input. */
 static cn_status node_value(exec_op *oper, uint64_t node, uint8_t *buf, val_ref *out)
 {
     struct path_state *state = path_of(oper);
@@ -599,7 +588,8 @@ static void eval_reset(exec_op *oper)
     exec_batch_clear(eval_of(state));
 }
 
-/* A move's own tests over the evaluation row: the input (for a row predicate), its relationship, from and to. */
+/* The tests of a move itself over the evaluation row: the input (for a row predicate), its relationship, from and
+ * to. */
 static cn_status move_test(exec_op *oper, const struct move_def *def, uint64_t from, const struct step *step,
                            bool *pass)
 {
@@ -637,7 +627,7 @@ static void iter_end(struct path_state *state)
     state->rows = nullptr;
 }
 
-/* The range is done; the iterator stays open for the next one of the push (store_iter_range). */
+/* The range is done; the iterator stays open for the next range of the push (store_iter_range). */
 static void range_end(struct path_state *state)
 {
     state->live = 0;
@@ -692,7 +682,7 @@ static cn_status range_open(exec_op *oper, uint64_t node, uint8_t direction, con
     return CN_OK;
 }
 
-/* A key of the range as a step from node; false to skip it. */
+/* A key of the range as a step from node; false when the key is to be skipped. */
 static bool key_step(const struct path_state *state, const struct path_area *area, uint16_t tag, cn_slice key,
                      uint8_t direction, struct step *out)
 {
@@ -702,7 +692,7 @@ static bool key_step(const struct path_state *state, const struct path_area *are
     if (tag == FMT_KS_OSPG) near = col[0], far = col[1], type = col[2];
     if (tag == FMT_KS_POSG) near = col[1], far = col[2], type = col[0];
     bool inbound = tag == FMT_KS_IN || tag == FMT_KS_OSPG || tag == FMT_KS_POSG;
-    // An undirected self-loop is in both ranges; it is taken once, outbound.
+    // An undirected self-loop is in both ranges and is taken once, as outbound.
     if (inbound && direction == PLAN_DIR_BOTH && near == far) return false;
     if (state->n_prog != 0 && !exec_labels_match(area->prog, state->n_prog, &type, 1, (bool *)area->stack))
         return false;
@@ -716,7 +706,7 @@ static bool key_step(const struct path_state *state, const struct path_area *are
     return true;
 }
 
-/* A quad outside the walk's graphs or of a negated predicate. */
+/* Whether to skip a quad: it is outside the graphs of the walk, or its predicate is negated. */
 static cn_status quad_skip(exec_op *oper, const struct step *step, bool *skip)
 {
     struct path_state *state = path_of(oper);
@@ -739,7 +729,7 @@ static cn_status quad_skip(exec_op *oper, const struct step *step, bool *skip)
     }
 }
 
-/* The next move of def from node after cur: CN_OK with *found, the step set and cur past it. */
+/* The next step of move def from node after cur: CN_OK with *found, the step set and cur moved past it. */
 static cn_status adj_next(exec_op *oper, uint64_t node, uint32_t move, struct adj_cursor *cur, struct step *out,
                           bool *found, bool reverse)
 {
@@ -768,23 +758,23 @@ static cn_status adj_next(exec_op *oper, uint64_t node, uint32_t move, struct ad
                 if (status == CN_EOF) break;
                 CN_TRY(status);
             }
-            cn_slice key = state->rows->row[state->row_at++].key;
+            cn_slice key = state->rows->row[state->row_at].key;
             if (key.len != KEY_BYTES) return CN_ERR_CORRUPT_PAGE;
             uint16_t tag = (uint16_t)(key.ptr[0] << 8 | key.ptr[1]);
+            if (!state->rdf) CN_TRY(exec_adj_key(key));
+            bool skip = !key_step(state, area, tag, key, def.direction, out);
+            out->state = def.to;
+            out->move = move + 1;
+            if (!skip && state->rdf)
+                CN_TRY(quad_skip(oper, out, &skip));
+            else if (!skip && area->excl_tab.count != 0)
+                CN_TRY(set_has(&area->excl_tab, state->gen, out->rel_id, 0, &skip));
+            if (!skip) CN_TRY(move_test(oper, &def, node, out, found));
+            // Only now: the call after a refused page takes the same key.
+            state->row_at++;
             memcpy(cur->key, key.ptr, KEY_BYTES);
             cur->key[KEY_BYTES] = 0;
             cur->key_len = KEY_BYTES + 1;
-            if (!state->rdf) CN_TRY(exec_adj_key(key));
-            if (!key_step(state, area, tag, key, def.direction, out)) continue;
-            out->state = def.to;
-            out->move = move + 1;
-            bool skip = false;
-            if (state->rdf)
-                CN_TRY(quad_skip(oper, out, &skip));
-            else if (area->excl_tab.count != 0)
-                CN_TRY(set_has(&area->excl_tab, state->gen, out->rel_id, 0, &skip));
-            if (skip) continue;
-            CN_TRY(move_test(oper, &def, node, out, found));
             if (*found) return CN_OK;
         }
         range_end(state);
@@ -800,14 +790,15 @@ static bool same_rel(const struct step *left, const struct step *right)
            left->dst == right->dst;
 }
 
-/* Long paths: past SIDE_DEPTH frames, a per-path count of each member (a relationship in TRAIL, else a node) answers
- * membership instead of a walk over the path: side_tab for the path being walked, walk_tab for one checked whole. */
+/* Long paths: past SIDE_DEPTH frames, a per-path count of each member (a relationship in TRAIL, otherwise a node)
+ * answers membership instead of a walk over the path. side_tab is for the path being walked, walk_tab for a path that
+ * is checked whole. */
 static bool side_keyed(const struct path_state *state)
 {
     return state->mode != PLAN_PATH_WALK;
 }
 
-/* The table, pair ids and generation of the path's set (walk false) or of a whole path's. */
+/* The table, pair ids and generation of the set of the current path (walk false) or of a whole path. */
 static struct htab *side_tab(const struct path_state *state, bool walk, struct htab **ids, uint64_t *gen)
 {
     struct path_area *area = area_of(state);
@@ -816,7 +807,8 @@ static struct htab *side_tab(const struct path_state *state, bool walk, struct h
     return walk ? &area->walk_tab : &area->side_tab;
 }
 
-/* Id of the pair (left, right), given in order of first sight when add is set; NONE for one never seen. */
+/* The id of the pair (left, right). When add is set, ids are given in order of first sight; NONE for a pair never
+ * seen. */
 static cn_status pair_id(exec_op *oper, bool walk, uint64_t left, uint64_t right, bool add, uint64_t *id)
 {
     struct htab *ids;
@@ -828,8 +820,9 @@ static cn_status pair_id(exec_op *oper, bool walk, uint64_t left, uint64_t right
     return h_put(&exec_op_ctx(oper)->run, ids, gen, slot, left, right, *id);
 }
 
-/* The member a step adds, *has false when none; ACYCLIC also counts the start, at frame 0. A quad's identity is its
- * four ids, so its key is the ids of the pairs (s, p) and (o, g); a pair never seen means a quad not on the path. */
+/* The member a step adds, * has false when none. ACYCLIC also counts the start, which is at frame 0. A quad is
+ * identified by its four ids, so its key is the ids of the pairs (s,p) and (o,g); a pair was never seen when a quad
+ * was never on the path. */
 static cn_status side_key(exec_op *oper, bool walk, const struct step *step, bool first, bool add, uint64_t key[2],
                           bool *has)
 {
@@ -842,7 +835,8 @@ static cn_status side_key(exec_op *oper, bool walk, const struct step *step, boo
     return pair_id(oper, walk, step->dst, step->rel_id, add, &key[1]);
 }
 
-/* Adds delta to key's count; *before is the count it had. A count of 0 keeps its slot: htab has no delete. */
+/* Adds delta to the count of key; *before is the count it had. A key whose count reaches 0 keeps its slot, because htab
+ * has no delete. */
 static cn_status side_count(exec_op *oper, bool walk, const uint64_t key[2], int delta, uint64_t *before)
 {
     struct htab *ids;
@@ -856,8 +850,8 @@ static cn_status side_count(exec_op *oper, bool walk, const uint64_t key[2], int
     return pc_array_set(&tab->slots, slot, &(struct hslot){key[0], key[1], count + 1, gen});
 }
 
-/* Frame idx of arr joins (delta 1) or leaves (delta -1) the path's set. The set starts, from frames 0 to idx, once
- * idx reaches SIDE_DEPTH, and ends below it. */
+/* Frame idx of arr joins (delta 1) or leaves (delta -1) the set of the path. The set starts, from frames 0 to idx, once
+ * idx reaches SIDE_DEPTH, and ends below that depth. */
 static cn_status side_track(exec_op *oper, struct pc_array *arr, uint64_t idx, int delta)
 {
     struct path_state *state = path_of(oper);
@@ -886,9 +880,9 @@ static cn_status side_track(exec_op *oper, struct pc_array *arr, uint64_t idx, i
     return CN_OK;
 }
 
-/* Whether the path's steps, read by get, keep the mode: no relationship twice (TRAIL), no node twice (ACYCLIC), or
- * none but a closing return to the start (SIMPLE). */
-static cn_status path_valid(exec_op *oper, struct pc_array *arr, uint64_t n, bool reversed, bool *valid)
+/* Whether a rebuilt walk's steps, held last first, keep the mode: no relationship twice in TRAIL, no node twice in
+ * ACYCLIC, none and a closing return in SIMPLE. */
+static cn_status path_valid(exec_op *oper, struct pc_array *arr, uint64_t n, bool *valid)
 {
     struct path_state *state = path_of(oper);
     *valid = true;
@@ -896,18 +890,18 @@ static cn_status path_valid(exec_op *oper, struct pc_array *arr, uint64_t n, boo
     struct frame first, other;
     uint64_t last = 0;
     for (uint64_t i = 1; i < n; i++) {
-        CN_TRY(pc_array_get(arr, reversed ? n - 1 - i : i, &other));
+        CN_TRY(pc_array_get(arr, n - 1 - i, &other));
         if (other.step.has_rel) last = i;
     }
     if (n > SIDE_DEPTH && side_keyed(state)) {
-        // A fresh set over the whole walk; the start counts for SIMPLE too, whose only repeat may be a closing one.
+        // A fresh set over the whole walk. The start counts for SIMPLE too, whose only allowed repeat is a closing one.
         area_of(state)->walk_tab.count = area_of(state)->walk_ids.count = 0;
         state->walk_gen++;
-        CN_TRY(pc_array_get(arr, reversed ? n - 1 : 0, &first));
+        CN_TRY(pc_array_get(arr, n - 1, &first));
         for (uint64_t i = 0; i < n && *valid; i++) {
             uint64_t key[2], before = 0;
             bool has = false;
-            CN_TRY(pc_array_get(arr, reversed ? n - 1 - i : i, &other));
+            CN_TRY(pc_array_get(arr, n - 1 - i, &other));
             CN_TRY(side_key(oper, true, &other.step, i == 0 && state->mode != PLAN_PATH_TRAIL, true, key, &has));
             if (!has && !(i == 0 && state->mode == PLAN_PATH_SIMPLE)) continue;
             CN_TRY(side_count(oper, true, key, 1, &before));
@@ -917,10 +911,10 @@ static cn_status path_valid(exec_op *oper, struct pc_array *arr, uint64_t n, boo
         return CN_OK;
     }
     for (uint64_t i = 0; i < n && *valid; i++) {
-        CN_TRY(pc_array_get(arr, reversed ? n - 1 - i : i, &first));
+        CN_TRY(pc_array_get(arr, n - 1 - i, &first));
         if (i != 0 && !first.step.has_rel) continue;
         for (uint64_t j = i + 1; j < n && *valid; j++) {
-            CN_TRY(pc_array_get(arr, reversed ? n - 1 - j : j, &other));
+            CN_TRY(pc_array_get(arr, n - 1 - j, &other));
             if (!other.step.has_rel) continue;
             if (state->mode == PLAN_PATH_TRAIL)
                 *valid = i == 0 || !same_rel(&first.step, &other.step);
@@ -931,8 +925,8 @@ static cn_status path_valid(exec_op *oper, struct pc_array *arr, uint64_t n, boo
     return CN_OK;
 }
 
-/* Whether step may extend the forward path frames[0..depth]: the mode's membership, and no loop of moves without a
- * relationship. */
+/* Whether step may extend the forward path frames[0..depth]: it must satisfy the membership rule of the mode and must
+ * not close a loop of moves without a relationship. */
 static cn_status may_extend(exec_op *oper, const struct step *step, bool *fits)
 {
     const struct path_state *state = path_of(oper);
@@ -974,7 +968,8 @@ static cn_status may_extend(exec_op *oper, const struct step *step, bool *fits)
     return CN_OK;
 }
 
-/* Values made in parts: inline up to FMT_INLINE_VALUE_MAX, else written to a temp large value as they come. */
+/* Values made in parts: inline up to FMT_INLINE_VALUE_MAX, and otherwise written to a temp large value as the parts
+ * come. */
 struct vout {
     uint8_t *buf;
     uint32_t len;
@@ -1006,14 +1001,7 @@ static cn_status vout_leb(struct vout *out, uint64_t value)
     return vout_put(out, bytes, (uint32_t)(cursor.p - bytes));
 }
 
-static uint32_t leb_len(uint64_t value)
-{
-    uint32_t n = 1;
-    for (; value >= 0x80; value >>= 7) n++;
-    return n;
-}
-
-/* Sets col to the value; a large one goes in as a counted temp value whose writer's reference is given back. */
+/* Sets col to the value; a large one goes in as a counted temp value, and the writer's reference is given back. */
 static cn_status vout_finish(exec_op *oper, struct vout *out, uint8_t tag, struct exec_batch *batch, uint32_t col)
 {
     struct exec_ctx *ctx = exec_op_ctx(oper);
@@ -1057,7 +1045,7 @@ static cn_status view_step(const struct path_view *view, uint64_t idx, struct st
     return CN_OK;
 }
 
-/* A value's encoding counted (out null) or written to out. */
+/* The encoding of a value, only counted (out null) or written to out. */
 struct enc_sink {
     struct val_sink base;
     struct vout *out;
@@ -1071,7 +1059,7 @@ static cn_status enc_write(struct val_sink *sink, const uint8_t *bytes, uint32_t
     return enc->out != nullptr ? vout_put(enc->out, bytes, n) : CN_OK;
 }
 
-/* A term by id, encoded: null for 0, the default graph. */
+/* Encodes a term by its id; id 0, the default graph, gives null. */
 static cn_status term_encode(exec_op *oper, uint64_t id, struct val_sink *sink)
 {
     val_ref value = {.tag = FMT_TAG_NULL};
@@ -1079,7 +1067,7 @@ static cn_status term_encode(exec_op *oper, uint64_t id, struct val_sink *sink)
     return val_encode(&value, sink);
 }
 
-/* A quad as the list [s, p, o, g], its items counted first for the list's byte length. */
+/* A quad as the list [s, p, o, g]; its items are counted first to get the byte length of the list. */
 static cn_status quad_encode(exec_op *oper, const struct step *step, struct val_sink *sink)
 {
     const uint64_t ids[] = {step->src, step->type, step->dst, step->rel_id};
@@ -1094,7 +1082,7 @@ static cn_status quad_encode(exec_op *oper, const struct step *step, struct val_
     return CN_OK;
 }
 
-/* Over quads the path is a list: the start term, then per quad taken its list and the term reached. */
+/* Over quads, the path is a list: the start term, then for each quad taken, the quad as a list and the term reached. */
 static cn_status quads_put(exec_op *oper, const struct path_view *view, struct exec_batch *batch)
 {
     struct enc_sink size = {{enc_write}, nullptr, 0};
@@ -1106,7 +1094,8 @@ static cn_status quads_put(exec_op *oper, const struct path_view *view, struct e
         struct val_sink *dest = pass == 0 ? &size.base : &sink.base;
         cn_status status = CN_OK;
         if (pass == 1) {
-            CN_TRY(vout_begin(oper, &out, FMT_TAG_LIST, leb_len(count) + leb_len(size.len) + size.len));
+            CN_TRY(
+                vout_begin(oper, &out, FMT_TAG_LIST, base_leb128_size(count) + base_leb128_size(size.len) + size.len));
             status = vout_leb(&out, count);
             if (status == CN_OK) status = vout_leb(&out, size.len);
         }
@@ -1135,7 +1124,7 @@ static cn_status path_put(exec_op *oper, const struct path_view *view, struct ex
         count += step.has_rel;
     }
     struct vout out;
-    CN_TRY(vout_begin(oper, &out, FMT_TAG_PATH, leb_len(count) + NODE_RAW + count * (REL_RAW + 1 + NODE_RAW)));
+    CN_TRY(vout_begin(oper, &out, FMT_TAG_PATH, base_leb128_size(count) + NODE_RAW + count * (REL_RAW + 1 + NODE_RAW)));
     uint8_t raw[REL_RAW + 1 + NODE_RAW];
     cn_status status = vout_leb(&out, count);
     for (uint64_t i = 0; i < view->n && status == CN_OK; i++) {
@@ -1155,7 +1144,7 @@ static cn_status path_put(exec_op *oper, const struct path_view *view, struct ex
     return status;
 }
 
-/* Whether a step's move binds idx (1-based): its relationship, or its node. */
+/* Whether the move of a step binds idx (1-based): its relationship, or its node. */
 static cn_status binds(exec_op *oper, const struct step *step, uint64_t idx, bool *rel, bool *node)
 {
     struct path_area *area = area_of(path_of(oper));
@@ -1181,8 +1170,8 @@ static cn_status item_value(exec_op *oper, const struct step *step, bool rel, va
     return rel ? rel_value(oper, step, buf, out) : node_value(oper, step->node, buf, out);
 }
 
-/* A binding's elements, in path order: a list, or with PLAN_PATH_BIND_ONE the last of them; with PLAN_PATH_BIND_POS
- * their steps' positions instead. */
+/* The elements of a binding, in path order: a list, or only the last of them with PLAN_PATH_BIND_ONE; with
+ * PLAN_PATH_BIND_POS, the positions of their steps instead. */
 static cn_status binding_put(exec_op *oper, const struct path_view *view, uint64_t entry, struct exec_batch *batch)
 {
     struct exec_ctx *ctx = exec_op_ctx(oper);
@@ -1198,7 +1187,8 @@ static cn_status binding_put(exec_op *oper, const struct path_view *view, uint64
         struct vout out;
         struct enc_sink sink = {{enc_write}, &out, 0};
         if (pass == 1) {
-            CN_TRY(vout_begin(oper, &out, FMT_TAG_LIST, leb_len(count) + leb_len(sizes.len) + sizes.len));
+            CN_TRY(vout_begin(oper, &out, FMT_TAG_LIST,
+                              base_leb128_size(count) + base_leb128_size(sizes.len) + sizes.len));
             cn_status status = vout_leb(&out, count);
             if (status == CN_OK) status = vout_leb(&out, sizes.len);
             if (status != CN_OK) {
@@ -1251,8 +1241,8 @@ static cn_status row_fill(exec_op *oper, const struct path_view *view, struct ex
     return CN_OK;
 }
 
-/* The path predicate over the would-be output row. CN_CALL when one of its subqueries must run first: the search
- * offers the same path again, which replays the test. */
+/* Tests the path predicate over the would-be output row. CN_CALL when one of its subqueries must run first; the search
+ * then offers the same path again, which replays the test. */
 static cn_status path_test(exec_op *oper, const struct path_view *view, bool *pass)
 {
     const struct path_state *state = path_of(oper);
@@ -1277,11 +1267,18 @@ static cn_status path_test(exec_op *oper, const struct path_view *view, bool *pa
 
 static cn_status emit(exec_op *oper, const struct path_view *view)
 {
+    struct path_state *state = path_of(oper);
     struct exec_batch *out = exec_out(oper);
+    if (state->skip != 0) {
+        state->skip--;
+        return CN_OK;
+    }
     CN_TRY(exec_row_begin_or_emit(oper, out));
     cn_status status = row_fill(oper, view, out);
     if (status != CN_OK) return exec_row_fail(oper, out, status);
-    return exec_row_end_or_emit(oper, out);
+    CN_TRY(exec_row_end_or_emit(oper, out));
+    state->given++;
+    return CN_OK;
 }
 
 /* Selection per end node. */
@@ -1323,9 +1320,10 @@ static bool end_complete(const struct path_state *state, const struct end_rec *r
     }
 }
 
-/* A match's exact key, word by word: per position (the start, then each relationship) its step, the binding that takes
- * the relationship, then each binding that takes the node with how many moves there take it, and 0. An automaton may
- * reach one match through two state sequences; the row keeps the keys it emitted. */
+/* The exact key of a match, word by word. For each position (the start, then each relationship) it holds the step, the
+ * binding that takes the relationship, then each binding that takes the node with the number of moves there that take
+ * it, and 0. An automaton may reach one match through two state sequences, so the row keeps the keys that it has
+ * emitted. */
 enum : uint8_t { KEY_HASH, KEY_CMP, KEY_PUT };
 struct key_walk {
     uint64_t hash[2], at, n;
@@ -1376,7 +1374,7 @@ static cn_status match_key(exec_op *oper, const struct path_view *view, struct k
         }
         for (uint32_t idx = 1; idx <= state->n_bind; idx++) {
             uint64_t count = 0, entry = 0;
-            // Positions only tell how the groups split the match, which makes no other match.
+            // Positions only tell how the groups split the match, and a different split is not a different match.
             CN_TRY(plan_list_get(exec_op_ctx(oper)->arena, state->bindings, idx - 1, &entry));
             if (entry & PLAN_PATH_BIND_POS) continue;
             for (uint64_t i = pos; i < end; i++) {
@@ -1394,8 +1392,8 @@ static cn_status match_key(exec_op *oper, const struct path_view *view, struct k
     return CN_OK;
 }
 
-/* Whether the row emitted the match already: a hash hit counts only when the kept key is equal word by word. Gives
- * the free slot and the key's hashes and length for dup_keep. */
+/* Whether the row has already emitted the match: a hash hit counts only when the kept key is equal word by word. Gives
+ * the free slot and the hashes and length of the key for dup_keep. */
 static cn_status dup_find(exec_op *oper, const struct path_view *view, struct key_walk *key, uint64_t *slot, bool *seen)
 {
     const struct path_state *state = path_of(oper);
@@ -1426,7 +1424,7 @@ static cn_status dup_find(exec_op *oper, const struct path_view *view, struct ke
     }
 }
 
-/* Keeps the emitted match's key: its length, then its words, in the row's key spill. */
+/* Keeps the key of the emitted match, its length and then its words, in the row's key spill. */
 static cn_status dup_keep(exec_op *oper, const struct path_view *view, const struct key_walk *key, uint64_t slot)
 {
     struct path_state *state = path_of(oper);
@@ -1439,8 +1437,8 @@ static cn_status dup_keep(exec_op *oper, const struct path_view *view, const str
     return h_put(&exec_op_ctx(oper)->run, &area->dup_tab, state->gen, slot, key->hash[0], key->hash[1], first);
 }
 
-/* Offers a complete path that reached an accepting state: emitted when its end still wants one of its length and the
- * path predicate keeps it. CN_PENDING when out was emitted first; offer again. */
+/* Offers a complete path that reached an accepting state. It is emitted when its end still wants a path of that length
+ * and the path predicate keeps it. CN_PENDING when out was emitted first; the path must then be offered again. */
 static cn_status offer(exec_op *oper, const struct path_view *view, uint64_t len)
 {
     struct path_state *state = path_of(oper);
@@ -1454,14 +1452,16 @@ static cn_status offer(exec_op *oper, const struct path_view *view, uint64_t len
     if (state->known && !(rec.flags & END_KNOWN)) return CN_OK;
     if (end_done(state, &rec, len)) return CN_OK;
     // A depth-first path keeps the mode as it grows; a rebuilt walk is checked whole.
-    if (view->reversed) CN_TRY(path_valid(oper, view->arr, view->n, true, &valid));
+    if (view->reversed) CN_TRY(path_valid(oper, view->arr, view->n, &valid));
     struct key_walk key = {0};
     uint64_t slot = 0;
     bool seen = false;
     if (valid && state->ambiguous) CN_TRY(dup_find(oper, view, &key, &slot, &seen));
-    if (valid && !seen) CN_TRY(path_test(oper, view, &valid));
+    // The end of a rebuilt walk has passed before the walk was rebuilt.
+    if (valid && !seen && !(state->end_pred && view->reversed)) CN_TRY(path_test(oper, view, &valid));
     if (!valid || seen) return CN_OK;
-    // Kept only once emitted: a full batch offers the same match again on the next push.
+    // The key is kept only once the match is emitted, because a full batch makes the next push offer the same match
+    // again.
     CN_TRY(emit(oper, view));
     if (state->ambiguous) CN_TRY(dup_keep(oper, view, &key, slot));
     if (rec.best == NONE) rec.best = len;
@@ -1492,8 +1492,8 @@ static cn_status accepting(exec_op *oper, uint32_t at_state, uint64_t node, bool
 
 /* Breadth-first search over (node, state). */
 
-/* Reaches (node, state) at level from pair from over the step: a new pair or a new level of one is queued, and an
- * accepting one listed; edges keep its predecessors. */
+/* Reaches (node, state) at level from pair from over the step. A new pair, or a new level of a known one, is queued,
+ * and an accepting one is listed; edges keep its predecessors. */
 static cn_status reach(exec_op *oper, const struct step *step, uint64_t from, uint64_t level)
 {
     struct path_state *state = path_of(oper);
@@ -1565,8 +1565,8 @@ static cn_status expand_pair(exec_op *oper, const struct qent *entry, bool rels,
     return CN_OK;
 }
 
-/* The reverse queue borrows the match-key array until enumeration starts. The high bit separates reverse distances
- * from forward pair ids in the same paged table. */
+/* The reverse queue uses the match-key array until enumeration begins. The high bit is used to separate reverse
+ * distances from the forward pair ids in the same paged table. */
 static constexpr uint64_t REVERSE_STATE = UINT64_C(1) << 63;
 
 struct reverse_search {
@@ -1622,7 +1622,7 @@ static cn_status reverse_level(exec_op *oper, struct reverse_search *back, bool 
 static cn_status reverse_start(exec_op *oper, struct reverse_search *back, uint64_t *steps)
 {
     struct path_state *state = path_of(oper);
-    if (!state->to_bound || state->rdf || state->path_pred ||
+    if (!state->to_bound || state->rdf || (state->path_pred && !state->end_pred) ||
         (state->selector != PLAN_SELECT_ANY_SHORTEST && state->selector != PLAN_SELECT_ALL_SHORTEST))
         return CN_OK;
     struct path_area *area = area_of(state);
@@ -1650,14 +1650,14 @@ static cn_status reverse_distance(const struct path_state *state, const struct q
     return h_find(&area->pair_tab, state->gen, pair.node, pair.state | REVERSE_STATE, &slot, distance);
 }
 
-/* Level by level: first the moves without a relationship within the level, then the next level. Stops early once a
+/* Level by level: first the moves without a relationship within the level, then the next level. It stops early once a
  * bound target is reached under a shortest selector. */
 static cn_status bfs_run(exec_op *oper)
 {
     const struct path_state *state = path_of(oper);
     struct path_area *area = area_of(state);
     uint64_t steps = 0;
-    struct step start = {.node = state->start, .state = state->start_state};
+    struct step start = {.node = state->start};
     CN_TRY(reach(oper, &start, NONE, 0));
     struct reverse_search back = {0};
     CN_TRY(reverse_start(oper, &back, &steps));
@@ -1686,7 +1686,7 @@ static cn_status bfs_run(exec_op *oper)
                 CN_TRY(reverse_level(oper, &back, false, &steps));
             }
         }
-        // All shortest walks cross the meeting level. Keep their forward predecessor order for ties.
+        // All shortest walks cross the meeting level. Keep the order of their forward predecessors for ties.
         for (pos = level_start; pos < level_end; pos++) {
             CN_TRY(pc_array_get(&area->queue, pos, &entry));
             if (back.met) {
@@ -1702,7 +1702,8 @@ static cn_status bfs_run(exec_op *oper)
     return CN_OK;
 }
 
-/* Pops the backward walk's top: the frame below it takes another edge, so its relationship leaves the trail's set. */
+/* Pops the top of the backward walk. The frame below it takes another edge, so its relationship leaves the set of the
+ * trail. */
 static cn_status back_pop(exec_op *oper)
 {
     struct path_state *state = path_of(oper);
@@ -1764,7 +1765,8 @@ static cn_status accept_paths(exec_op *oper, const struct qent *entry)
             top.step.src = edge.src, top.step.type = edge.type, top.step.dst = edge.dst, top.step.rel_id = edge.rel_id;
             top.step.move = edge.move, top.step.has_rel = edge.has_rel, top.step.reversed = edge.reversed;
             bool ok = true;
-            // No relationship twice in a trail, and no pair twice at one level (a loop of moves without one).
+            // A trail has no relationship twice, and no pair twice at one level (a loop of moves without a
+            // relationship).
             if (state->side_on && edge.has_rel && state->mode == PLAN_PATH_TRAIL) {
                 uint64_t key[2], before = 0;
                 bool has = false;
@@ -1801,7 +1803,15 @@ static cn_status accept_paths(exec_op *oper, const struct qent *entry)
     return CN_OK;
 }
 
-/* Offers the paths of each accept entry in level order; under a mode other than WALK, an end whose shortest walks all
+/* The path of no step at node, enough for what reads only an end. */
+static cn_status end_view(const struct path_state *state, uint64_t node, struct path_view *view)
+{
+    struct pc_array *arr = &area_of(state)->bframes;
+    *view = (struct path_view){arr, 1, false};
+    return pc_array_set(arr, 0, &(struct frame){.step = {.node = node}});
+}
+
+/* Offers the paths of each accept entry in level order. Under a mode other than WALK, an end whose shortest walks all
  * break the mode is left to the length-ordered search. */
 static cn_status accepts_run(exec_op *oper)
 {
@@ -1818,6 +1828,13 @@ static cn_status accepts_run(exec_op *oper)
         CN_TRY(pc_array_get(&area->pairs, entry.pair, &pair));
         CN_TRY(end_get(oper, pair.node, &id, &rec));
         if (end_done(state, &rec, entry.level)) continue;
+        if (state->end_pred && state->depth == NONE) {
+            struct path_view end;
+            bool pass = false;
+            CN_TRY(end_view(state, pair.node, &end));
+            CN_TRY(path_test(oper, &end, &pass));
+            if (!pass) continue;
+        }
         if (shortest) {
             if (rec.first_best == NONE) rec.first_best = entry.level;
             CN_TRY(pc_array_set(&area->ends, id, &rec));
@@ -1843,8 +1860,9 @@ static cn_status accepts_run(exec_op *oper)
     return CN_OK;
 }
 
-/* Depth-first search: with round NONE every accepted path (ALL); else round by round, the accepted paths of exactly
- * round relationships, until the known ends are served or no path reaches the round's length. */
+/* Depth-first search. When round is NONE, it gives every accepted path (ALL); otherwise it goes round by round and
+ * gives the accepted paths of exactly round relationships, until the known ends are served or no path reaches the
+ * round's length. */
 static cn_status dfs_run(exec_op *oper)
 {
     struct path_state *state = path_of(oper);
@@ -1853,7 +1871,7 @@ static cn_status dfs_run(exec_op *oper)
     uint64_t steps = 0;
     for (;;) {
         if (state->depth == NONE) {
-            struct frame start = {.step = {.node = state->start, .state = state->start_state}};
+            struct frame start = {.step = {.node = state->start}};
             CN_TRY(pc_array_set(arr, 0, &start));
             state->depth = 0;
             state->reached = 0;
@@ -1910,7 +1928,7 @@ static cn_status dfs_run(exec_op *oper)
 
 /* Per input row. */
 
-/* The node or term in col; *live false for null, unbound or a node of another graph. */
+/* The node or term in col; *live is false for null, unbound or a node of another graph. */
 static cn_status node_in(exec_op *oper, uint32_t col, uint64_t absent, uint64_t *node, bool *live)
 {
     struct path_state *state = path_of(oper);
@@ -1942,7 +1960,7 @@ static cn_status excluded_add(exec_op *oper, const val_ref *value)
     return set_add(&exec_op_ctx(oper)->run, &area->excl_tab, state->gen, rel_id, 0);
 }
 
-/* The relationships bound elsewhere in the uniqueness scope: single ones or lists. */
+/* The relationships bound elsewhere in the uniqueness scope, either single ones or lists. */
 static cn_status excluded_load(exec_op *oper)
 {
     struct path_state *state = path_of(oper);
@@ -1971,7 +1989,7 @@ static cn_status excluded_load(exec_op *oper)
     return CN_OK;
 }
 
-/* The walk's graph for the row: graph_expr's value, else what open set. */
+/* The graph of the walk for this row: the value of graph_expr, or else what open set. */
 static cn_status graph_load(exec_op *oper)
 {
     struct path_state *state = path_of(oper);
@@ -2015,7 +2033,8 @@ static cn_status row_init(exec_op *oper, bool *live)
     bool shortest = state->selector == PLAN_SELECT_REACHABLE || state->selector == PLAN_SELECT_ANY_SHORTEST ||
                     state->selector == PLAN_SELECT_ALL_SHORTEST;
     state->bfs_k_walk = !shortest && walk;
-    if (state->selector == PLAN_SELECT_ALL || state->path_pred != 0 || state->min_hops || (!shortest && !walk)) {
+    if (state->selector == PLAN_SELECT_ALL || (state->path_pred != 0 && !state->end_pred) || state->min_hops ||
+        (!shortest && !walk)) {
         state->phase = P_DFS;
         state->round = state->selector == PLAN_SELECT_ALL ? NONE : 0;
         if (state->to_bound && state->selector != PLAN_SELECT_ALL) {
@@ -2028,7 +2047,7 @@ static cn_status row_init(exec_op *oper, bool *live)
             state->n_open = 1;
         }
         if (state->round == NONE) return CN_OK;
-        // A walk search first: no path is shorter than the shortest walk, so the rounds start there.
+        // A walk search runs first: no path is shorter than the shortest walk, so the rounds start at that length.
         state->phase = P_BFS;
         state->need_edges = state->all_edges = state->bfs_k_walk = 0;
         return CN_OK;
@@ -2040,7 +2059,7 @@ static cn_status row_init(exec_op *oper, bool *live)
     return CN_OK;
 }
 
-/* The length of the shortest walk to an end the search may serve, NONE when there is none. */
+/* The length of the shortest walk to an end that the search may serve, or NONE when there is none. */
 static cn_status first_round(exec_op *oper)
 {
     struct path_state *state = path_of(oper);
@@ -2077,16 +2096,15 @@ static cn_status run_row(exec_op *oper)
     }
     if (state->phase == P_ACCEPTS) {
         if (!state->need_edges) {
-            // Reachability without paths: one row per end, from the start's own one-step view.
+            // Reachability without paths: one row per end, using the start's own one-step view.
             for (; state->ai < state->n_accepts; state->ai++) {
                 struct qent entry;
                 struct pair pair;
-                struct frame end = {0};
+                struct path_view end;
                 CN_TRY(pc_array_get(&area_of(state)->accepts, state->ai, &entry));
                 CN_TRY(pc_array_get(&area_of(state)->pairs, entry.pair, &pair));
-                end.step.node = pair.node;
-                CN_TRY(pc_array_set(&area_of(state)->bframes, 0, &end));
-                CN_TRY(offer(oper, &(struct path_view){&area_of(state)->bframes, 1, false}, entry.level));
+                CN_TRY(end_view(state, pair.node, &end));
+                CN_TRY(offer(oper, &end, entry.level));
             }
             return CN_OK;
         }
@@ -2109,8 +2127,15 @@ static cn_status path_push(exec_op *oper, struct exec_batch *batch)
         state->row = exec_live_row(batch, state->pos);
         status = run_row(oper);
         range_end(state);
+        if (status == CN_ERR_NO_FRAME) {
+            // Refused at any point of the search: it finds the same paths in the same order from the start of the row.
+            state->phase = P_INIT;
+            state->skip = state->given;
+            if (state->inl != nullptr) exec_inline_row_done(state->inl);
+        }
         if (status != CN_OK) break;
         state->phase = P_INIT;
+        state->given = 0;
         state->pos++;
     }
     // Adjacency is read again from the kept key, so no pin outlives the call.
@@ -2120,8 +2145,8 @@ static cn_status path_push(exec_op *oper, struct exec_batch *batch)
     return CN_OK;
 }
 
-/* Parked, the containers' handles live in one forward stream and every slab goes back; the search resumes from them
- * as after a full output batch, since adjacency resumes from kept keys and the rest is rebuilt. */
+/* When parked, the handles of the containers live in one forward stream and every slab goes back. The search resumes
+ * from them as it does after a full output batch, since adjacency resumes from kept keys and the rest is rebuilt. */
 static cn_status path_park(exec_op *oper)
 {
     struct path_state *state = path_of(oper);
@@ -2153,8 +2178,8 @@ static cn_status path_park(exec_op *oper)
     return CN_OK;
 }
 
-/* The handles back into a fresh area. The image goes either way: a failed load leaves no handle, and their pages go
- * with the statement's temp space. */
+/* Loads the handles back into a fresh area. The image is dropped either way: a failed load leaves no handle, and the
+ * pages of the containers go with the statement's temp space. */
 static cn_status kept_load(exec_op *oper)
 {
     struct path_state *state = path_of(oper);
@@ -2187,9 +2212,9 @@ static cn_status kept_load(exec_op *oper)
 
 static cn_status path_unpark(exec_op *oper)
 {
-    if (!path_of(oper)->parked) return CN_OK;
-    CN_TRY(kept_load(oper));
-    return eval_open(oper);
+    const struct path_state *state = path_of(oper);
+    if (state->parked) CN_TRY(kept_load(oper));
+    return state->eval_slab.ptr != nullptr ? CN_OK : eval_open(oper);
 }
 
 static void path_close(exec_op *oper)
@@ -2213,4 +2238,4 @@ static void path_close(exec_op *oper)
     state->inl = nullptr;
 }
 
-const exec_vtab exec_path_vtab = {path_open, path_push, nullptr, path_park, path_unpark, exec_no_shrink, path_close};
+const exec_vtab exec_path_vtab = {path_open, path_push, nullptr, path_park, path_unpark, path_close};

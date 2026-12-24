@@ -1,5 +1,5 @@
-/* The recovery scan: complete batches of the root's epoch, a torn tail told from a damaged synced batch, then each
- * transaction verified whole before its records are handed out. */
+/* The recovery scan: finds the complete batches of the root's epoch, tells a torn tail from a damaged synced batch,
+ * then verifies each transaction whole before handing out its records. */
 #include "log_internal.h"
 
 enum : uint64_t { LOG_ID_SPACE = 1ull << 63 };
@@ -17,8 +17,8 @@ static uint64_t scan_block_of(const struct log_scan *scan, uint64_t pos)
     return scan->batch_first + pos / LOG_PAYLOAD_BYTES;
 }
 
-/* Reads count blocks from block into the window, trying twice; *failed when both reads failed. A refused submit
- * returns its own error. */
+/* Reads count blocks, starting at block, into the window, and tries twice. *failed is set when both reads failed. A
+ * refused submit returns its own error. */
 static cn_status scan_read_twice(struct log_scan *scan, uint32_t block, uint32_t count, bool *failed)
 {
     for (uint32_t attempt = 0; attempt < 2; attempt++) {
@@ -40,9 +40,9 @@ static cn_status scan_read_twice(struct log_scan *scan, uint32_t block, uint32_t
 }
 
 /* Points scan->block at block, reading the window of blocks from it when it is not loaded. A slab whose read fails
- * twice is read again block by block, so one bad sector costs only its block. A block whose own read failed twice is
- * unreadable (*unreadable, may be nullptr) and gives CN_ERR_IO: never a torn block, since an acknowledged batch behind
- * a passing device fault must not be dropped. */
+ * twice is read again block by block, so that one bad sector costs only its own block. A block whose own read failed
+ * twice is unreadable (*unreadable, may be nullptr) and gives CN_ERR_IO. It is never treated as a torn block, because
+ * an acknowledged batch behind a passing device fault must not be dropped. */
 static cn_status scan_read(struct log_scan *scan, uint32_t block, bool *unreadable)
 {
     if (block - scan->window_first >= scan->window_blocks) {
@@ -69,7 +69,7 @@ static cn_status scan_read(struct log_scan *scan, uint32_t block, bool *unreadab
     return CN_OK;
 }
 
-/* Whether the block passes its checksum and header checks for the root's epoch; *unreadable when its read failed
+/* Whether the block passes its checksum and header checks for the root's epoch; *unreadable is set when its read failed
  * twice. */
 static cn_status scan_probe(struct log_scan *scan, uint32_t block, struct fmt_log_hdr *hdr, bool *valid,
                             bool *unreadable)
@@ -84,9 +84,9 @@ static cn_status scan_probe(struct log_scan *scan, uint32_t block, struct fmt_lo
     return CN_OK;
 }
 
-/* The complete batches from block 0: valid, chained blocks of consecutive batches, ending at the first block that is
- * invalid or unreadable. Returns the first block after them, and the unreadable block that ended them or UINT32_MAX:
- * a block once judged unreadable is not read again, so a second read cannot change the verdict. */
+/* The complete batches from block 0: valid, chained blocks of consecutive batches, up to the first block that is
+ * invalid or unreadable. Returns the first block after them, and the unreadable block that ended them or UINT32_MAX. A
+ * block once judged unreadable is not read again, so a second read cannot change the verdict. */
 static cn_status scan_complete_batches(struct log_scan *scan, uint32_t *after, uint32_t *stop_unreadable)
 {
     *stop_unreadable = UINT32_MAX;
@@ -172,18 +172,19 @@ cn_status log_scan_begin(struct log_scan *scan, struct sch *sch, os_file *file, 
 {
     *scan = (struct log_scan){.sch = sch,
                               .file = file,
+                              .window = block_buf,
+                              .block = block_buf,
                               .err = err,
                               .epoch = root->log_epoch,
                               .seed = log_block_seed(log_db_seed(root), root->log_epoch),
                               .log_blocks = root->log_blocks,
                               .matched = UINT32_MAX,
                               .dropped_from_block = LOG_SCAN_ACCEPT_NONE};
-    scan->window = block_buf;
-    scan->block = block_buf;
     if (ckd_add(&scan->next_csn, root->ckpt_csn, 1)) scan->next_csn = UINT64_MAX;
     uint64_t size = 0;
     cn_status status = os_file_size(file, &size);
-    // Past the end of the file: the open has one error for a run it cannot read, not unreadable blocks to drop.
+    // Past the end of the file. The open has a single error for a run that it cannot read, and does not treat it as
+    // unreadable blocks to drop.
     if (status == CN_OK && size < log_block_offset(scan->log_blocks)) status = CN_ERR_IO;
     uint32_t after = 0, stop_unreadable = UINT32_MAX;
     if (status == CN_OK) status = scan_complete_batches(scan, &after, &stop_unreadable);
@@ -193,12 +194,7 @@ cn_status log_scan_begin(struct log_scan *scan, struct sch *sch, os_file *file, 
     return status;
 }
 
-bool log_scan_seen(const struct log_scan *scan)
-{
-    return scan->seen;
-}
-
-/* The loaded block is block index of the current batch, as the run check found it; out is its header. */
+/* Whether the loaded block is block index of the current batch, as the run check found it; out is its header. */
 static cn_status scan_block_matches(struct log_scan *scan, uint32_t index, struct fmt_log_hdr *out)
 {
     uint32_t block = scan->batch_first + index;
@@ -226,7 +222,7 @@ static cn_status scan_batch_block(struct log_scan *scan, uint32_t index)
     return scan_block_matches(scan, index, &hdr);
 }
 
-/* Steps to the next complete batch and learns its stream length from its last block. */
+/* Moves to the next complete batch and learns the length of its stream from its last block. */
 static cn_status scan_open_batch(struct log_scan *scan)
 {
     scan->batch_first += scan->batch_blocks;
@@ -274,7 +270,7 @@ static cn_status scan_span(struct log_scan *scan, uint64_t pos, uint64_t len, ui
     return CN_OK;
 }
 
-/* Decodes the record head at pos into scan->head, which the key then borrows. A head that crosses a block is read
+/* Decodes the record head at pos into scan->head, from which the key then borrows. A head that crosses a block is read
  * whole only when the bytes of this block do not decode. */
 static cn_status scan_head(struct log_scan *scan, uint64_t pos, struct fmt_log_record *out, uint32_t *head_len)
 {
@@ -295,7 +291,8 @@ static cn_status scan_head(struct log_scan *scan, uint64_t pos, struct fmt_log_r
     return CN_OK;
 }
 
-/* Reads one transaction from its TXN_BEGIN at scan->pos to its TXN_COMMIT, checking everything the commit claims. */
+/* Reads one transaction, from its TXN_BEGIN at scan->pos to its TXN_COMMIT, and checks everything that the commit
+ * claims. */
 static cn_status scan_verify_txn(struct log_scan *scan, const struct fmt_log_record *begin, uint32_t begin_len,
                                  struct log_txn_view *out)
 {

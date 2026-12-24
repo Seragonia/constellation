@@ -1,6 +1,6 @@
 /* RDF terms of the SPARQL text: IRIs resolved against BASE (RFC 3986 5.2) and prefixes, literals typed as N2 asks
- * (int64 when it fits, else an xsd:integer literal), lower-cased language tags, and the records, lists and plan nodes
- * every lowering file builds. */
+ * (int64 when the value fits, else an xsd:integer literal), and lower-cased language tags. Also the records, lists and
+ * plan nodes that every lowering file builds. */
 #include "lower.h"
 
 #include "bt.h"
@@ -16,7 +16,8 @@ const char sparql_rdf_type[] = RDF "type";
 const char sparql_rdf_first[] = RDF "first";
 const char sparql_rdf_rest[] = RDF "rest";
 const char sparql_rdf_nil[] = RDF "nil";
-static const char xsd_string[] = XSD "string", xsd_integer[] = XSD "integer", xsd_boolean[] = XSD "boolean";
+static const char xsd_string[] = XSD "string", xsd_integer[] = XSD "integer", xsd_boolean[] = XSD "boolean",
+                  xsd_double[] = XSD "double";
 
 cn_status sparql_rec_new(struct sparql_lower *lower, const void *rec, uint32_t bytes, plan_ref *out)
 {
@@ -26,11 +27,7 @@ cn_status sparql_rec_new(struct sparql_lower *lower, const void *rec, uint32_t b
 
 cn_status sparql_rec_read(struct sparql_lower *lower, plan_ref ref, void *rec, uint32_t bytes)
 {
-    void *ptr = nullptr;
-    CN_TRY(plan_arena_pin(lower->arena, ref, &ptr));
-    memcpy(rec, ptr, bytes);
-    plan_arena_unpin(lower->arena, ref);
-    return CN_OK;
+    return plan_arena_read(lower->arena, ref, rec, bytes);
 }
 
 cn_status sparql_rec_write(struct sparql_lower *lower, plan_ref ref, const void *rec, uint32_t bytes)
@@ -107,7 +104,7 @@ cn_status sparql_expr_child(struct sparql_lower *lower, plan_ref parent, plan_re
     return sparql_expr_write(lower, parent, &node);
 }
 
-/* Copies node by node: each copied node's children are copied when it is popped. */
+/* Copies node by node: the children of a copied node are copied when it is popped. */
 cn_status sparql_expr_copy(struct sparql_lower *lower, plan_ref expr, plan_ref *out)
 {
     struct plan_expr node;
@@ -177,7 +174,8 @@ static cn_status copy_write(struct val_sink *sink, const uint8_t *bytes, uint32_
     return CN_OK;
 }
 
-/* A CONST expression of the encoding a writer produces; encode(ctx, sink) writes it twice, counting then copying. */
+/* A CONST expression of the encoding that a writer produces. encode(ctx, sink) writes it twice, first to count and then
+ * to copy. */
 static cn_status const_of(struct sparql_lower *lower, cn_status (*encode)(const void *ctx, struct val_sink *sink),
                           const void *ctx, plan_ref *out)
 {
@@ -187,7 +185,6 @@ static cn_status const_of(struct sparql_lower *lower, cn_status (*encode)(const 
     plan_ref ref = 0;
     CN_TRY(plan_arena_alloc(lower->arena, len == 0 ? 1 : len, &ref));
     CN_TRY(plan_arena_pin(lower->arena, ref, (void **)&sink.bytes));
-    // cppcheck-suppress unreadVariable ; copy_write reads it through the sink
     sink.len = 0;
     cn_status status = encode(ctx, &sink.sink);
     plan_arena_unpin(lower->arena, ref);
@@ -234,7 +231,8 @@ cn_status sparql_name(struct sparql_lower *lower, const uint8_t *bytes, uint32_t
     return sparql_rec_new(lower, &name, sizeof name, out);
 }
 
-/* A plan name of the bytes a source reads, of any length: above SPARQL_NAME_MAX they are a temp large value. */
+/* A plan name made of the bytes that a source reads, of any length. Above SPARQL_NAME_MAX, they are a temp large
+ * value. */
 cn_status sparql_name_src(struct sparql_lower *lower, const struct base_src *src, plan_ref *out)
 {
     if (src->len > SPARQL_NAME_MAX) {
@@ -320,14 +318,15 @@ cn_status sparql_is_aggregate(struct sparql_lower *lower, plan_ref name, uint32_
 
 cn_status sparql_hidden_term(struct sparql_lower *lower, plan_ref *out)
 {
-    // A name no SPARQL label can spell: a control byte first.
+    // A name that no SPARQL label can spell, because it starts with a control byte.
     int n = snprintf((char *)lower->text, sizeof lower->text, "\x01%llu", (unsigned long long)++lower->hidden);
     struct sparql_term term = {.kind = TERM_LABEL};
     CN_TRY(sparql_sym_get(lower->syms, SPARQL_SYM_LABEL, lower->text, (uint32_t)n, &term.sym));
     return sparql_rec_new(lower, &term, sizeof term, out);
 }
 
-cn_status sparql_var_expr(struct sparql_lower *lower, plan_ref sym, plan_ref *out)
+/* A variable's expression, not placed yet. */
+static cn_status sparql_var_expr(struct sparql_lower *lower, plan_ref sym, plan_ref *out)
 {
     CN_TRY(sparql_expr(lower, PLAN_EXPR_COLUMN, 0, sym, 0, out));
     struct plan_expr node;
@@ -336,7 +335,8 @@ cn_status sparql_var_expr(struct sparql_lower *lower, plan_ref sym, plan_ref *ou
     return sparql_expr_write(lower, *out, &node);
 }
 
-cn_status sparql_bnode_expr(struct sparql_lower *lower, plan_ref key, plan_ref *out)
+/* A blank node column read, not placed yet: placing it adds the column below the operator. */
+static cn_status sparql_bnode_expr(struct sparql_lower *lower, plan_ref key, plan_ref *out)
 {
     CN_TRY(sparql_expr(lower, PLAN_EXPR_COLUMN, 0, key, 0, out));
     struct plan_expr node;
@@ -360,19 +360,23 @@ cn_status sparql_term_expr(struct sparql_lower *lower, plan_ref ref, bool templ,
     CN_TRY(sparql_rec_read(lower, ref, &term, sizeof term));
     if (term.kind == TERM_CONST || term.kind == TERM_IRI) return sparql_expr_copy(lower, term.expr, out);
     if (term.kind == TERM_VAR || !templ) return sparql_var_expr(lower, term.sym, out);
-    // A template's blank node: one column per label, a fresh node per solution, read by every position of the label.
+    // The blank node of a template: one column per label, with a fresh node per solution, read by every position of the
+    // label.
     plan_ref key = 0;
     CN_TRY(sparql_template_key(lower, term.sym, &key));
     return sparql_bnode_expr(lower, key, out);
 }
 
-/* An IRI token's IRI, resolved against BASE when one is declared. */
+/* The IRI of an IRI token, resolved against BASE when one is declared. */
 static cn_status iriref_term(struct sparql_lower *lower, const struct sparql_item *token, plan_ref *out)
 {
-    struct sparql_token_text token_text;
+    struct lang_token_source token_text;
     struct base_src ref;
     CN_TRY(sparql_token_src(lower, token, &token_text, &ref));
-    if (lower->base == 0) return sparql_text_term(lower, TERM_IRI, token->offset, &ref, out);
+    // Only a relative IRI is combined with the base (SPARQL 4.1.1.2): an absolute one keeps its dot segments.
+    bool absolute = true;
+    if (lower->base != 0) CN_TRY(base_iri_absolute(&ref, &absolute));
+    if (absolute) return sparql_text_term(lower, TERM_IRI, token->offset, &ref, out);
     struct sparql_term base;
     struct sparql_term_text base_text;
     struct base_src base_src;
@@ -381,7 +385,7 @@ static cn_status iriref_term(struct sparql_lower *lower, const struct sparql_ite
     return sparql_iri_resolve(lower, token->offset, &base_src, &ref, out);
 }
 
-/* A prefixed name: the prefix's IRI and the local part with its '\' escapes removed. */
+/* A prefixed name: the IRI of the prefix and the local part with its '\' escapes removed. */
 static cn_status pname_term(struct sparql_lower *lower, const struct sparql_item *token, plan_ref *out)
 {
     struct sparql_text text = {lower->parse->scanner, token->offset};
@@ -421,7 +425,8 @@ static cn_status const_term(struct sparql_lower *lower, plan_ref expr, plan_ref 
     return sparql_rec_new(lower, &term, sizeof term, out);
 }
 
-/* "lexical"^^datatype as a STRDT call, or "lexical"@tag as STRLANG: the datatype id is the store's, at run time. */
+/* "lexical"^^datatype as a STRDT call, or "lexical"@tag as a STRLANG call. The datatype id is the store's, at run
+ * time. */
 static cn_status literal_call(struct sparql_lower *lower, uint64_t pos, const char *func, plan_ref lexical,
                               plan_ref second, plan_ref *out)
 {
@@ -432,7 +437,7 @@ static cn_status literal_call(struct sparql_lower *lower, uint64_t pos, const ch
     return const_term(lower, call, out);
 }
 
-/* A string constant of len bytes of l->text. */
+/* A string constant: len bytes from l->text. */
 static cn_status string_expr(struct sparql_lower *lower, uint64_t pos, const struct base_src *src, plan_ref *out)
 {
     plan_ref ref = 0;
@@ -460,17 +465,18 @@ static bool canonical_integer(const uint8_t *bytes, uint32_t len)
     return true;
 }
 
-/* STRDT(lexical, xsd:integer): the exact term of a form that is not canonical or does not fit int64. */
-static cn_status integer_literal(struct sparql_lower *lower, uint64_t pos, plan_ref lexical, plan_ref *out)
+/* STRDT(lexical, type): the exact term of a number that is not canonical, or an integer that does not fit int64. */
+static cn_status number_literal(struct sparql_lower *lower, uint64_t pos, plan_ref lexical, const char *type,
+                                plan_ref *out)
 {
     plan_ref datatype = 0;
     struct sparql_term datatype_term;
-    CN_TRY(sparql_iri_term(lower, (const uint8_t *)xsd_integer, sizeof xsd_integer - 1, &datatype));
+    CN_TRY(sparql_iri_term(lower, (const uint8_t *)type, (uint32_t)strlen(type), &datatype));
     CN_TRY(sparql_rec_read(lower, datatype, &datatype_term, sizeof datatype_term));
     return literal_call(lower, pos, "STRDT", lexical, datatype_term.expr, out);
 }
 
-/* The canonical integer text in l->text[0, len): int64 when it fits, else an xsd:integer literal. */
+/* The canonical integer text in l->text[0, len): an int64 when it fits, else an xsd:integer literal. */
 static cn_status integer_term(struct sparql_lower *lower, uint64_t pos, uint32_t len, plan_ref *out)
 {
     bool negative = lower->text[0] == '-';
@@ -486,10 +492,11 @@ static cn_status integer_term(struct sparql_lower *lower, uint64_t pos, uint32_t
         return const_term(lower, expr, out);
     }
     CN_TRY(text_const(lower, len, &expr));
-    return integer_literal(lower, pos, expr, out);
+    return number_literal(lower, pos, expr, xsd_integer, out);
 }
 
-/* A number token is the literal of its own text, so an integer is native only when its text is canonical. */
+/* A number token is just the literal of its own text, so an integer or a double is native if and only if its text is
+ * canonical. */
 static cn_status number_term(struct sparql_lower *lower, const struct sparql_item *token, plan_ref *out)
 {
     uint16_t token_kind = token->kind;
@@ -500,28 +507,28 @@ static cn_status number_term(struct sparql_lower *lower, const struct sparql_ite
     plan_ref expr = 0;
     if (integer && token->c > SPARQL_NAME_MAX) {
         CN_TRY(string_expr(lower, token->offset, &src, &expr));
-        return integer_literal(lower, token->offset, expr, out);
+        return number_literal(lower, token->offset, expr, xsd_integer, out);
     }
     if (integer) {
         uint32_t got = 0;
         CN_TRY(lang_scan_read(lower->parse->scanner, token->offset, lower->text, (uint32_t)token->c, &got));
         if (canonical_integer(lower->text, got)) return integer_term(lower, token->offset, got, out);
         CN_TRY(text_const(lower, got, &expr));
-        return integer_literal(lower, token->offset, expr, out);
+        return number_literal(lower, token->offset, expr, xsd_integer, out);
     }
     if (token_kind == SPARQL_T_DOUBLE || token_kind == SPARQL_T_DOUBLE_POSITIVE ||
         token_kind == SPARQL_T_DOUBLE_NEGATIVE) {
-        val_ref value = {.tag = FMT_TAG_FLOAT};
-        if (val_float_parse(&src, &value.u.f) != CN_OK)
+        double value = 0;
+        if (val_float_parse(&src, &value) != CN_OK)
             return sparql_fail(lower, CN_ERR_SYNTAX, LANG_DETAIL_FLOATING_POINT_OVERFLOW, token->offset,
                                "the number is outside the range of xsd:double");
-        CN_TRY(sparql_const(lower, &value, &expr));
-    } else {
-        cn_status status = decimal_expr(lower, &src, &expr);
-        if (status == CN_ERR_ARGUMENT)
-            return sparql_unsupported(lower, token->offset, "this decimal is outside the supported range");
-        CN_TRY(status);
+        CN_TRY(string_expr(lower, token->offset, &src, &expr));
+        return number_literal(lower, token->offset, expr, xsd_double, out);
     }
+    cn_status status = decimal_expr(lower, &src, &expr);
+    if (status == CN_ERR_ARGUMENT)
+        return sparql_unsupported(lower, token->offset, "this decimal is outside the supported range");
+    CN_TRY(status);
     return const_term(lower, expr, out);
 }
 
@@ -550,7 +557,7 @@ static cn_status rdf_literal(struct sparql_lower *lower, uint64_t base, plan_ref
     }
     CN_TRY(sparql_item_get(lower, base + 1, &suffix));
     if (suffix.kind == SPARQL_T_LANGTAG) {
-        // Lower-cased (N23: tags are one term whatever their case).
+        // Lower-cased, because tags are the same term whatever their case (N23).
         struct sparql_text tag_text = {lower->parse->scanner, suffix.offset + 1};
         const struct base_src tag_src = sparql_text_src(&tag_text, suffix.c - 1), lower_src = sparql_case_src(&tag_src);
         plan_ref tag = 0;
@@ -567,7 +574,7 @@ static cn_status rdf_literal(struct sparql_lower *lower, uint64_t base, plan_ref
         *out = string.a;
         return CN_OK;
     }
-    // Canonical integers that fit and canonical booleans are native values; any other form stays the exact term.
+    // Canonical integers that fit, and canonical booleans, are native values. Any other form stays the exact term.
     if ((is_integer || is_boolean) && text.len > 0 && text.len <= 20) {
         uint8_t *bytes = nullptr;
         CN_TRY(plan_arena_pin(lower->arena, text.bytes, (void **)&bytes));
@@ -607,7 +614,7 @@ cn_status sparql_term_exit(struct sparql_lower *lower, uint16_t kind, uint64_t b
         if (first.kind == LANG_TOK_IRI) return iriref_term(lower, &first, &out->a);
         return pname_term(lower, &first, &out->a);
     case SPARQL_P_STRING: {
-        struct sparql_token_text token_text;
+        struct lang_token_source token_text;
         struct base_src src;
         CN_TRY(sparql_token_src(lower, &first, &token_text, &src));
         return sparql_text_term(lower, TERM_CONST, first.offset, &src, &out->a);

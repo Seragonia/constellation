@@ -1,4 +1,4 @@
-/* GQL's parts of the binder: its function names, and EXCEPT and INTERSECT. */
+/* The GQL parts of the binder: its function names, and EXCEPT and INTERSECT. */
 #include "cy_bind.h"
 
 #include <string.h>
@@ -40,7 +40,7 @@ const char *cy_gql_alias(const char *name, uint32_t len)
     return nullptr;
 }
 
-/* Columns first to first + count - 1 of the input, then extra, as a Project over input. */
+/* Columns first to first + count - 1 of the input, then extra, as a Project over the input. */
 static cn_status keep_columns(struct cy_bind *bind, plan_ref input, uint32_t first, uint32_t count, plan_ref extra,
                               plan_ref *out)
 {
@@ -54,7 +54,7 @@ static cn_status keep_columns(struct cy_bind *bind, plan_ref input, uint32_t fir
     return cy_node(bind, PLAN_OP_PROJECT, input, &record, sizeof record, out);
 }
 
-/* Branch b's columns in the first branch's order, then n marks, 1 at b and 0 elsewhere. */
+/* The columns of branch b in the order of the first branch, then n marks: 1 at b and 0 elsewhere. */
 static cn_status tag_branch(struct cy_bind *bind, plan_ref plan, plan_ref map, uint64_t n_cols, uint64_t b, uint64_t n,
                             plan_ref *out)
 {
@@ -82,9 +82,9 @@ static cn_status compare_col(struct cy_bind *bind, uint32_t col, uint8_t op, pla
     return cy_expr2(bind, PLAN_EXPR_COMPARE, op, lhs, zero, out);
 }
 
-/* EXCEPT and INTERSECT count each distinct row in every branch: a Union of the branches, each with a mark column per
- * branch, grouped on the row with the sum of each mark. DISTINCT keeps the rows the counts allow; ALL repeats each row
- * max(0, c0 - c1 - ...) times for EXCEPT and min(c0, c1, ...) for INTERSECT. */
+/* EXCEPT and INTERSECT count each distinct row in every branch: a Union of the branches, each with one mark column per
+ * branch, is grouped on the row with the sum of each mark. DISTINCT keeps the rows that the counts allow. ALL repeats
+ * each row max(0, c0 - c1 - ...) times for EXCEPT and min(c0, c1, ...) times for INTERSECT. */
 cn_status cy_gql_conjunction(struct cy_bind *bind, plan_ref branches, plan_ref branch_names, bool intersect, bool all,
                              uint64_t pos, plan_ref *out)
 {
@@ -96,7 +96,7 @@ cn_status cy_gql_conjunction(struct cy_bind *bind, plan_ref branches, plan_ref b
     CN_TRY(plan_list_count(bind->arena, names, &n_cols));
     const uint32_t k = (uint32_t)n_cols, width = (uint32_t)(n_cols + n);
 
-    struct plan_set_op union_record = {.by_name = PLAN_UNION_BY_POSITION};
+    struct plan_set_op union_record = {0};
     plan_ref tagged = 0;
     for (uint64_t b = 0; b < n; b++) {
         plan_ref branch = 0, map = 0, one = 0, identity = 0;
@@ -164,7 +164,7 @@ cn_status cy_gql_conjunction(struct cy_bind *bind, plan_ref branches, plan_ref b
         else
             CN_TRY(cy_column(bind, width, &again));
         CN_TRY(cy_expr_add(bind, choice, again));
-        // Each step's minimum is a column of its own, so no expression is shared between two trees.
+        // The minimum of each step is a column of its own, so no two trees share an expression.
         struct plan_project step = {.keep_input = 1};
         if (i > 1) {
             step.keep_input = 0;
@@ -179,7 +179,7 @@ cn_status cy_gql_conjunction(struct cy_bind *bind, plan_ref branches, plan_ref b
     plan_ref range_args[2] = {0}, range = 0;
     CN_TRY(cy_int(bind, 1, &range_args[0]));
     CN_TRY(cy_column(bind, width, &range_args[1]));
-    CN_TRY(cy_call(bind, pos, "range", range_args, 2, true, &range));
+    CN_TRY(cy_call(bind, pos, "range", range_args, 2, &range));
     struct plan_unwind unwind = {.list = range, .out_col = width + 1};
     CN_TRY(cy_node(bind, PLAN_OP_UNWIND, plan, &unwind, sizeof unwind, &plan));
     return keep_columns(bind, plan, 0, k, 0, out);

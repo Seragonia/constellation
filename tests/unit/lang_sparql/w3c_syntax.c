@@ -1,6 +1,6 @@
 /* c_sparql_w3c_syntax: the syntax tests of W3C rdf-tests (SPARQL 1.0 and 1.1, query and update), listed from the
- * unmodified manifests by tests/harness/adapters/w3c.py. A positive test must compile as its kind; a negative one
- * must be refused at compile time. Every case counts; none is skipped. */
+ * unmodified manifests by tests/harness/adapters/w3c.py. A positive test must compile as its kind, and a negative one
+ * must be refused at compile time. Every case counts, and none is skipped. */
 #include "sparql_test.h"
 
 #ifdef CN_W3C_SYNTAX_LIST

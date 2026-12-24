@@ -8,7 +8,7 @@
 
 enum : uint32_t { OT_COUNTS_MAX = 64, OT_INDEXES_MAX = 8, OT_HIST_MAX = 128, OT_HIST_VALUE_MAX = 160 };
 
-/* One KS_HIST row: its key and its value encoding. */
+/* A KS_HIST row and its value encoding. */
 struct ot_hist {
     uint8_t key[OPT_HIST_KEY_BYTES];
     uint8_t value[OT_HIST_VALUE_MAX];
@@ -59,7 +59,7 @@ static inline void ot_count(uint8_t stat, uint64_t subject, uint64_t kind, int64
     ot_store.counts[ot_store.n++].value = value;
 }
 
-/* An expression with n children (plan_refs as varargs). */
+/* An expression with n children, given as plan_ref varargs. */
 static inline plan_ref ot_expr(struct plan_test *test, uint8_t kind, uint8_t oper, uint64_t arg, uint64_t aux,
                                uint32_t n, ...)
 {
@@ -92,7 +92,7 @@ static inline plan_ref ot_record(struct plan_test *test, const void *src, uint32
 }
 #define OT_PARAMS(test, ...) ot_record((test), &(__VA_ARGS__), sizeof(__VA_ARGS__))
 
-/* Sets a node's parameters, join kind and flags. */
+/* Sets the parameters, join kind and flags of a node. */
 static inline plan_ref ot_set(struct plan_test *test, plan_ref node, plan_ref params, uint8_t join_kind, uint8_t flags)
 {
     struct plan_node *pinned = nullptr;
@@ -126,7 +126,7 @@ static inline plan_ref ot_scan(struct plan_test *test, plan_ref labels, plan_ref
         0);
 }
 
-/* The output width of a hand-built plan, and the column of the node its last step bound; a loop down the first
+/* The output width of a hand-built plan, and the column of the node that its last step bound. It loops down the first
  * inputs, so a chain of a thousand steps needs no deep stack. */
 static inline uint32_t ot_width(struct plan_test *test, plan_ref ref, uint32_t *last)
 {
@@ -139,12 +139,12 @@ static inline uint32_t ot_width(struct plan_test *test, plan_ref ref, uint32_t *
         uint32_t end = 0, bound = UINT32_MAX;
         if (node.op == PLAN_OP_SCAN) {
             struct plan_scan params;
-            if (opt_read(&test->arena, node.params, &params, sizeof params) != CN_OK) return 0;
+            if (plan_arena_read(&test->arena, node.params, &params, sizeof params) != CN_OK) return 0;
             end = params.out_col + 1;
             bound = params.out_col;
         } else if (node.op == PLAN_OP_EXPAND) {
             struct plan_expand params;
-            if (opt_read(&test->arena, node.params, &params, sizeof params) != CN_OK) return 0;
+            if (plan_arena_read(&test->arena, node.params, &params, sizeof params) != CN_OK) return 0;
             end = params.rel_col + 1;
             if (!(params.flags & PLAN_PARAM_TO_BOUND)) {
                 end = params.to_col + 1 > end ? params.to_col + 1 : end;
@@ -161,7 +161,7 @@ static inline uint32_t ot_width(struct plan_test *test, plan_ref ref, uint32_t *
         plan_ref child = 0;
         if (node.child_count == 0 || plan_list_get(&test->arena, node.children, 0, &child) != CN_OK) break;
         if (node.op == PLAN_OP_JOIN) {
-            // Join: the left side's columns, then the right side's after them.
+            // Join: left columns, then right after them.
             uint32_t right_last = 0, left_last = 0;
             plan_ref right = 0;
             if (plan_list_get(&test->arena, node.children, 1, &right) != CN_OK) return 0;
@@ -175,7 +175,7 @@ static inline uint32_t ot_width(struct plan_test *test, plan_ref ref, uint32_t *
     return width;
 }
 
-/* An Expand from columns from to to, its relationship in rel. */
+/* An Expand from column from to column to, with its relationship in rel. */
 static inline plan_ref ot_expand_at(struct plan_test *test, plan_ref input, uint32_t from, uint32_t rel, uint32_t to,
                                     uint64_t type, uint8_t direction, uint8_t flags)
 {
@@ -191,7 +191,7 @@ static inline plan_ref ot_expand_at(struct plan_test *test, plan_ref input, uint
                   0, 0);
 }
 
-/* An Expand from the last bound node to a new one (or, with TO_BOUND, to column 0). */
+/* An Expand from the last bound node to a new one or, with TO_BOUND, to column 0. */
 static inline plan_ref ot_expand(struct plan_test *test, plan_ref input, uint64_t type, uint8_t direction,
                                  uint8_t flags)
 {
@@ -209,16 +209,15 @@ static inline plan_ref ot_sort(struct plan_test *test, plan_ref input)
     return ot_set(test, node, OT_PARAMS(test, (struct plan_sort){.keys = keys}), 0, 0);
 }
 
-static inline plan_ref ot_limit(struct plan_test *test, plan_ref input, bool ties, bool skip)
+static inline plan_ref ot_limit(struct plan_test *test, plan_ref input, bool skip)
 {
     plan_ref value = ot_expr(test, PLAN_EXPR_PARAM, 0, 0, 0, 0);
     plan_ref node = plan_test_node(test, PLAN_OP_LIMIT, 1, 0, input);
-    return ot_set(test, node,
-                  OT_PARAMS(test, (struct plan_limit){.limit = value, .skip = skip ? value : 0, .ties = ties}), 0, 0);
+    return ot_set(test, node, OT_PARAMS(test, (struct plan_limit){.limit = value, .skip = skip ? value : 0}), 0, 0);
 }
 
-/* Keyed: the left input's column 0 equals the right input's first column, column 1 of the pair row after a left input
- * of one column. */
+/* Keyed: column 0 of the left input equals the first column of the right input, which is column 1 of the pair row after
+ * a left input of one column. */
 static inline plan_ref ot_join(struct plan_test *test, uint8_t kind, plan_ref left, plan_ref right, bool keyed)
 {
     plan_ref left_keys = 0, right_keys = 0;
@@ -242,7 +241,7 @@ static inline const struct opt_costs *ot_costs(void)
     return &costs;
 }
 
-/* Compiles root to completion; turns counts the steps. Every step must return with no arena pin held. */
+/* Compiles root to completion. turns counts the steps. Every step must return with no arena pin held. */
 static inline cn_status ot_compile(struct plan_test *test, plan_ref root, uint32_t flags, plan_ref *out,
                                    uint32_t *turns)
 {
@@ -304,7 +303,7 @@ static inline bool ot_near(double lhs, double rhs)
     return d <= 1e-9 * (rhs > 1 ? rhs : 1);
 }
 
-/* Runs body on a worker over a fresh arena whose temp space holds temp_max_bytes (0: no limit); true when the body
+/* Runs body on a worker over a fresh arena whose temp space holds temp_max_bytes (0: no limit). True when the body
  * passed and every extent went back. */
 static inline bool ot_run_temp(buf_test_body *body, uint64_t temp_max_bytes)
 {

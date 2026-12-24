@@ -1,11 +1,11 @@
 /* Parks at random or at every call, plain and combining: the output keeps the reference order, a parked sorter holds
- * only the space's slab, and a parked sorter closes without an unpark. */
+ * only the slab of the space, and a parked sorter closes without an unpark. */
 #include "sort_test.h"
 
 enum : uint32_t { PARK_RECS = 1500, PARK_ROUNDS = 2, DRAINED_ROUNDS = 16, DRAINED_RECS = PARK_RECS * DRAINED_ROUNDS };
 static struct sort_rec park_in[PARK_RECS], park_want[PARK_RECS], park_got[PARK_RECS];
 
-/* Parks, checks that only the space's slab is held, and unparks at the same grant. */
+/* Parks, checks that only the slab of the space is held, and unparks at the same grant. */
 static bool park_cycle(struct sort_test *test, struct sorter *srt, uint32_t slabs)
 {
     cn_status park = sort_park(srt);
@@ -32,7 +32,7 @@ static void park_body(void *arg, uint32_t, int *failed)
         spec.long_keys = shape.long_keys;
         struct sorter srt = {0};
         CN_CHECK(sort_open(&srt, &test->base.ctx, &spec) == CN_OK);
-        /* Feed, parking now and then; a variant with no park at all is the control. */
+        /* Feed, parking now and then. A variant with no park at all is the control. */
         for (uint32_t idx = 0; idx < PARK_RECS; idx++) {
             CN_CHECK(sort_test_feed(&srt, &park_in[idx]) == CN_OK);
             if (variant != 0 && !shape.long_keys && sort_test_rand(&rng) % 97 == 0)
@@ -44,7 +44,7 @@ static void park_body(void *arg, uint32_t, int *failed)
             if (variant != 0 && !ready && sort_test_rand(&rng) % 5 == 0) CN_CHECK(park_cycle(test, &srt, slabs));
         }
         if (variant == 2) {
-            /* A parked output closes without an unpark: its runs are freed from the image. */
+            /* A parked output closes without an unpark, and its runs are freed from the image. */
             CN_CHECK(sort_park(&srt) == CN_OK);
             CN_CHECK(tmp_test_slabs(&test->base) == 1);
             sort_close(&srt);
@@ -79,7 +79,6 @@ CN_TEST(u_sort_park_resume)
 }
 
 /* Adds u64 payloads of equal keys. */
-// cppcheck-suppress constParameterCallback ; the combine callback's type takes acc_len as a non-const pointer
 // NOLINTNEXTLINE(readability-non-const-parameter): sort_combine_fn takes non-const acc and acc_len
 static cn_status park_sum(void *ctx, uint8_t *acc, uint32_t *acc_len, const uint8_t *next, uint32_t next_len)
 {
@@ -124,7 +123,7 @@ static void park_combine_body(void *arg, uint32_t, int *failed)
     spec.combine = park_sum;
     struct sorter srt = {0};
     CN_CHECK(sort_open(&srt, &test->base.ctx, &spec) == CN_OK);
-    // A park after every add, spill turn, finish turn and output record; each park in the feed writes a run.
+    // A park after every add, spill turn, finish turn and output record. Each park in the feed writes a run.
     for (uint64_t round = 0; round < PARK_ROUNDS; round++) {
         for (uint32_t idx = 0; idx < PARK_RECS; idx++) {
             const struct sort_rec *rec = &park_in[idx];
@@ -174,7 +173,7 @@ CN_TEST(u_sort_park_combine)
 }
 
 /* A sorter parked after its output ended, with every input read or, under a limit, some left unread, closes with no
- * extent used, whether it is unparked in between or not. */
+ * extent used, whether or not it is unparked in between. */
 static void park_drained_body(void *arg, uint32_t, int *failed)
 {
     struct sort_test *test = arg;
@@ -197,7 +196,11 @@ static void park_drained_body(void *arg, uint32_t, int *failed)
             }
         }
         bool ready = false;
-        while (!ready) CN_CHECK(sort_finish_step(&srt, &ready) == CN_OK);
+        while (!ready) {
+            CN_CHECK(sort_finish_step(&srt, &ready) == CN_OK);
+            // The first step leaves the last area half written behind the runs.
+            if (!ready && variant == 1) CN_CHECK(park_cycle(test, &srt, SORT_SLABS_LONG_MIN));
+        }
         uint64_t n = 0;
         cn_slice key = {nullptr, 0}, payload = {nullptr, 0};
         while (sort_next(&srt, &key, &payload) == CN_OK) n++;

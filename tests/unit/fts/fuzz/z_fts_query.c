@@ -1,5 +1,5 @@
 /* libFuzzer: an fts query parsed whole and in uneven pieces gives the same events, or the same error at the same
- * position; nesting deeper than the stack holds fails with the stack's error. */
+ * position. Nesting deeper than the stack holds fails with the stack's error. */
 #include "fts_internal.h"
 
 // NOLINTNEXTLINE(readability-identifier-naming,misc-use-internal-linkage): libFuzzer names its entry point
@@ -34,7 +34,7 @@ static cn_status pop(void *ctx, uint64_t *word)
     return CN_OK;
 }
 
-/* Byte pieces are hashed as one stream so the split cannot show. */
+/* Byte pieces are hashed as one stream, so that the split cannot show. */
 static cn_status emit(void *ctx, const struct fts_expr_event *event)
 {
     struct run *r = ctx;
@@ -74,7 +74,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     struct base_error whole_err, split_err;
     cn_status a = parse(data, size, 0, &whole, &whole_err);
     cn_status b = parse(data, size, 1 + (size > 0 ? data[0] % 5 : 0), &split, &split_err);
-    // Before an error, a split run may have passed on term bytes a whole run had not; the events must match on success.
+    // Before an error, a split run may have passed on term bytes that a whole run had not, so the events must match
+    // only on success.
     CN_ASSERT(a == b && (a != CN_OK || whole.hash == split.hash));
     CN_ASSERT(a != CN_ERR_SYNTAX || whole_err.position == split_err.position);
     CN_ASSERT(a != CN_ERR_SYNTAX || whole_err.position <= size);

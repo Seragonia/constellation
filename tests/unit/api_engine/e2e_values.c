@@ -60,8 +60,8 @@ static bool gives_in(cn_conn conn, uint32_t lang, const char *text, const char *
 {
     const cn_status status = run(conn, lang, text);
     if (status == CN_OK && strcmp(got, rows) == 0) return true;
-    printf("  %.300s\n  status %u %s\n  rows %s\n  want %s\n", text, status, status ? cn_error_message(&error) : "", got,
-           rows);
+    printf("  %.300s\n  status %u %s\n  rows %s\n  want %s\n", text, status, status ? cn_error_message(&error) : "",
+           got, rows);
     return false;
 }
 
@@ -70,14 +70,17 @@ static bool gives(cn_conn conn, const char *text, const char *rows)
     return gives_in(conn, CN_LANG_OPENCYPHER, text, rows);
 }
 
-/* A fresh database at N workers and this limit, with one connection. */
+/* A fresh database with N workers and this limit, with one connection. */
 static bool open_at(const char *name, uint32_t threads, uint64_t limit, char *path, cn_db *database, cn_conn *conn)
 {
     char tagged[64];
     snprintf(tagged, sizeof tagged, "%s_%u_%llu", name, threads, (unsigned long long)(limit >> 20));
-    scratch_path(path, MAX_PATH, tagged);
+    scratch_path(path, CN_TEST_PATH, tagged);
     cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
-                               .struct_size = sizeof options, .memory_limit = limit, .threads = threads};
+                               .struct_size = sizeof options,
+                               .busy_timeout_ms = UINT32_MAX,
+                               .memory_limit = limit,
+                               .threads = threads};
     cn_status status = cn_open(path, strlen(path), &options, database, &error);
     if (status != CN_OK) {
         printf("  open %s at N=%u: %u %s\n", tagged, threads, status, cn_error_message(&error));
@@ -88,20 +91,19 @@ static bool open_at(const char *name, uint32_t threads, uint64_t limit, char *pa
 
 static bool close_at(const char *path, cn_db database, cn_conn conn)
 {
-    return cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK && DeleteFileA(path);
+    return cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK && cn_test_remove(path);
 }
 
 static const char *const labels[VALUES] = {"W1", "W2", "W3", "W4", "W5"};
 
-/* Each value's check over n.v, which must hold for every node that carries it. */
+/* The check of each value over n.v, which must hold for every node that carries the value. */
 static const char *const fingerprints[VALUES] = {
     "size(n.v) = 50000 AND substring(n.v, 49990) = 'abcdefghij'",
     "size(n.v) = 20000 AND n.v[19999] = 20000",
 };
 static char exprs[VALUES][EXPR_MAX];
 
-
-/* The openCypher text of each value; the map's 50 keys are written here, into the statement text. */
+/* The openCypher text of each value. The 50 keys of the map are written here, into the statement text. */
 static void build_exprs(void)
 {
     snprintf(exprs[0], EXPR_MAX, "reduce(s = '', x IN range(1, 5000) | s + 'abcdefghij')");
@@ -114,7 +116,7 @@ static void build_exprs(void)
     snprintf(exprs[4], EXPR_MAX, "{l: range(1, 20000), s: reduce(s = '', x IN range(1, 5000) | s + 'abcdefghij')}");
 }
 
-/* Fills label with 50 nodes holding the value, runs each operator over them, and deletes the top half. */
+/* Fills label with 50 nodes that hold the value, runs each operator over them, and deletes the top half. */
 static bool check_value(cn_conn conn, uint32_t i)
 {
     char text[STMT_MAX];
@@ -122,9 +124,11 @@ static bool check_value(cn_conn conn, uint32_t i)
     const char *expr = exprs[i];
     bool ok = true;
     if (i >= 2) {
-        snprintf(text, sizeof text, "WITH %s AS w UNWIND range(1,50) AS i WITH w, i ORDER BY w "
+        snprintf(text, sizeof text,
+                 "WITH %s AS w UNWIND range(1,50) AS i WITH w, i ORDER BY w "
                  "WITH w, count(*) AS n, count(DISTINCT w) AS d, collect(w) AS l "
-                 "RETURN n, d, l[0] = w", expr);
+                 "RETURN n, d, l[0] = w",
+                 expr);
         ok &= gives(conn, text, "50,1,true;");
         snprintf(text, sizeof text, "WITH %s AS w UNWIND range(1,50) AS i WITH DISTINCT w RETURN count(*)", expr);
         ok &= gives(conn, text, "1;");
@@ -132,21 +136,19 @@ static bool check_value(cn_conn conn, uint32_t i)
         return ok && run(conn, CN_LANG_OPENCYPHER, text) == CN_ERR_TYPE;
     }
 
-    // The value is built once per statement (WITH ... AS w): built per row, the 5,000-step string join dominates.
+    // The value is built once per statement (WITH ... AS w), because the 5,000-step string join would dominate if it
+    // were built per row.
     snprintf(text, sizeof text, "WITH %s AS w UNWIND range(1, 50) AS i CREATE (:%s {i: i, v: w})", expr, label);
     ok &= gives(conn, text, "");
 
-    snprintf(text, sizeof text,
-             "WITH %s AS w MATCH (n:%s) RETURN count(*), min(n.v = w)", expr, label);
+    snprintf(text, sizeof text, "WITH %s AS w MATCH (n:%s) RETURN count(*), min(n.v = w)", expr, label);
     ok &= gives(conn, text, "50,true;");
     snprintf(text, sizeof text, "MATCH (n:%s) RETURN count(*), min(%s)", label, fingerprints[i]);
     ok &= gives(conn, text, "50,true;");
-    snprintf(text, sizeof text,
-             "WITH %s AS w MATCH (n:%s) WITH w, n ORDER BY n.i DESC RETURN collect(n.v = w)[0]",
+    snprintf(text, sizeof text, "WITH %s AS w MATCH (n:%s) WITH w, n ORDER BY n.i DESC RETURN collect(n.v = w)[0]",
              expr, label);
     ok &= gives(conn, text, "true;");
-    snprintf(text, sizeof text,
-             "WITH %s AS w MATCH (n:%s) WITH w, n.v AS v ORDER BY v RETURN v = w LIMIT 1", expr,
+    snprintf(text, sizeof text, "WITH %s AS w MATCH (n:%s) WITH w, n.v AS v ORDER BY v RETURN v = w LIMIT 1", expr,
              label);
     ok &= gives(conn, text, "true;");
     snprintf(text, sizeof text, "MATCH (n:%s) WITH DISTINCT n.v AS v RETURN count(*)", label);
@@ -160,8 +162,7 @@ static bool check_value(cn_conn conn, uint32_t i)
              "RETURN count(*), min(v = w)",
              label, expr);
     ok &= gives(conn, text, "50,true;");
-    snprintf(text, sizeof text,
-             "WITH %s AS w MATCH (n:%s {i: 1}) SET n.u = n.v RETURN n.u = w", expr, label);
+    snprintf(text, sizeof text, "WITH %s AS w MATCH (n:%s {i: 1}) SET n.u = n.v RETURN n.u = w", expr, label);
     ok &= gives(conn, text, "true;");
 
     snprintf(text, sizeof text, "MATCH (n:%s) WHERE n.i > 25 DELETE n", label);
@@ -173,36 +174,40 @@ static bool check_value(cn_conn conn, uint32_t i)
 
 CN_TEST(u_api_e2e_wide_deep_values)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     char text[STMT_MAX];
     cn_db database;
     cn_conn conn;
     build_exprs();
     CN_CHECK(open_at("e2e_wide_deep", 4, 256ull << 20, path, &database, &conn));
-    CN_CHECK(gives(conn, "WITH reduce(s = '', i IN range(1, 4000) | s + 'abcdefghij') AS s "
-                         "UNWIND [s + 'a', s + 'b', s + 'a', 'z'] AS v "
-                         "WITH v, count(*) AS n, count(DISTINCT v) AS d RETURN count(*), sum(n), sum(d)", "3,4,3;"));
+    CN_CHECK(gives(conn,
+                   "WITH reduce(s = '', i IN range(1, 4000) | s + 'abcdefghij') AS s "
+                   "UNWIND [s + 'a', s + 'b', s + 'a', 'z'] AS v "
+                   "WITH v, count(*) AS n, count(DISTINCT v) AS d RETURN count(*), sum(n), sum(d)",
+                   "3,4,3;"));
     for (uint32_t i = 0; i < VALUES; i++) CN_CHECK(check_value(conn, i));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
 
     cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
-                               .struct_size = sizeof options, .memory_limit = 256ull << 20, .threads = 4};
+                               .struct_size = sizeof options,
+                               .busy_timeout_ms = UINT32_MAX,
+                               .memory_limit = 256ull << 20,
+                               .threads = 4};
     CN_CHECK(cn_open(path, strlen(path), &options, &database, &error) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     for (uint32_t i = 0; i < 2; i++) {
-        snprintf(text, sizeof text, "WITH %s AS w MATCH (n:%s) RETURN count(*), min(n.v = w)",
-                 exprs[i], labels[i]);
+        snprintf(text, sizeof text, "WITH %s AS w MATCH (n:%s) RETURN count(*), min(n.v = w)", exprs[i], labels[i]);
         CN_CHECK(gives(conn, text, "25,true;"));
     }
     CN_CHECK(close_at(path, database, conn));
 }
 
-/* The smallest integer literal comes back whole in every language that has 64-bit integers; one past the largest is an
- * overflow error or a promotion its language defines, never a wrapped value; a float past the range does not convert.
- * GraphQL's Int is 32-bit and its bounds are lowering errors (u_graphql_lower_errors). */
+/* The smallest integer literal comes back whole in every language that has 64-bit integers. One past the largest is an
+ * overflow error, or a promotion that its language defines, but never a wrapped value. A float past the range does not
+ * convert. GraphQL's Int is 32-bit and its bounds are lowering errors (u_graphql_lower_errors). */
 CN_TEST(u_api_int_edges_all_langs)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     CN_CHECK(open_at("int_edges", 2, 64ull << 20, path, &database, &conn));
@@ -221,8 +226,8 @@ CN_TEST(u_api_int_edges_all_langs)
         {CN_LANG_GQL, "FOR x IN [9223372036854775807, 1] RETURN sum(x) AS s", "", CN_ERR_ARGUMENT},
         {CN_LANG_SPARQL, "SELECT (-9223372036854775808 AS ?a) {}", "-9223372036854775808;", CN_OK},
         {CN_LANG_SPARQL, "SELECT (9223372036854775807 + 1 AS ?a) {}", "9.223372036854776E18;", CN_OK},
-        {CN_LANG_SPARQL,
-         "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT (xsd:integer(9.3e18) AS ?a) {}", "null;", CN_OK},
+        {CN_LANG_SPARQL, "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT (xsd:integer(9.3e18) AS ?a) {}",
+         "null;", CN_OK},
         {CN_LANG_GREMLIN, "g.inject(-9223372036854775808L)", "-9223372036854775808;", CN_OK},
         {CN_LANG_GREMLIN, "g.inject(9223372036854775807L).math('_ + 1')", "9.223372036854776E18;", CN_OK},
     };
@@ -248,7 +253,15 @@ static cn_status surrogate_string(cn_fn_ctx *ctx, const cn_value *args, uint32_t
     return CN_OK;
 }
 
-/* The status of CREATE (:T {s: $p}) with p bound to these bytes as a string; the statement's refusal must carry a
+/* The same string appended in two pieces. */
+static cn_status surrogate_appended(cn_fn_ctx *ctx, const cn_value *args, uint32_t n, cn_value *out)
+{
+    (void)args, (void)n, (void)out;
+    cn_status status = cn_fn_result_append(ctx, "\xED", 1);
+    return status == CN_OK ? cn_fn_result_append(ctx, "\xA0\x80", 2) : status;
+}
+
+/* The status of CREATE (:T {s: $p}) with p bound to these bytes as a string. A refusal of the statement must carry a
  * message. */
 static cn_status store_string(cn_conn conn, const uint8_t *bytes, uint64_t len)
 {
@@ -275,10 +288,10 @@ static cn_status store_string(cn_conn conn, const uint8_t *bytes, uint64_t len)
     return status;
 }
 
-/* Invalid UTF-8 bound inline, bound large, or returned by a host function is refused, and nothing is stored. */
+/* Invalid UTF-8 that is bound inline, bound large or returned by a host function is refused, and nothing is stored. */
 CN_TEST(u_api_bind_invalid_utf8)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     CN_CHECK(open_at("bind_invalid_utf8", 2, 256ull << 20, path, &database, &conn));
@@ -299,8 +312,23 @@ CN_TEST(u_api_bind_invalid_utf8)
                                  .signature_len = sizeof signature - 1,
                                  .call = surrogate_string};
     CN_CHECK(cn_register_function(database, &def, &error) == CN_OK);
-    static const char *const calls[] = {"CREATE (:T {s: t.surrogate()})", "RETURN t.surrogate()"};
-    for (size_t i = 0; i < 2; i++) {
+    static const char appended[] = "t.appended() :: STRING";
+    cn_function_def pieces = def;
+    pieces.signature = appended;
+    pieces.signature_len = sizeof appended - 1;
+    pieces.call = surrogate_appended;
+    CN_CHECK(cn_register_function(database, &pieces, &error) == CN_OK);
+    static const char table[] = "t.rows() :: (s :: STRING)";
+    const cn_value cell = {.type = CN_TYPE_STRING, .u.bytes = {short_bad, sizeof short_bad}};
+    const cn_table_procedure_def procedure = {.struct_size = sizeof procedure,
+                                              .signature = table,
+                                              .signature_len = sizeof table - 1,
+                                              .cells = &cell,
+                                              .rows = 1};
+    CN_CHECK(cn_register_table_procedure(database, &procedure, &error) == CN_ERR_ARGUMENT);
+    static const char *const calls[] = {"CREATE (:T {s: t.surrogate()})", "RETURN t.surrogate()",
+                                        "RETURN t.appended()"};
+    for (size_t i = 0; i < 3; i++) {
         CN_CHECK(run(conn, CN_LANG_OPENCYPHER, calls[i]) == CN_ERR_ARGUMENT &&
                  strstr(cn_error_message(&error), "not UTF-8") != nullptr);
     }

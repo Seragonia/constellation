@@ -1,20 +1,20 @@
-/* JSON values read from a line (RFC 8259, strict). Each value is checked whole by a scan, then, for a container, measured
- * by a second scan and written into a value builder by a third walk. Every walk keeps its open containers on the
- * work arrays and loops, so nesting has no limit. */
+/* JSON values read from a line (RFC 8259, strict). Each value is checked whole by a scan; a container is then measured
+ * by a second scan and written into a value builder by a third walk. Every walk keeps its open containers on the work
+ * arrays and loops, so nesting has no limit. */
 #include "io_json.h"
 
 #include <string.h>
 
 enum : uint32_t { JSON_CHUNK = 256 };
 
-/* The first failure of a check: its offending byte and why. */
+/* The first failure of a check: the offending byte and the reason. */
 struct jerr {
     uint64_t pos;
     const char *reason;
 };
 
-/* An open container. base is where its members start on the members array; count is its items or members, body their
- * encoded bytes (measured); pos and next walk it when writing. */
+/* An open container. base is where its members start on the members array; count is the number of its items or members,
+ * and body their encoded bytes (measured); pos and next walk it when writing. */
 struct jframe {
     uint64_t start;
     uint64_t ordinal;
@@ -42,8 +42,8 @@ struct jmember {
     uint64_t key_len;
 };
 
-/* One walk over a text. f is the innermost open container, the ones around it are on the frames array; members is the
- * members array's length in use, ordinal the containers opened so far. */
+/* One walk over a text. f is the innermost open container, and the ones around it are on the frames array; members is
+ * the length in use of the members array, and ordinal is the number of containers opened so far. */
 struct jscan {
     struct io_nt_line *line;
     struct io_json_work *w;
@@ -78,7 +78,7 @@ static uint64_t skip_ws(struct io_nt_line *line, uint64_t pos)
     return pos;
 }
 
-/* The byte at pos in *c, -1 past the end. A read error is returned as itself. */
+/* The byte at pos in *c, or -1 past the end. A read error is returned as itself. */
 static cn_status peek(struct io_nt_line *line, uint64_t pos, int *c)
 {
     *c = io_nt_at(line, pos);
@@ -107,28 +107,21 @@ static uint8_t kind_of(int c)
 
 /* Strings */
 
-static int hex_digit(int c)
-{
-    if (is_digit(c)) return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
 static cn_status scan_hex4(struct io_nt_line *line, uint64_t pos, uint32_t *value, struct jerr *e)
 {
     *value = 0;
     for (uint64_t i = 0; i < 4; i++) {
         int c = 0;
         CN_TRY(peek(line, pos + i, &c));
-        const int d = hex_digit(c);
+        const int d = base_hex_digit(c);
         if (d < 0) return bad(e, pos + i, "bad \\u escape");
         *value = *value << 4 | (uint32_t)d;
     }
     return CN_OK;
 }
 
-/* The escape at p, its backslash: its code point in *cp (surrogate pairs joined), the text after it in *next. */
+/* The escape whose backslash is at p: its code point goes to *cp (surrogate pairs joined), and the position after it to
+ * *next. */
 static cn_status scan_escape(struct io_nt_line *line, uint64_t p, uint64_t *next, uint32_t *cp, struct jerr *e)
 {
     static const char simple[] = "\"\\/bfnrt", value[] = "\"\\/\b\f\n\r\t";
@@ -161,7 +154,7 @@ static cn_status scan_escape(struct io_nt_line *line, uint64_t p, uint64_t *next
     return CN_OK;
 }
 
-/* The string whose opening quote is at pos, checked; *end after its closing quote. */
+/* Checks the string whose opening quote is at pos; *end is after its closing quote. */
 static cn_status scan_string(struct io_nt_line *line, uint64_t pos, uint64_t *end, struct jerr *e)
 {
     uint64_t p = pos + 1;
@@ -192,8 +185,8 @@ static cn_status scan_string(struct io_nt_line *line, uint64_t pos, uint64_t *en
     }
 }
 
-/* A string's decoded bytes, one at a time: the body after the opening quote; buf holds the bytes of a code point not
- * given yet. */
+/* A string's decoded bytes, one at a time, from the body after the opening quote; buf holds the bytes of a code point
+ * that are not given yet. */
 struct jstr {
     struct io_nt_line *line;
     uint64_t pos;
@@ -202,8 +195,8 @@ struct jstr {
     uint8_t at;
 };
 
-/* The next decoded byte: CN_OK with *byte, CN_EOF after the closing quote. The text was checked, so other text is an
- * internal error. */
+/* The next decoded byte: CN_OK with *byte, or CN_EOF after the closing quote. The text was already checked, so anything
+ * else in it is an internal error. */
 static cn_status jstr_next(struct jstr *s, uint8_t *byte)
 {
     if (s->at < s->n) {
@@ -228,7 +221,7 @@ static cn_status jstr_next(struct jstr *s, uint8_t *byte)
     uint32_t cp = 0;
     CN_TRY(scan_escape(line, s->pos, &next, &cp, &ignored));
     s->pos = next;
-    s->n = (uint8_t)io_utf8_put(cp, s->buf);
+    s->n = (uint8_t)base_utf8_put(cp, s->buf);
     s->at = 1;
     *byte = s->buf[0];
     return CN_OK;
@@ -301,7 +294,7 @@ static cn_status scan_digits(struct io_nt_line *line, uint64_t *p, int *c)
     return CN_OK;
 }
 
-/* The number at pos, checked: *end after it. */
+/* Checks the number at pos; *end is after it. */
 static cn_status scan_number(struct io_nt_line *line, uint64_t pos, uint64_t *end, struct jerr *e)
 {
     uint64_t p = pos;
@@ -353,8 +346,8 @@ static cn_status scan_word(struct io_nt_line *line, uint64_t pos, const char *wo
 static bool real_text(struct io_nt_line *line, uint64_t pos, uint64_t end);
 static cn_status float_of(struct io_nt_line *line, uint64_t pos, uint64_t end, double *out);
 
-/* The null, true, false, string or number at pos, checked: *end after it. A float past the double range is refused here,
- * so a checked value always converts. */
+/* Checks the null, true, false, string or number at pos; *end is after it. A float past the double range is refused
+ * here, so a checked value always converts. */
 static cn_status scan_scalar(struct io_nt_line *line, uint64_t pos, uint64_t *end, struct jerr *e)
 {
     int c = 0;
@@ -381,7 +374,7 @@ static bool real_text(struct io_nt_line *line, uint64_t pos, uint64_t end)
     return false;
 }
 
-/* For text without a fraction or exponent: its value when it fits int64. */
+/* For number text without a fraction or exponent: whether it fits int64, and its value when it does. */
 static bool int64_text(struct io_nt_line *line, uint64_t pos, uint64_t end, int64_t *value)
 {
     const bool negative = io_nt_at(line, pos) == '-';
@@ -407,7 +400,7 @@ static enum num_kind classify(struct io_nt_line *line, uint64_t pos, uint64_t en
     return int64_text(line, pos, end, value) ? NUM_INTEGER : NUM_DECIMAL;
 }
 
-/* A number's text as a source for the val parsers: read by offset from the line, nothing copied. */
+/* A number's text as a source for the val parsers; it is read by offset from the line, and nothing is copied. */
 struct text {
     struct io_nt_line *line;
     uint64_t pos;
@@ -462,7 +455,7 @@ static cn_status count_write(struct val_sink *sink, const uint8_t *bytes, uint32
     return CN_OK;
 }
 
-/* Writes a decimal's encoding into a value builder, its first skip bytes left out (the tag, for a top value). */
+/* Writes a decimal's encoding into a value builder without its first skip bytes (the tag, for a top-level value). */
 struct put_sink {
     struct val_sink sink;
     struct val_builder *builder;
@@ -477,7 +470,7 @@ static cn_status put_write(struct val_sink *sink, const uint8_t *bytes, uint32_t
     return n > drop ? val_builder_append(put->builder, (cn_slice){bytes + drop, n - drop}) : CN_OK;
 }
 
-/* A top-level decimal's encoding into scratch, which holds IO_JSON_SCRATCH bytes. */
+/* Writes a top-level decimal's encoding into scratch, which holds IO_JSON_SCRATCH bytes. */
 struct scratch_sink {
     struct val_sink sink;
     uint8_t *buf;
@@ -493,7 +486,7 @@ static cn_status scratch_write(struct val_sink *sink, const uint8_t *bytes, uint
     return CN_OK;
 }
 
-/* The bytes of a number's encoding, tag included: 9 for an integer or a float, the decimal's size otherwise. */
+/* The bytes of a number's encoding, tag included: 9 for an integer or a float, and the decimal's size otherwise. */
 static cn_status number_size(struct io_nt_line *line, uint64_t pos, uint64_t end, uint64_t *size, struct jerr *e)
 {
     int64_t value = 0;
@@ -511,7 +504,7 @@ static cn_status number_size(struct io_nt_line *line, uint64_t pos, uint64_t end
     return CN_OK;
 }
 
-/* The encoded size of the scalar at pos, its end at end, as a list item or a map value. */
+/* The encoded size of the scalar in [pos, end), as a list item or a map value. */
 static cn_status scalar_size(struct io_nt_line *line, uint64_t pos, uint64_t end, uint64_t *size, struct jerr *e)
 {
     const int c = io_nt_at(line, pos);
@@ -587,8 +580,8 @@ static cn_status sort_members(struct io_nt_line *line, struct io_json_work *w, u
     return CN_OK;
 }
 
-/* The walk: checks a value, and with sizes measures every container. Open containers: f is the innermost, the ones
- * around it are saved on the frames array. */
+/* The walk: checks a value and, with sizes, measures every container. Of the open containers, f is the innermost, and
+ * the ones around it are saved on the frames array. */
 
 static cn_status push(struct jscan *s, bool object, uint64_t start, uint64_t base)
 {
@@ -598,7 +591,8 @@ static cn_status push(struct jscan *s, bool object, uint64_t start, uint64_t bas
     return CN_OK;
 }
 
-/* A value completed inside the innermost container: its encoded size goes to the body, an item is counted. */
+/* A value was completed inside the innermost container: its encoded size is added to the body, and an item is
+ * counted. */
 static void complete(struct jscan *s, uint64_t size)
 {
     if (s->open == 0) return;
@@ -637,6 +631,7 @@ static cn_status scan(struct jscan *s, uint64_t pos, uint64_t *end)
     for (;;) {
         int c = 0;
         if (state == S_VALUE) {
+            CN_TRY(io_cancelled(s->w->ctx));
             CN_TRY(peek(line, p, &c));
             if (c == '[' || c == '{') {
                 const bool object = c == '{';
@@ -705,10 +700,11 @@ static cn_status scan(struct jscan *s, uint64_t pos, uint64_t *end)
     }
 }
 
-/* The write walk: the sizes of the measured containers, found by their start, and the members of an object in key order.
+/* The write walk: the sizes of the measured containers, found by their start, and the members of an object in key
+ * order.
  */
 
-/* The size record of the container starting at start: the sizes are in start order, one per container. */
+/* The size record of the container that starts at start; the sizes are in start order, one per container. */
 static cn_status find_size(struct io_json_work *w, uint64_t n, uint64_t start, struct jsize *out)
 {
     uint64_t lo = 0, hi = n;
@@ -728,7 +724,7 @@ static cn_status find_size(struct io_json_work *w, uint64_t n, uint64_t start, s
     return CN_ERR_INTERNAL;
 }
 
-/* The position just after the value at p: a container's from its size, a scalar's from its scan. */
+/* The position just after the value at p: from its size for a container, and from its scan for a scalar. */
 static cn_status value_end(struct jscan *s, uint64_t p, uint64_t *end)
 {
     int c = 0;
@@ -742,7 +738,8 @@ static cn_status value_end(struct jscan *s, uint64_t p, uint64_t *end)
     return scan_scalar(s->line, p, end, s->e);
 }
 
-/* The members of the object at start go onto the members array from s->members, sorted by key; *count their number. */
+/* Puts the members of the object at start onto the members array from s->members, sorted by key; *count is their
+ * number. */
 static cn_status collect_members(struct jscan *s, uint64_t start, uint64_t *count)
 {
     struct io_nt_line *line = s->line;
@@ -771,7 +768,7 @@ static cn_status collect_members(struct jscan *s, uint64_t start, uint64_t *coun
     return sort_members(line, s->w, base, *count, &dup);
 }
 
-/* Builder output: each append is part of the value's encoding. */
+/* Builder output: every append is part of the value's encoding. */
 
 static cn_status put(struct val_builder *b, const uint8_t *bytes, uint32_t n)
 {
@@ -796,7 +793,7 @@ static cn_status put_piece(void *ctx, cn_slice piece)
     return val_builder_append(ctx, piece);
 }
 
-/* A scalar list item or map value, tag included, of the number text [pos, end). */
+/* Writes the number text [pos, end) as a scalar list item or map value, tag included. */
 static cn_status write_number(struct io_nt_line *line, struct val_builder *b, uint64_t pos, uint64_t end)
 {
     int64_t value = 0;
@@ -846,8 +843,8 @@ static cn_status write_scalar(struct jscan *s, struct val_builder *b, uint64_t p
     return write_number(line, b, p, end);
 }
 
-/* The container at start opens: its tag (none for the top one, whose builder has it), its count and body length, then
- * the frame; an object first collects its members. */
+/* Opens the container at start: writes its tag (none for the top one, whose builder has it), its count and its body
+ * length, then pushes the frame; an object first collects its members. */
 static cn_status enter(struct jscan *s, struct val_builder *b, uint64_t start, uint8_t tag)
 {
     struct jsize rec = {0};
@@ -874,7 +871,7 @@ static cn_status leave(struct jscan *s)
     return CN_OK;
 }
 
-/* The item or member value at p: a scalar written whole, a container opened. */
+/* The item or member value at p: a scalar is written whole, and a container is opened. */
 static cn_status emit(struct jscan *s, struct val_builder *b, uint64_t p)
 {
     int c = 0;
@@ -884,7 +881,7 @@ static cn_status emit(struct jscan *s, struct val_builder *b, uint64_t p)
     return write_scalar(s, b, p);
 }
 
-/* The container at top, whose builder is open, written whole. */
+/* Writes the whole container at top, whose builder is open. */
 static cn_status write_tree(struct jscan *s, struct val_builder *b, uint64_t top)
 {
     struct io_nt_line *line = s->line;
@@ -924,7 +921,7 @@ static cn_status write_tree(struct jscan *s, struct val_builder *b, uint64_t top
 
 cn_status io_json_work_open(struct io_json_work *w, struct run_ctx *ctx)
 {
-    *w = (struct io_json_work){0};
+    *w = (struct io_json_work){.ctx = ctx};
     CN_TRY(pc_array_open(&w->frames, ctx, sizeof(struct jframe), PC_HINT_GROW));
     w->open = true;
     cn_status status = pc_array_open(&w->sizes, ctx, sizeof(struct jsize), PC_HINT_GROW);
@@ -996,7 +993,7 @@ static cn_status fail_value(struct run_ctx *ctx, cn_status code, const char *mes
     return base_error_set(ctx->error, code, 0, message);
 }
 
-/* A number; a decimal longer than the scratch area is built, its builder already holding the tag. */
+/* A number; a decimal longer than the scratch area is built, and its builder already holds the tag. */
 static cn_status value_number(struct run_ctx *ctx, struct io_nt_line *line, uint64_t pos, uint8_t *scratch,
                               struct val_builder *builder, bool *built, val_ref *out)
 {
@@ -1099,7 +1096,7 @@ static cn_status value_container(struct run_ctx *ctx, struct io_nt_line *line, s
     }
     if (status != CN_OK) {
         val_builder_close(builder);
-        /* a number inside, out of range, is found only when it is written */
+        /* an out-of-range number inside is found only when it is written */
         return status == CN_ERR_IMPORT_CORRUPT ? fail_value(ctx, status, e.reason) : status;
     }
     *built = true;
@@ -1114,21 +1111,12 @@ cn_status io_json_value(struct run_ctx *ctx, struct io_nt_line *line, struct io_
     int c = 0;
     CN_TRY(peek(line, pos, &c));
     switch (c) {
-    case 'n':
-        out->tag = FMT_TAG_NULL;
-        return CN_OK;
-    case 't':
-        out->tag = FMT_TAG_TRUE;
-        return CN_OK;
-    case 'f':
-        out->tag = FMT_TAG_FALSE;
-        return CN_OK;
-    case '"':
-        return value_string(ctx, line, pos, scratch, builder, built, out);
+    case 'n': out->tag = FMT_TAG_NULL; return CN_OK;
+    case 't': out->tag = FMT_TAG_TRUE; return CN_OK;
+    case 'f': out->tag = FMT_TAG_FALSE; return CN_OK;
+    case '"': return value_string(ctx, line, pos, scratch, builder, built, out);
     case '[':
-    case '{':
-        return value_container(ctx, line, w, pos, c, builder, built, out);
-    default:
-        return value_number(ctx, line, pos, scratch, builder, built, out);
+    case '{': return value_container(ctx, line, w, pos, c, builder, built, out);
+    default: return value_number(ctx, line, pos, scratch, builder, built, out);
     }
 }

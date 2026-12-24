@@ -1,9 +1,8 @@
 /* Drain, trim and purge steps over a real delta, transaction manager and store: base shapes, readers across a drain
  * and its trim, counters, large values, the begin gate, maintenance claims and the purge of dropped graph instances. */
-#include <windows.h>
-
 #include <string.h>
 
+#include "refused.h"
 #include "store_internal.h"
 #include "txn_test.h"
 
@@ -21,7 +20,7 @@ static void lock_commits(void)
     uint32_t free = 0;
     while (!atomic_compare_exchange_weak_explicit(&commit_lock, &free, 1, memory_order_acquire, memory_order_relaxed)) {
         free = 0;
-        SwitchToThread();
+        cn_test_yield();
     }
 }
 
@@ -42,7 +41,7 @@ static cn_status test_commit(struct ckpt *ckpt, struct txn *txn, struct sch_wait
 /* A body runs in one turn, so it waits for another worker by spinning. */
 static void spin(const struct sch_wait_desc *wait)
 {
-    while (atomic_load_explicit(wait->word, memory_order_acquire) == wait->value) SwitchToThread();
+    while (atomic_load_explicit(wait->word, memory_order_acquire) == wait->value) cn_test_yield();
 }
 
 static struct txn *begin_stmt(struct txn_test *test)
@@ -70,7 +69,7 @@ static bool end_commit(struct txn_test *test, struct txn *txn)
     const uint64_t csn = test->next_csn + 1;
     cn_status status = txn_commit_prepare(txn);
     if (status == CN_OK) status = txn_validate_final(txn, csn);
-    // The status row's edit is turned away while a drain's freeze is pending.
+    // The edit of the status row is turned away while the freeze of a drain is pending.
     while (status == CN_OK && txn_id(txn) != 0 &&
            (status = txn_test_status_row(test, txn_id(txn), csn, txn_nonce(txn), 0)) == CN_WAIT) {
         spin(&test->b.wait);
@@ -165,7 +164,7 @@ static uint32_t rd16le(const uint8_t *src)
     return (uint32_t)src[0] | (uint32_t)src[1] << 8;
 }
 
-/* Rows of meta under tag (KS_TREEDIR or KS_DRAIN), of the trees of keyspace and graph when they are not 0. */
+/* The rows of meta under tag (KS_TREEDIR or KS_DRAIN), of the trees of keyspace and graph when they are not 0. */
 static uint64_t meta_rows(struct txn_test *test, uint16_t tag, uint16_t keyspace, uint64_t graph)
 {
     static bt_cursor cur;
@@ -306,7 +305,7 @@ static bool reads(struct txn_test *test, uint64_t graph, uint64_t from, uint64_t
 
 /* ---- u_store_drain_shapes ---- */
 
-/* The range end of meta's first KS_DRAIN row, a base key, when the row is of graph's KS_HIST tree. */
+/* The range end of the first KS_DRAIN row of meta, a base key, when the row is of the KS_HIST tree of graph. */
 static bool drain_end(struct txn_test *test, uint64_t graph, uint8_t *end, uint32_t *len)
 {
     static bt_cursor cur;
@@ -328,8 +327,8 @@ static bool drain_end(struct txn_test *test, uint64_t graph, uint8_t *end, uint3
     return ok;
 }
 
-/* Walks graph's KS_HIST base tree: version 2 exactly below end (empty: the whole tree), version 1 above; straddles when
- * a leaf holds keys on both sides of end, so the step stopped inside it. */
+/* Walks the KS_HIST base tree of graph: version 2 exactly below end (empty: the whole tree), and version 1 above.
+ * straddles is set when a leaf holds keys on both sides of end, so the step stopped inside it. */
 static bool base_split(struct txn_test *test, uint64_t graph, uint32_t pad, cn_slice end, bool *straddles)
 {
     static bt_cursor cur;
@@ -375,9 +374,8 @@ static bool base_split(struct txn_test *test, uint64_t graph, uint32_t pad, cn_s
     return ok && status == CN_EOF;
 }
 
-/* Pages below the root that bt counts as underfull: an inner page with fewer than 3 children, a slotted leaf whose
- * slots and cells use less than a quarter of its cell area. */
-// NOLINTNEXTLINE(misc-no-recursion): one call per tree level
+/* The pages below the root that bt counts as underfull: an inner page with fewer than 3 children, or a slotted leaf
+ * whose slots and cells use less than a quarter of its cell area. */
 static uint32_t underfull(struct txn_test *test, const bt_tree *tree, fmt_pref pref, uint32_t level, bool root)
 {
     enum : uint32_t { LEVELS = 8, LEAF_SLOTS = 34, INNER_SLOTS = 32 };
@@ -421,7 +419,7 @@ static uint32_t delta_underfull(struct txn_test *test)
 
 enum : uint32_t { LONG_PAD = 400, LONG_N = 200, SHORT_N = 2001 };
 
-/* The KS_TREEDIR rows and owner publication a checkpoint commit installs, as ckpt's leader would. */
+/* The KS_TREEDIR rows and the owner publication that a checkpoint commit installs, as ckpt's leader would. */
 static bool install_published(struct txn_test *test, struct txn *txn)
 {
     uint64_t owner = 0, n = 0;
@@ -446,7 +444,7 @@ static bool install_published(struct txn_test *test, struct txn *txn)
     return bt_test_publish_owner(&test->b, owner) == CN_OK;
 }
 
-/* A bulk-built KS_HIST tree of graph holding version 1 at ids [0, n). */
+/* A bulk-built KS_HIST tree of graph that holds version 1 at ids [0, n). */
 static bool built(struct txn_test *test, uint64_t graph, uint64_t n)
 {
     static struct store_tree_build build;
@@ -468,8 +466,8 @@ static bool built(struct txn_test *test, uint64_t graph, uint64_t n)
            end_commit(test, txn);
 }
 
-/* A bulk-built tree of height 1 drained through updates, deletes and inserts; then emptied, and drained again from no
- * root. */
+/* A bulk-built tree of height 1 is drained through updates, deletes and inserts, then emptied, and drained again from
+ * no root. */
 static void small_tree(struct txn_test *test, int *failed)
 {
     CN_CHECK(make_graph(test, G, "g") && built(test, G, 50) && drain_all() == CN_EOF);
@@ -524,8 +522,8 @@ static void long_tree(struct txn_test *test, int *failed)
     CN_CHECK(reads(test, G2, 0, LONG_N, LONG_PAD, 2, 3, -1));
 }
 
-/* A trim that leaves one entry in eight, those of a writer still open, merges the leaves it touches: no page below the
- * delta's root is underfull. */
+/* A trim that leaves one entry in eight, those of a writer still open, merges the leaves that it touches: no page below
+ * the delta's root is underfull. */
 static void sparse_trim(struct txn_test *test, int *failed)
 {
     CN_CHECK(make_graph(test, G3, "sparse") && write_ids(test, G3, 0, SHORT_N, 1, 0, 1));
@@ -547,10 +545,10 @@ static void shapes_body(void *arg, uint32_t, int *failed)
     if (*failed == 0) sparse_trim(test, failed);
 }
 
-/* A bulk-built base tree of height 1 drained through updates, deletes and inserts, emptied, and drained from no root; a
- * tree of height 3 with full-length separators drained in steps that stop inside input leaves, each leaving version 2
- * below its range end and version 1 at and above it in the same leaf; and a trim that leaves one entry in eight leaves
- * no page below the delta's root underfull. */
+/* A bulk-built base tree of height 1 is drained through updates, deletes and inserts, emptied, and drained from no
+ * root. A tree of height 3 with full-length separators is drained in steps that stop inside input leaves, each leaving
+ * version 2 below its range end and version 1 at and above it in the same leaf. A trim that leaves one entry in eight
+ * leaves no page below the delta's root underfull. */
 CN_TEST(u_store_drain_shapes)
 {
     struct txn_test *test = &drain_test;
@@ -561,8 +559,8 @@ CN_TEST(u_store_drain_shapes)
 
 /* ---- readers across a drain and its trim ---- */
 
-/* At S a read-only transaction reads j and d, and no k; a later commit inserts k, updates j and deletes d, and a drain
- * folds it: the reader reads what it read before, before and after the trim, while a new one reads the commit. */
+/* At S a read-only transaction reads j and d, and no k. A later commit inserts k, updates j and deletes d, and a drain
+ * folds it. Before and after the trim, the reader reads what it read before, while a new one reads the commit. */
 static void pinned_body(void *arg, uint32_t, int *failed)
 {
     struct txn_test *test = arg;
@@ -597,8 +595,8 @@ CN_TEST(s_drain_pinned_current_view)
     stop(test);
 }
 
-/* k exists only in the delta when a read-only transaction begins; after the drain and the trim of the current view,
- * and a later update drained in turn, that reader still reads its k from the delta its view froze. */
+/* k exists only in the delta when a read-only transaction begins. After the drain and the trim of the current view, and
+ * a later update drained in turn, that reader still reads its k from the delta that its view froze. */
 static void old_view_body(void *arg, uint32_t, int *failed)
 {
     struct txn_test *test = arg;
@@ -620,40 +618,39 @@ CN_TEST(s_trim_old_view)
 }
 
 enum : uint32_t { ROUNDS = 20, UNDER_N = 100, PIN_ROUND = 8 };
-static _Atomic uint32_t writes_done, drain_done;
+static _Atomic uint32_t writes_done, drain_done, drain_steps;
 
 static void graph_body(void *arg, uint32_t, int *failed)
 {
     CN_CHECK(make_graph(arg, G, "g"));
 }
 
-/* Worker 0 drains while worker 1 rewrites the range round after round; a reader pinned at round 8 checks its values
- * once every round is drained and trimmed. */
+/* Worker 0 drains while worker 1 rewrites the range round after round, from its first step on; a reader pinned at
+ * round 8 checks its values once every round is drained and trimmed. */
 static void under_writes_body(void *arg, uint32_t index, int *failed)
 {
     struct txn_test *test = arg;
-    const ULONGLONG deadline = GetTickCount64() + 120000;
     if (index == 0) {
-        uint64_t steps = 0;
-        while (atomic_load(&writes_done) == 0 && GetTickCount64() < deadline) {
+        while (atomic_load(&writes_done) == 0) {
             const cn_status status = step(store_drain_step, 0);
             CN_CHECK(status == CN_OK || status == CN_EOF);
-            steps += status == CN_OK;
+            if (status == CN_OK) atomic_fetch_add(&drain_steps, 1);
         }
-        CN_CHECK(drain_all() == CN_EOF && steps > 0);
+        CN_CHECK(drain_all() == CN_EOF);
         atomic_store(&drain_done, 1);
         return;
     }
     struct txn *pinned = nullptr;
     for (uint32_t round = 1; round <= ROUNDS; round++) {
         CN_CHECK(write_ids(test, G, 0, UNDER_N, 1, 0, round));
+        while (round == 1 && atomic_load(&drain_steps) == 0) cn_test_yield();
         if (round != PIN_ROUND) continue;
         pinned = begin_ro(test);
         CN_CHECK(pinned != nullptr);
     }
     atomic_store(&writes_done, 1);
-    while (atomic_load(&drain_done) == 0 && GetTickCount64() < deadline) SwitchToThread();
-    CN_CHECK(atomic_load(&drain_done) == 1 && ids_are(pinned, G, 0, UNDER_N, 0, PIN_ROUND, 0, 0));
+    while (atomic_load(&drain_done) == 0) cn_test_yield();
+    CN_CHECK(ids_are(pinned, G, 0, UNDER_N, 0, PIN_ROUND, 0, 0));
     txn_rollback(pinned);
 }
 
@@ -664,13 +661,14 @@ static void under_check_body(void *arg, uint32_t, int *failed)
     CN_CHECK(shape_of(test, G).entries == UNDER_N && reads(test, G, 0, UNDER_N, 0, ROUNDS, 0, 0));
 }
 
-/* Writers update the range being drained: once every step's trim ran, a reader pinned between rounds reads its round
- * and a new one the last. */
+/* Writers update the range that is being drained. Once the trim of every step has run, a reader pinned between rounds
+ * reads its round and a new one reads the last. */
 CN_TEST(s_drain_under_writes)
 {
     struct txn_test *test = &drain_test;
     atomic_store(&writes_done, 0);
     atomic_store(&drain_done, 0);
+    atomic_store(&drain_steps, 0);
     CN_CHECK(start(test, 3));
     CN_CHECK(buf_test_run(&test->b.s.base, 1, graph_body, test));
     CN_CHECK(buf_test_run(&test->b.s.base, 2, under_writes_body, test));
@@ -726,8 +724,8 @@ static void no_double_body(void *arg, uint32_t, int *failed)
     struct txn_test *test = arg;
     CN_CHECK(make_graph(test, G, "g") && add_commit(test, 5, 10) && drain_all() == CN_EOF);
     CN_CHECK(delta_rows(test, FMT_KS_STATDELTA, G) == 0 && sum_now(test, 5) == 10);
-    // The delta's size follows its pages: it grows with 2,000 committed keys and shrinks once they are drained and
-    // trimmed; a small file's cap is 4 MiB.
+    // The size of the delta follows its pages: it grows with 2,000 committed keys and shrinks once they are drained and
+    // trimmed. The cap of a small file is 4 MiB.
     uint64_t before = 0, grown = 0, drained = 0, cap = 0;
     store_delta_size(drain_store, &before, &cap);
     for (uint64_t subject = 1000; subject < 3000; subject++) CN_CHECK(add_commit(test, subject, 1));
@@ -737,7 +735,7 @@ static void no_double_body(void *arg, uint32_t, int *failed)
     store_delta_size(drain_store, &drained, &cap);
     CN_CHECK(drained < grown);
     CN_CHECK(add_commit(test, 5, 1) && sum_now(test, 5) == 11);
-    // Between the splice and the trim the increment is in the base, folded at its commit, and still in the delta.
+    // Between the splice and the trim, the increment is in the base, folded at its commit, and still in the delta.
     CN_CHECK(step(store_drain_step, 0) == CN_OK && meta_rows(test, FMT_KS_DRAIN, FMT_KS_STATDELTA, G) == 1);
     CN_CHECK(delta_rows(test, FMT_KS_STATDELTA, G) == 1 && sum_now(test, 5) == 11);
     struct txn *txn = begin_stmt(test);
@@ -749,7 +747,7 @@ static void no_double_body(void *arg, uint32_t, int *failed)
 }
 
 /* A counter drained to (10, c1), then a committed +1: one drain step folds it, and the sum reads 11 before the trim,
- * with a reader's own uncommitted +2 on top, and after it; a later +5 reads 16 before and after its drain. */
+ * with a reader's own uncommitted +2 on top, and after it. A later +5 reads 16 before and after its drain. */
 CN_TEST(u_store_sum_no_double_drain)
 {
     struct txn_test *test = &drain_test;
@@ -760,7 +758,7 @@ CN_TEST(u_store_sum_no_double_drain)
 
 enum : uint32_t { WRITERS = 16 };
 
-/* Bodies 0 to 15 add index + 1; body 16 runs drain steps meanwhile. */
+/* Bodies 0 to 15 add index + 1, while body 16 runs drain steps. */
 static void adders_body(void *arg, uint32_t index, int *failed)
 {
     if (index < WRITERS) {
@@ -771,7 +769,7 @@ static void adders_body(void *arg, uint32_t index, int *failed)
     for (uint32_t i = 0; i < 200; i++) {
         const cn_status status = step(store_drain_step, 0);
         CN_CHECK(status == CN_OK || status == CN_EOF);
-        SwitchToThread();
+        cn_test_yield();
     }
 }
 
@@ -870,7 +868,7 @@ CN_TEST(u_store_iter_fold_resume_drain)
 
 enum : uint64_t { DURING_N = 600 };
 
-/* The scan's next batch: ids in order from *next, each id * 10 + version. */
+/* The next batch of the scan: ids in order from *next, each id * 10 + version. */
 static bool batch_is(struct store_iter *iter, uint64_t *next, int64_t version, cn_status *status)
 {
     const struct store_rows *rows = nullptr;
@@ -889,7 +887,7 @@ static bool batch_is(struct store_iter *iter, uint64_t *next, int64_t version, c
     return true;
 }
 
-/* One drain or trim step, then a point read in a new transaction; *end once the drain has nothing left. */
+/* One drain or trim step, then a point read in a new transaction. *end is set once the drain has nothing left. */
 static bool step_read(struct txn_test *test, int64_t version, bool *end)
 {
     const cn_status status = step(store_drain_step, 0);
@@ -898,7 +896,7 @@ static bool step_read(struct txn_test *test, int64_t version, bool *end)
 }
 
 /* Round at: an update of every row, a scan opened on the current view, at steps after its first batch, then one step
- * per batch, a point read after each step. The rounds end once at passes the drain's last step. */
+ * per batch, with a point read after each step. The rounds end once at passes the last step of the drain. */
 static void during_body(void *arg, uint32_t, int *failed)
 {
     struct txn_test *test = arg;
@@ -930,9 +928,9 @@ static void during_body(void *arg, uint32_t, int *failed)
     }
 }
 
-/* A scan opened on the current view before a drain, which freezes that view under it, folds the rows, splices the
- * base and trims the delta: with any number of steps between its first two batches, it reads every row's last update,
- * and so does a point read in a new transaction after each step. */
+/* A scan is opened on the current view before a drain, which freezes that view under it, folds the rows, splices the
+ * base and trims the delta. With any number of steps between its first two batches, it reads the last update of every
+ * row, and so does a point read in a new transaction after each step. */
 CN_TEST(u_store_read_during_drain)
 {
     struct txn_test *test = &drain_test;
@@ -941,7 +939,7 @@ CN_TEST(u_store_read_during_drain)
     stop(test);
 }
 
-/* ---- a key's versions trimmed over several steps ---- */
+/* ---- the versions of a key trimmed over several steps ---- */
 
 enum : uint32_t { HOT_VERSIONS = 1000, HOT_PAD = 400, HOT_ID = 7 };
 
@@ -997,8 +995,8 @@ static void past_freeze_body(void *arg, uint32_t, int *failed)
     CN_CHECK(reads(test, G, 0, DURING_N, 0, 3, 0, 0));
 }
 
-/* A read-only scan opened on the current view at S, then a commit above S folded and trimmed by a drain: the rest of
- * the scan, and point reads in the same transaction, read the rows as of S. */
+/* A read-only scan is opened on the current view at S, then a commit above S is folded and trimmed by a drain. The rest
+ * of the scan, and point reads in the same transaction, read the rows as of S. */
 CN_TEST(u_store_ro_scan_past_freeze)
 {
     struct txn_test *test = &drain_test;
@@ -1007,7 +1005,8 @@ CN_TEST(u_store_ro_scan_past_freeze)
     stop(test);
 }
 
-/* Every row of a KS_NPROP scan through store_iter_next_block, checked against values, and the rows it took whole. */
+/* Every row of a KS_NPROP scan through store_iter_next_block, checked against its values, and the number of rows that
+ * it took whole. */
 static bool block_scan(struct txn_test *test, uint64_t moved, uint64_t added, uint64_t *whole, bool compact)
 {
     static struct store_iter iter;
@@ -1027,8 +1026,7 @@ static bool block_scan(struct txn_test *test, uint64_t moved, uint64_t added, ui
         ok = buf_pins_held(test->b.ctx.pool) == 0;
         if (numbers.tag) {
             borrowed = true;
-            for (uint32_t i = 0; i < block.n_rows; i++)
-                block.values[i] = fmt_value_at(&numbers, i);
+            for (uint32_t i = 0; i < block.n_rows; i++) block.values[i] = fmt_value_at(&numbers, i);
         }
         for (uint32_t i = 0; ok && i < block.n_rows; i++, seen++) {
             const bool is_added = !extra && next == added + 1 && block.columns[1][i] == 6;
@@ -1060,7 +1058,7 @@ static void block_body(void *arg, uint32_t, int *failed)
     uint64_t whole = 0;
     CN_CHECK(block_scan(test, 0, 0, &whole, false) && whole == SCAN_N);
     CN_CHECK(block_scan(test, 0, 0, &whole, true) && whole == SCAN_N);
-    // One row changed and one added in the delta: only the rows of their blocks from them on go row by row.
+    // One row is changed and one added in the delta: only the rows of their blocks, from those rows on, go row by row.
     struct txn *txn = begin_stmt(test);
     const struct store_key moved = prop_key(300);
     struct store_key extra;
@@ -1073,14 +1071,107 @@ static void block_body(void *arg, uint32_t, int *failed)
     CN_CHECK(block_scan(test, 300, 700, &whole, true) && whole < SCAN_N && whole + 2 * FMT_BLOCK_ROWS_MAX >= SCAN_N);
 }
 
-/* A KS_NPROP scan of 1,000 drained rows through store_iter_next_block takes every row a block at a time; with one row
- * changed and one added in the delta, it gives every row and the two delta rows, and only the rows of their blocks
- * from them on go through the per-row merge. */
+/* A KS_NPROP scan of 1,000 drained rows through store_iter_next_block takes every row a block at a time. With one row
+ * changed and one added in the delta, it gives every row and the two delta rows, and only the rows of their blocks,
+ * from those rows on, go through the per-row merge. */
 CN_TEST(u_store_block_rest)
 {
     struct txn_test *test = &drain_test;
     CN_CHECK(start(test, 2));
     CN_CHECK(buf_test_run(&test->b.s.base, 1, block_body, test));
+    stop(test);
+}
+
+enum : uint64_t { REFUSED_NODES = 260, REFUSED_CHANGED = 100, REFUSED_ADDED = 201 };
+
+/* The rows of the node properties: owner, key and integer in one number each. With a call refused, the iterator is the
+ * one over cursors that are refused, and a refused call is made again. */
+static uint32_t refused_walk(struct txn_test *test, struct txn *txn, bool columns, uint32_t at, uint64_t *out,
+                             uint32_t cap)
+{
+    static struct store_iter iter;
+    static struct fmt_block block;
+    const struct store_key low = prop_key(0);
+    const uint8_t none = 0;
+    uint32_t n = 0;
+    refusal = (struct refusal){.at = at};
+    cn_status status;
+    do
+        status = refused_iter_open(&iter, txn, &test->b.ctx, FMT_KS_NPROP, G, 0, store_key_slice(&low),
+                                   (cn_slice){&none, 0}, nullptr);
+    while (status == CN_ERR_NO_FRAME);
+    if (status != CN_OK) return 0;
+    for (;;) {
+        const struct store_rows *rows = nullptr;
+        status = columns ? refused_iter_next_column(&iter, &block, nullptr) : refused_iter_next_rows(&iter, &rows);
+        if (status == CN_ERR_NO_FRAME) continue;
+        if (status != CN_OK) break;
+        for (uint32_t i = 0; i < (columns ? block.n_rows : rows->n) && n < cap; i++) {
+            uint64_t node, key;
+            int64_t value;
+            if (columns) {
+                const struct fmt_value_ref *ref = &block.values[i];
+                node = block.columns[0][i], key = block.columns[1][i];
+                value = ref->body.len ? (int64_t)base_le64(ref->body.ptr) : (int64_t)ref->scalar;
+            } else {
+                const struct store_row *row = &rows->row[i];
+                node = base_be64(row->key.ptr + 10), key = base_be64(row->key.ptr + 18);
+                value = (int64_t)base_le64(row->value.ptr + 1);
+            }
+            out[n++] = node << 32 | key << 16 | (uint64_t)value;
+        }
+    }
+    store_iter_close(&iter);
+    return status == CN_EOF && buf_pins_held(test->b.ctx.pool) == 0 ? n : 0;
+}
+
+static void refused_body(void *arg, uint32_t, int *failed)
+{
+    struct txn_test *test = arg;
+    static uint64_t want[2 * REFUSED_NODES], got[2 * REFUSED_NODES];
+    CN_CHECK(make_graph(test, G, "g") && props_commit(test, 0) && drain_all() == CN_EOF);
+    // Beside the packed rows: values changed, properties added, and rows deleted.
+    struct txn *txn = begin_stmt(test);
+    CN_CHECK(txn != nullptr);
+    for (uint64_t node = 1; node <= SCAN_N; node++) {
+        const struct store_key key = prop_key(node);
+        struct store_key extra;
+        store_key_ids(&extra, FMT_KS_NPROP, (const uint64_t[]){G, node, 6}, 3);
+        if (node > REFUSED_NODES || node % 50 == 7)
+            CN_CHECK(put_at(txn, store_key_slice(&key), nullptr) == CN_OK);
+        else if (node % REFUSED_CHANGED == 0)
+            CN_CHECK(put_at(txn, store_key_slice(&key), &(val_ref){.tag = FMT_TAG_INTEGER, .u.i = 7}) == CN_OK);
+        if (node <= REFUSED_NODES && node >= REFUSED_ADDED)
+            CN_CHECK(put_at(txn, store_key_slice(&extra), &(val_ref){.tag = FMT_TAG_INTEGER, .u.i = 9}) == CN_OK);
+    }
+    CN_CHECK(end_commit(test, txn));
+    CN_CHECK((txn = begin_ro(test)) != nullptr);
+    uint32_t n_want = 0;
+    for (uint64_t node = 1; node <= REFUSED_NODES; node++) {
+        if (node % 50 != 7) want[n_want++] = node << 32 | 5 << 16 | (node % REFUSED_CHANGED == 0 ? 7 : 0);
+        if (node >= REFUSED_ADDED) want[n_want++] = node << 32 | 6 << 16 | 9;
+    }
+    for (uint32_t columns = 0; columns < 2; columns++) {
+        uint32_t at = 0;
+        do {
+            const uint32_t n = refused_walk(test, txn, columns, at, got, 2 * REFUSED_NODES);
+            const bool same = n == n_want && memcmp(got, want, n * sizeof *got) == 0;
+            if (!same) printf("  columns %u call %u refused: %u rows of %u\n", columns, at, n, n_want);
+            CN_CHECK(same);
+            at++;
+        } while (refusal.calls >= at && *failed == 0);
+        CN_CHECK(at > 100);
+    }
+    txn_rollback(txn);
+}
+
+/* A walk over packed rows with changed, added and deleted ones in the delta, once per call to a cursor, that call
+ * refused: every row is given once, by rows and by columns. */
+CN_TEST(u_store_iter_refused)
+{
+    struct txn_test *test = &drain_test;
+    CN_CHECK(start(test, 2));
+    CN_CHECK(buf_test_run(&test->b.s.base, 1, refused_body, test));
     stop(test);
 }
 
@@ -1140,7 +1231,7 @@ struct kb_rel {
     uint64_t src, type, dst, rel;
 };
 
-/* One row of a relationship or label keyspace: its key columns, then its payload column of KS_OUT. */
+/* One row of a relationship or label keyspace: its key columns, then its payload column for KS_OUT. */
 struct kb_row {
     uint64_t c[5];
 };
@@ -1158,7 +1249,7 @@ static uint64_t rd64le(const uint8_t *src)
     return val;
 }
 
-/* Columns of a keyspace: arity, and the key columns among them. */
+/* The columns of a keyspace: the arity, and the number of key columns among them. */
 static void kb_shape(uint16_t keyspace, uint32_t *arity, uint32_t *key_cols)
 {
     *arity = keyspace == FMT_KS_OUT ? 5 : keyspace == FMT_KS_IN ? 4 : 2;
@@ -1288,9 +1379,9 @@ static bool kb_has_pair(uint64_t n, uint64_t label, uint64_t node)
     return false;
 }
 
-/* The rows of one keyspace over [low, high) read row at a time and as blocks: rows is the row count, whole the rows
- * the block read took without the per-row merge. Both reads must give the same rows in the same order, the rows of
- * the row read are left in kb_rows. */
+/* The rows of one keyspace over [low, high), read row at a time and as blocks. rows is the row count, and whole is the
+ * number of rows that the block read took without the per-row merge. Both reads must give the same rows in the same
+ * order, and the rows of the row read are left in kb_rows. */
 static bool blocks_equal_rows(struct txn_test *test, uint16_t keyspace, cn_slice low, cn_slice high, uint64_t *rows,
                               uint64_t *whole)
 {
@@ -1336,8 +1427,8 @@ static bool blocks_equal_rows(struct txn_test *test, uint16_t keyspace, cn_slice
     return ok;
 }
 
-/* The rows of a keyspace under the lead ids (the graph first), as blocks_equal_rows reads them: a prefix's range ends
- * at the next value of its last id, and the whole keyspace has no end. */
+/* The rows of a keyspace under the lead ids (the graph first), as blocks_equal_rows reads them. The range of a prefix
+ * ends at the next value of its last id, and the whole keyspace has no end. */
 static bool kb_prefix(struct txn_test *test, uint16_t keyspace, const uint64_t *lead, uint32_t n, uint64_t *rows,
                       uint64_t *whole)
 {
@@ -1351,7 +1442,8 @@ static bool kb_prefix(struct txn_test *test, uint16_t keyspace, const uint64_t *
     return blocks_equal_rows(test, keyspace, store_key_slice(&low), end, rows, whole);
 }
 
-/* Rows go one at a time only from the base blocks a delta key touches: at most 2 * FMT_BLOCK_ROWS_MAX per delta key. */
+/* Rows go one at a time only from the base blocks that a delta key touches: at most 2 * FMT_BLOCK_ROWS_MAX per delta
+ * key. */
 static bool kb_mostly_whole(uint64_t rows, uint64_t whole, uint64_t delta_keys)
 {
     return whole < rows && whole + delta_keys * 2 * FMT_BLOCK_ROWS_MAX >= rows;
@@ -1363,20 +1455,21 @@ static void keyspaces_body(void *arg, uint32_t, int *failed)
     uint64_t rows = 0, whole = 0;
     CN_CHECK(make_graph(test, G, "g") && kb_build(test) && drain_all() == CN_EOF);
 
-    // The whole keyspaces of the drained graph, every row a block at a time.
+    // The whole keyspaces of the drained graph, with every row read a block at a time.
     CN_CHECK(kb_prefix(test, FMT_KS_OUT, (const uint64_t[]){G}, 1, &rows, &whole) && rows == KB_RELS && whole == rows);
     CN_CHECK(kb_prefix(test, FMT_KS_IN, (const uint64_t[]){G}, 1, &rows, &whole) && rows == KB_RELS && whole == rows);
     CN_CHECK(kb_prefix(test, FMT_KS_LABEL, (const uint64_t[]){G}, 1, &rows, &whole) && rows == KB_NODES &&
              whole == rows);
 
-    // One node's relationships and one label's nodes: node 300 has five from it (k % 600 == 299).
+    // The relationships of one node and the nodes of one label. Node 300 has five relationships from it (k % 600 ==
+    // 299).
     CN_CHECK(kb_prefix(test, FMT_KS_OUT, (const uint64_t[]){G, kb_node[300]}, 2, &rows, &whole) && rows == 5);
     CN_CHECK(kb_prefix(test, FMT_KS_IN, (const uint64_t[]){G, kb_node[300]}, 2, &rows, &whole) && rows > 0);
     CN_CHECK(kb_prefix(test, FMT_KS_LABEL, (const uint64_t[]){G, kb_label[1]}, 2, &rows, &whole) &&
              rows == KB_NODES / 3);
 
-    // Committed and not drained: three relationships deleted, five created (two from node 5, two from node 9, one from
-    // a new node). KS_LABEL nets +1: node 30 gains L1, the new node has L1, node 20 loses L2.
+    // Committed and not drained: three relationships deleted and five created (two from node 5, two from node 9, one
+    // from a new node). KS_LABEL nets +1: node 30 gains L1, the new node has L1, and node 20 loses L2.
     uint32_t gone[3] = {0, 1000, 2000};
     uint64_t fresh[5] = {0}, newbie = 0;
     struct txn *txn = begin_stmt(test);
@@ -1417,8 +1510,8 @@ static void keyspaces_body(void *arg, uint32_t, int *failed)
     CN_CHECK(kb_prefix(test, FMT_KS_OUT, (const uint64_t[]){G}, 1, &rows, &whole) && rows == KB_RELS + 5 - 3);
 }
 
-/* The block reads of KS_OUT, KS_IN and KS_LABEL equal their row reads: the whole drained keyspaces, a node's range,
- * then with a delta on top, committed and open, the deleted rows gone and the new ones present. */
+/* The block reads of KS_OUT, KS_IN and KS_LABEL equal their row reads: the whole drained keyspaces and the range of a
+ * node, then with a delta on top, committed and open, with the deleted rows gone and the new ones present. */
 CN_TEST(u_store_block_keyspaces)
 {
     struct txn_test *test = &drain_test;
@@ -1484,7 +1577,7 @@ static void range_body(void *arg, uint32_t, int *failed)
              put_at(txn, store_key_slice(&moved), &(val_ref){.tag = FMT_TAG_INTEGER, .u.i = 7}) == CN_OK);
     CN_CHECK(put_at(txn, store_key_slice(&extra), &(val_ref){.tag = FMT_TAG_INTEGER, .u.i = 9}) == CN_OK &&
              end_commit(test, txn));
-    // A frozen view: ascending ranges, then ranges behind the iterator's place and past the end.
+    // A frozen view: ascending ranges, then ranges behind the place of the iterator and past the end.
     txn = begin_ro(test);
     const struct store_key first = prop_key(1), second = prop_key(2);
     CN_CHECK(txn != nullptr &&
@@ -1499,7 +1592,7 @@ static void range_body(void *arg, uint32_t, int *failed)
     CN_CHECK(range_same(test, txn, &kept, 299, 2, &rows) && range_same(test, txn, &kept, 2 * SCAN_N, 5, &rows));
     store_iter_close(&kept);
     txn_rollback(txn);
-    // The current view across a fold: the iterator finds the new base, and its snapshot's rows.
+    // The current view across a fold: the iterator finds the new base, and the rows of its snapshot.
     txn = begin_stmt(test);
     CN_CHECK(txn != nullptr && store_iter_open(&kept, txn, &test->b.ctx, FMT_KS_NPROP, G, 0, store_key_slice(&first),
                                                store_key_slice(&second), nullptr) == CN_OK);
@@ -1513,8 +1606,8 @@ static void range_body(void *arg, uint32_t, int *failed)
 }
 
 /* store_iter_range against a fresh iterator on every range: drained rows with one changed and one added in the delta,
- * ascending ranges with fewer than half the page fixes, ranges behind the iterator and past the end, and on the
- * current view across a drain; a closed iterator is CN_ERR_ARGUMENT. */
+ * ascending ranges with fewer than half the page fixes, ranges behind the iterator and past the end, and the current
+ * view across a drain. A closed iterator gives CN_ERR_ARGUMENT. */
 CN_TEST(u_store_iter_range)
 {
     struct txn_test *test = &drain_test;
@@ -1533,7 +1626,7 @@ static void conflict_body(void *arg, uint32_t, int *failed)
     struct txn *open = begin_stmt(test);
     CN_CHECK(open != nullptr && int_at(open, G, K, 0) == K * 10 + 1);
     CN_CHECK(write_ids(test, G, K, K + 1, 1, 0, 2) && drain_all() == CN_EOF);
-    // The versions at or below the open writer's snapshot are folded and trimmed; the newer one of k stays.
+    // The versions at or below the snapshot of the open writer are folded and trimmed, and the newer one of k stays.
     CN_CHECK(shape_of(test, G).entries == 2 && delta_rows(test, FMT_KS_HIST, G) == 1);
     CN_CHECK(put_int(open, G, J, 0, J * 10 + 3) == CN_OK);
     CN_CHECK(put_int(open, G, K, 0, K * 10 + 3) == CN_ERR_CONFLICT);
@@ -1541,7 +1634,7 @@ static void conflict_body(void *arg, uint32_t, int *failed)
     CN_CHECK(reads(test, G, K, K + 1, 0, 2, 0, 0) && reads(test, G, J, J + 1, 0, 1, 0, 0));
 }
 
-/* A writer open across a drain: the version it did not see stays in the delta, so its write of that key conflicts,
+/* A writer open across a drain: the version that it did not see stays in the delta, so its write of that key conflicts,
  * while its write of a key whose versions were all drained does not. */
 CN_TEST(u_txn_merge_horizon_writer)
 {
@@ -1605,14 +1698,15 @@ static void lob_body(void *arg, uint32_t, int *failed)
     const uint64_t freed = freed_lobs(test);
     struct txn *txn = begin_stmt(test);
     CN_CHECK(txn != nullptr && put_at(txn, store_key_slice(&key), &large[0]) == CN_OK && end_commit(test, txn));
-    // The drain copies the value for the base; the delta's copy stays its entry's until the trim frees it.
+    // The drain copies the value for the base. The copy of the delta still belongs to its entry until the trim frees
+    // it.
     CN_CHECK(step(store_drain_step, 0) == CN_OK && big_at(test, 0) && freed_lobs(test) == freed);
     CN_CHECK(run_out(store_trim_step, 0) == CN_EOF && big_at(test, 0) && freed_lobs(test) == freed + 1);
     txn = begin_stmt(test);
     CN_CHECK(txn != nullptr && put_at(txn, store_key_slice(&key), &large[1]) == CN_OK);
     CN_CHECK(txn_stmt_end(txn, CN_ERR_CONSTRAINT) == CN_ERR_CONSTRAINT);
     txn_rollback(txn);
-    // The failed statement's entry stays in the delta until a trim of a drained range covering it.
+    // The entry of the failed statement stays in the delta until a trim of a drained range that covers it.
     CN_CHECK(big_at(test, 0) && freed_lobs(test) == freed + 1 && delta_rows(test, FMT_KS_HIST, G) == 1);
     CN_CHECK(write_ids(test, G, 1, 2, 1, 0, 1) && drain_all() == CN_EOF && freed_lobs(test) == freed + 3);
     CN_CHECK(reads(test, G, 1, 2, 0, 1, 0, 0));
@@ -1624,10 +1718,10 @@ static void lob_body(void *arg, uint32_t, int *failed)
     }
 }
 
-/* A large value drained into the base, its delta entry trimmed, a newer version written by a failed statement, and a
- * small value drained over it: each of the three large values reads whole while it is visible and is freed exactly
- * once: the delta's by the trim, the failed statement's by the trim after the next drain, and the base's by the
- * splice that replaced it. */
+/* A large value is drained into the base and its delta entry is trimmed, a newer version is written by a failed
+ * statement, and a small value is drained over it. Each of the three large values reads whole while it is visible and
+ * is freed exactly once: the delta's by the trim, the failed statement's by the trim after the next drain, and the
+ * base's by the splice that replaced it. */
 CN_TEST(u_lob_single_owner)
 {
     struct txn_test *test = &drain_test;
@@ -1681,7 +1775,8 @@ static void gate_body(void *arg, uint32_t, int *failed)
         }
         CN_CHECK(end_commit(test, txn));
     }
-    // Past twice the cap, but the holder's snapshot keeps every version above the horizon: nothing can fold.
+    // The delta is past twice the cap, but the snapshot of the holder keeps every version above the horizon, so nothing
+    // can fold.
     CN_CHECK(delta_bytes(test) > 2 * (4u << 20) && drain_all() == CN_EOF && writer_begins(test, nullptr) == CN_OK);
     CN_CHECK(atomic_load(&drain_store->delta_gate) == 0);
     txn_rollback(holder);
@@ -1689,7 +1784,8 @@ static void gate_body(void *arg, uint32_t, int *failed)
     CN_CHECK(writer_begins(test, nullptr) == CN_WAIT && reader_begins(test));
     const _Atomic uint32_t cancel = 1;
     CN_CHECK(writer_begins(test, &cancel) == CN_ERR_CANCELLED);
-    // A failed step ends the task that would have reopened the gate, so it reopens it; the next good step shuts it.
+    // A failed step ends the task that would have reopened the gate, so the step reopens it, and the next good step
+    // shuts it.
     store_drain_test_fail = CN_ERR_IO;
     CN_CHECK(step(store_drain_step, 0) == CN_ERR_IO && atomic_load(&drain_store->delta_gate) == 0);
     CN_CHECK(writer_begins(test, nullptr) == CN_OK);
@@ -1735,14 +1831,14 @@ static void claim_body(void *arg, uint32_t, int *failed)
     CN_CHECK(step(store_drain_step, 0) == CN_OK && meta_rows(test, FMT_KS_DRAIN, FMT_KS_HIST, G) == 1);
     uint32_t slot = 0;
     CN_CHECK(store_claim_take(drain_store->claims, drain_store->n_claims, FMT_KS_HIST, G, 0, &slot));
-    // The trim of G waits for the claim; drain passes G by and drains G2.
+    // The trim of G waits for the claim, while drain passes G by and drains G2.
     CN_CHECK(step(store_trim_step, 0) == CN_ERR_BUSY);
     for (uint32_t i = 0; i < 50; i++) CN_CHECK(step(store_drain_step, 0) == CN_OK);
     CN_CHECK(meta_rows(test, FMT_KS_DRAIN, FMT_KS_HIST, G) == 1 && delta_rows(test, FMT_KS_HIST, G2) == 0);
     CN_CHECK(shape_of(test, G2).entries == 300 && delta_rows(test, FMT_KS_HIST, G) == 300);
     store_claim_drop(drain_store->claims, slot);
     CN_CHECK(drain_all() == CN_EOF && shape_of(test, G).entries == 300 && delta_rows(test, 0, G) == 0);
-    // A purge of G2 meets its KS_HIST tree claimed.
+    // A purge of G2 finds its KS_HIST tree claimed.
     struct txn *txn = begin_stmt(test);
     CN_CHECK(txn != nullptr && replace(txn, name_of("h"), 0) == CN_OK && end_commit(test, txn));
     CN_CHECK(write_ids(test, G, 0, 1, 1, 0, 2));
@@ -1753,13 +1849,14 @@ static void claim_body(void *arg, uint32_t, int *failed)
     CN_CHECK(write_ids(test, G, 0, 300, 1, 0, 2) && make_graph(test, G3, "s") && write_ids(test, G3, 0, 300, 1, 0, 2));
 }
 
-/* Two tasks drain on two workers at once, each step on a tree the other does not hold. A step that claimed a tree from
- * a scan older than the other task's trim of it finds no delta left and answers CN_ERR_BUSY: try later (store.h). */
+/* Two tasks drain on two workers at once, each step on a tree that the other does not hold. A step that claimed a
+ * tree from a scan older than the other task's trim of it finds no delta left and answers CN_ERR_BUSY: try later
+ * (store.h). */
 static void parallel_body(void *arg, uint32_t index, int *failed)
 {
     (void)arg;
     cn_status status = CN_ERR_BUSY;
-    for (uint32_t tries = 0; status == CN_ERR_BUSY && tries < 100; tries++) status = run_out(store_drain_step, index);
+    while (status == CN_ERR_BUSY) status = run_out(store_drain_step, index);
     CN_CHECK(status == CN_EOF);
 }
 
@@ -1770,9 +1867,9 @@ static void parallel_check_body(void *arg, uint32_t, int *failed)
     CN_CHECK(reads(test, G, 0, 300, 0, 2, 0, 0) && reads(test, G3, 0, 300, 0, 2, 0, 0));
 }
 
-/* A claimed tree's trim is refused and the drain passes it by to the next tree, then drains it once the claim goes;
- * a purge step meets the claim of the dropped instance's tree and purges it after; two tasks drain two graphs on two
- * workers at once. */
+/* The trim of a claimed tree is refused, and the drain passes it by to the next tree, then drains it once the claim
+ * goes. A purge step meets the claim of the dropped instance's tree and purges it after. Two tasks drain two graphs on
+ * two workers at once. */
 CN_TEST(u_tree_maintenance_exclusive)
 {
     struct txn_test *test = &drain_test;
@@ -1810,7 +1907,7 @@ static uint64_t resolved(struct txn *txn, const char *name)
     return status == CN_OK ? graph : status == CN_ERR_ENTITY_NOT_FOUND ? 0 : UINT64_MAX;
 }
 
-/* A commit in the default graph, so the merge horizon passes the commit before it. */
+/* A commit in the default graph, so that the merge horizon passes the commit before it. */
 static bool bump(struct txn_test *test)
 {
     return write_ids(test, 1, 0, 1, 1, 0, 1);
@@ -1839,7 +1936,7 @@ static void purge_body(void *arg, uint32_t, int *failed)
     CN_CHECK(old != nullptr && holder != nullptr && resolved(old, "g") == G && ids_are(old, G, 0, 100, 0, 1, 3, 2));
     struct txn *txn = begin_stmt(test);
     CN_CHECK(txn != nullptr && replace(txn, name_of("g"), 0) == CN_OK && end_commit(test, txn) && bump(test));
-    // The holder's snapshot is below the drop: the instance stays whole.
+    // The holder's snapshot is below the drop, so the instance stays whole.
     CN_CHECK(run_out(store_purge_step, 1) == CN_EOF && meta_rows(test, FMT_KS_TREEDIR, 0, G) == trees);
     CN_CHECK(delta_rows(test, 0, G) > rows);
     txn_rollback(holder);
@@ -1849,7 +1946,7 @@ static void purge_body(void *arg, uint32_t, int *failed)
     struct txn *now = begin_ro(test);
     CN_CHECK(now != nullptr && resolved(now, "g") == 0);
     txn_rollback(now);
-    // The DROPPED row drained into the base before the purge.
+    // The DROPPED row is drained into the base before the purge.
     CN_CHECK(filled(test, G2, "h"));
     txn = begin_stmt(test);
     CN_CHECK(txn != nullptr && replace(txn, name_of("h"), 0) == CN_OK && end_commit(test, txn) && bump(test));
@@ -1857,9 +1954,9 @@ static void purge_body(void *arg, uint32_t, int *failed)
     CN_CHECK(meta_rows(test, FMT_KS_TREEDIR, 0, 1) >= 1 && reads(test, 1, 0, 1, 0, 1, 0, 0));
 }
 
-/* A dropped instance with base trees and delta rows: a read-write transaction older than the drop holds the purge
- * back; once it ends, the purge removes every tree and delta row of the instance while an older read-only reader still
- * resolves and reads it whole. The same once the DROPPED row itself was drained into the base. */
+/* A dropped instance with base trees and delta rows: a read-write transaction older than the drop holds the purge back.
+ * Once it ends, the purge removes every tree and delta row of the instance, while an older read-only reader still
+ * resolves and reads it whole. The same holds once the DROPPED row itself has been drained into the base. */
 CN_TEST(u_model_graph_instance_purge)
 {
     struct txn_test *test = &drain_test;
@@ -1884,13 +1981,136 @@ static void pinned_purge_body(void *arg, uint32_t, int *failed)
     txn_rollback(now);
 }
 
-/* A read-only transaction pins the view and reads graph g; a replacement of g commits and a later commit raises the
- * horizon; the purge of the old instance runs to its end, and the reader's second read returns the same rows. */
+/* A read-only transaction pins the view and reads graph g. A replacement of g commits and a later commit raises the
+ * horizon. The purge of the old instance runs to its end, and the second read of the reader returns the same rows. */
 CN_TEST(s_purge_pinned_reader)
 {
     struct txn_test *test = &drain_test;
     CN_CHECK(start(test, 2));
     CN_CHECK(buf_test_run(&test->b.s.base, 1, pinned_purge_body, test));
+    stop(test);
+}
+
+/* ---- purge of dropped indexes ---- */
+
+static struct store_key index_key(uint64_t index, uint64_t id)
+{
+    struct store_key key;
+    store_key_ids(&key, FMT_KS_KEY, (const uint64_t[]){G, index, id}, 3);
+    return key;
+}
+
+/* n rows of the index's tree in one commit. */
+static bool index_rows(struct txn_test *test, uint64_t index, uint64_t n)
+{
+    struct txn *txn = begin_stmt(test);
+    const val_ref null = {.tag = FMT_TAG_NULL};
+    for (uint64_t id = 0; txn != nullptr && id < n; id++) {
+        const struct store_key key = index_key(index, id);
+        if (put_at(txn, store_key_slice(&key), &null) != CN_OK) return false;
+    }
+    return txn != nullptr && end_commit(test, txn);
+}
+
+/* The catalog entry of an index (unique: a constraint) with the trees of index, or its removal. */
+static cn_status index_entry(struct txn *txn, uint64_t index, bool unique, bool drop)
+{
+    uint8_t body[1 + 8 * 3 + 4 + 8 + 2];
+    base_wcursor out = {body, body + sizeof body};
+    if (!base_wr_u8(&out, 0) || !base_wr_u64le(&out, G) || !base_wr_u64le(&out, 5) || !base_wr_u64le(&out, index) ||
+        !base_wr_u8(&out, unique ? CAT_CONSTRAINT_UNIQUE : CAT_INDEX_VALUE) || !base_wr_u8(&out, CAT_ELEM_NODE) ||
+        !base_wr_u8(&out, unique ? 1 : 0) || !base_wr_u8(&out, 1) || !base_wr_u64le(&out, 6) || !base_wr_u16le(&out, 0))
+        return CN_ERR_INTERNAL;
+    struct store_key key;
+    store_key_tag(&key, FMT_KS_CATALOG);
+    store_key_u8(&key, unique ? CAT_CONSTRAINT : CAT_INDEX);
+    store_key_u64(&key, index + 1000);
+    const val_ref value = {.tag = FMT_TAG_BYTES, .u.s = {body, sizeof body}};
+    return put_at(txn, store_key_slice(&key), drop ? nullptr : &value);
+}
+
+static bool index_change(struct txn_test *test, uint64_t index, bool unique, bool drop)
+{
+    struct txn *txn = begin_stmt(test);
+    return txn != nullptr && index_entry(txn, index, unique, drop) == CN_OK && end_commit(test, txn);
+}
+
+/* Rows of the index that txn reads, from its base tree and the delta. */
+static uint64_t index_reads(struct txn *txn, uint64_t index, uint64_t n)
+{
+    uint64_t found_n = 0;
+    for (uint64_t id = 0; id < n; id++) {
+        const struct store_key key = index_key(index, id);
+        uint8_t val[STORE_DVAL_MAX];
+        uint32_t len = 0;
+        bool lob = false, found = false;
+        if (store_point_read(txn, FMT_KS_KEY, G, index, store_key_slice(&key), val, &len, &lob, &found) != CN_OK)
+            return UINT64_MAX;
+        found_n += found;
+    }
+    return found_n;
+}
+
+static uint64_t index_pages(struct txn_test *test, uint64_t index)
+{
+    struct store_shape shape = {.pages = UINT64_MAX};
+    struct txn *txn = begin_ro(test);
+    if (txn == nullptr) return UINT64_MAX;
+    if (store_tree_shape(txn, FMT_KS_KEY, G, index, &shape) != CN_OK) shape.pages = UINT64_MAX;
+    txn_rollback(txn);
+    return shape.pages;
+}
+
+static void index_purge_body(void *arg, uint32_t, int *failed)
+{
+    enum : uint64_t { KEPT = 900, UNIQUE = 901, DROPPED = 902, BUILDING = 903, ROWS = 300, BIG = 60000 };
+    struct txn_test *test = arg;
+    CN_CHECK(default_graph(test) && make_graph(test, G, "g"));
+    CN_CHECK(index_change(test, KEPT, false, false) && index_change(test, UNIQUE, true, false));
+    CN_CHECK(index_change(test, DROPPED, false, false));
+    CN_CHECK(index_rows(test, KEPT, ROWS) && index_rows(test, UNIQUE, ROWS) && index_rows(test, DROPPED, BIG));
+    CN_CHECK(drain_all() == CN_EOF && index_rows(test, DROPPED, ROWS));
+    CN_CHECK(meta_rows(test, FMT_KS_TREEDIR, FMT_KS_KEY, G) == 3 && delta_rows(test, FMT_KS_KEY, G) == ROWS);
+    // The entry of a dropped index is gone, but a writer from before the drop still uses the index.
+    struct txn *old = begin_ro(test), *holder = begin_stmt(test);
+    CN_CHECK(old != nullptr && holder != nullptr && index_reads(old, DROPPED, ROWS) == ROWS);
+    CN_CHECK(index_change(test, DROPPED, false, true) && bump(test));
+    CN_CHECK(run_out(store_purge_step, 1) == CN_EOF && meta_rows(test, FMT_KS_TREEDIR, FMT_KS_KEY, G) == 3);
+    CN_CHECK(delta_rows(test, FMT_KS_KEY, G) == ROWS);
+    txn_rollback(holder);
+    // Another build has written its graph's entry and committed rows of its own, but no entry yet names its index.
+    struct txn *builder = begin_stmt(test);
+    CN_CHECK(builder != nullptr && index_entry(builder, 1, false, false) == CN_OK);
+    CN_CHECK(index_rows(test, BUILDING, ROWS) && bump(test));
+    CN_CHECK(run_out(store_purge_step, 1) == CN_EOF && meta_rows(test, FMT_KS_TREEDIR, FMT_KS_KEY, G) == 3);
+    txn_rollback(builder);
+    // The purge stops in the middle of the tree, and a new one, which knows nothing of it, ends it.
+    CN_CHECK(bump(test) && drain_all() == CN_EOF);
+    CN_CHECK(meta_rows(test, FMT_KS_TREEDIR, FMT_KS_KEY, G) == 4 && delta_rows(test, FMT_KS_KEY, G) == 0);
+    const uint64_t pages = index_pages(test, DROPPED);
+    uint64_t left = pages;
+    for (uint32_t i = 0; i < 8 && left == pages; i++) {
+        CN_CHECK(step(store_purge_step, 1) == CN_OK);
+        left = index_pages(test, DROPPED);
+    }
+    CN_CHECK(left != 0 && left < pages);
+    store_maint_drop(&tasks[1]);
+    memset(&tasks[1], 0, sizeof tasks[1]);
+    CN_CHECK(run_out(store_purge_step, 1) == CN_EOF && meta_rows(test, FMT_KS_TREEDIR, FMT_KS_KEY, G) == 2);
+    CN_CHECK(index_reads(old, DROPPED, ROWS) == ROWS);
+    txn_rollback(old);
+    struct txn *now = begin_ro(test);
+    CN_CHECK(now != nullptr && index_reads(now, KEPT, ROWS) == ROWS && index_reads(now, UNIQUE, ROWS) == ROWS);
+    txn_rollback(now);
+}
+
+/* Only the trees of an index that no catalog entry names go, once no writer is older than its drop and no writer of a
+ * catalog entry is active; an older reader still reads them. */
+CN_TEST(u_store_index_purge)
+{
+    struct txn_test *test = &drain_test;
+    CN_CHECK(start(test, 2));
+    CN_CHECK(buf_test_run(&test->b.s.base, 1, index_purge_body, test));
     stop(test);
 }
 
@@ -1919,7 +2139,7 @@ static cn_status intern(struct txn *txn, uint64_t graph, const val_ref *term, ui
     return status;
 }
 
-/* The datatype's term in graph 0 reads back as its exact encoding. */
+/* The term of the datatype in graph 0 reads back as its exact encoding. */
 static bool term_is(struct txn_test *test, uint64_t id, const val_ref *term)
 {
     struct txn *txn = begin_ro(test);
@@ -1940,7 +2160,7 @@ static void datatype_body(void *arg, uint32_t, int *failed)
     struct txn *txn = begin_stmt(test);
     uint64_t datatype = 0, id = 0;
     CN_CHECK(txn != nullptr && intern(txn, 0, &iri, &datatype) == CN_OK && datatype >> 63 == 0);
-    // The literal "7"^^<dt> in G, its datatype id taken from graph 0.
+    // The literal "7"^^<dt> in G, with its datatype id taken from graph 0.
     uint8_t enc[12 + sizeof lexical];
     enc[0] = FMT_TAG_RDF_LITERAL;
     enc[1] = 1;
@@ -1957,8 +2177,8 @@ static void datatype_body(void *arg, uint32_t, int *failed)
     CN_CHECK(purged(test, G) && term_is(test, datatype, &iri));
 }
 
-/* A literal of G names a datatype interned in graph 0; dropping G and purging it to the end leaves the datatype's
- * term in graph 0. */
+/* A literal of G names a datatype interned in graph 0. Dropping G and purging it to the end leaves the term of the
+ * datatype in graph 0. */
 CN_TEST(u_store_datatype_survives_purge)
 {
     struct txn_test *test = &drain_test;
@@ -1971,7 +2191,7 @@ CN_TEST(u_store_datatype_survives_purge)
 
 enum : uint32_t { STAT_STMTS = 10000 };
 
-/* Pages a statistic read fixes, and its value. */
+/* The pages that a statistic read fixes, and its value. */
 static uint64_t stat_fixes(struct txn_test *test, struct txn *txn, uint64_t subject, int64_t *sum)
 {
     struct buf_stats before, after;
@@ -2005,8 +2225,8 @@ static void stat_stmts_body(void *arg, uint32_t, int *failed)
     CN_CHECK(sum_now(test, 6) == 1);
 }
 
-/* One transaction adds 1 to a counter in each of 10,000 statements: a statistic read fixes as many pages after the
- * last statement as after the first and reads the exact sum; after the rollback only the committed increment counts. */
+/* One transaction adds 1 to a counter in each of 10,000 statements. A statistic read fixes as many pages after the last
+ * statement as after the first and reads the exact sum. After the rollback, only the committed increment counts. */
 CN_TEST(u_store_stat_read_long_txn)
 {
     struct txn_test *test = &drain_test;
@@ -2059,8 +2279,8 @@ static bool out_blocks(struct txn_test *test, uint64_t graph, uint64_t *blocks, 
     return ok;
 }
 
-/* Nodes in one commit, then each node's relationships in a commit of their own, drained after every commit when each
- * is set, else once after the last. */
+/* Creates nodes in one commit, then the relationships of each node in a commit of their own. Drains after every commit
+ * when each is set, else once after the last. */
 static void block_rows(struct txn_test *test, bool each, int *failed)
 {
     uint64_t type = 0, blocks = 0, rows = 0;
@@ -2105,8 +2325,8 @@ CN_TEST(u_store_drain_block_rows)
     stop(test);
 }
 
-/* The same with every commit drained before the next, in a pool nothing cleans: the cache fills with dirty pages, and
- * a read that needs two missing pages in turn still ends. */
+/* The same with every commit drained before the next, in a pool that nothing cleans: the cache fills with dirty pages,
+ * and a read that needs two missing pages in turn still ends. */
 CN_TEST(u_store_drain_dirty_pool)
 {
     struct txn_test *test = &drain_test;

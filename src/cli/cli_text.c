@@ -29,7 +29,7 @@ static void cli_out_byte(struct cli_out *out, uint8_t byte)
     cli_out_bytes(out, &byte, 1);
 }
 
-/* The escape text into text (16 bytes): its length. */
+/* Writes the escape into text (16 bytes) and returns its length. */
 static uint32_t cli_hex_escape(char *text, const char *open, uint32_t value)
 {
     static const char digits[] = "0123456789ABCDEF";
@@ -45,7 +45,7 @@ static uint32_t cli_hex_escape(char *text, const char *open, uint32_t value)
     return n;
 }
 
-/* The length of the UTF-8 sequence a lead byte starts, 0 when no sequence starts with it. */
+/* The length of the UTF-8 sequence that a lead byte starts, 0 when no sequence starts with it. */
 static uint32_t cli_utf8_lead(uint8_t lead)
 {
     return lead < 0x80                    ? 1
@@ -55,8 +55,8 @@ static uint32_t cli_utf8_lead(uint8_t lead)
                                           : 0;
 }
 
-/* Length and code point of the well-formed UTF-8 sequence at p (overlongs, surrogates and values past U+10FFFF
- * refused), or 0. */
+/* The length and code point of the well-formed UTF-8 sequence at p, or 0. Overlongs, surrogates and values past
+ * U+10FFFF are refused. */
 static uint32_t cli_utf8_next(const uint8_t *src, uint64_t n, uint32_t *code_point)
 {
     uint32_t len = cli_utf8_lead(src[0]);
@@ -73,7 +73,7 @@ static uint32_t cli_utf8_next(const uint8_t *src, uint64_t n, uint32_t *code_poi
     return len;
 }
 
-/* How many of the last bytes of text start a sequence that the text does not finish: the piece ends before them, and
+/* How many of the last bytes of text start a sequence that the text does not finish. The piece ends before them, and
  * the next piece completes them. */
 static uint32_t cli_utf8_tail(const uint8_t *text, uint64_t n)
 {
@@ -99,8 +99,9 @@ static void cli_raw_body(struct cli_out *out, const uint8_t *text, uint64_t n)
     cli_out_bytes(out, text, n);
 }
 
-/* The text with each hidden character or ill-formed byte replaced by its visible escape, every run then written by
- * body. In JSON text (json) the escape is JSON's own, \uXXXX or �, as every hidden character is in the BMP. */
+/* Writes text with each hidden character and ill-formed byte replaced by a visible escape, and the runs between them by
+ * body. In JSON text the escape is JSON's own \uXXXX: every hidden character is in the BMP, and an ill-formed byte is
+ * U+FFFD. */
 static void cli_escape_runs(struct cli_out *out, const uint8_t *text, uint64_t n, cli_body_fn *body, bool json)
 {
     uint64_t start = 0, i = 0;
@@ -117,8 +118,12 @@ static void cli_escape_runs(struct cli_out *out, const uint8_t *text, uint64_t n
         if (json) {
             static const char digits[] = "0123456789abcdef";
             const uint32_t value = len == 0 ? 0xFFFD : code;
-            const char json_escape[6] = {'\\', 'u', digits[value >> 12 & 15], digits[value >> 8 & 15],
-                                         digits[value >> 4 & 15], digits[value & 15]};
+            const char json_escape[6] = {'\\',
+                                         'u',
+                                         digits[value >> 12 & 15],
+                                         digits[value >> 8 & 15],
+                                         digits[value >> 4 & 15],
+                                         digits[value & 15]};
             memcpy(escape, json_escape, sizeof json_escape);
             k = sizeof json_escape;
         } else {
@@ -136,7 +141,8 @@ void cli_out_terminal(struct cli_out *out, const uint8_t *text, uint64_t n)
     cli_escape_runs(out, text, n, cli_raw_body, false);
 }
 
-void cli_out_csv_body(struct cli_out *out, const uint8_t *text, uint64_t n)
+/* The body of a CSV or TSV field: each quote doubled, without the quotes around the field. */
+static void cli_out_csv_body(struct cli_out *out, const uint8_t *text, uint64_t n)
 {
     uint64_t start = 0;
     for (uint64_t i = 0; i < n; i++) {
@@ -147,7 +153,8 @@ void cli_out_csv_body(struct cli_out *out, const uint8_t *text, uint64_t n)
     cli_out_bytes(out, text + start, n - start);
 }
 
-void cli_out_json_body(struct cli_out *out, const uint8_t *text, uint64_t n)
+/* The body of a JSON string: its escapes, without the quotes around it. */
+static void cli_out_json_body(struct cli_out *out, const uint8_t *text, uint64_t n)
 {
     uint64_t start = 0, i = 0;
     while (i < n) {
@@ -178,7 +185,8 @@ void cli_out_json_body(struct cli_out *out, const uint8_t *text, uint64_t n)
     cli_out_bytes(out, text + start, n - start);
 }
 
-/* The writer of one piece: what each run of decided text does, or (scan) whether it holds a CSV special byte. */
+/* The writer of one piece: what is done with each run of decided text or, with scan, whether the run holds a CSV
+ * special byte. */
 struct piece_out {
     struct cli_out *out;
     bool escape;
@@ -209,7 +217,7 @@ static void piece_emit(struct piece_out *w, const uint8_t *text, uint32_t n)
         }
         if (k < n) w->cut_made = true;
     }
-    cli_body_fn *body = w->mode == CLI_OUT_JSON                             ? cli_out_json_body
+    cli_body_fn *body = w->mode == CLI_OUT_JSON                            ? cli_out_json_body
                         : w->mode == CLI_OUT_CSV || w->mode == CLI_OUT_TSV ? cli_out_csv_body
                                                                            : cli_raw_body;
     if (w->mode == CLI_OUT_TERMINAL || w->escape)
@@ -227,8 +235,8 @@ static void hex_encode(const uint8_t *src, uint32_t n, uint8_t *dst)
     }
 }
 
-/* Reads the piece in order and emits its text in runs. The text of a read starts after the bytes a UTF-8 sequence held
- * over from the previous read; hex text takes the upper half of buf and reads a quarter of it at a time. */
+/* Reads the piece in order and emits its text in runs. The text of a read starts after the bytes of a UTF-8 sequence
+ * held over from the previous read. Hex text takes the upper half of buf and reads a quarter of it at a time. */
 static cn_status piece_run(struct cli_piece *piece, uint8_t *buf, uint32_t cap, struct piece_out *w)
 {
     uint8_t *text = piece->hex ? buf + cap / 2 : buf;

@@ -4,9 +4,10 @@
 
 #include "buf.h"
 
-/* Frame state word: residency in bits 0-1, then the DIRTY and IO flags, the CLOCK hint, CHECKED once a fix compared the
- * page's type and tree, LOST on a temp page whose write failed: its fixes get the write's status, SHAPED once the
- * page's owner checked the layout of the bytes the frame holds, and one mark per part it checked in full. */
+/* The frame state word. Bits 0-1 hold the residency, then come the DIRTY and IO flags and the CLOCK hint. CHECKED is
+ * set once a fix has compared the page's type and tree. LOST is set on a temp page whose write failed, and its fixes
+ * get the write's status. SHAPED is set once the page's owner has checked the layout of the bytes the frame holds,
+ * followed by one mark per part it checked in full. */
 enum : uint32_t {
     BUF_FREE = 0,
     BUF_READING = 1,
@@ -25,7 +26,7 @@ enum : uint32_t {
 
 enum : uint32_t {
     BUF_FILES = 64,
-    /* Evicted lost temp pages a file lists by id before every miss of it fails. */
+    /* The evicted lost temp pages a file lists by id before every miss of it fails. */
     BUF_GONE_MAX = 64,
     BUF_STRIPES = 64,
     BUF_WORKERS_MAX = 256,
@@ -40,8 +41,8 @@ enum : uint32_t {
 
 enum : uint32_t { BUF_FILE_NONE, BUF_FILE_DB, BUF_FILE_TEMP };
 
-/* Free lists: the cache's, then per database slot the frames set aside for its commit and checkpoint (01-memory.md),
- * from one slab of MEM_ACC_RES_COMMIT and two of MEM_ACC_RES_CKPT. */
+/* Free lists: the cache's, then for each database slot the frames set aside for its commit and checkpoint
+ * (01-memory.md), from one slab of MEM_ACC_RES_COMMIT and two of MEM_ACC_RES_CKPT. */
 enum : uint32_t {
     BUF_LIST_CACHE,
     BUF_LISTS = 1 + 2 * BUF_FILES,
@@ -55,9 +56,9 @@ static inline uint32_t buf_reserve_list(uint32_t file, bool ckpt)
     return 1 + 2 * file + (ckpt ? 1 : 0);
 }
 
-/* Links between frames hold index + 1, so 0 ends a chain. Key fields are atomic because scanners read them before
- * they know the frame is linked; they change only while the frame is linked nowhere. data, type, tree and error are
- * read only by holders of a pin taken on a linked frame. */
+/* Links between frames hold index + 1, so 0 ends a chain. Key fields are atomic because scanners read them before they
+ * know the frame is linked. They change only while the frame is linked nowhere. data, type, tree and error are read
+ * only by holders of a pin taken on a linked frame. */
 struct buf_frame {
     alignas(64) _Atomic uint64_t page_id;
     _Atomic uint64_t write_gen;
@@ -86,6 +87,7 @@ struct buf_request {
 struct buf_slot {
     _Atomic uint64_t epoch;
     os_file *file;
+    os_file_id id; /* a database's file, once identified; under the clock lock */
     _Atomic uint32_t kind;
     _Atomic uint32_t halted;     /* the status write paths return once a write of the file failed */
     _Atomic uint32_t lost;       /* temp pages lost to a failed write and not yet dropped by their owner */
@@ -159,7 +161,7 @@ static inline struct buf_slot *buf_slot_of(buf_pool *pool, uint32_t file)
     return &pool->slots[file];
 }
 
-/* A frame turned dirty (delta 1) or clean (-1), counted for the pool and its file. */
+/* Counts a frame turned dirty (delta 1) or clean (-1) for the pool and its file. */
 static inline void buf_dirty_count(buf_pool *pool, const buf_frame *frame, int64_t delta)
 {
     struct buf_slot *slot = buf_slot_of(pool, atomic_load_explicit(&frame->file, memory_order_relaxed));
@@ -180,9 +182,9 @@ static inline cn_status buf_lost_status(const struct buf_slot *slot)
                : atomic_load_explicit(&slot->lost_with, memory_order_relaxed);
 }
 
-/* A miss of an evicted lost page gets the write's status: the page must not be read back from the stale bytes on disk.
- * Once more were evicted than gone holds, every miss of the file does. A lost page still linked answers its own fixes.
- * Exact under the page's stripe, under which its eviction lists it. */
+/* A miss of an evicted lost page gets the write's status, because the page must not be read back from the stale bytes
+ * on disk. Once more were evicted than gone holds, every miss of the file gets it. A lost page still linked answers its
+ * own fixes. The answer is exact under the page's stripe, under which its eviction lists it. */
 static inline cn_status buf_miss_status(const struct buf_slot *slot, uint64_t page_id)
 {
     bool gone = atomic_load_explicit(&slot->lost_gone, memory_order_acquire) != 0;
@@ -192,39 +194,39 @@ static inline cn_status buf_miss_status(const struct buf_slot *slot, uint64_t pa
     return gone ? atomic_load_explicit(&slot->lost_with, memory_order_relaxed) : CN_OK;
 }
 
-/* Space-map pages rank above tree pages; the caller holds a pin on a linked, settled frame, whose type is stable. */
+/* Space-map pages rank above tree pages. The caller holds a pin on a linked, settled frame, whose type is stable. */
 static inline enum os_lock_rank buf_rank(const buf_frame *frame)
 {
     return frame->type == FMT_PAGE_SM_INDEX || frame->type == FMT_PAGE_SM_LEAF ? OS_RANK_SPACE_MAP_LATCH
                                                                                : OS_RANK_TREE_LATCH;
 }
 
-/* Page-table calls; the caller holds the stripe of the bucket. */
+/* Page-table calls. The caller holds the stripe of the bucket. */
 uint32_t buf_bucket(const buf_pool *pool, uint32_t file, uint64_t page_id);
 os_mutex *buf_stripe(buf_pool *pool, uint32_t bucket);
 buf_frame *buf_lookup(const buf_pool *pool, uint32_t bucket, uint32_t file, uint64_t page_id);
 void buf_link(buf_pool *pool, uint32_t bucket, buf_frame *frame);
-void buf_unlink(buf_pool *pool, uint32_t bucket, const buf_frame *frame);
 
-/* Pins frame and locks the stripe of its key: true, holding it, if the frame is linked; else false, unpinned and
+/* Pins frame and locks the stripe of its key. True, holding it, if the frame is linked. Otherwise false, unpinned and
  * unlocked. Its key is stable while it stays linked. */
 bool buf_grab(buf_pool *pool, buf_frame *frame, uint32_t *bucket);
 void buf_unpin(buf_frame *frame);
-/* Unlinks a frame the caller grabbed and holds the stripe of, unlocks, and frees it. */
+/* Unlinks a frame that the caller grabbed and holds the stripe of, unlocks the stripe, and frees the frame. */
 void buf_drop(buf_pool *pool, uint32_t bucket, buf_frame *frame);
-/* Same hold: unlinks the frame when clean and pinned only by the caller, who then owns it; else unpins. Unlocks. */
-bool buf_evict_grabbed(buf_pool *pool, uint32_t bucket, buf_frame *frame);
-/* Returns a frame linked nowhere, pinned once by the caller, to the free list. */
+/* Same hold: unlinks the frame, when it's clean and only pinned by the caller (who owns it); else unpins and
+ * unlocks. A lost temp page only goes with take_lost. */
+bool buf_evict_grabbed(buf_pool *pool, uint32_t bucket, buf_frame *frame, bool take_lost);
+/* Returns a frame that is linked nowhere and pinned once by the caller to the free list. */
 void buf_frame_free(buf_pool *pool, buf_frame *frame);
 /* A frame linked nowhere and pinned once by the caller: from the free list, a new cache slab, eviction or the reserve
- * list (BUF_LIST_CACHE for none); with may_clean, after cleaning batches until the hand passed every frame. Else
- * CN_ERR_NO_FRAME, or CN_ERR_IO_HALTED when only unwritable dirty frames block. */
+ * list (BUF_LIST_CACHE for none). With may_clean, it also runs cleaning batches until the hand has passed every frame.
+ * Otherwise CN_ERR_NO_FRAME, or CN_ERR_IO_HALTED when only unwritable dirty frames block. */
 [[nodiscard]] cn_status buf_frame_take(buf_pool *pool, bool may_clean, uint32_t reserve, buf_frame **out);
-/* Last resort after buf_frame_take failed: a frame evicted from a lost temp page, whose misses then fail and which
- * stays counted until it is detached, or with the file's list full fails every miss until buf_discard_file; or
- * nullptr. */
+/* The last resort after buf_frame_take failed: a frame evicted from a lost temp page, or nullptr. The misses of that
+ * page then fail, and it stays counted until it is detached. With the file's list full, every miss of the file fails
+ * until buf_discard_file. */
 buf_frame *buf_frame_take_lost(buf_pool *pool);
-/* Replaces the residency bits, keeping the flags; release. */
+/* Replaces the residency bits and keeps the flags, with release order. */
 void buf_settle(buf_frame *frame, uint32_t residency);
 
 /* Gives back the cache slabs mem asked for, as far as whole groups of frames are out of use. */
@@ -233,14 +235,15 @@ void buf_shrink(buf_pool *pool);
 void buf_slot_free(buf_pool *pool, uint8_t file);
 
 /* I/O: completions, cleaning and the waits. */
-void buf_read_done(os_io *req);
+/* Describes the read or write (op) of the frame's page into or from bytes. */
+void buf_request_set(buf_pool *pool, struct buf_request *req, buf_frame *frame, uint8_t *bytes, uint8_t op);
 bool buf_read_extent(buf_pool *pool, struct buf_request **batch, uint32_t n);
-/* Submits n requests; a refused batch runs each completion with the error, as a failed transfer would. */
+/* Submits n requests. A refused batch runs each completion with the error, as a failed transfer would. */
 void buf_submit(struct buf_request **reqs, uint32_t n);
-/* Holding no latch: one cleaning batch, then a wait until no cleaning write is in flight. Returns the frames the batch
- * examined, all of them when none is dirty. */
+/* Holding no latch: runs one cleaning batch, then waits until no cleaning write is in flight. Returns the number of
+ * frames the batch examined, all of them when none is dirty. */
 uint32_t buf_clean_and_wait(buf_pool *pool);
-/* Holding no latch: a cleaning batch unless the previous one's writes are in flight; never waits for a write. */
+/* Holding no latch: runs a cleaning batch unless the previous one's writes are in flight. Never waits for a write. */
 void buf_clean_ask(buf_pool *pool);
 
 #endif

@@ -1,4 +1,4 @@
-/* RFC 3986 5.2 reference resolution: the result is ranges of its sources, so nothing is copied and no length is
+/* RFC 3986 5.2 reference resolution. The result is ranges of its sources, so nothing is copied and no length is
  * capped. */
 #include "base.h"
 
@@ -10,7 +10,7 @@ struct window {
     uint8_t bytes[256];
 };
 
-/* The byte at i, or -1 past the end. */
+/* The byte at i (or -1 past the end). */
 static cn_status byte_at(struct window *win, uint64_t i, int *out)
 {
     *out = -1;
@@ -35,10 +35,10 @@ static cn_status scan_to(struct window *win, uint64_t i, uint64_t end, const cha
     return CN_OK;
 }
 
-/* scheme ends before scheme_end (0 when none), authority in [auth, path), the path up to query, the query up to
+/* scheme ends before scheme_end (0 when none), the authority before path, the path up to query, the query up to
  * fragment (each the length when absent). */
 struct iri_parts {
-    uint64_t scheme_end, auth, path, query, fragment;
+    uint64_t scheme_end, path, query, fragment;
     bool has_auth;
 };
 
@@ -51,12 +51,11 @@ static cn_status iri_split(struct window *win, struct iri_parts *parts)
     CN_TRY(scan_to(win, 0, len, ":/?#", &i));
     CN_TRY(byte_at(win, i, &c));
     parts->scheme_end = i > 0 && c == ':' ? i + 1 : 0;
-    i = parts->auth = parts->path = parts->scheme_end;
+    i = parts->path = parts->scheme_end;
     CN_TRY(byte_at(win, i, &c));
     CN_TRY(byte_at(win, i + 1, &next));
     if (c == '/' && next == '/') {
         parts->has_auth = true;
-        parts->auth = i + 2;
         CN_TRY(scan_to(win, i + 2, len, "/?#", &i));
         parts->path = i;
     }
@@ -67,7 +66,7 @@ static cn_status iri_split(struct window *win, struct iri_parts *parts)
     return CN_OK;
 }
 
-/* The path remove_dot_segments reads: one range, or the two of a merge (5.2.3), seen as one run of bytes. */
+/* The path that remove_dot_segments reads: one range, or the two of a merge (5.2.3), seen as one run of bytes. */
 struct path_part {
     uint8_t from;
     uint64_t start, len;
@@ -103,7 +102,7 @@ static cn_status path_byte(struct resolve *res, uint64_t at, int *out)
     return CN_OK;
 }
 
-/* Path bytes [start, end) as pieces of their parts, the first marked as a segment's. */
+/* Puts path bytes [start, end) as pieces of their parts, the first marked as a segment's. */
 static cn_status put_path(struct resolve *res, uint64_t start, uint64_t end)
 {
     bool segment = true;
@@ -176,6 +175,15 @@ static cn_status own_path(struct resolve *res, uint64_t start, uint64_t end)
     res->parts[0] = (struct path_part){BASE_IRI_REF, start, end - start};
     res->n_parts = 1;
     return remove_dots(res);
+}
+
+cn_status base_iri_absolute(const struct base_src *ref, bool *absolute)
+{
+    struct window win = {.src = ref};
+    struct iri_parts parts;
+    CN_TRY(iri_split(&win, &parts));
+    *absolute = parts.scheme_end != 0;
+    return CN_OK;
 }
 
 cn_status base_iri_resolve(const struct base_src *ref, const struct base_src *base, const struct base_iri_stack *stack,

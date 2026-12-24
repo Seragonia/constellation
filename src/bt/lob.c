@@ -44,7 +44,7 @@ cn_status lob_write_begin(struct lob_writer *writer, const struct lob_target *ta
     return CN_OK;
 }
 
-/* The next page id: database pages from the owner's staged runs, temp pages from an extent of their kind. */
+/* The next page id: database pages come from the owner's staged runs, temp pages from an extent of their kind. */
 static cn_status page_take(struct lob_writer *writer, bool index, uint64_t *page)
 {
     uint32_t row = writer->target.meta != nullptr ? 0 : index;
@@ -160,7 +160,7 @@ cn_status lob_write_end(struct lob_writer *writer, lob_loc *out)
     memset(out, 0, sizeof *out);
     if (writer->len == 0) return CN_ERR_ARGUMENT;
     if (writer->data_used != 0) CN_TRY(data_flush(writer));
-    // Partial pages bottom-up until one reference is left on top.
+    // Writes the partial pages bottom-up until one reference is left on top.
     uint32_t level = 0;
     for (; level != top_level(writer) || writer->n_index[level] != 1; level++) {
         CN_ASSERT(level + 1 < FMT_LOB_DEPTH_MAX);
@@ -198,6 +198,16 @@ static uint64_t data_pages(uint64_t len)
     return len / DATA_BYTES + (len % DATA_BYTES != 0);
 }
 
+uint64_t lob_all_pages(const struct fmt_lob *lob)
+{
+    uint64_t level = data_pages(lob->len), pages = level;
+    for (uint32_t i = 0; i < lob->depth; i++) {
+        level = level / FANOUT + (level % FANOUT != 0);
+        pages += level;
+    }
+    return pages;
+}
+
 struct walk {
     buf_pool *pool;
     struct sm *sm; /* the database's, to record corruption; null for a temp value */
@@ -210,7 +220,7 @@ struct walk {
 static cn_status walk_fix(const struct walk *walk, fmt_pref pref, uint8_t type, buf_frame **out)
 {
     cn_status status = buf_fix_leased(walk->pool, walk->file, walk->lease, pref, type, 0, BUF_SHARED, out);
-    // Else one lost index page would keep every extent below it until the temp file closes.
+    // Otherwise one lost index page would keep every extent below it until the temp file closes.
     if (status != CN_OK && status != CN_ERR_HANDLE_CLOSED && walk->lost &&
         buf_fix_lost(walk->pool, walk->file, pref.page_id, out)) {
         buf_latch(walk->pool, *out, BUF_SHARED);
@@ -220,8 +230,8 @@ static cn_status walk_fix(const struct walk *walk, fmt_pref pref, uint8_t type, 
     return status;
 }
 
-/* The references from the root down to data page k: path[0] is the root and path[depth] the data page. A release
- * walks a value whose index pages may list entries past its shortened length. */
+/* The references from the root down to data page k: path[0] is the root and path[depth] the data page. A release walks
+ * a value whose index pages may list entries past its shortened length. */
 static cn_status lob_path(const struct walk *walk, const struct fmt_lob *lob, uint64_t kid, fmt_pref *path)
 {
     uint64_t n_data = data_pages(lob->len), base = 0;
@@ -258,7 +268,7 @@ lob_loc lob_loc_of(buf_pool *pool, const struct sm *map, const struct fmt_lob *l
 }
 
 /* Asks buf for the data pages after kid that its level-1 page lists, at most BUF_PREFETCH_MAX, so a long read waits on
- * one batch of reads rather than one read per page. Only a hint: a failure leaves it to the reads. */
+ * one batch of reads instead of one read per page. This is only a hint, and a failure leaves the pages to the reads. */
 static void lob_read_ahead(const struct walk *walk, const struct fmt_lob *lob, fmt_pref index, uint64_t kid)
 {
     uint64_t end = kid - kid % FANOUT + FANOUT, n_data = data_pages(lob->len);
@@ -302,10 +312,9 @@ cn_status lob_read(buf_pool *pool, struct sm *map, const lob_loc *loc, uint64_t 
         uint64_t kid = off / DATA_BYTES;
         CN_TRY(lob_path(&walk, lob, kid, path));
         const uint64_t at = off - kid * DATA_BYTES;
-        const bool boundary = walk.sm == nullptr ? kid % TMP_EXTENT_PAGES == 0 || kid % FANOUT == 0
-                                                 : kid % (BUF_PREFETCH_MAX / 2) == 0;
-        if (lob->depth > 0 && ((kid == first_kid && at + (cap - *n) > DATA_BYTES) ||
-                               (at == 0 && boundary)))
+        const bool boundary =
+            walk.sm == nullptr ? kid % TMP_EXTENT_PAGES == 0 || kid % FANOUT == 0 : kid % (BUF_PREFETCH_MAX / 2) == 0;
+        if (lob->depth > 0 && ((kid == first_kid && at + (cap - *n) > DATA_BYTES) || (at == 0 && boundary)))
             lob_read_ahead(&walk, lob, path[lob->depth - 1], kid);
         buf_frame *frame = nullptr;
         CN_TRY(walk_fix(&walk, path[lob->depth], FMT_PAGE_LOB_DATA, &frame));
@@ -343,19 +352,16 @@ cn_status lob_release_plan(buf_pool *pool, struct sm *map, const struct fmt_lob 
         const uint8_t *page = buf_data(frame);
         for (uint64_t i = kid; i >= low && i <= kid; i--) {
             const uint8_t *pos = page + FMT_PAGE_HDR_BYTES + (i % FANOUT) * 16;
-            out->pages[out->n_pages] = base_le64(pos);
-            out->gens[out->n_pages++] = base_le64(pos + 8);
+            out->pages[out->n_pages++] = base_le64(pos);
         }
         buf_unfix(pool, frame, BUF_SHARED);
     } else {
-        out->pages[out->n_pages] = path[lob->depth].page_id;
-        out->gens[out->n_pages++] = path[lob->depth].write_gen;
+        out->pages[out->n_pages++] = path[lob->depth].page_id;
     }
     for (uint32_t level = 1; level <= lob->depth; level++) {
         if (low % (span_of(level) * FANOUT) != 0 && level < lob->depth) break;
         if (level == lob->depth && low != 0) break;
-        out->pages[out->n_pages] = path[lob->depth - level].page_id;
-        out->gens[out->n_pages++] = path[lob->depth - level].write_gen;
+        out->pages[out->n_pages++] = path[lob->depth - level].page_id;
     }
     for (uint32_t i = 0; i < out->n_pages; i++) {
         if (out->pages[i] == 0) {
@@ -369,8 +375,8 @@ cn_status lob_release_plan(buf_pool *pool, struct sm *map, const struct fmt_lob 
 
 /* ---- temp values ---- */
 
-/* Pages in allocation order: each extent is freed when the walk leaves it, so once. A page that cannot be read leaves
- * the extents below it to the temp file's end. */
+/* Pages in allocation order: each extent is freed when the walk leaves it, so it is freed once. A page that cannot be
+ * read leaves the extents below it to the temp file's end. */
 struct drop {
     struct run_ctx *ctx;
     uint64_t last[2];
@@ -416,8 +422,8 @@ void lob_write_abort(struct lob_writer *writer)
     if (!writer->started) return;
     if (writer->target.meta == nullptr) {
         struct drop drop = {(struct run_ctx *)writer->target.ctx, {0}, {false}};
-        // Every written page is in an extent of the current runs or below a slab entry; extents of written index
-        // pages hold only index pages, so the open entries' subtrees are walked page by page.
+        // Every written page is in an extent of the current runs or below a slab entry. Extents of written index pages
+        // hold only index pages, so the subtrees of the open entries are walked page by page.
         lob_loc loc = {.file = writer->file, .lease = buf_file_lease(pool_of(&writer->target), writer->file)};
         for (uint32_t level = FMT_LOB_DEPTH_MAX; level-- > 0;) {
             for (uint32_t i = 0; i < writer->n_index[level]; i++) {

@@ -1,11 +1,11 @@
-/* A decimal of 1,000,000 digits bound, returned, stored and read back after a reopen. */
+/* A decimal of 1,000,000 digits that is bound, returned, stored, and read back after a reopen. */
 #include "engine_test.h"
 
 enum : uint32_t { DIGITS = 1000000, SCALE = 3, TEXT_LEN = DIGITS + 2 };
 
 static char digits[DIGITS], text[TEXT_LEN], got[TEXT_LEN];
 
-/* The cell is a large decimal whose lob is text. */
+/* The cell is a large decimal whose lob is the text. */
 static bool cell_is_text(cn_batch batch, uint32_t col)
 {
     cn_value value = {0};
@@ -43,7 +43,7 @@ static bool run(cn_conn conn, const char *query, const cn_value *bound, bool equ
 
 CN_TEST(x_api_roundtrip)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     for (uint32_t i = 0; i < DIGITS; i++) digits[i] = (char)('1' + i % 9);
@@ -60,5 +60,5 @@ CN_TEST(x_api_roundtrip)
     CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
     CN_CHECK(run(conn, "MATCH (n:D) RETURN n.d, n.d = $d", &big, true));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }

@@ -1,4 +1,4 @@
-/* io_json: the check of JSON text (accepted and refused, in memory and in a temp stream), the values it reads into
+/* io_json: the check of JSON text (accepted and refused, in memory and in a temp stream), the values that it reads into
  * builders and scalars, the members of an object, and the string decoder at several piece sizes. */
 #include <stdlib.h>
 #include <string.h>
@@ -20,7 +20,7 @@ struct accept {
     uint64_t end;
 };
 
-/* A refused text, its offending byte and reason (UINT64_MAX and nullptr: not checked). */
+/* A refused text, its offending byte and the reason (UINT64_MAX and nullptr: not checked). */
 struct refuse {
     const char *text;
     uint64_t pos;
@@ -139,7 +139,7 @@ static const struct refuse refused[] = {
 
 static uint8_t g_scratch[IO_JSON_SCRATCH];
 
-/* A line over text: in memory, or in a sealed temp stream the caller drops. */
+/* A line over text, in memory or in a sealed temp stream that the caller drops. */
 static bool stream_line(struct io_test *test, const char *text, struct tmp_stream *stream, struct io_nt_line *line)
 {
     const uint64_t n = strlen(text);
@@ -333,7 +333,7 @@ static void values_body(void *arg, uint32_t, int *failed)
     if (digits != nullptr) {
         memset(digits, '7', 4000);
         digits[4000] = '\0';
-        // Past the scratch area a decimal is built: a temp large value of 4,000 digits.
+        // Past the scratch area a decimal is built, here as a temp large value of 4,000 digits.
         EXPECT(value_of(test, &w, digits, &b, &built, &out) == CN_OK && built && out.tag == FMT_TAG_LOB_REF &&
                ((const lob_loc *)(const void *)out.u.raw)->lob.inner_tag == FMT_TAG_DECIMAL);
         if (out.tag == FMT_TAG_LOB_REF) lob_drop_temp(ctx, (const lob_loc *)(const void *)out.u.raw);
@@ -341,10 +341,10 @@ static void values_body(void *arg, uint32_t, int *failed)
         free(digits);
     }
     EXPECT(value_of(test, &w, "\"abc\"", &b, &built, &out) == CN_OK && is_text(&out, "abc") && !built);
-    EXPECT(value_of(test, &w, "\"\\u00e9\"", &b, &built, &out) == CN_OK && out.u.s.len == 2 &&
-           out.u.s.ptr[0] == 0xC3 && out.u.s.ptr[1] == 0xA9);
+    EXPECT(value_of(test, &w, "\"\\u00e9\"", &b, &built, &out) == CN_OK && out.u.s.len == 2 && out.u.s.ptr[0] == 0xC3 &&
+           out.u.s.ptr[1] == 0xA9);
 
-    // A string past the inline size, and a list past it: temp large values.
+    // A string past the inline size and a list past it are temp large values.
     char *long_string = malloc(1103);
     EXPECT(long_string != nullptr);
     if (long_string != nullptr) {
@@ -353,8 +353,7 @@ static void values_body(void *arg, uint32_t, int *failed)
         long_string[1101] = '"';
         long_string[1102] = '\0';
         reset(&b);
-        EXPECT(value_of(test, &w, long_string, &b, &built, &out) == CN_OK && built &&
-               out.tag == FMT_TAG_LOB_REF);
+        EXPECT(value_of(test, &w, long_string, &b, &built, &out) == CN_OK && built && out.tag == FMT_TAG_LOB_REF);
         if (out.tag == FMT_TAG_LOB_REF) lob_drop_temp(ctx, (const lob_loc *)(const void *)out.u.raw);
         free(long_string);
     }
@@ -379,7 +378,7 @@ static void values_body(void *arg, uint32_t, int *failed)
            is_text(&vals[2], "x"));
     reset(&b);
 
-    // A list of 300 strings is past an inline value: a temp large value, read back with val_items_open.
+    // A list of 300 strings is past an inline value, so it is a temp large value, read back with val_items_open.
     enum : uint32_t { ITEMS = 300 };
     char *big = malloc(ITEMS * 9 + 4);
     EXPECT(big != nullptr);
@@ -398,7 +397,7 @@ static void values_body(void *arg, uint32_t, int *failed)
     }
     reset(&b);
 
-    // Nesting 10,000 deep, lists then maps: built, and temp.
+    // Nesting 10,000 deep, lists then maps, both built and temp.
     enum : uint32_t { DEEP = 10000 };
     char *deep = malloc(6 * DEEP + 2);
     EXPECT(deep != nullptr);
@@ -502,9 +501,10 @@ static void strings_body(void *arg, uint32_t, int *failed)
     struct io_test *test = arg;
     (void)test;
     // "a \" \\ \/ BS FF LF CR TAB A U+1F600 e-acute euro U+1F600 (23 bytes)
-    static const char text[] = "\"a\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041\\ud83d\\ude00\\u00e9\xe2\x82\xac\xf0\x9f\x98\x80\"";
-    static const uint8_t want[] = {'a', '"', '\\', '/', 0x08, 0x0C, '\n', '\r', '\t', 'A', 0xF0, 0x9F, 0x98, 0x80,
-                                   0xC3, 0xA9, 0xE2, 0x82, 0xAC, 0xF0, 0x9F, 0x98, 0x80};
+    static const char text[] =
+        "\"a\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041\\ud83d\\ude00\\u00e9\xe2\x82\xac\xf0\x9f\x98\x80\"";
+    static const uint8_t want[] = {'a',  '"',  '\\', '/',  0x08, 0x0C, '\n', '\r', '\t', 'A',  0xF0, 0x9F,
+                                   0x98, 0x80, 0xC3, 0xA9, 0xE2, 0x82, 0xAC, 0xF0, 0x9F, 0x98, 0x80};
     const uint32_t caps[] = {1, 3, 4096};
     static uint8_t buf[4096];
     for (uint32_t i = 0; i < sizeof caps / sizeof caps[0]; i++) {

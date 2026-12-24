@@ -1,5 +1,6 @@
-/* JNI glue of the Java binding: argument conversion, calls into constellation.h, and error translation only. Every
- * entry returns at once if an exception is pending, and creates its exception after the engine call returned. */
+/* JNI glue of the Java binding: only argument conversion, calls into constellation.h and error translation. Every
+ * entry returns immediately when an exception is pending, and creates its own exception after the engine call has
+ * returned. */
 #include "cn_handle.h"
 #include "cn_record.h"
 #include "constellation.h"
@@ -9,7 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* JNI entry points are found by name at run time; jni.h cannot declare them. */
+/* JNI entry points are discovered at run time by name; jni.h cannot declare them. */
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 static JavaVM *g_vm;
@@ -32,7 +33,8 @@ static jbyteArray new_cstring(JNIEnv *env, const char *s)
     return new_bytes(env, s, s ? strlen(s) : 0);
 }
 
-/* Throws ConstellationException for status s; e may be null when the call has no cn_error. Returns true if thrown. */
+/* Throws ConstellationException for status s; e may be null when the call has no cn_error. Returns true if an exception
+ * was thrown. */
 static bool throw_status(JNIEnv *env, cn_status s, const cn_error *e)
 {
     if (s == CN_OK || (*env)->ExceptionCheck(env)) return s != CN_OK;
@@ -100,7 +102,8 @@ static jlongArray new_longs(JNIEnv *env, const uint64_t *v, jsize n)
     return a;
 }
 
-/* The interrupt poll: runs on the Java thread parked inside a call; Thread.isInterrupted() never clears the flag. */
+/* The interrupt poll, called on the Java thread that is parked inside a call. Thread.isInterrupted() never clears the
+ * flag. */
 static uint32_t interrupt_poll(void *ctx)
 {
     (void)ctx;
@@ -125,7 +128,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved)
     for (int i = 0; i < 3; i++) {
         jclass local = (*env)->FindClass(env, names[i]);
         if (!local) return JNI_ERR;
-        /* A strong reference to a class of ours would keep its class loader, and so this library, loaded forever. */
+        /* A strong reference to one of the binding's own classes would keep its class loader, and so this library,
+         * loaded forever. */
         *slots[i] = i == 0 ? (*env)->NewWeakGlobalRef(env, local) : (*env)->NewGlobalRef(env, local);
         (*env)->DeleteLocalRef(env, local);
     }
@@ -214,7 +218,8 @@ FN(void, close)(JNIEnv *env, jclass c, jint kind, jlong h)
     (void)cn_handle_close((uint32_t)kind, (uint64_t)h);
 }
 
-/* which: 0 memory statistics, 1 health, 2 recovery information; the struct as longs after struct_size. */
+/* which: 0 memory statistics, 1 health, 2 recovery information. Returns the struct as longs, starting after
+ * struct_size. */
 FN(jlongArray, stats)(JNIEnv *env, jclass c, jint which, jlong h)
 {
     (void)c;
@@ -226,29 +231,12 @@ FN(jlongArray, stats)(JNIEnv *env, jclass c, jint which, jlong h)
     if (which == 0) {
         struct cn_memory_stats m = {.struct_size = sizeof m};
         s = cn_memory_stats(db, &m);
-        uint64_t v[] = {m.scope,
-                        m.limit,
-                        m.arena_bytes,
-                        m.arena_committed,
-                        m.engine_peak,
-                        m.image_bytes,
-                        m.stack_bytes,
-                        m.cache_bytes,
-                        m.result_bytes,
-                        m.plan_cache_bytes,
-                        m.statement_bytes,
-                        m.reserve_bytes,
-                        m.commit_failures,
-                        m.os_cap_hits,
-                        m.admissions_waiting,
-                        m.process_private_bytes,
-                        m.process_peak_bytes,
-                        m.temp_bytes,
-                        m.temp_max_bytes,
-                        m.oldest_view_age_ms,
-                        m.oldest_view_held_bytes,
-                        m.oldest_txn_age_ms,
-                        m.durable_pins};
+        uint64_t v[] = {
+            m.scope,         m.limit,           m.arena_bytes,        m.arena_committed,        m.engine_peak,
+            m.image_bytes,   m.stack_bytes,     m.cache_bytes,        m.result_bytes,           m.statement_bytes,
+            m.reserve_bytes, m.commit_failures, m.admissions_waiting, m.process_private_bytes,  m.process_peak_bytes,
+            m.temp_bytes,    m.temp_max_bytes,  m.oldest_view_age_ms, m.oldest_view_held_bytes, m.oldest_txn_age_ms,
+            m.durable_pins};
         n = (jsize)(sizeof v / sizeof v[0]);
         memcpy(out, v, sizeof v);
     } else if (which == 1) {
@@ -315,7 +303,7 @@ FN(jlongArray, commitOutcome)(JNIEnv *env, jclass c, jlong h, jbyteArray token)
     return throw_status(env, s, &e) ? nullptr : new_longs(env, out, 2);
 }
 
-/* Events as 8 longs each (version, kind, outcome, source, exec_id, time_ns, then counters 0 to 4 packed after),
+/* Events as 11 longs each (version, kind, outcome, source, exec_id, time_ns, then the counters),
  * followed by the lost count. */
 FN(jlongArray, readEvents)(JNIEnv *env, jclass c, jlong h, jint cap)
 {
@@ -323,21 +311,21 @@ FN(jlongArray, readEvents)(JNIEnv *env, jclass c, jlong h, jint cap)
     ENTRY(nullptr);
     cn_event ev[16];
     uint32_t n = 0;
-    uint64_t lost = 0, out[16 * 10 + 1];
+    uint64_t lost = 0, out[16 * 11 + 1];
     uint32_t want = cap > 0 && cap < 16 ? (uint32_t)cap : 16;
     if (throw_status(env, cn_events_read((cn_db){(uint64_t)h}, ev, want, &n, &lost), nullptr)) return nullptr;
     for (uint32_t i = 0; i < n; i++) {
-        uint64_t *o = &out[i * 10];
+        uint64_t *o = &out[i * 11];
         o[0] = ev[i].version;
         o[1] = ev[i].kind;
         o[2] = ev[i].outcome;
         o[3] = ev[i].source;
         o[4] = ev[i].exec_id;
         o[5] = ev[i].time_ns;
-        memcpy(&o[6], ev[i].counters, 4 * sizeof(uint64_t));
+        memcpy(&o[6], ev[i].counters, sizeof ev[i].counters);
     }
-    out[n * 10] = lost;
-    return new_longs(env, out, (jsize)(n * 10 + 1));
+    out[n * 11] = lost;
+    return new_longs(env, out, (jsize)(n * 11 + 1));
 }
 
 FN(void, addTemplate)(JNIEnv *env, jclass c, jlong h, jbyteArray name, jint lang, jbyteArray text)
@@ -506,7 +494,19 @@ FN(void, setOption)(JNIEnv *env, jclass c, jlong h, jint option, jlong value)
     throw_status(env, cn_stmt_set_u64((cn_stmt){(uint64_t)h}, (uint32_t)option, (uint64_t)value), nullptr);
 }
 
-/* Decodes a record from Java; raises CN_ERR_ARGUMENT for a malformed one. */
+FN(void, setTextOption)(JNIEnv *env, jclass c, jlong h, jint option, jbyteArray value)
+{
+    (void)c;
+    ENTRY();
+    struct jbytes v;
+    if (!bytes_get(env, value, &v)) return;
+    cn_error e;
+    cn_status s = cn_stmt_set_text((cn_stmt){(uint64_t)h}, (uint32_t)option, (const char *)v.p, v.n, &e);
+    bytes_put(env, &v);
+    throw_status(env, s, &e);
+}
+
+/* Decodes a record from Java. Raises CN_ERR_ARGUMENT for a malformed record. */
 static bool record_get(JNIEnv *env, struct jbytes *rec, jbyteArray a, cn_value *v)
 {
     if (!bytes_get(env, a, rec)) return false;
@@ -575,6 +575,29 @@ FN(void, writerScalar)(JNIEnv *env, jclass c, jlong h, jbyteArray record)
     throw_status(env, s, nullptr);
 }
 
+FN(void, writerScalars)(JNIEnv *env, jclass c, jlong h, jbyteArray records, jint len)
+{
+    (void)c;
+    ENTRY();
+    struct jbytes r;
+    if (!bytes_get(env, records, &r)) return;
+    cn_value v[64];
+    const uint32_t cap = sizeof v / sizeof v[0];
+    cn_status s = len < 0 || (uint64_t)len > r.n ? CN_ERR_ARGUMENT : CN_OK;
+    struct cn_rec_in in = {(const uint8_t *)r.p, (const uint8_t *)r.p + (s == CN_OK ? len : 0), true};
+    while (s == CN_OK && in.p < in.end) {
+        uint32_t n = 0;
+        for (; n < cap && s == CN_OK && in.p < in.end; n++) {
+            const uint64_t size = cn_rec_get(&in, 4);
+            const uint8_t *record = cn_rec_get_bytes(&in, size);
+            if (record == nullptr || !cn_record_get(record, size, &v[n])) s = CN_ERR_ARGUMENT;
+        }
+        if (s == CN_OK) s = cn_value_writer_scalars((cn_value_writer){(uint64_t)h}, v, n);
+    }
+    bytes_put(env, &r);
+    throw_status(env, s, nullptr);
+}
+
 FN(void, writerBytes)(JNIEnv *env, jclass c, jlong h, jbyteArray buf, jint off, jint len)
 {
     (void)c;
@@ -590,7 +613,8 @@ FN(void, writerBytes)(JNIEnv *env, jclass c, jlong h, jbyteArray buf, jint off, 
     throw_status(env, s, nullptr);
 }
 
-/* A large string or bytes scalar of the declared length, sent with writerBytes; -1 (UINT64_MAX): ended by writerEnd. */
+/* A large string or bytes scalar of the declared length, sent with writerBytes. A length of -1 (UINT64_MAX) means that
+ * writerEnd ends it. */
 FN(void, writerLarge)(JNIEnv *env, jclass c, jlong h, jint type, jlong length)
 {
     (void)c;
@@ -613,7 +637,7 @@ FN(void, writerEnd)(JNIEnv *env, jclass c, jlong h)
     throw_status(env, cn_value_writer_end((cn_value_writer){(uint64_t)h}), nullptr);
 }
 
-/* Host streams: ctx is a global reference to a HostStream, which catches the Java stream's own exceptions. The
+/* Host streams: ctx is a global reference to a HostStream, which catches the exceptions of the Java stream itself. The
  * callbacks run on the calling Java thread, inside cn_execute or cn_result_next. */
 static JNIEnv *callback_env(void)
 {
@@ -658,7 +682,7 @@ static cn_status sink_finish(void *ctx, uint32_t commit)
     return ok ? CN_OK : CN_ERR_IO;
 }
 
-/* Returns the global reference the statement keeps until it closes (releaseRef). */
+/* Returns the global reference, which StreamRefs gives back (releaseRef) once nothing can call the stream. */
 FN(jlong, bindStream)(JNIEnv *env, jclass c, jlong h, jbyteArray name, jobject stream, jboolean sink)
 {
     (void)c;
@@ -741,7 +765,7 @@ FN(jintArray, columnTypes)(JNIEnv *env, jclass c, jlong h)
     return out;
 }
 
-/* The next batch, or 0 at the end. */
+/* The next batch; 0 at the end. */
 FN(jlong, next)(JNIEnv *env, jclass c, jlong h)
 {
     (void)c;
@@ -794,8 +818,10 @@ FN(void, arrowStream)(JNIEnv *env, jclass c, jlong h, jlong address, jint large_
 {
     (void)c;
     ENTRY();
-    if (!address) throw_status(env, CN_ERR_ARGUMENT, nullptr);
-    return;
+    if (!address) {
+        throw_status(env, CN_ERR_ARGUMENT, nullptr);
+        return;
+    }
     cn_arrow_options o = {.struct_size = sizeof o,
                           .large_values = (uint32_t)large_values,
                           .allocator = large_values == CN_ARROW_HOST ? &g_host_allocator : nullptr};
@@ -840,7 +866,7 @@ FN(jbyteArray, value)(JNIEnv *env, jclass c, jlong h, jint col, jint row)
     return record_new(env, 0, &v, true);
 }
 
-/* kind: 0 int64 into long[], 1 double into double[], 2 bool into boolean[]; nulls[row] is set for each null. */
+/* kind: 0 int64 into long[], 1 double into double[], 2 bool into boolean[]. nulls[row] is set for each null. */
 FN(void, column)(JNIEnv *env, jclass c, jlong h, jint kind, jint col, jarray dst, jbooleanArray nulls)
 {
     (void)c;
@@ -930,7 +956,7 @@ FN(jlong, elementOpen)(JNIEnv *env, jclass c, jlong h, jbyteArray element, jint 
     return throw_status(env, s, &e) ? 0 : (jlong)r.v;
 }
 
-/* The next event as [u32 event][record when it carries a value]; null after CN_VE_END. */
+/* The next event as [u32 event][record if it carries a value]; null after CN_VE_END. */
 FN(jbyteArray, readerNext)(JNIEnv *env, jclass c, jlong h)
 {
     (void)c;

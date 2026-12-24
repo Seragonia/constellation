@@ -1,23 +1,13 @@
 /* Bulk build: sorted entries or blocks fill leaves to the last byte, and each sealed page is written once, bottom-up,
- * into staged runs of the owner. An inner page keeps two cells back when it seals, so every one but the root has three
- * children. */
+ * into staged runs of the owner. An inner page keeps two cells back when it seals, so every one but the root has at
+ * least three children. */
 #include "bt_internal.h"
 #include "bt_walk.h"
 
-static const struct packed_form forms[] = {
-    {FMT_KS_NODE, false, 0, 0},     {FMT_KS_NPROP, true, 1, 0},   {FMT_KS_OUT, false, 4, 1},
-    {FMT_KS_IN, false, 4, 1},       {FMT_KS_EPROP, true, 0, 0},   {FMT_KS_LABEL, false, 0, 0},
-    {FMT_KS_RTYPE, false, 0, 0},    {FMT_KS_SPOG, false, 4, 1},   {FMT_KS_POSG, false, 0, 0},
-    {FMT_KS_OSPG, false, 4, 2},     {FMT_KS_GSPO, false, 0, 0},   {FMT_KS_ID2TERM, true, 0, 0},
-    {FMT_KS_STATDELTA, true, 0, 0}, {FMT_KS_FT_POST, true, 0, 0}, {FMT_KS_FT_DOC, true, 0, 0},
-    {FMT_KS_FT_STAT, true, 0, 0},
-};
-
-const struct packed_form *packed_form_of(uint16_t keyspace)
+const struct fmt_keyspace_info *packed_form_of(uint16_t keyspace)
 {
-    for (uint32_t i = 0; i < sizeof forms / sizeof forms[0]; i++)
-        if (forms[i].keyspace == keyspace) return &forms[i];
-    return nullptr;
+    const struct fmt_keyspace_info *info = fmt_keyspace(keyspace);
+    return info != nullptr && info->leaf_kind == FMT_PAGE_LEAF_PACKED ? info : nullptr;
 }
 
 enum : uint32_t {
@@ -92,7 +82,8 @@ cn_status bt_build_begin(struct bt_builder *bld, const struct run_ctx *ctx, stru
     return CN_OK;
 }
 
-/* Enough pages in the current run for need pages; a run's unused tail goes back first. Resumable after CN_WAIT. */
+/* Makes sure the current run has enough pages for need. The unused tail of a run goes back first. Resumable after
+ * CN_WAIT. */
 static cn_status pages_ensure(struct bt_builder *bld, uint32_t need)
 {
     if (bld->run_pages - bld->run_used >= need) return CN_OK;
@@ -139,7 +130,7 @@ static bool f64_less(uint64_t lhs, uint64_t rhs)
     return left < right;
 }
 
-/* Two kinds that differ give kind 0, which never skips. */
+/* Two summaries of different kinds give kind 0, which never skips. */
 static void summary_union(struct fmt_summary *acc, const struct fmt_summary *add, bool first)
 {
     if (first || acc->kind != add->kind) {
@@ -188,7 +179,6 @@ static void page_totals(const uint8_t *page, uint64_t *rows, struct fmt_summary 
 }
 
 /* Writes level's open page and hands its cell to the level above. */
-// NOLINTNEXTLINE(misc-no-recursion): one call per tree level
 static cn_status inner_seal(struct bt_builder *bld, uint32_t level)
 {
     const uint8_t *page = level_page(bld, level);
@@ -202,14 +192,13 @@ static cn_status inner_seal(struct bt_builder *bld, uint32_t level)
     bool encoded = fmt_summary_encode(&sum, &out);
     CN_ASSERT(encoded);
     cell.summary = (cn_slice){sum_bytes, (uint64_t)(out.p - sum_bytes)};
-    // The cell's key lives in the level's slot, which the page started next reuses: copy it out first.
+    // The key of the cell lives in the level's slot, which the page started next reuses, so it is copied out first.
     uint8_t key[KEY_BUF];
     memcpy(key, cell.key.ptr, cell.key.len);
     cell.key.ptr = key;
     return cell_push(bld, level + 1, &cell);
 }
 
-// NOLINTNEXTLINE(misc-no-recursion): one call per tree level
 static cn_status cell_push(struct bt_builder *bld, uint32_t level, struct fmt_inner_cell *cell)
 {
     CN_ASSERT(level < LEVELS_MAX);
@@ -299,7 +288,7 @@ static uint32_t seal_pages(const struct bt_builder *bld)
     return bld->leaves_only ? 1 : (uint32_t)bld->levels + 2;
 }
 
-/* Writes the open leaf and hands its cell up, or keeps it for bt_build_take_cells. The caller ensured the pages. */
+/* Writes the open leaf and hands its cell up, or keeps it for bt_build_take_cells. The caller has ensured the pages. */
 static cn_status leaf_seal(struct bt_builder *bld)
 {
     uint8_t *leaf = at0(bld, LEAF_AT);
@@ -307,7 +296,7 @@ static cn_status leaf_seal(struct bt_builder *bld)
     CN_ASSERT(n > 0);
     uint8_t *image = leaf;
     if (packed(bld)) {
-        // Directory then blocks, laid out now that the count is known.
+        // The directory, then the blocks, laid out now that the count is known.
         image = at0(bld, SCRATCH_AT);
         memset(image, 0, PS);
         uint32_t off = PACKED_HEAD + 4 * n, from = 0;
@@ -325,15 +314,15 @@ static cn_status leaf_seal(struct bt_builder *bld)
     }
     fmt_pref pref;
     CN_TRY(page_write(bld, image, bld->leaf_kind, 0, &pref));
-    // cppcheck-suppress variableScope ; cell.key points into key after the if
     uint8_t key[KEY_BUF], sum_bytes[FMT_INNER_SUMMARY_MAX];
     struct fmt_inner_cell cell = {.child = pref, .rows = bld->leaf_rows};
     if (bld->n_entries > bld->leaf_rows) {
         cn_slice prev = key_get(bld, PREV_AT), first = key_get(bld, FIRST_AT);
         cell.key = prev.len ? (cn_slice){key, separator(prev, first, key)} : first;
     }
-    const struct packed_form *form = packed(bld) ? packed_form_of(bld->keyspace) : nullptr;
-    struct fmt_summary sum = form != nullptr && form->summary_kind != 0 ? bld->leaf_sum : (struct fmt_summary){0};
+    const struct fmt_keyspace_info *form = packed(bld) ? packed_form_of(bld->keyspace) : nullptr;
+    struct fmt_summary sum =
+        form != nullptr && form->summary != FMT_KS_SUMMARY_NONE ? bld->leaf_sum : (struct fmt_summary){0};
     base_wcursor out = {sum_bytes, sum_bytes + sizeof sum_bytes};
     bool encoded = fmt_summary_encode(&sum, &out);
     CN_ASSERT(encoded);
@@ -359,7 +348,7 @@ static cn_status leaf_seal(struct bt_builder *bld)
     return CN_OK;
 }
 
-/* Strictly after the last key added; the first key of a leaf is kept for its separator. */
+/* Checks that key is strictly after the last key added. The first key of a leaf is kept for its separator. */
 static bool key_next(struct bt_builder *bld, cn_slice key)
 {
     return bld->n_entries == 0 || key_cmp(key, key_get(bld, LAST_AT)) > 0;
@@ -403,13 +392,13 @@ static void block_slice(struct fmt_block *dst, const struct fmt_block *src, uint
     if (src->has_value) memcpy(dst->values, src->values + start, n * sizeof src->values[0]);
 }
 
-/* The most rows from start that encode into room, at least one, or 0. */
+/* The most rows from start that encode into room, at least one, or 0 when none fits. */
 static uint32_t block_fit(struct bt_builder *bld, const struct fmt_block *block, uint32_t start, uint8_t *dst,
                           uint32_t room, uint32_t *len)
 {
     struct fmt_block *part = (struct fmt_block *)at0(bld, BLOCK_AT);
     uint32_t low = 0, high = block->n_rows - start;
-    // Largest m with an encoding that fits; the whole rest is tried first.
+    // The largest m whose encoding fits. The whole rest is tried first.
     for (uint32_t mid = high; low < high;) {
         block_slice(part, block, start, mid);
         if (fmt_packed_block_encode(part, dst, room, len) == CN_OK) {
@@ -433,10 +422,10 @@ static cn_status add_block(struct bt_builder *bld, const struct fmt_block *block
 {
     CN_ASSERT(bld->started && packed(bld));
     cells_settle(bld);
-    const struct packed_form *form = packed_form_of(bld->keyspace);
+    const struct fmt_keyspace_info *form = packed_form_of(bld->keyspace);
     if (block->keyspace != bld->keyspace || block->arity != bld->arity || block->key_cols != bld->key_cols ||
         block->has_value != form->has_value || block->n_rows == 0 || block->n_rows > FMT_BLOCK_ROWS_MAX ||
-        (row_sums != nullptr || bounds != nullptr) != (form->summary_kind == 1))
+        (row_sums != nullptr || bounds != nullptr) != (form->summary == FMT_KS_SUMMARY_VALUE))
         return CN_ERR_ARGUMENT;
     for (uint32_t row = 0; row_sums != nullptr && row < block->n_rows; row++) {
         uint8_t bytes[FMT_INNER_SUMMARY_MAX];
@@ -455,10 +444,10 @@ static cn_status add_block(struct bt_builder *bld, const struct fmt_block *block
         if (!key_next(bld, first_key)) return CN_ERR_ARGUMENT;
         uint8_t *leaf = at0(bld, LEAF_AT);
         uint32_t n = pg_n(leaf), used = packed_used(bld), len = 0;
-        // Block bytes sit in the leaf buffer after the head; the directory is apart until the seal.
+        // Block bytes sit in the leaf buffer after the head. The directory is kept apart until the seal.
         uint32_t room = used + 4 < PS ? PS - used - 4 : 0;
-        // A filtered property block came from a single leaf. Encode once in the
-        // slice workspace so its bytes survive sealing the preceding page.
+        // A filtered property block came from a single leaf. It is encoded once in the slice workspace, so its bytes
+        // survive sealing the preceding page.
         static_assert(sizeof(struct fmt_block) >= PS);
         uint8_t *encoded = at0(bld, BLOCK_AT);
         uint32_t fit;
@@ -488,7 +477,7 @@ static cn_status add_block(struct bt_builder *bld, const struct fmt_block *block
         for (uint32_t col = 0; col < bld->key_cols; col++) cols[col] = block->columns[col][start + fit - 1];
         key_of_columns(cols, bld->key_cols, last);
         key_taken(bld, first_key, (cn_slice){last, (size_t)8u * bld->key_cols});
-        for (uint32_t row = start; form->summary_kind != 0 && row < start + fit;) {
+        for (uint32_t row = start; form->summary != FMT_KS_SUMMARY_NONE && row < start + fit;) {
             struct fmt_summary sum;
             uint32_t take = 1;
             if (bounds) {
@@ -496,8 +485,11 @@ static cn_status add_block(struct bt_builder *bld, const struct fmt_block *block
                 CN_TRY(bounds(ctx, block->values + row, &take, &sum));
             }
             const struct fmt_summary sig = {.kind = FMT_SUMMARY_SIGNATURE,
-                                            .sig = 1ull << (block->columns[form->summary_column][row] % 64)};
-            summary_union(&bld->leaf_sum, bounds ? &sum : row_sums ? &row_sums[row] : &sig,
+                                            .sig = 1ull << (block->columns[form->summary_col][row] % 64)};
+            summary_union(&bld->leaf_sum,
+                          bounds     ? &sum
+                          : row_sums ? &row_sums[row]
+                                     : &sig,
                           bld->leaf_rows == 0 && row == start);
             row += take;
         }
@@ -513,8 +505,8 @@ cn_status bt_build_add_block(struct bt_builder *bld, const struct fmt_block *blo
     return add_block(bld, block, row_sums, nullptr, nullptr, false);
 }
 
-cn_status bt_build_packed(struct bt_builder *bld, const struct fmt_block *block, bt_bounds_fn *bounds,
-                          const void *ctx, bool filtered)
+cn_status bt_build_packed(struct bt_builder *bld, const struct fmt_block *block, bt_bounds_fn *bounds, const void *ctx,
+                          bool filtered)
 {
     return add_block(bld, block, nullptr, bounds, ctx, filtered);
 }
@@ -542,11 +534,8 @@ cn_status bt_build_end(struct bt_builder *bld, bt_tree *out)
         CN_TRY(pages_ensure(bld, seal_pages(bld)));
         CN_TRY(leaf_seal(bld));
     }
-    struct fmt_tree_ref ref = {.leaf_kind = bld->leaf_kind,
-                               .arity = packed(bld) ? bld->arity : 0,
-                               .key_cols = packed(bld) ? bld->key_cols : 0};
     if (!bld->leaves_only && bld->levels > 0) {
-        // Each level below the top seals its last page; the top with one child gives that child as the root.
+        // Each level below the top seals its last page. A top with one child gives that child as the root.
         CN_TRY(pages_ensure(bld, 2u * bld->levels + 1u));
         uint32_t level = 1;
         for (; level < bld->levels; level++) CN_TRY(inner_seal(bld, level));
@@ -555,11 +544,11 @@ cn_status bt_build_end(struct bt_builder *bld, bt_tree *out)
             struct fmt_inner_cell cell;
             bool decoded = inner_cell(top, 0, &cell);
             CN_ASSERT(decoded);
-            ref.root = cell.child;
-            ref.height = (uint8_t)level;
+            bld->root = cell.child;
+            bld->height = (uint8_t)level;
         } else {
-            CN_TRY(page_write(bld, top, FMT_PAGE_INNER, level, &ref.root));
-            ref.height = (uint8_t)(level + 1);
+            CN_TRY(page_write(bld, top, FMT_PAGE_INNER, level, &bld->root));
+            bld->height = (uint8_t)(level + 1);
         }
         bld->levels = 0;
     }
@@ -570,10 +559,15 @@ cn_status bt_build_end(struct bt_builder *bld, bt_tree *out)
                                   &bld->wait));
         bld->run_pages = bld->run_used;
     }
-    ref.n_pages = bld->n_pages;
-    ref.n_entries = bld->n_entries;
-    if (ref.root.page_id == 0)
-        ref = (struct fmt_tree_ref){.leaf_kind = bld->leaf_kind, .arity = ref.arity, .key_cols = ref.key_cols};
+    struct fmt_tree_ref ref = {.leaf_kind = bld->leaf_kind,
+                               .arity = packed(bld) ? bld->arity : 0,
+                               .key_cols = packed(bld) ? bld->key_cols : 0};
+    if (bld->root.page_id != 0) {
+        ref.root = bld->root;
+        ref.height = bld->height;
+        ref.n_pages = bld->n_pages;
+        ref.n_entries = bld->n_entries;
+    }
     bt_tree_init(out, &ref, bld->tree_id, bld->keyspace);
     // leaves_only keeps its cells for bt_build_take_cells until the abort.
     if (!bld->leaves_only) bt_build_abort(bld);
@@ -615,15 +609,14 @@ struct walk {
     void *ctx;
 };
 
-// NOLINTNEXTLINE(misc-no-recursion): one frame per inner level
 static cn_status walk_level(struct walk *walk, uint32_t level, struct fmt_inner_cell cell, cn_slice upper)
 {
     CN_TRY(walk->visit(walk->ctx, level, cell, upper));
     if (!level) return CN_OK;
     buf_frame *frame;
     uint8_t *page = walk->path + (level - 1) * PS;
-    CN_TRY(buf_fix(walk->map->pool, walk->map->slot, cell.child, FMT_PAGE_INNER, walk->tree->tree_id,
-                   BUF_SHARED, &frame));
+    CN_TRY(
+        buf_fix(walk->map->pool, walk->map->slot, cell.child, FMT_PAGE_INNER, walk->tree->tree_id, BUF_SHARED, &frame));
     bool valid = frame_valid(frame, FMT_PAGE_INNER, walk->tree->tree_id, level);
     if (valid) memcpy(page, buf_data(frame), PS);
     buf_unfix(walk->map->pool, frame, BUF_SHARED);
@@ -632,8 +625,8 @@ static cn_status walk_level(struct walk *walk, uint32_t level, struct fmt_inner_
     if (!inner_cell(page, 0, &child)) return CN_ERR_CORRUPT_PAGE;
     child.key = cell.key;
     for (uint32_t i = 1; i < pg_n(page); i++) {
-        // Submit a slab of leaf pages ahead, including the first one on entry. The
-        // directory is needed even for coverage and for trees sharing untouched leaves.
+        // Submits a slab of leaf pages ahead, including the first one on entry. The directory is needed even for
+        // coverage and for trees sharing untouched leaves.
         const uint32_t window = level == 1 ? MEM_SLAB_BYTES / PS : BUF_PREFETCH_MAX;
         if ((level > 1 || walk->prefetch) && (i == 1 || i % window == window / 2)) {
             fmt_pref ahead[BUF_PREFETCH_MAX];

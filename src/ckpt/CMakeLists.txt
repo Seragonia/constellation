@@ -13,7 +13,7 @@ if(sim_srcs)
     list(TRANSFORM srcs PREPEND ${CMAKE_SOURCE_DIR}/src/${m}/)
     list(APPEND lower_srcs ${srcs})
   endforeach()
-  add_executable(unit_ckpt_sim ${sim_srcs} ${CMAKE_SOURCE_DIR}/tests/unit/cn_test.c ${CKPT_SOURCES} ${lower_srcs})
+  add_executable(unit_ckpt_sim ${sim_srcs} ${CN_TEST_MAIN} ${CKPT_SOURCES} ${lower_srcs})
   target_include_directories(unit_ckpt_sim PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit ${CMAKE_SOURCE_DIR}/tests/unit/buf
                                                    ${CMAKE_SOURCE_DIR}/tests/unit/log
                                                    ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src/buf

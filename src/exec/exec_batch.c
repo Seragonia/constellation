@@ -6,13 +6,13 @@ enum : uint32_t {
     BITS_WORD = 64,
     FIXED_TAG_MASK = 0xF8u,
     OV_COL = EXEC_COLS_MAX - 1, /* the overflow column of a wide batch, and its first logical column */
-    /* A wide row's overflow body streams into a writer kept at the slab's top while the row is open. */
+    /* The overflow body of a wide row streams into a writer kept at the top of the slab while the row is open. */
     OV_WRITER_BYTES = (sizeof(struct lob_writer) + alignof(struct lob_writer) - 1) & ~(alignof(struct lob_writer) - 1),
     OV_ENTRY_MAX = 2 + 1 + 2 + FMT_INLINE_VALUE_MAX,
 };
 static_assert(alignof(struct lob_writer) <= 64 && MEM_SLAB_BYTES % 64 == 0);
 
-/* Transient row-building state lives in the header's reserved bytes and is zero between rows. */
+/* The transient state for building a row lives in the reserved bytes of the header and is zero between rows. */
 struct row_state {
     uint32_t heap_start; /* heap_used when the row began */
     uint32_t ov_start;   /* slab offset of the open row's overflow body in the heap; 0 for none */
@@ -31,7 +31,8 @@ static struct row_state *row_state(struct exec_batch *batch)
     return (struct row_state *)(void *)batch->reserved;
 }
 
-/* A row's count of a temp large value; temps only ever makes the batch full early, so an aborted row leaves it. */
+/* Counts a temp large value of a row. A temps count that is too high only makes the batch full early, so an aborted row
+ * does not lower it. */
 static cn_status temp_ref(struct exec_ctx *ctx, struct exec_batch *batch, const val_ref *value)
 {
     CN_TRY(exec_lob_ref(ctx->lobs, (const lob_loc *)(const void *)value->u.raw));
@@ -71,7 +72,7 @@ enum exec_body exec_tag_body(uint8_t tag)
     }
 }
 
-bool exec_tag_known(uint8_t tag)
+static bool exec_tag_known(uint8_t tag)
 {
     return tag <= FMT_TAG_OBJECT_PATH;
 }
@@ -143,7 +144,8 @@ static bool is_wide(const struct exec_batch *batch)
     return batch->n_cols > EXEC_COLS_MAX;
 }
 
-/* Physical columns: all of a narrow batch, the direct ones and the overflow column of a wide one. */
+/* The number of physical columns: all of them for a narrow batch, the direct ones and the overflow column for a wide
+ * one. */
 static uint32_t n_phys(const struct exec_batch *batch)
 {
     return is_wide(batch) ? EXEC_COLS_MAX : batch->n_cols;
@@ -167,8 +169,8 @@ static bool def_ok(uint8_t kind, uint8_t flags)
     return (kind == EXEC_COL_CELL || kind == EXEC_COL_REL || kind == EXEC_COL_NODE) && tag == 0;
 }
 
-/* What the layout depends on: the physical column count, the summed cell widths, the bitmap count, and whether the
- * slab keeps room for the overflow writer. */
+/* What the layout depends on: the physical column count, the summed cell widths, the bitmap count, and whether the slab
+ * keeps room for the overflow writer. */
 struct shape {
     uint32_t n, width, bitmaps;
     bool wide;
@@ -181,7 +183,7 @@ static void shape_add(struct shape *shape, uint8_t kind, uint8_t flags)
     shape->bitmaps += 1u + (flags & EXEC_COL_BOUND_BITMAP);
 }
 
-/* Fixed bytes of one row: cells, selection entry and one bit per bitmap, rounded up to a byte. */
+/* The fixed bytes of one row: its cells, its selection entry and one bit per bitmap, rounded up to a byte. */
 static uint32_t fixed_bytes(const struct shape *shape)
 {
     return 2 + shape->width + (shape->bitmaps + 7) / 8;
@@ -199,7 +201,7 @@ static uint32_t first_vector(uint32_t n)
     return align8(EXEC_BATCH_HDR_BYTES + 8 * n);
 }
 
-/* The heap start for cap rows; the selection vector ends the vectors. */
+/* The heap start for cap rows; the selection vector is the last of the vectors. */
 static uint32_t layout_end(const struct shape *shape, uint32_t cap, uint32_t *sel_off)
 {
     uint32_t words = (cap + BITS_WORD - 1) / BITS_WORD;
@@ -207,19 +209,20 @@ static uint32_t layout_end(const struct shape *shape, uint32_t cap, uint32_t *se
     return align8(*sel_off + 2 * cap);
 }
 
-/* The variable bytes a row of this fixed width may have. */
+/* The number of variable bytes that a row of this fixed width may have. */
 static uint32_t heap_min(uint32_t fixed)
 {
     return fixed < EXEC_ROW_BYTES_MAX ? EXEC_ROW_BYTES_MAX - fixed : 0;
 }
 
-/* Capacity leaves a heap that takes the variable bytes of any row, and the overflow writer of a wide one. */
+/* Capacity leaves a heap that's big enough to take the variable bytes of any row as well as the overflow writer of a
+ * wide one. */
 static uint32_t heap_reserve(const struct shape *shape)
 {
     return heap_min(fixed_bytes(shape)) + (shape->wide ? OV_WRITER_BYTES : 0);
 }
 
-/* rows = clamp(usable / fixed_row_width, 1, 1,024), then lowered until the bitmaps' rounding fits too. */
+/* rows = clamp(usable / fixed_row_width, 1, 1,024), then lowered until the rounded-up bitmaps fit too. */
 static uint32_t capacity(const struct shape *shape, uint32_t *sel_off, uint32_t *heap_start)
 {
     uint32_t fixed = fixed_bytes(shape);
@@ -232,14 +235,15 @@ static uint32_t capacity(const struct shape *shape, uint32_t *sel_off, uint32_t 
     return *heap_start + heap_reserve(shape) > MEM_SLAB_BYTES ? 0 : cap;
 }
 
-/* Each vector's offset: the previous ones' cells and bitmaps for cap rows. */
+/* The offset of the next vector, past the cells and bitmaps of the previous one for cap rows. */
 static uint32_t next_offset(uint32_t off, uint8_t kind, uint8_t flags, uint32_t cap)
 {
     uint32_t words = (cap + BITS_WORD - 1) / BITS_WORD;
     return off + col_width(kind) * cap + 8 * words * (1u + (flags & EXEC_COL_BOUND_BITMAP));
 }
 
-/* The physical column definitions: cols, with the overflow column in place of the last one of a wide schema. */
+/* The physical column definitions: cols, except that the overflow column takes the place of the last one in a wide
+ * schema. */
 static struct exec_col_def phys_def(const struct exec_col_def *cols, uint32_t n_cols, uint32_t col)
 {
     return n_cols > EXEC_COLS_MAX && col == OV_COL ? (struct exec_col_def){EXEC_COL_CELL, 0, 0} : cols[col];
@@ -318,7 +322,6 @@ static void bit_put(uint64_t *words, uint32_t idx, bool flag)
     words[idx / BITS_WORD] = flag ? words[idx / BITS_WORD] | mask : words[idx / BITS_WORD] & ~mask;
 }
 
-// cppcheck-suppress-begin constParameterPointer ; exec.h fixes these signatures; callers write through the result
 uint64_t *exec_col_fixed(struct exec_batch *batch, uint32_t col)
 {
     CN_ASSERT(col < exec_batch_direct(batch) && dir(batch)[col].kind == EXEC_COL_FIXED8);
@@ -370,7 +373,6 @@ uint16_t *exec_batch_sel(struct exec_batch *batch)
 {
     return (uint16_t *)(void *)at(batch, batch->sel_off);
 }
-// cppcheck-suppress-end constParameterPointer
 
 uint32_t exec_batch_bytes(const struct exec_batch *batch)
 {
@@ -405,11 +407,6 @@ bool exec_batch_flat(const struct exec_batch *batch)
     for (uint32_t i = 0; i < EXEC_COLS_MAX / 64; i++)
         if (batch->unflat[i] != 0) return false;
     return true;
-}
-
-void exec_batch_assert_flat(const struct exec_batch *batch, uint32_t group)
-{
-    CN_ASSERT(group < EXEC_COLS_MAX && (batch->unflat[group / 64] >> (group % 64) & 1u) == 0);
 }
 
 static struct exec_cell *cell_at(const struct exec_batch *batch, uint32_t col, uint32_t row)
@@ -452,8 +449,8 @@ void exec_cell_get(const struct exec_batch *batch, uint32_t col, uint32_t row, v
     exec_cell_phys_get(batch, col, row, out);
 }
 
-/* Overflow bodies: entries in column order, each the column as u16 LE and the value as exec_value_write writes it;
- * a null column has no entry. Read in order from the heap or from a temp large value. */
+/* Overflow bodies: entries in column order, each made of the column as u16 LE followed by the value as exec_value_write
+ * writes it. A null column has no entry. They are read in order from the heap or from a temp large value. */
 struct ov_cursor {
     base_cursor inline_cur;
     const struct run_ctx *run;
@@ -476,7 +473,7 @@ static cn_status ov_open(struct ov_cursor *cursor, const struct run_ctx *run, co
     return CN_OK;
 }
 
-/* Exactly n bytes of a large body; at_start makes a clean end CN_EOF. */
+/* Reads exactly n bytes of a large body; with at_start, a clean end gives CN_EOF. */
 static cn_status ov_take(struct ov_cursor *cursor, uint8_t *dst, uint32_t n, bool at_start)
 {
     for (uint32_t done = 0; done < n;) {
@@ -491,7 +488,7 @@ static cn_status ov_take(struct ov_cursor *cursor, uint8_t *dst, uint32_t n, boo
     return CN_OK;
 }
 
-/* The next entry, CN_EOF after the last; buf (FMT_INLINE_VALUE_MAX bytes) holds a large body's content. */
+/* The next entry, or CN_EOF after the last one; buf (FMT_INLINE_VALUE_MAX bytes) holds the content of a large body. */
 static cn_status ov_next(struct ov_cursor *cursor, uint8_t *buf, uint32_t *col, val_ref *out)
 {
     uint16_t idx = 0;
@@ -613,8 +610,8 @@ cn_status exec_row_read(struct exec_ctx *ctx, struct exec_row_reader *reader, co
     return CN_OK;
 }
 
-/* Adds or gives back one reference on each temp large value a body names, also when it is itself a large value whose
- * own references the table walks at its drop. */
+/* Adds or gives back one reference on each temp large value that a body names, even when the body is itself a large
+ * value whose own references the table walks when it is dropped. */
 static cn_status body_refs(struct exec_lobs *lobs, const struct run_ctx *run, const val_ref *body, uint32_t n_cols,
                            bool add)
 {
@@ -658,8 +655,7 @@ void exec_ov_body_drop(struct exec_lobs *lobs, const struct run_ctx *run, const 
     }
 }
 
-/* Zero cells and null bits for row; bound marks it bound where the column keeps that bitmap. */
-// cppcheck-suppress constParameterPointer ; the row is written through the batch
+/* Zeroes the cells and null bits of a row; bound marks the row as bound where the column keeps that bitmap. */
 static void row_reset(struct exec_batch *batch, uint32_t row, bool bound)
 {
     for (uint32_t col = 0; col < n_phys(batch); col++) {
@@ -691,14 +687,14 @@ void exec_batch_pad_unbound(struct exec_batch *batch, uint32_t first, uint32_t e
     }
 }
 
-/* The open row's overflow body bytes in the heap. */
+/* The number of heap bytes that the open row's overflow body takes. */
 static uint32_t ov_len(struct exec_batch *batch)
 {
     const struct row_state *rstate = row_state(batch);
     return rstate->ov_start == 0 ? 0 : batch->heap_start + batch->heap_used - rstate->ov_start;
 }
 
-/* Bytes of the open row's direct bodies in the heap. */
+/* The number of heap bytes that the open row's direct bodies take. */
 static uint32_t row_var(struct exec_batch *batch)
 {
     return batch->heap_used - row_state(batch)->heap_start - ov_len(batch);
@@ -710,7 +706,7 @@ static uint32_t heap_free(struct exec_batch *batch)
     return top - batch->heap_start - batch->heap_used;
 }
 
-/* The open row's largest body in the heap: its column, or UINT32_MAX with *len 0. */
+/* The open row's largest body in the heap: returns its column, or UINT32_MAX with *len set to 0. */
 static uint32_t largest_body(const struct exec_batch *batch, uint64_t *len)
 {
     uint32_t best = UINT32_MAX;
@@ -723,7 +719,7 @@ static uint32_t largest_body(const struct exec_batch *batch, uint64_t *len)
     return best;
 }
 
-/* Spills the open row's body of column best to a temp large value and closes the gap it leaves in the heap. */
+/* Spills the open row's body for column best to a temp large value, and closes the gap it leaves in the heap. */
 static cn_status spill_body(struct exec_ctx *ctx, struct exec_batch *batch, uint32_t best)
 {
     uint32_t row = batch->rows;
@@ -748,7 +744,6 @@ static cn_status spill_body(struct exec_ctx *ctx, struct exec_batch *batch, uint
     return CN_OK;
 }
 
-// cppcheck-suppress constParameterPointer ; the cell is written through the batch
 static cn_status put_fixed(struct exec_batch *batch, uint32_t col, uint32_t row, const val_ref *value)
 {
     const struct exec_col *column = &dir(batch)[col];
@@ -764,7 +759,8 @@ static cn_status put_fixed(struct exec_batch *batch, uint32_t col, uint32_t row,
     return CN_OK;
 }
 
-/* Copies len bytes into the open row's heap below its overflow body; the slab offset, or 0 when they do not fit. */
+/* Copies len bytes into the open row's heap, below its overflow body; returns the slab offset, or 0 if they do not
+ * fit. */
 static uint32_t heap_put(struct exec_batch *batch, const uint8_t *bytes, uint32_t len)
 {
     struct row_state *rstate = row_state(batch);
@@ -778,7 +774,7 @@ static uint32_t heap_put(struct exec_batch *batch, const uint8_t *bytes, uint32_
     return off;
 }
 
-/* Moves the heap body into a temp large value written at the slab's top; false when the writer has no room. */
+/* Moves the heap body to a temp large value written at the top of the slab; false when the writer has no room. */
 static cn_status ov_stream(struct exec_ctx *ctx, struct exec_batch *batch, bool *started)
 {
     struct row_state *rstate = row_state(batch);
@@ -925,7 +921,7 @@ static void bits_fill(uint64_t *words, uint32_t first, uint32_t n)
     }
 }
 
-/* n copies of one fixed cell; each width is copied with stores of its own size. */
+/* Writes n copies of one fixed cell; each width is copied with stores of its own size. */
 static void cells_repeat(uint8_t *cells, const uint8_t *cell, uint32_t width, uint32_t n)
 {
     switch (width) {
@@ -996,7 +992,7 @@ bool exec_batch_same_layout(const struct exec_batch *left, const struct exec_bat
     for (uint32_t col = 0; col < left->n_cols; col++) {
         const struct exec_col *given = &dir(left)[col], *planned = &dir(right)[col];
         const bool same = given->kind == planned->kind && given->flags == planned->flags;
-        // A cell column of the plan may arrive as a fixed-width vector for one batch (a Scan's property column).
+        // A cell column in the plan may come as a fixed-width vector for a single batch (a Scan's property column).
         const bool narrowed = planned->kind == EXEC_COL_CELL && planned->flags == 0 && given->kind == EXEC_COL_FIXED8 &&
                               (given->flags & EXEC_COL_BOUND_BITMAP) == 0;
         if (given->group != planned->group || (!same && !narrowed)) return false;
@@ -1041,7 +1037,7 @@ cn_status exec_cell_phys_set(struct exec_ctx *ctx, struct exec_batch *batch, uin
     return CN_OK;
 }
 
-/* Gives back the references of row's temp large values. */
+/* Gives back the references of the row's temp large values. */
 static void row_unref(struct exec_lobs *lobs, const struct exec_batch *batch, uint32_t row)
 {
     for (uint32_t col = 0; col < n_phys(batch); col++) {
@@ -1056,8 +1052,8 @@ static void row_unref(struct exec_lobs *lobs, const struct exec_batch *batch, ui
     }
 }
 
-/* The open row's overflow body as its cell: inline when it fits, else a temp large value that owns the references
- * of the values it names. */
+/* Stores the open row's overflow body as its cell: inline if it fits, otherwise as a temp large value that owns the
+ * references of the values it names. */
 static cn_status ov_finish(struct exec_ctx *ctx, struct exec_batch *batch)
 {
     struct row_state *rstate = row_state(batch);
@@ -1101,7 +1097,7 @@ static cn_status ov_finish(struct exec_ctx *ctx, struct exec_batch *batch)
     return CN_OK;
 }
 
-/* Leaves the open row out, giving back what its cells and its overflow body took. */
+/* Leaves the open row out and gives back what its cells and its overflow body took. */
 static void row_drop(struct exec_ctx *ctx, struct exec_batch *batch)
 {
     struct row_state *rstate = row_state(batch);
@@ -1162,7 +1158,6 @@ cn_status exec_row_append(struct exec_ctx *ctx, struct exec_batch *batch, const 
     return exec_batch_row_end(ctx, batch);
 }
 
-// cppcheck-suppress constParameterPointer ; exec.h fixes the signature
 void exec_batch_unref(struct exec_lobs *lobs, struct exec_batch *batch)
 {
     if (!batch->temps && !exec_batch_has_lobs(batch)) return;
@@ -1232,7 +1227,7 @@ static bool ov_ok(const struct exec_batch *batch, uint32_t row)
     }
 }
 
-/* Every cell of a valid CELL row names a known tag, zero pads and a body inside the heap. */
+/* Every cell of a valid CELL row has a known tag, zero padding and a body that lies inside the heap. */
 static bool cells_ok(const struct exec_batch *batch, uint32_t col)
 {
     uint32_t end = batch->heap_start + batch->heap_used;
@@ -1255,7 +1250,7 @@ static bool cells_ok(const struct exec_batch *batch, uint32_t col)
     return true;
 }
 
-/* A null row's fixed cell is zero, and a boolean is 0 or 1. */
+/* A null row's fixed cell is zero; a boolean is either 0 or 1. */
 static bool fixed_ok(const struct exec_batch *batch, uint32_t col)
 {
     const struct exec_col *column = &dir(batch)[col];
@@ -1270,7 +1265,7 @@ static bool fixed_ok(const struct exec_batch *batch, uint32_t col)
     return true;
 }
 
-/* Bits at and past rows are zero, and the bound bit of every valid row is set. */
+/* The bits at and past rows are zero, and the bound bit of every valid row is set. */
 static bool bitmaps_ok(const struct exec_batch *batch, uint32_t col)
 {
     uint32_t words = (batch->capacity + BITS_WORD - 1u) / BITS_WORD;
@@ -1287,8 +1282,7 @@ cn_status exec_batch_check(const struct exec_batch *batch, uint32_t len, struct 
     if (len < EXEC_BATCH_HDR_BYTES || len > MEM_SLAB_BYTES) return corrupt(err, "temp batch length");
     if (batch->capacity == 0 || batch->capacity > EXEC_BATCH_ROWS_MAX || batch->rows > batch->capacity ||
         batch->n_sel > batch->rows || batch->has_sel > 1 || (batch->has_sel == 0 && batch->n_sel != 0) ||
-        batch->pad != 0 || !zero(batch->reserved, sizeof batch->reserved) ||
-        !exec_batch_flat(batch))
+        batch->pad != 0 || !zero(batch->reserved, sizeof batch->reserved) || !exec_batch_flat(batch))
         return corrupt(err, "temp batch header");
     uint32_t phys = n_phys(batch);
     if (len < align8(EXEC_BATCH_HDR_BYTES + 8u * phys)) return corrupt(err, "temp batch directory");

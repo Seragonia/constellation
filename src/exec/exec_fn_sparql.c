@@ -1,7 +1,6 @@
 #include "exec_internal.h"
 #include "exec_regex.h"
 
-#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,7 +38,7 @@ static cn_status integer(int64_t value, val_ref *out)
 
 /* Literals */
 
-/* A string, or an RDF literal's lexical form, language tag, datatype id and direction. */
+/* A string, or the lexical form, language tag, datatype id and direction of an RDF literal. */
 struct lit {
     struct fn_text lex;
     struct fn_text lang;
@@ -97,7 +96,7 @@ cn_status fn_lexical_text(struct exec_ctx *ctx, const val_ref *value, struct fn_
     return CN_OK;
 }
 
-/* A string argument: a plain string or a language-tagged literal; *okay false for any other value. */
+/* A string argument: a plain string or a language-tagged literal; *okay is false for any other value. */
 static cn_status str_arg(struct exec_ctx *ctx, const val_ref *value, struct lit *lit, bool *okay)
 {
     uint8_t tag = fn_tag(value);
@@ -114,7 +113,7 @@ static cn_status texts_equal(const struct fn_text *left, const struct fn_text *r
     return *equal ? fn_text_equal_at(left, 0, right, equal) : CN_OK;
 }
 
-/* 17.4.3.1.1: both plain, both with one language tag, or a tagged first and a plain second. */
+/* 17.4.3.1.1: both plain, both with the same language tag, or a tagged first and a plain second. */
 static cn_status compatible(const struct lit *first, const struct lit *second, bool *okay)
 {
     *okay = !second->tagged;
@@ -122,32 +121,24 @@ static cn_status compatible(const struct lit *first, const struct lit *second, b
     return texts_equal(&first->lang, &second->lang, okay);
 }
 
-static cn_status leb_add(struct fn_out *out, uint64_t n)
-{
-    uint8_t head[10];
-    base_wcursor cur = {head, head + sizeof head};
-    if (!base_wr_leb128(&cur, n)) return CN_ERR_INTERNAL;
-    return fn_out_add(out, head, (uint64_t)(cur.p - head));
-}
-
 /* After a tagged result's lexical form: model's datatype, language and direction. */
 static cn_status lit_tail(struct fn_out *out, const struct lit *model)
 {
     uint8_t datatype[8];
-    for (uint32_t i = 0; i < 8; i++) datatype[i] = (uint8_t)(model->datatype >> (8 * i));
+    base_put_le64(datatype, model->datatype);
     CN_TRY(fn_out_add(out, datatype, 8));
-    CN_TRY(leb_add(out, model->lang.len));
+    CN_TRY(fn_out_leb(out, model->lang.len));
     CN_TRY(fn_text_copy(out, &model->lang, 0, model->lang.len));
     return fn_out_add(out, &model->dir, 1);
 }
 
-/* [from, upto) of text: a plain string, or a literal tagged like model when model is tagged. */
+/* [from, upto) of text: a plain string, or a literal with the tag of model when model is tagged. */
 static cn_status lit_piece(struct exec_ctx *ctx, const struct lit *model, const struct fn_text *text, uint64_t from,
                            uint64_t upto, val_ref *out)
 {
     struct fn_out result;
     fn_out_init(&result, ctx, model->tagged ? FMT_TAG_RDF_LITERAL : FMT_TAG_STRING);
-    cn_status status = model->tagged ? leb_add(&result, upto - from) : CN_OK;
+    cn_status status = model->tagged ? fn_out_leb(&result, upto - from) : CN_OK;
     if (status == CN_OK) status = fn_text_copy(&result, text, from, upto);
     if (status == CN_OK && model->tagged) status = lit_tail(&result, model);
     if (status == CN_OK) return fn_out_end(&result, out);
@@ -197,7 +188,7 @@ static cn_status fn_isblank(struct exec_ctx *, const val_ref *args, uint32_t, va
     return fn_is_null(&args[0]) ? error_value(out) : boolean(args[0].tag == FMT_TAG_BLANK_NODE, out);
 }
 
-/* BNODE(): a fresh blank node on every call; the argument form is lowered by the front end. */
+/* BNODE(): a fresh blank node on every call; the front end lowers the form with an argument. */
 static cn_status fn_bnode(struct exec_ctx *ctx, const val_ref *, uint32_t, val_ref *out)
 {
     uint64_t id = 0;
@@ -212,7 +203,6 @@ static cn_status fn_isliteral(struct exec_ctx *, const val_ref *args, uint32_t, 
 }
 
 static cn_status float_of(struct exec_ctx *ctx, const val_ref *value, double *num, bool *okay, bool *single);
-static cn_status float_out(struct exec_ctx *ctx, double value, val_ref *out);
 static cn_status derived_integer(struct exec_ctx *ctx, const val_ref *value, val_ref *out, bool *okay);
 static cn_status derived_canonical(struct exec_ctx *ctx, const val_ref *value, uint8_t **canon, uint32_t *n,
                                    bool *okay);
@@ -250,7 +240,7 @@ static cn_status fn_coalesce(struct exec_ctx *, const val_ref *args, uint32_t n,
     return error_value(out);
 }
 
-/* The effective boolean value (17.2.2); *okay false where it is an error. */
+/* The effective boolean value (17.2.2); *okay is false where it is an error. */
 static cn_status literal_ebv(struct exec_ctx *ctx, const struct lit *lit, bool *truth, bool *okay);
 
 cn_status fn_sparql_ebv(struct exec_ctx *ctx, const val_ref *value, bool *truth, bool *okay)
@@ -299,21 +289,41 @@ static cn_status sink_write(struct val_sink *sink, const uint8_t *bytes, uint32_
     return fn_out_add(((struct sink_out *)(void *)sink)->out, bytes, n);
 }
 
-/* xsd:double's or xsd:float's canonical form (single: the value is a float): the shortest digits that read back, as
- * d.dddEn. */
+/* The shortest digits that read back as value, as d.dddesnn with precision digits after the point; single: read back
+ * as a float. */
+static int shortest(double value, bool single, char digits[40])
+{
+    int precision = 0;
+    for (; precision < (single ? 9 : 17); precision++) {
+        (void)snprintf(digits, 40, "%.*e", precision, value);
+        if (single ? strtof(digits, nullptr) == (float)value : strtod(digits, nullptr) == value) break;
+    }
+    return precision;
+}
+
+/* The canonical form of an xsd:double or xsd:float (single: the value is a float): the shortest digits that read back
+ * to the same value, as d.dddEn. */
 static int real_text(double value, bool single, char *text, size_t cap)
 {
     if (isnan(value)) return snprintf(text, cap, "NaN");
     if (isinf(value)) return snprintf(text, cap, value < 0 ? "-INF" : "INF");
     char digits[40];
-    for (int precision = 0; precision < (single ? 9 : 17); precision++) {
-        (void)snprintf(digits, sizeof digits, "%.*e", precision, value);
-        if (single ? strtof(digits, nullptr) == (float)value : strtod(digits, nullptr) == value) break;
-    }
+    (void)shortest(value, single, digits);
     char *exponent = strchr(digits, 'e');
     *exponent = 0;
     long power = strtol(exponent + 1, nullptr, 10);
     return snprintf(text, cap, "%s%sE%ld", digits, strchr(digits, '.') != nullptr ? "" : ".0", power);
+}
+
+/* XPath's cast of a double or float to a string: its canonical form, but plain digits from 0.000001 up to 1000000. */
+static int xpath_text(double value, bool single, char *text, size_t cap)
+{
+    const double size = fabs(value);
+    if (size != 0 && !(size >= 1e-6 && size < 1e6)) return real_text(value, single, text, cap);
+    char digits[40];
+    const int precision = shortest(value, single, digits);
+    const int places = precision - (int)strtol(strchr(digits, 'e') + 1, nullptr, 10);
+    return snprintf(text, cap, "%.*f", places > 0 ? places : 0, value);
 }
 
 static cn_status decimal_zeros(struct fn_out *out, uint64_t n)
@@ -328,7 +338,7 @@ static cn_status decimal_zeros(struct fn_out *out, uint64_t n)
     return CN_OK;
 }
 
-/* Large decimals store the least significant limb first. Read backwards in blocks for STR. */
+/* Large decimals store the least significant limb first, so STR reads them backward in blocks. */
 static cn_status decimal_large(struct exec_ctx *ctx, const val_ref *value, struct fn_out *out)
 {
     struct fn_text body = {.ctx = ctx, .large = true};
@@ -377,7 +387,7 @@ static cn_status decimal_large(struct exec_ctx *ctx, const val_ref *value, struc
     return fn_out_add(out, (const uint8_t *)".0", 2);
 }
 
-/* The lexical form of a value that is a literal, an IRI's text; *okay false for a blank node. */
+/* The lexical form of a literal value, or the text of an IRI; *okay is false for a blank node. */
 static cn_status lexical(struct exec_ctx *ctx, const val_ref *value, val_ref *out, bool *okay)
 {
     uint8_t tag = fn_tag(value);
@@ -400,7 +410,7 @@ static cn_status lexical(struct exec_ctx *ctx, const val_ref *value, val_ref *ou
     struct sink_out sink = {{sink_write}, &result};
     fn_out_init(&result, ctx, FMT_TAG_STRING);
     bool large_decimal = tag == FMT_TAG_DECIMAL && value->tag == FMT_TAG_LOB_REF;
-    cn_status status = large_decimal           ? decimal_large(ctx, value, &result)
+    cn_status status = large_decimal            ? decimal_large(ctx, value, &result)
                        : tag == FMT_TAG_DECIMAL ? val_dec_text(value, &sink.base)
                                                 : val_text(value, VAL_TEXT_PLAIN, &sink.base);
     // xsd:decimal's canonical form always has a point
@@ -461,6 +471,9 @@ static cn_status iri_resolve(struct exec_ctx *ctx, struct fn_text *texts, struct
     const struct base_src base = {texts[1].len, text_read_at, &texts[1]};
     const struct base_iri_stack ops = {iri_push, iri_pop, &stack};
     uint64_t len = 0;
+    bool absolute = false;
+    CN_TRY(base_iri_absolute(&ref, &absolute));
+    if (absolute) return fn_text_copy(out, &texts[0], 0, texts[0].len);
     CN_TRY(pc_array_open(&stack.pieces, &ctx->run, sizeof(struct base_iri_piece), PC_HINT_GROW));
     cn_status status = base_iri_resolve(&ref, &base, &ops, &len);
     for (uint64_t i = 0; status == CN_OK && i < stack.n; i++) {
@@ -472,7 +485,7 @@ static cn_status iri_resolve(struct exec_ctx *ctx, struct fn_text *texts, struct
     return status;
 }
 
-/* A text value's bytes in the expression area. */
+/* The bytes of a text value in the expression area. */
 static cn_status text_bytes(struct exec_ctx *ctx, const val_ref *value, const uint8_t **bytes, uint32_t *len)
 {
     struct fn_text text = {0};
@@ -491,7 +504,8 @@ static cn_status text_bytes(struct exec_ctx *ctx, const val_ref *value, const ui
     return CN_OK;
 }
 
-/* IRI(text [, base]): the IRI with that text, resolved against base (RFC 3986) when given; an IRI as itself. */
+/* IRI(text [, base]): the IRI with that text, resolved against base (RFC 3986) when it is given; an IRI argument is
+ * returned as it is. */
 static cn_status fn_iri(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
 {
     uint8_t tag = fn_tag(&args[0]);
@@ -525,8 +539,8 @@ static cn_status fn_strlen(struct exec_ctx *ctx, const val_ref *args, uint32_t, 
     return integer((int64_t)count, out);
 }
 
-/* UCASE and LCASE: the mapped text keeps the language tag; the length comes first in a tagged literal, so it is
- * counted. */
+/* UCASE and LCASE: the mapped text keeps the language tag. The length comes first in a tagged literal, so the mapped
+ * text is counted beforehand. */
 static cn_status case_of(struct exec_ctx *ctx, const val_ref *args, bool upper, val_ref *out)
 {
     struct lit lit = {0};
@@ -537,7 +551,7 @@ static cn_status case_of(struct exec_ctx *ctx, const val_ref *args, bool upper, 
     CN_TRY(fn_case_copy(nullptr, &lit.lex, upper, &bytes));
     struct fn_out result;
     fn_out_init(&result, ctx, lit.tagged ? FMT_TAG_RDF_LITERAL : FMT_TAG_STRING);
-    cn_status status = lit.tagged ? leb_add(&result, bytes) : CN_OK;
+    cn_status status = lit.tagged ? fn_out_leb(&result, bytes) : CN_OK;
     if (status == CN_OK) status = fn_case_copy(&result, &lit.lex, upper, &bytes);
     if (status == CN_OK && lit.tagged) status = lit_tail(&result, &lit);
     if (status == CN_OK) return fn_out_end(&result, out);
@@ -611,7 +625,7 @@ static cn_status fn_strafter(struct exec_ctx *ctx, const val_ref *args, uint32_t
     return string_test(ctx, args, AFTER, out);
 }
 
-/* A pattern, replacement or flags argument: a string whose language tag is absent. */
+/* A pattern, replacement or flags argument: a string without a language tag. */
 static cn_status plain_arg(struct exec_ctx *ctx, const val_ref *value, struct lit *lit, bool *okay)
 {
     CN_TRY(str_arg(ctx, value, lit, okay));
@@ -619,7 +633,7 @@ static cn_status plain_arg(struct exec_ctx *ctx, const val_ref *value, struct li
     return CN_OK;
 }
 
-/* REGEX(text, pattern [, flags]): XPath's syntax; a match anywhere in the text. */
+/* REGEX(text, pattern [, flags]): XPath's syntax; a match may be anywhere in the text. */
 static cn_status fn_regex(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
 {
     struct lit subject = {0}, pattern = {0}, flags = {0};
@@ -630,14 +644,15 @@ static cn_status fn_regex(struct exec_ctx *ctx, const val_ref *args, uint32_t n,
         CN_TRY(plain_arg(ctx, &args[2], &flags, &okay));
         if (!okay) return error_value(out);
     }
-    cn_status status = exec_regex_test(ctx, EXEC_REGEX_XPATH, &pattern.lex, n == 3 ? &flags.lex : nullptr,
-                                       &subject.lex, EXEC_REGEX_SEARCH, true, &found);
+    cn_status status = exec_regex_test(ctx, EXEC_REGEX_XPATH, &pattern.lex, n == 3 ? &flags.lex : nullptr, &subject.lex,
+                                       EXEC_REGEX_SEARCH, true, &found);
     if (status == CN_ERR_ARGUMENT) return error_value(out);
     CN_TRY(status);
     return boolean(found, out);
 }
 
-/* REPLACE(text, pattern, replacement [, flags]): every match replaced, the result keeps the text's language tag. */
+/* REPLACE(text, pattern, replacement [, flags]): replaces every match; the result keeps the language tag of the
+ * text. */
 static cn_status fn_replace_regex(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
 {
     struct lit text = {0}, pattern = {0}, with = {0}, flags = {0};
@@ -682,7 +697,7 @@ static double xpath_round(double value)
     return result == 0 && signbit(value) ? -0.0 : result;
 }
 
-/* SUBSTR(text, start [, length]): XPath fn:substring, 1-based, positions rounded. */
+/* SUBSTR(text, start [, length]): XPath's fn:substring, 1-based, with rounded positions. */
 static cn_status fn_substr(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
 {
     struct lit lit = {0};
@@ -729,7 +744,7 @@ static cn_status fn_concat(struct exec_ctx *ctx, const val_ref *args, uint32_t n
     if (!okay) return error_value(out);
     struct fn_out result;
     fn_out_init(&result, ctx, same ? FMT_TAG_RDF_LITERAL : FMT_TAG_STRING);
-    cn_status status = same ? leb_add(&result, total) : CN_OK;
+    cn_status status = same ? fn_out_leb(&result, total) : CN_OK;
     for (uint32_t i = 0; i < n && status == CN_OK; i++) {
         status = lit_open(ctx, &args[i], &lit);
         if (status == CN_OK) status = fn_text_copy(&result, &lit.lex, 0, lit.lex.len);
@@ -780,7 +795,7 @@ static uint8_t lower_ascii(uint8_t byte)
     return byte >= 'A' && byte <= 'Z' ? (uint8_t)(byte + 32) : byte;
 }
 
-/* Whether text[0, n) equals range[0, n) ignoring ASCII case. */
+/* Whether text[0, n) equals range[0, n), ignoring ASCII case. */
 static cn_status fold_equal(const struct fn_text *text, const struct fn_text *range, uint64_t n, bool *equal)
 {
     uint8_t left[128], right[128];
@@ -815,16 +830,6 @@ static cn_status fn_langmatches(struct exec_ctx *ctx, const val_ref *args, uint3
 
 /* Numbers */
 
-/* The value an encoding sink holds, copied into the expression's bytes. */
-static cn_status enc_value(struct exec_ctx *ctx, const struct fn_enc_sink *enc, val_ref *out)
-{
-    uint8_t *bytes = nullptr;
-    CN_TRY(exec_func_bytes(ctx, enc->len, &bytes));
-    memcpy(bytes, enc->bytes, enc->len);
-    base_cursor cur = {bytes, bytes + enc->len};
-    return val_decode(&cur, out) ? CN_OK : CN_ERR_INTERNAL;
-}
-
 static cn_status sign_of(struct exec_ctx *ctx, const val_ref *value, int8_t *sign)
 {
     const val_ref zero = {.tag = FMT_TAG_INTEGER};
@@ -834,7 +839,7 @@ static cn_status sign_of(struct exec_ctx *ctx, const val_ref *value, int8_t *sig
 
 enum : uint8_t { R_ABS, R_CEIL, R_FLOOR, R_ROUND };
 
-/* A decimal's floor, ceiling, XPath rounding or absolute value. */
+/* The floor, ceiling, XPath rounding, or absolute value of a decimal. */
 static cn_status dec_round(struct exec_ctx *ctx, const val_ref *value, uint8_t how, val_ref *out)
 {
     static const val_ref one = {.tag = FMT_TAG_INTEGER, .u.i = 1}, zero = {.tag = FMT_TAG_INTEGER};
@@ -892,7 +897,7 @@ static cn_status rounding(struct exec_ctx *ctx, const val_ref *value, uint8_t ho
             return rounding(ctx, &integer_value, how, out);
         }
         // Past int64 the value is an xsd:integer of its canonical digits: ABS drops a minus sign, and the other
-        // roundings leave it as it is.
+        // roundings leave the value unchanged.
         if (okay) {
             if (how == R_ABS && canon[0] == '-') {
                 canon++;
@@ -916,7 +921,7 @@ static cn_status rounding(struct exec_ctx *ctx, const val_ref *value, uint8_t ho
         *out = (val_ref){.tag = FMT_TAG_FLOAT, .u.f = result};
         return CN_OK;
     }
-    return float_out(ctx, result, out);
+    return fn_sparql_float(ctx, result, out);
 }
 
 static cn_status fn_abs(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
@@ -939,7 +944,6 @@ static cn_status fn_round(struct exec_ctx *ctx, const val_ref *args, uint32_t, v
     return rounding(ctx, &args[0], R_ROUND, out);
 }
 
-// cppcheck-suppress constParameterCallback ; the exec_func_fn signature
 static cn_status fn_rand(struct exec_ctx *ctx, const val_ref *, uint32_t, val_ref *out)
 {
     *out = (val_ref){.tag = FMT_TAG_FLOAT, .u.f = (double)(fn_rand_u64(ctx) >> 11) * 0x1p-53};
@@ -948,13 +952,7 @@ static cn_status fn_rand(struct exec_ctx *ctx, const val_ref *, uint32_t, val_re
 
 /* Dates */
 
-static void put_le(uint8_t *raw, uint64_t value, uint32_t n)
-{
-    for (uint32_t i = 0; i < n; i++) raw[i] = (uint8_t)(value >> (8 * i));
-}
-
 /* NOW(): the statement's clock, with its offset. */
-// cppcheck-suppress constParameterCallback ; the exec_func_fn signature
 static cn_status fn_now(struct exec_ctx *ctx, const val_ref *, uint32_t, val_ref *out)
 {
     int64_t nanos = ctx->clock_utc_ns, seconds = nanos / SECOND_NANOS, frac = nanos % SECOND_NANOS;
@@ -963,9 +961,9 @@ static cn_status fn_now(struct exec_ctx *ctx, const val_ref *, uint32_t, val_ref
         seconds--;
     }
     *out = (val_ref){.tag = FMT_TAG_DATETIME};
-    put_le(out->u.raw, (uint64_t)seconds, 8);
-    put_le(out->u.raw + 8, (uint64_t)frac, 4);
-    put_le(out->u.raw + 12, (uint64_t)(int64_t)ctx->clock_offset_s, 4);
+    base_put_le_n(out->u.raw, (uint64_t)seconds, 8);
+    base_put_le_n(out->u.raw + 8, (uint64_t)frac, 4);
+    base_put_le_n(out->u.raw + 12, (uint64_t)(int64_t)ctx->clock_offset_s, 4);
     return CN_OK;
 }
 
@@ -979,7 +977,7 @@ static bool has_time(uint8_t tag)
     return tag == FMT_TAG_TIME || tag == FMT_TAG_LOCAL_TIME || tag == FMT_TAG_DATETIME || tag == FMT_TAG_LOCAL_DATETIME;
 }
 
-/* One field of a date, time or dateTime; an error for a value without it. */
+/* One field of a date, time or dateTime; an error for a value that lacks the field. */
 static cn_status field(struct exec_ctx *ctx, const val_ref *value, const char *name, bool date, val_ref *out)
 {
     uint8_t tag = value->tag;
@@ -1026,7 +1024,7 @@ static cn_status fn_seconds(struct exec_ctx *ctx, const val_ref *args, uint32_t,
     struct base_src src = base_src_slice(&slice);
     struct fn_enc_sink enc = {{fn_enc_write}, 0, {0}};
     CN_TRY(val_dec_parse(&src, &enc.base));
-    return enc_value(ctx, &enc, out);
+    return fn_enc_value(ctx, &enc, out);
 }
 
 static bool zoned(uint8_t tag)
@@ -1034,7 +1032,7 @@ static bool zoned(uint8_t tag)
     return tag == FMT_TAG_DATETIME || tag == FMT_TAG_TIME;
 }
 
-/* xsd:dayTimeDuration's canonical form of an offset in seconds: -PT5H, PT5H30M, PT0S. */
+/* The canonical xsd:dayTimeDuration form of an offset in seconds: -PT5H, PT5H30M, PT0S. */
 static int day_time_text(int64_t seconds, char *text)
 {
     int64_t mag = seconds < 0 ? -seconds : seconds, hours = mag / 3600 % 24, minutes = mag / 60 % 60;
@@ -1047,7 +1045,7 @@ static int day_time_text(int64_t seconds, char *text)
     return n;
 }
 
-/* TIMEZONE: the offset as an xsd:dayTimeDuration literal; an error without one. */
+/* TIMEZONE: the offset as an xsd:dayTimeDuration literal; an error when the value has none. */
 static cn_status fn_timezone(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
     val_ref offset;
@@ -1058,7 +1056,7 @@ static cn_status fn_timezone(struct exec_ctx *ctx, const val_ref *args, uint32_t
     return fn_xsd_out(ctx, "dayTimeDuration", (const uint8_t *)text, (uint64_t)n, out);
 }
 
-/* TZ: the offset as text, "Z" for UTC, "" without one. */
+/* TZ: the offset as text, "Z" for UTC, or "" when there is none. */
 static cn_status fn_tz(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
     val_ref offset;
@@ -1079,8 +1077,8 @@ static cn_status fn_tz(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_
 static void uuid_text(struct exec_ctx *ctx, char *text)
 {
     uint8_t bytes[16];
-    put_le(bytes, fn_rand_u64(ctx), 8);
-    put_le(bytes + 8, fn_rand_u64(ctx), 8);
+    base_put_le_n(bytes, fn_rand_u64(ctx), 8);
+    base_put_le_n(bytes + 8, fn_rand_u64(ctx), 8);
     bytes[6] = (uint8_t)(bytes[6] & 0x0F) | 0x40;
     bytes[8] = (uint8_t)(bytes[8] & 0x3F) | 0x80;
     static const char hex[] = "0123456789abcdef";
@@ -1106,7 +1104,7 @@ static cn_status fn_struuid(struct exec_ctx *ctx, const val_ref *, uint32_t, val
     return text_out(ctx, FMT_TAG_STRING, text, 36, out);
 }
 
-/* The hex digest of a plain string's UTF-8 bytes. */
+/* The hex digest of the UTF-8 bytes of a plain string. */
 static cn_status hash_of(struct exec_ctx *ctx, const val_ref *value, uint8_t kind, val_ref *out)
 {
     static const char hex[] = "0123456789abcdef";
@@ -1160,8 +1158,8 @@ static cn_status fn_sha512(struct exec_ctx *ctx, const val_ref *args, uint32_t, 
 
 static const double int64_edge = 9223372036854775808.0; /* 2^63 */
 
-/* DATATYPE: a native value's XSD type, rdf:langString for a tagged literal, else its datatype IRI from graph 0's
- * dictionary. */
+/* DATATYPE: the XSD type of a native value, rdf:langString for a tagged literal, and otherwise the literal's datatype
+ * IRI from graph 0's dictionary. */
 static cn_status fn_datatype(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
     const char *name = nullptr;
@@ -1203,13 +1201,14 @@ static cn_status text_read_at(const struct base_src *src, uint64_t off, uint8_t 
     return fn_text_at(text, off, dst, *n);
 }
 
-/* The lexical form of a plain string argument, the only literal the casts read; *okay false for another value. */
+/* The lexical form of a plain string argument, the only literal that the casts read; *okay is false for any other
+ * value. */
 static cn_status cast_text(struct exec_ctx *ctx, const val_ref *value, struct fn_text *text, bool *okay)
 {
     *okay = fn_tag(value) == FMT_TAG_STRING;
     if (!*okay) return CN_OK;
     CN_TRY(fn_text_open(text, ctx, value));
-    // XML whitespace inside a non-string lexical form is still invalid.
+    // XML whitespace inside the lexical form of a non-string is still invalid.
     for (unsigned side = 0; side < 2; side++) {
         while (text->len != 0) {
             uint8_t c;
@@ -1223,7 +1222,7 @@ static cn_status cast_text(struct exec_ctx *ctx, const val_ref *value, struct fn
     return CN_OK;
 }
 
-/* Whether text is [+-]digits, or with point [+-](digits[.digits]|.digits): XSD's integer and decimal forms. */
+/* Whether text is [+-]digits or, with point, [+-](digits[.digits]|.digits): XSD's integer and decimal forms. */
 static cn_status digits_only(const struct fn_text *text, bool point, bool *okay)
 {
     uint8_t window[256];
@@ -1250,7 +1249,7 @@ static cn_status dec_from_text(struct exec_ctx *ctx, const struct fn_text *text,
     struct base_src src = {text->len, text_read_at, (void *)text};
     struct fn_enc_sink enc = {{fn_enc_write}, 0, {0}};
     CN_TRY(fn_dec_status(ctx, val_dec_parse(&src, &enc.base)));
-    return enc_value(ctx, &enc, out);
+    return fn_enc_value(ctx, &enc, out);
 }
 
 static cn_status dec_from_chars(struct exec_ctx *ctx, const char *chars, val_ref *out)
@@ -1259,26 +1258,7 @@ static cn_status dec_from_chars(struct exec_ctx *ctx, const char *chars, val_ref
     return dec_from_text(ctx, &text, out);
 }
 
-/* A decimal's integer part as int64; *okay false past the int64 range. */
-static cn_status dec_to_int(struct exec_ctx *ctx, const val_ref *value, int64_t *whole, bool *okay)
-{
-    static const val_ref one = {.tag = FMT_TAG_INTEGER, .u.i = 1};
-    struct fn_enc_sink enc = {{fn_enc_write}, 0, {0}}, text = {{fn_enc_write}, 0, {0}};
-    val_ref cut;
-    CN_TRY(fn_dec_status(ctx, val_dec_div(value, &one, 0, VAL_ROUND_DOWN, &enc.base)));
-    CN_TRY(enc_value(ctx, &enc, &cut));
-    CN_TRY(val_dec_text(&cut, &text.base));
-    *okay = text.len < 21;
-    if (!*okay) return CN_OK;
-    text.bytes[text.len] = 0;
-    char *end = nullptr;
-    errno = 0;
-    *whole = strtoll((const char *)text.bytes, &end, 10);
-    *okay = errno == 0 && *end == 0;
-    return CN_OK;
-}
-
-/* The IRI of a datatype id in graph 0's dictionary, read into enc; iri views enc's bytes. */
+/* Reads the IRI of a datatype id in graph 0's dictionary into enc; iri is a view of enc's bytes. */
 static cn_status datatype_iri(struct exec_ctx *ctx, uint64_t id, struct fn_enc_sink *enc, val_ref *iri)
 {
     if (ctx->txn == nullptr)
@@ -1287,7 +1267,7 @@ static cn_status datatype_iri(struct exec_ctx *ctx, uint64_t id, struct fn_enc_s
     return fn_tag(iri) == FMT_TAG_IRI ? CN_OK : CN_ERR_INTERNAL;
 }
 
-/* Whether iri is the XSD type named local, such as "float". */
+/* Whether iri is the XSD type with the local name local, such as "float". */
 static bool is_xsd(const val_ref *iri, const char *local)
 {
     const size_t prefix = sizeof XSD - 1, n = strlen(local);
@@ -1295,9 +1275,9 @@ static bool is_xsd(const val_ref *iri, const char *local)
            memcmp(iri->u.s.ptr + prefix, local, n) == 0;
 }
 
-/* The derived integer types the lexical forms of literals are read by. A bounded type takes the values lo to hi,
- * inclusive; wide lets unsignedLong's value run past int64, up to UINT64_MAX. An open type has no bound: lo and hi are
- * then the signs (-1, 0, 1) its values may have. */
+/* The derived integer types, used to read the lexical forms of literals. A bounded type takes the values lo to hi,
+ * inclusive; wide lets the values of unsignedLong go past int64, up to UINT64_MAX. An open type has no bound: lo and hi
+ * are then the signs (-1, 0, 1) that its values may have. */
 struct int_type {
     const char *local;
     int64_t lo, hi;
@@ -1320,8 +1300,9 @@ static const struct int_type *int_type_of(const val_ref *iri)
     return nullptr;
 }
 
-/* The canonical text of an integer lexical form, into *bytes of *len: the sign when it is negative, then the digits
- * without leading zeros, so "-0" and "+0" are "0". *syntax false unless the text is [+-]digits. */
+/* Writes the canonical text of an integer's lexical form to *bytes, *len bytes long: the sign if it is negative,
+ * followed by the digits without leading zeros, so "-0" and "+0" become "0". *syntax is false unless the text is
+ * [+-]digits. */
 static cn_status int_canonical(struct exec_ctx *ctx, const struct fn_text *text, uint8_t **bytes, uint32_t *len,
                                bool *syntax)
 {
@@ -1347,7 +1328,7 @@ static cn_status int_canonical(struct exec_ctx *ctx, const struct fn_text *text,
     return CN_OK;
 }
 
-/* The value of a canonical integer of at most 19 digits, as whole when it fits int64. */
+/* The value of a canonical integer of at most 19 digits, stored in whole if it fits int64. */
 static bool canonical_int64(const uint8_t *canon, uint32_t n, int64_t *whole)
 {
     bool negative = canon[0] == '-';
@@ -1382,8 +1363,8 @@ static bool canonical_in_type(const struct int_type *type, const uint8_t *canon,
     return type->wide && sign > 0 && canonical_within_uint64(canon, n);
 }
 
-/* The canonical integer of a literal of a derived integer type, in canon of n bytes, when its lexical form is a value
- * of the type; *okay false otherwise. */
+/* The canonical integer of a literal of a derived integer type, in canon with n bytes, when its lexical form is a value
+ * of the type; *okay is false otherwise. */
 static cn_status derived_canonical(struct exec_ctx *ctx, const val_ref *value, uint8_t **canon, uint32_t *n, bool *okay)
 {
     struct lit lit = {0};
@@ -1401,8 +1382,8 @@ static cn_status derived_canonical(struct exec_ctx *ctx, const val_ref *value, u
     return CN_OK;
 }
 
-/* The integer of a literal of a derived integer type, as out: a native integer when it fits int64, else an xsd:integer
- * literal of its canonical digits. */
+/* The integer of a literal of a derived integer type, stored in out: a native integer when it fits int64, otherwise an
+ * xsd:integer literal of its canonical digits. */
 static cn_status derived_integer(struct exec_ctx *ctx, const val_ref *value, val_ref *out, bool *okay)
 {
     uint8_t *canon = nullptr;
@@ -1434,7 +1415,7 @@ static cn_status cast_integer(struct exec_ctx *ctx, const val_ref *args, uint32_
         if (isnan(num) || num < -int64_edge || num >= int64_edge) return error_value(out);
         return integer((int64_t)num, out);
     }
-    case FMT_TAG_DECIMAL: CN_TRY(dec_to_int(ctx, value, &whole, &okay)); break;
+    case FMT_TAG_DECIMAL: CN_TRY(fn_dec_int(ctx, value, &whole, &okay)); break;
     case FMT_TAG_STRING: {
         struct fn_text text = {0};
         val_ref parsed;
@@ -1442,7 +1423,7 @@ static cn_status cast_integer(struct exec_ctx *ctx, const val_ref *args, uint32_
         CN_TRY(digits_only(&text, false, &okay));
         if (!okay) return error_value(out);
         CN_TRY(dec_from_text(ctx, &text, &parsed));
-        CN_TRY(dec_to_int(ctx, &parsed, &whole, &okay));
+        CN_TRY(fn_dec_int(ctx, &parsed, &whole, &okay));
         break;
     }
     default: return error_value(out);
@@ -1478,7 +1459,7 @@ static cn_status cast_decimal(struct exec_ctx *ctx, const val_ref *args, uint32_
     }
 }
 
-/* XSD's double forms: digits with an optional point and exponent, INF, +INF, -INF and NaN, not Infinity. */
+/* XSD's double forms: digits with an optional point and exponent, INF, +INF, -INF and NaN, but not Infinity. */
 static cn_status double_from_text(const struct fn_text *text, double *num, bool *okay)
 {
     static const char *const named[] = {"INF", "+INF", "-INF", "NaN"};
@@ -1499,7 +1480,7 @@ static cn_status double_from_text(const struct fn_text *text, double *num, bool 
     if (letters) return CN_OK;
     struct base_src src = {text->len, text_read_at, (void *)text};
     cn_status status = val_float_parse(&src, num);
-    *okay = status == CN_OK;
+    *okay = status == CN_OK || isinf(*num); // past the range of a double is INF in xsd
     return status == CN_ERR_ARGUMENT ? CN_OK : status;
 }
 
@@ -1535,9 +1516,12 @@ static cn_status literal_ebv(struct exec_ctx *ctx, const struct lit *lit, bool *
         uint32_t cp = 0, step = 0;
         CN_TRY(fn_cps_next(&cps, &cp, &step));
         if (cps.pos == 1 && (cp == '+' || cp == '-')) continue;
-        if (decimal && !dot && cp == '.') dot = true;
-        else if (cp >= '0' && cp <= '9') nonzero |= cp != '0';
-        else return CN_OK;
+        if (decimal && !dot && cp == '.')
+            dot = true;
+        else if (cp >= '0' && cp <= '9')
+            nonzero |= cp != '0';
+        else
+            return CN_OK;
     }
     *truth = nonzero;
     return CN_OK;
@@ -1566,7 +1550,7 @@ cn_status fn_sparql_date(struct exec_ctx *ctx, const val_ref *value, val_ref *mi
     *midnight = (val_ref){.tag = FMT_TAG_UNBOUND};
     if (value->tag == FMT_TAG_DATE) {
         midnight->tag = FMT_TAG_LOCAL_DATETIME;
-        put_le(midnight->u.raw, exec_u64_at(value->u.raw, 0) * 86400, 8);
+        base_put_le_n(midnight->u.raw, exec_u64_at(value->u.raw, 0) * 86400, 8);
         return CN_OK;
     }
     if (fn_tag(value) != FMT_TAG_RDF_LITERAL) return CN_OK;
@@ -1595,7 +1579,7 @@ cn_status fn_sparql_date_diff(struct exec_ctx *ctx, const val_ref *left, const v
     return fn_xsd_out(ctx, "dayTimeDuration", (const uint8_t *)text, (uint64_t)n, out);
 }
 
-/* Noncanonical float and double lexical forms remain RDF literals. */
+/* Noncanonical lexical forms of float and double remain RDF literals. */
 static cn_status float_of(struct exec_ctx *ctx, const val_ref *value, double *num, bool *okay, bool *single)
 {
     struct lit lit = {0};
@@ -1610,6 +1594,42 @@ static cn_status float_of(struct exec_ctx *ctx, const val_ref *value, double *nu
     if (!narrow && !is_xsd(&iri, "double")) return CN_OK;
     if (single != nullptr) *single = narrow;
     return double_from_text(&lit.lex, num, okay);
+}
+
+cn_status fn_sparql_single(struct exec_ctx *ctx, const val_ref *left, const val_ref *right, bool *single)
+{
+    double num = 0;
+    bool okay = false, first = false, second = false;
+    *single = false;
+    if (left->tag == FMT_TAG_FLOAT || right->tag == FMT_TAG_FLOAT) return CN_OK;
+    CN_TRY(float_of(ctx, left, &num, &okay, &first));
+    const bool wide = okay && !first;
+    CN_TRY(float_of(ctx, right, &num, &okay, &second));
+    *single = !wide && !(okay && !second) && (first || second);
+    return CN_OK;
+}
+
+/* An xsd:dateTime's value, an error value for other text. chars is overwritten: 24:00:00 is read as the 00:00:00 of the
+ * day after. */
+static cn_status datetime_from(struct exec_ctx *ctx, uint8_t *chars, uint32_t len, val_ref *out)
+{
+    struct fn_enc_sink enc = {{fn_enc_write}, 0, {0}};
+    const cn_slice text = {chars, len};
+    uint8_t *clock = memchr(chars, 'T', len);
+    const bool midnight = clock != nullptr && len - (uint32_t)(clock - chars) >= 9 && !memcmp(clock, "T24:00:00", 9);
+    if (midnight) memcpy(clock, "T00", 3);
+    cn_status status = val_temporal_parse(FMT_TAG_DATETIME, text, &enc.base);
+    if (status == CN_ERR_ARGUMENT) {
+        enc.len = 0;
+        status = val_temporal_parse(FMT_TAG_LOCAL_DATETIME, text, &enc.base);
+    }
+    if (status == CN_ERR_ARGUMENT) return error_value(out);
+    CN_TRY(status);
+    CN_TRY(fn_enc_value(ctx, &enc, out));
+    if (!midnight) return CN_OK;
+    if (memcmp(out->u.raw + 8, &(uint32_t){0}, 4) != 0) return error_value(out); // a fraction of a second
+    base_put_le_n(out->u.raw, exec_u64_at(out->u.raw, 0) + 86400, 8);
+    return CN_OK;
 }
 
 cn_status fn_sparql_native(struct exec_ctx *ctx, const val_ref *value, val_ref *out)
@@ -1641,6 +1661,15 @@ cn_status fn_sparql_native(struct exec_ctx *ctx, const val_ref *value, val_ref *
         CN_TRY(digits_only(&lit.lex, true, &okay));
         return okay ? dec_from_text(ctx, &lit.lex, out) : CN_OK;
     }
+    if (is_xsd(&iri, "dateTime")) {
+        uint8_t chars[64];
+        val_ref moment;
+        if (lit.lex.len > sizeof chars) return CN_OK;
+        CN_TRY(fn_text_at(&lit.lex, 0, chars, (uint32_t)lit.lex.len));
+        CN_TRY(datetime_from(ctx, chars, (uint32_t)lit.lex.len, &moment));
+        if (!fn_is_null(&moment)) *out = moment;
+        return CN_OK;
+    }
     const struct int_type *type = int_type_of(&iri);
     if (type == nullptr && !is_xsd(&iri, "integer")) return CN_OK;
     uint8_t *canon = nullptr;
@@ -1653,31 +1682,37 @@ cn_status fn_sparql_native(struct exec_ctx *ctx, const val_ref *value, val_ref *
     return dec_from_text(ctx, &digits, out);
 }
 
+struct native_use {
+    const val_ref *left, *right;
+    fn_native_use *use;
+    void *arg;
+};
+
+static cn_status native_use_run(struct exec_ctx *ctx, void *arg)
+{
+    const struct native_use *call = arg;
+    val_ref left, right;
+    CN_TRY(fn_sparql_native(ctx, call->left, &left));
+    CN_TRY(fn_sparql_native(ctx, call->right, &right));
+    return call->use(ctx, &left, &right, call->arg);
+}
+
+cn_status fn_sparql_native_use(struct exec_ctx *ctx, const val_ref *left, const val_ref *right, fn_native_use *use,
+                               void *arg)
+{
+    struct native_use call = {left, right, use, arg};
+    const uint64_t made = exec_lobs_mark(ctx->lobs);
+    cn_status status = exec_scratch_run(ctx, native_use_run, &call);
+    exec_lobs_made_drop(ctx->lobs, made, nullptr, 0);
+    return status;
+}
+
 /* An xsd:float literal of value, rounded to single precision and in its canonical form. */
-static cn_status float_out(struct exec_ctx *ctx, double value, val_ref *out)
+cn_status fn_sparql_float(struct exec_ctx *ctx, double value, val_ref *out)
 {
     char text[48];
     int n = real_text((double)(float)value, true, text, sizeof text);
     return fn_xsd_out(ctx, "float", (const uint8_t *)text, (uint64_t)n, out);
-}
-
-static cn_status cast_float(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
-{
-    val_ref native;
-    CN_TRY(fn_sparql_native(ctx, &args[0], &native));
-    const val_ref *value = &native;
-    double num = 0;
-    bool okay = fn_number_of(ctx, value, &num);
-    if (value->tag == FMT_TAG_TRUE || value->tag == FMT_TAG_FALSE) {
-        num = value->tag == FMT_TAG_TRUE;
-        okay = true;
-    } else if (fn_tag(value) == FMT_TAG_STRING) {
-        struct fn_text text = {0};
-        CN_TRY(cast_text(ctx, value, &text, &okay));
-        CN_TRY(double_from_text(&text, &num, &okay));
-    }
-    if (!okay) return error_value(out);
-    return float_out(ctx, num, out);
 }
 
 static cn_status cast_double(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
@@ -1698,6 +1733,12 @@ static cn_status cast_double(struct exec_ctx *ctx, const val_ref *args, uint32_t
     if (!okay) return error_value(out);
     *out = (val_ref){.tag = FMT_TAG_FLOAT, .u.f = num};
     return CN_OK;
+}
+
+static cn_status cast_float(struct exec_ctx *ctx, const val_ref *args, uint32_t argc, val_ref *out)
+{
+    CN_TRY(cast_double(ctx, args, argc, out));
+    return out->tag == FMT_TAG_FLOAT ? fn_sparql_float(ctx, out->u.f, out) : CN_OK;
 }
 
 static cn_status cast_boolean(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
@@ -1725,13 +1766,6 @@ static cn_status cast_boolean(struct exec_ctx *ctx, const val_ref *args, uint32_
     return error_value(out);
 }
 
-static cn_status cast_string(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
-{
-    bool okay = false;
-    CN_TRY(lexical(ctx, &args[0], out, &okay));
-    return okay ? CN_OK : error_value(out);
-}
-
 /* xsd:dateTime: a dateTime as itself, text with or without an offset. */
 static cn_status cast_datetime(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
@@ -1746,19 +1780,36 @@ static cn_status cast_datetime(struct exec_ctx *ctx, const val_ref *args, uint32
     CN_TRY(cast_text(ctx, &args[0], &text, &okay));
     if (!okay || text.len > sizeof chars) return error_value(out);
     CN_TRY(fn_text_at(&text, 0, chars, (uint32_t)text.len));
-    const cn_slice slice = {chars, text.len};
-    struct fn_enc_sink enc = {{fn_enc_write}, 0, {0}};
-    cn_status status = val_temporal_parse(FMT_TAG_DATETIME, slice, &enc.base);
-    if (status == CN_ERR_ARGUMENT) {
-        enc.len = 0;
-        status = val_temporal_parse(FMT_TAG_LOCAL_DATETIME, slice, &enc.base);
-    }
-    if (status == CN_ERR_ARGUMENT) return error_value(out);
-    CN_TRY(status);
-    return enc_value(ctx, &enc, out);
+    return datetime_from(ctx, chars, (uint32_t)text.len, out);
 }
 
-/* xsd:date: a date as itself, the date of a dateTime with its offset kept, or the text of a date. */
+/* xsd:string: XPath's canonical form of a number, boolean or dateTime; the lexical form of any other literal, an IRI's
+ * text. */
+static cn_status cast_string(struct exec_ctx *ctx, const val_ref *args, uint32_t argc, val_ref *out)
+{
+    val_ref native;
+    CN_TRY(fn_sparql_native(ctx, &args[0], &native));
+    if (native.tag == FMT_TAG_FLOAT) {
+        bool single = false;
+        char text[48];
+        CN_TRY(fn_sparql_single(ctx, &args[0], &args[0], &single));
+        const int n = xpath_text(native.u.f, single, text, sizeof text);
+        return text_out(ctx, FMT_TAG_STRING, text, (size_t)n, out);
+    }
+    CN_TRY(fn_str(ctx, &native, argc, out));
+    if (fn_tag(&native) != FMT_TAG_DECIMAL) return CN_OK;
+    struct fn_text text;
+    const struct fn_text point = {.bytes = (const uint8_t *)".", .len = 1};
+    uint64_t end = 0;
+    uint8_t last = '0';
+    CN_TRY(fn_text_open(&text, ctx, out));
+    CN_TRY(fn_text_find(&text, &point, 0, &end));
+    if (end == UINT64_MAX) return CN_OK;
+    for (end = text.len; last == '0'; end--) CN_TRY(fn_text_at(&text, end - 1, &last, 1));
+    return fn_text_piece(ctx, &text, 0, last == '.' ? end : end + 1, out);
+}
+
+/* xsd:date: a date is returned as it is, a dateTime gives its date with the offset kept, and text is read as a date. */
 static cn_status cast_date(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
     uint8_t tag = fn_tag(&args[0]);
@@ -1790,7 +1841,7 @@ static cn_status cast_date(struct exec_ctx *ctx, const val_ref *args, uint32_t, 
         cn_status status = val_temporal_parse(FMT_TAG_DATE, day, &enc.base);
         if (status == CN_ERR_ARGUMENT) return error_value(out);
         CN_TRY(status);
-        if (tag == FMT_TAG_LOCAL_DATETIME) return enc_value(ctx, &enc, out);
+        if (tag == FMT_TAG_LOCAL_DATETIME) return fn_enc_value(ctx, &enc, out);
         uint32_t zone = bytes[len - 1] == 'Z' ? 1u : 6u;
         if (zone > len - at) return error_value(out);
         uint8_t *lex = nullptr;
@@ -1807,7 +1858,7 @@ static cn_status cast_date(struct exec_ctx *ctx, const val_ref *args, uint32_t, 
         return fn_xsd_out(ctx, "date", bytes, len, out);
     }
     CN_TRY(status);
-    return enc_value(ctx, &enc, out);
+    return fn_enc_value(ctx, &enc, out);
 }
 
 static bool is_iri_text(const val_ref *iri, const char *text)
@@ -1815,7 +1866,8 @@ static bool is_iri_text(const val_ref *iri, const char *text)
     return iri->tag == FMT_TAG_IRI && iri->u.s.len == strlen(text) && memcmp(iri->u.s.ptr, text, iri->u.s.len) == 0;
 }
 
-/* The cast to a native XSD type of a plain string whose canonical lexical form it is: *native false otherwise. */
+/* Casts a plain string to a native XSD type when the string is the canonical lexical form of a value of that type;
+ * otherwise *native is false. */
 static cn_status canonical_native(struct exec_ctx *ctx, const val_ref *lex, const val_ref *type, val_ref *out,
                                   bool *native)
 {
@@ -1848,9 +1900,9 @@ static cn_status canonical_native(struct exec_ctx *ctx, const val_ref *lex, cons
     return CN_OK;
 }
 
-/* STRDT(lexical, datatype): the native value when the datatype is one we store and the lexical form is its canonical
- * one; an error for a derived integer type's value out of range; else an RDF literal with the datatype's id, so a
- * derived integer type keeps its datatype and lexical form. */
+/* STRDT(lexical, datatype): the native value when the engine stores the datatype and the lexical form is its canonical
+ * one; an error when the value is out of range for a derived integer type; otherwise an RDF literal with the datatype's
+ * id, so a derived integer type keeps its datatype and lexical form. */
 static cn_status fn_strdt(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
     const uint8_t *lex = nullptr, *iri_bytes = nullptr;
@@ -1877,11 +1929,11 @@ static cn_status fn_strdt(struct exec_ctx *ctx, const val_ref *args, uint32_t, v
         CN_TRY(int_canonical(ctx, &text, &canon, &n, &syntax));
         if (syntax && !canonical_in_type(type, canon, n)) return error_value(out);
     }
-    // The datatype as given: a large IRI is interned from its large value.
+    // datatype: the datatype as given: large IRI's are interned from their large value.
     return fn_literal_out(ctx, &args[1], lex, len, nullptr, 0, out);
 }
 
-/* STRLANG(simple lexical, language tag): the tag lower-cased, as a language-tagged literal. */
+/* STRLANG(simple lexical, language tag): a language-tagged literal, with the tag in lower case. */
 static cn_status fn_strlang(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
     static const val_ref lang_string = {.tag = FMT_TAG_IRI,
@@ -1939,9 +1991,35 @@ cn_status exec_literal_term(struct exec_ctx *ctx, const val_ref *lexical, const 
     return exec_scratch_run(ctx, literal_run, &literal);
 }
 
+struct key_sink {
+    struct val_sink base;
+    struct fn_out result;
+};
+
+static cn_status key_write(struct val_sink *base, const uint8_t *bytes, uint32_t n)
+{
+    return fn_out_add(&((struct key_sink *)(void *)base)->result, bytes, n);
+}
+
+/* The term keys of a solution's values in one string: equal strings are equal solutions. */
+static cn_status solution_key(struct exec_ctx *ctx, const val_ref *args, uint32_t argc, val_ref *out)
+{
+    struct key_sink sink = {.base = {key_write}};
+    fn_out_init(&sink.result, ctx, FMT_TAG_STRING);
+    cn_status status = CN_OK;
+    for (uint32_t i = 0; i < argc && status == CN_OK; i++) {
+        val_ref value = args[i];
+        exec_mode_value(VAL_CMP_SPARQL_TERM, &value);
+        status = val_key(&value, VAL_CMP_SPARQL_TERM, ctx->run.pool, &sink.base);
+    }
+    if (status == CN_OK) return fn_out_end(&sink.result, out);
+    fn_out_close(&sink.result);
+    return status;
+}
+
 #define SROW(fname, func, lo, hi, flags_)                                                                              \
     {.name = (fname),                                                                                                  \
-     .impl = (const void *)(uintptr_t)(func), /* NOLINT(performance-no-int-to-ptr): a function pointer by contract */  \
+     .impl = (const void *)(uintptr_t)(func),                                                                          \
      .name_len = sizeof(fname) - 1,                                                                                    \
      .langs = SP,                                                                                                      \
      .arg_types = {T_ANY},                                                                                             \
@@ -2001,7 +2079,7 @@ static const struct func_entry rows[] = {
     SROW("STRUUID", fn_struuid, 0, 0, RANDOM),
     /* openCypher's randomUUID() is the same text */
     {.name = "randomUUID",
-     .impl = (const void *)(uintptr_t)fn_struuid, /* NOLINT(performance-no-int-to-ptr): a function pointer */
+     .impl = (const void *)(uintptr_t)fn_struuid,
      .name_len = sizeof("randomUUID") - 1,
      .langs = 1u << 1 | 1u << 2,
      .arg_types = {T_ANY},
@@ -2023,6 +2101,7 @@ static const struct func_entry rows[] = {
     SROW(XSD "string", cast_string, 1, 1, DET),
     SROW(XSD "dateTime", cast_datetime, 1, 1, DET),
     SROW(XSD "date", cast_date, 1, 1, DET),
+    SROW("SOLUTION KEY", solution_key, 0, UINT16_MAX, DET), /* no query can write a name with a space */
 };
 
 const struct func_entry *exec_fn_sparql_rows(uint32_t *n)

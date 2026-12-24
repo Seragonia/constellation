@@ -1,4 +1,4 @@
-/* A store in memory for the write operators, standing in for the store functions exec calls. With wait set, each
+/* A store in memory for the write operators, standing in for the store functions that exec calls. With wait set, each
  * change first returns CN_WAIT once and does its work on the call that resumes it. */
 #ifndef CN_EXEC_STORE_DOUBLE_H
 #define CN_EXEC_STORE_DOUBLE_H
@@ -34,7 +34,7 @@ struct sd_prop {
     char text[400]; /* up to a body longer than one key, for the copy out of a block */
     bool live;
 };
-/* A name interned at run time: id SD_NAME_BASE + its index. */
+/* A name interned at run time: its id is SD_NAME_BASE + its index. */
 enum : uint64_t { SD_NAME_BASE = 500 };
 struct sd_name {
     uint8_t kind;
@@ -52,15 +52,15 @@ struct sd_key_entry {
     uint64_t node;
 };
 
-/* A term: an IRI or string of at most 127 bytes, id = its index + 1. */
+/* A term: an IRI or a string of at most 127 bytes. Its id is its index + 1. */
 struct sd_term {
     uint8_t tag;
     uint32_t len; /* the bytes of text: a blank node's are its raw id */
     char text[128];
 };
 
-/* A KS_GRAPHS row: the named graph g (0 the default) of graph; catalog descriptors by kind and id, as store_put wrote
- * them (the value encoding). */
+/* A KS_GRAPHS row: the named graph g (0 is the default) of graph. Then the catalog descriptors by kind and id, as
+ * store_put wrote them (the value encoding). */
 enum : uint32_t { SD_GRAPH_ROWS = 16, SD_CATALOGS = 4 };
 enum : uint64_t { SD_DEFAULT_GRAPH = 1, SD_DEFAULT_CATALOG = 1 };
 struct sd_graph {
@@ -94,8 +94,8 @@ struct store_double {
     cn_status (*before_create)(struct sch_wait_desc *);
     uint32_t waits;
     uint32_t update_batches;
-    uint64_t index_id;               /* the one CAT_INDEX the catalog holds */
-    uint64_t constraint_id;          /* the one CAT_CONSTRAINT, unique, over the same property */
+    uint64_t index_id;      /* the one CAT_INDEX the catalog holds */
+    uint64_t constraint_id; /* the one CAT_CONSTRAINT, unique, over the same property */
     uint64_t fts_id, second_fts_id;
     uint64_t held_id[4];
     const struct cat_index *held[4]; /* what store_index_register keeps, read again at each flush */
@@ -109,8 +109,9 @@ struct store_double {
     uint8_t pred_low[8], pred_high[8];
     uint32_t pred_low_len, pred_high_len;
     uint32_t stmt_checks;
-    bool orphan;     /* store_stmt_check finds a child without its parent */
-    bool read_only;  /* txn_can_write answers false */
+    uint32_t refuse_at; /* the read of this number answers CN_ERR_NO_FRAME, having done nothing; 0 for none */
+    bool orphan;        /* store_stmt_check finds a child without its parent */
+    bool read_only;     /* txn_can_write answers false */
     struct sch *sch; /* exec_test_open's: every call store makes in the decode scratch overwrites it, as store does */
     uint64_t seq_next, seq_graph; /* txn_seq_take: the last id taken, and the graph and sequence of the last call */
     uint16_t seq_last;
@@ -133,11 +134,11 @@ extern struct store_double store_dbl;
 void sd_reset(void);
 /* The live property of an element, or nullptr. */
 const struct sd_prop *sd_prop_get(uint8_t kind, uint64_t id, uint64_t key);
-/* The id store_intern_n gave name of kind, or 0. */
+/* The id that store_intern_n gave to name of kind, or 0. */
 uint64_t sd_name_id(uint8_t kind, const char *name);
 uint32_t sd_live_nodes(void);
 uint32_t sd_live_rels(void);
-/* Test graph building without a transaction; the relationship's id. */
+/* Test graph building without transaction; relationship's id. */
 void sd_node_add(uint64_t graph, uint64_t id);
 uint64_t sd_rel_add(uint64_t graph, uint64_t src, uint64_t type, uint64_t dst);
 void sd_node_labels(uint64_t graph, uint64_t id, const uint64_t *labels, uint32_t n);

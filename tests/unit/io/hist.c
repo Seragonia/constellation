@@ -1,4 +1,5 @@
-/* The decompression history: refused distances, overlapping copies, and copies from extents written out to disk. */
+/* The decompression history: refused distances, overlapping copies, and copies from extents that were written out to
+ * disk. */
 #include "io_test.h"
 
 static void hist_bounds_body(void *arg, uint32_t, int *failed)
@@ -16,7 +17,7 @@ static void hist_bounds_body(void *arg, uint32_t, int *failed)
     CN_CHECK(strcmp(test->base.error.message, "match distance out of range") == 0);
     CN_CHECK(io_hist_copy(&hist, 101, 1, out) == CN_ERR_IMPORT_CORRUPT);
     CN_CHECK(io_hist_length(&hist) == 100);
-    // Every length up to 3 times the distance repeats the last distance bytes.
+    // All lengths <= 3 times the distance repeat the last distance bytes.
     for (uint32_t distance = 1; distance <= 5; distance++) {
         for (uint32_t count = 1; count <= 3 * distance; count++) {
             uint64_t before = io_hist_length(&hist);

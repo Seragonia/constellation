@@ -7,14 +7,12 @@
 #include "store.h"
 
 enum : uint32_t {
-    ALG_TURN_WORK = 4096,    /* edge visits or element updates per turn */
+    ALG_TURN_WORK = 4096, /* edge visits or element updates per turn */
     ALG_LOCAL_IDS = 16,
-    ALG_HOMES = 2,           /* store iterators open at once */
-    ALG_BLOCK_IDS = 2048,    /* ids per rank-map block */
-    ALG_BLOCK_BYTES = 264,   /* a 256-byte bitmap and the rank of the block's first present id */
-    ALG_RESERVE_SLABS = 6,   /* the control slab, one iterator and one sorter or pq, which arrays never take */
-    ALG_SORT_SLABS = 4,      /* a sorter's least; alg_state_sorter adds spare budget */
-    ALG_SORT_SLABS_MAX = 34, /* sort's widest fan-in, 32, and its 2 other slabs */
+    ALG_BLOCK_IDS = 2048,  /* ids per rank-map block */
+    ALG_BLOCK_BYTES = 264, /* a 256-byte bitmap and the rank of the block's first present id */
+    ALG_SORT_SLABS = 4,    /* with the control slab and one iterator, ALG_SLABS_MIN */
+    ALG_EDGE_RUN = 128,    /* adjacency entries read at once */
     ALG_KEY_BYTES = 64,
     ALG_TEXT_BYTES = 4096,
     ALG_CACHE_SLOTS = 8, /* Leiden refining a node reads six blocks: its own and a hub's in two arrays, offsets, arcs */
@@ -22,45 +20,41 @@ enum : uint32_t {
     ALG_MSG_BYTES = BASE_ERROR_MESSAGE_BYTES,
 };
 
-/* A range [lo, hi) of one keyspace of the run's graph. Between turns it keeps its next key, not the iterator: home is
- * 0 while suspended (else the 1-based store iterator home), and the next call reopens at lo. */
+/* A range [lo, hi) of one keyspace in the run's graph. One scan has the store iterator and the row block at a time; a
+ * suspended one keeps its next key in lo and reopens there. */
 struct alg_scan {
     uint8_t lo[ALG_KEY_BYTES];
     uint8_t hi[ALG_KEY_BYTES];
-    const struct store_rows *rows;
-    uint32_t at;
+    uint32_t at, n; /* the next row of the block, and its rows */
     uint16_t keyspace;
-    uint8_t lo_len, hi_len;
-    uint8_t home;
-    bool eof;
-    uint8_t pad[2];
+    uint8_t lo_len, hi_len, key_cols;
+    bool open, eof;
+    uint8_t pad;
 };
 
 /* A place in a node's adjacency, after the edge it was taken at. */
 struct alg_edge_mark {
-    uint64_t type, neighbour, rel_id, at;
+    uint64_t at;
     uint8_t half;
     uint8_t pad[7];
 };
 
-enum alg_reg_kind : uint8_t {
-    ALG_REG_ARRAY = 1,
-    ALG_REG_PQ,
-    ALG_REG_SORTER,
-    ALG_REG_STREAM,
-    ALG_REG_QUEUE,
-    ALG_REG_STACK
+/* One direction's relationships of the view, or the simple view: a node's entries are [off[rank], off[rank + 1]). */
+struct alg_adj {
+    struct pc_array off; /* n_nodes + 1 */
+    struct pc_array far; /* neighbour ranks, in core->far_bytes bytes */
+    struct pc_array wgt; /* float64, when weighted */
 };
+
+enum alg_reg_kind : uint8_t { ALG_REG_ARRAY = 1, ALG_REG_PQ, ALG_REG_SORTER, ALG_REG_QUEUE, ALG_REG_STACK };
 struct alg_reg {
     void *handle;
-    uint64_t seq;   /* a sorter's next record number */
-    uint32_t slabs; /* in-grant slabs of an array */
-    uint32_t elem;  /* an array's element size */
+    uint64_t seq;      /* a sorter's next record number */
+    uint32_t elem;     /* an array's element size */
+    uint32_t returned; /* slabs of a sorter's growth given back */
     uint8_t kind;
     bool persist;
-    bool saved; /* a parked stream's bytes are in image */
-    uint8_t pad;
-    uint8_t image[TMP_SAVED_BYTES];
+    uint8_t pad[6];
 };
 
 /* A block of a paged array, read with one fix per leaf instead of one per element. */
@@ -79,20 +73,21 @@ enum alg_phase : uint8_t {
     ALG_PH_PROJ_ADD,
     ALG_PH_PROJ_SORT,
     ALG_PH_PROJ_READ,
+    ALG_PH_ADJ,
     ALG_PH_START,
     ALG_PH_RESTORE,
     ALG_PH_RUN,
     ALG_PH_DONE,
 };
 
-/* A state image streams through write or read; CN_WAIT offers the same bytes again on the next call. */
+/* A state image streams through write or read. After CN_WAIT, the next call offers the same bytes again. */
 struct alg_image_io {
     cn_status (*write)(void *ctx, cn_slice bytes);
     cn_status (*read)(void *ctx, uint8_t *dst, uint32_t n);
     void *ctx;
 };
 
-/* The head of the control slab; the store iterator homes and the algorithm's block follow it. */
+/* Control slab head; store iterator; row block; algorithm block after. */
 struct alg_ids {
     uint64_t local[ALG_LOCAL_IDS];
     struct pc_array pages;
@@ -107,8 +102,9 @@ struct alg_core {
     struct alg_sink sink;
     mem_slab control;
     void *self;
-    struct store_iter *homes;
-    struct alg_scan *home_owner[ALG_HOMES];
+    struct store_iter *home;
+    struct fmt_block *rows;
+    struct alg_scan *scanning; /* the one that has both */
     struct alg_pos pos;
     uint64_t n_nodes; /* ranks: 0 .. n_nodes - 1 */
     uint64_t id_min;  /* dense: rank = id - id_min */
@@ -117,7 +113,8 @@ struct alg_core {
     uint64_t est_rels;
     uint64_t build_at;
     uint64_t build_rank;
-    uint32_t budget, held, work, n_regs;
+    uint64_t state_bytes; /* the plan's estimate, without the adjacency */
+    uint32_t work, n_regs;
     uint64_t n_types, n_labels, label_at;
     cn_status status; /* sticky once a run call failed */
     uint8_t phase;
@@ -126,16 +123,19 @@ struct alg_core {
     bool stop_at_unit; /* a job's run: each step returns at a unit end, where the state may be saved */
     bool at_unit;
     uint8_t image_stage;
-    uint8_t pad;
+    uint8_t adj_dirs;  /* the directions the plan asked for */
+    uint8_t adj_check; /* enum alg_wcheck of its weights */
+    uint8_t adj_half;  /* the direction being built */
+    uint8_t far_bytes; /* 4, or 8 past 2^32 nodes */
+    bool adj_open, adj_ready, adj_weighted, adj_negative, adj_grows;
     uint32_t iters_open;
     uint32_t image_reg;
     uint64_t image_at, image_count;
     uint64_t units; /* unit ends so far */
     struct alg_image_io image;
-    struct pc_array inv;     /* rank -> id, unless dense */
-    struct pc_array blocks;  /* id block -> 264-byte block, unless dense */
-    struct pc_array adj_off; /* simple view: n_nodes + 1 offsets into adj */
-    struct pc_array adj;     /* simple view: neighbour ranks */
+    struct pc_array inv;    /* rank -> id, unless dense */
+    struct pc_array blocks; /* id block -> 264-byte block, unless dense */
+    struct alg_adj adj[2];  /* outgoing (or the simple view), incoming */
     struct sorter build_sort;
     struct alg_scan build_scan;
     struct alg_edge_iter build_it;
@@ -145,20 +145,21 @@ struct alg_core {
     uint64_t n_sources;
     bool all_sources;
     uint8_t block[ALG_BLOCK_BYTES];
-    uint8_t text[ALG_TEXT_BYTES];
+    alignas(8) uint8_t text[ALG_TEXT_BYTES];
     uint64_t cache_clock;
     struct alg_cached cache[ALG_CACHE_SLOTS];
 };
 
-/* The run handle holds only the core's address, so its bytes may be copied. */
+/* The run handle holds only the address of the core, so its bytes may be copied. */
 struct alg_handle {
     struct alg_core *core;
 };
 static_assert(sizeof(struct alg_handle) <= ALG_RUN_BYTES);
 
 enum : uint32_t {
-    ALG_HOMES_OFFSET = (sizeof(struct alg_core) + 63) & ~63u,
-    ALG_SELF_OFFSET = (ALG_HOMES_OFFSET + ALG_HOMES * sizeof(struct store_iter) + 63) & ~63u,
+    ALG_HOME_OFFSET = (sizeof(struct alg_core) + 63) & ~63u,
+    ALG_ROWS_OFFSET = (ALG_HOME_OFFSET + sizeof(struct store_iter) + 63) & ~63u,
+    ALG_SELF_OFFSET = (ALG_ROWS_OFFSET + sizeof(struct fmt_block) + 63) & ~63u,
     ALG_SELF_MAX = MEM_SLAB_BYTES - ALG_SELF_OFFSET,
 };
 
@@ -167,8 +168,8 @@ static inline struct alg_core *alg_core_of(const struct alg_run *run)
     return ((const struct alg_handle *)run->state)->core;
 }
 
-/* Reads through the block cache. Every write to an array read this way goes through alg_write, which keeps the cached
- * block equal to the array; closing or opening an array drops its blocks. */
+/* Reads a paged array through the block cache. Each write to an array read this way will go through alg_write (which
+ * keeps a cached block equal to the array), and closing or opening an array will drop the blocks. */
 cn_status alg_read(struct alg_core *core, struct pc_array *arr, uint64_t idx, void *dst);
 cn_status alg_write(struct alg_core *core, struct pc_array *arr, uint64_t idx, const void *src);
 static inline cn_status alg_write_u64(struct alg_core *core, struct pc_array *arr, uint64_t idx, uint64_t val)
@@ -176,29 +177,39 @@ static inline cn_status alg_write_u64(struct alg_core *core, struct pc_array *ar
     return alg_write(core, arr, idx, &val);
 }
 
-/* Paged queues and stacks, registered so a close frees them; always paged, so a park leaves them. */
+/* Paged queues and stacks, registered so that a close frees them. They are always paged, so a park leaves them
+ * alone. */
 cn_status alg_state_queue(struct alg_run *run, struct pc_queue *queue, uint32_t elem_size);
 cn_status alg_state_stack(struct alg_run *run, struct pc_stack *stack, uint32_t elem_size);
 
-/* State images, at a unit end of a run with stop_at_unit: the self block, then each of the algorithm's arrays with the
- * elements of the persistent ones. The rank map and the simple view are not in it: a restore rebuilds them from the
- * same input. *done once the whole image is written; CN_ERR_INTERNAL when the algorithm holds anything but arrays. */
+/* State images, at a unit end of a run with stop_at_unit: self block, and then each array of the algorithm's with the
+ * elements of the persistent ones; rank map and adjacency not in it (rebuild from the same input on restore). *done
+ * when the whole image has been written; CN_ERR_INTERNAL if the algorithm holds anything besides arrays. */
 cn_status alg_run_save(struct alg_run *run, const struct alg_image_io *out, bool *done);
-/* Right after alg_run_open: the run reads the image instead of calling start, then goes on from that unit end. */
+/* Called right after alg_run_open: the run reads the image instead of calling start, then goes on from that unit
+ * end. */
 void alg_run_restore(struct alg_run *run, const struct alg_image_io *image);
 void alg_run_stop_at_units(struct alg_run *run);
 bool alg_run_at_unit(const struct alg_run *run);
 
 /* Scans. */
 void alg_scan_init(struct alg_core *core, struct alg_scan *scan, uint16_t keyspace, const uint64_t *ids, uint32_t n);
-void alg_scan_after(struct alg_scan *scan, cn_slice key); /* resumes after key */
-cn_status alg_scan_next(struct alg_core *core, struct alg_scan *scan, cn_slice *key, cn_slice *value); /* CN_EOF */
+cn_status alg_scan_next(struct alg_core *core, struct alg_scan *scan, uint32_t *row); /* of core->rows; CN_EOF */
 void alg_scan_suspend(struct alg_core *core, struct alg_scan *scan);
 void alg_scans_suspend(struct alg_core *core);
-uint64_t alg_key_u64(cn_slice key, uint32_t col); /* key column col after keyspace and graph */
 
-/* Edge iterators: the place after the last edge, reopening there, and the last relationship's own (src, type, dst,
- * rel_id) ids. */
+/* A plan's request for the relationships of the view as adjacency arrays, in the directions of dirs, every weight
+ * checked while they are built. */
+void alg_want_adjacency(struct alg_core *core, uint8_t dirs, uint8_t check);
+/* The entries of rank in core->adj[half], [*low, *high), and the neighbour of one. */
+cn_status alg_adj_range(struct alg_core *core, uint8_t half, uint64_t rank, uint64_t *low, uint64_t *high);
+cn_status alg_adj_far(struct alg_core *core, uint8_t half, uint64_t idx, uint64_t *out);
+/* The next entries of the node the iterator is at, in place until its next call; wgt null when unweighted. CN_EOF after
+ * its last. */
+cn_status alg_edges_run(struct alg_edge_iter *iter, const uint64_t **far, const double **wgt, uint32_t *n);
+
+/* Edge iterators: the position following the last edge (where we reopen, in the adjacency), and the last relationship's
+ * ids (src, type, dst, rel_id), in a scan of the store. */
 void alg_edges_mark(const struct alg_edge_iter *iter, struct alg_edge_mark *out);
 cn_status alg_edges_open_after(struct alg_run *run, struct alg_edge_iter *iter, uint64_t rank, uint8_t dir,
                                const struct alg_edge_mark *mark);
@@ -206,14 +217,15 @@ void alg_edges_rel(const struct alg_edge_iter *iter, uint64_t ids[4]);
 
 /* Errors and values. */
 [[gnu::format(printf, 3, 4)]] cn_status alg_fail(struct alg_core *core, cn_status code, const char *fmt, ...);
-cn_status alg_weight(struct alg_core *core, const struct alg_edge *edge, double *out);
 enum alg_wcheck : uint8_t { ALG_W_ANY, ALG_W_NONNEG, ALG_W_POSITIVE };
-/* 1.0 when unweighted; CN_ERR_ARGUMENT naming the relationship for NaN, an infinity or a value the check refuses. */
+/* 1.0 when unweighted. CN_ERR_ARGUMENT naming the relationship for NaN, an infinity or a value the check refuses. */
 cn_status alg_weight_checked(struct alg_core *core, const struct alg_edge *edge, uint8_t check, double *out);
 cn_status alg_node_value(struct alg_core *core, uint64_t rank, val_ref *out);
-val_ref alg_int_value(int64_t val);
-val_ref alg_float_value(double val);
-val_ref alg_null_value(void);
+/* The weight of an edge from the adjacency. */
+static inline double alg_edge_weight(const struct alg_edge *edge)
+{
+    return edge->weight.tag == FMT_TAG_NULL ? 1.0 : edge->weight.u.f;
+}
 val_ref alg_rel_value(const struct alg_core *core, const uint64_t ids[4]);
 
 cn_status alg_list_ids(struct alg_core *core, const val_ref *list, struct alg_ids *out, uint64_t *n, bool *all);
@@ -222,7 +234,7 @@ cn_status alg_source_rank(struct alg_core *core, uint64_t i, uint64_t *rank);
 cn_status alg_sources(struct alg_run *run, struct pc_array *ranks, uint64_t *n);
 cn_status alg_core_rank(struct alg_core *core, uint64_t node, uint64_t *rank); /* CN_ERR_NOT_FOUND */
 cn_status alg_core_id(struct alg_core *core, uint64_t rank, uint64_t *node);
-/* Options: every key must be one of names; values read by name with a default. */
+/* Options: every key must be one of names. Values are read by name with a default. */
 cn_status alg_opts_check(struct alg_core *core, const char *const *names, uint32_t n);
 cn_status alg_opt_f64(struct alg_core *core, const char *name, double def, double *out);
 cn_status alg_opt_u64(struct alg_core *core, const char *name, uint64_t def, uint64_t *out);
@@ -231,10 +243,10 @@ cn_status alg_opt_ids(struct alg_core *core, const char *name, uint64_t *n);
 
 /* The SipHash-2-4 word of the little-endian words (first, second), keyed by the seed in both key halves. */
 uint64_t alg_rng(uint64_t seed, uint64_t first, uint64_t second);
-/* The flow graph's first relationship ordinal: 0, set higher by tests to cross 2^32. */
+/* The first relationship ordinal of the flow graph: 0, or higher when a test sets it to cross 2^32. */
 extern uint64_t alg_flow_first_ord;
 
-/* One unit of work; true when the turn is spent. */
+/* Counts one unit of work. True when the turn is spent. */
 static inline bool alg_tick(struct alg_core *core)
 {
     return ++core->work >= ALG_TURN_WORK || core->at_unit;
@@ -263,17 +275,7 @@ static inline cn_status alg_set_f64(struct pc_array *arr, uint64_t idx, double v
 {
     return pc_array_set(arr, idx, &val);
 }
-static inline void alg_be64(uint8_t *ptr, uint64_t val)
-{
-    for (uint32_t i = 0; i < 8; i++) ptr[i] = (uint8_t)(val >> (56 - 8 * i));
-}
-static inline uint64_t alg_rd_be64(const uint8_t *ptr)
-{
-    uint64_t val = 0;
-    for (uint32_t i = 0; i < 8; i++) val = val << 8 | ptr[i];
-    return val;
-}
-/* The target has no 128-bit float conversion; two halves, rounded twice, are close enough for a threshold. */
+/* The target has no 128-bit float conversion. Converting two halves, rounded twice, is close enough for a threshold. */
 static inline double alg_i128_f64(__int128 val)
 {
     bool neg = val < 0;
@@ -283,11 +285,12 @@ static inline double alg_i128_f64(__int128 val)
 }
 /* The sort_combine_fn that sums the 8-byte payloads of equal keys. */
 cn_status alg_sum_u64(void *ctx, uint8_t *acc, uint32_t *acc_len, const uint8_t *next, uint32_t next_len);
-/* Sorter adds that spill in place when the area is full. */
+/* A sorter add that spills in place when the area is full. */
 cn_status alg_sort_add(struct alg_core *core, struct sorter *sorter, const uint8_t *key, uint32_t key_len,
                        const uint8_t *payload, uint32_t payload_len);
 
-/* Emits a row and returns from the caller on CN_PENDING or an error; the caller has moved its place past the row. */
+/* Emits a row and returns from the caller on CN_PENDING or an error. The caller has already moved its place past the
+ * row. */
 #define ALG_EMIT(run, row, n)                                                                                          \
     do {                                                                                                               \
         cn_status alg_emit_status = alg_emit(run, row, n);                                                             \

@@ -80,7 +80,8 @@ static void tree_fill(struct bt_test *test, bt_tree *tree, int *failed)
 }
 
 /* One edit puts key first, then key second, whose leaf is not resident and whose read fails once or twice. */
-static cn_status edit_two_puts(struct bt_test *test, bt_tree *tree, uint64_t first, uint64_t second, cn_status error, bool twice)
+static cn_status edit_two_puts(struct bt_test *test, bt_tree *tree, uint64_t first, uint64_t second, cn_status error,
+                               bool twice)
 {
     static uint8_t key_first[KEY_BYTES], key_second[KEY_BYTES], vbuf[400];
     cn_slice key_b = bt_test_key(key_second, second, 300, 0);
@@ -109,13 +110,13 @@ static void read_retry_body(void *arg, uint32_t, int *failed)
     // A frame shortage restarts the descent, even after the first page change.
     CN_CHECK(edit_two_puts(test, &tree, 5, 350, CN_ERR_NO_FRAME, false) == CN_OK);
     CN_CHECK(value_is(test, &tree, bt_test_key(kbuf, 350, 300, 0), bt_test_val(vbuf, 350, 1, 400)));
-    // Once: the edit reads the leaf again and completes; writes go on.
+    // Once: the edit reads the leaf again and completes, and writes go on.
     CN_CHECK(edit_two_puts(test, &tree, 10, 300, CN_ERR_IO, false) == CN_OK);
     CN_CHECK(value_is(test, &tree, bt_test_key(kbuf, 300, 300, 0), bt_test_val(vbuf, 300, 1, 400)));
     bt_test_publish(test);
     CN_CHECK(buf_flush_gen(bt_test_pool(test), test->s.file.slot,
                            buf_epoch(bt_test_pool(test), test->s.file.slot) - 1) == CN_OK);
-    // Twice: the edit fails after its first change and halts writes of the file with the read's status.
+    // Twice: the edit fails after its first change and halts the writes of the file with the status of the read.
     CN_CHECK(edit_two_puts(test, &tree, 20, 200, CN_ERR_IO, true) == CN_ERR_IO);
     bt_test_publish(test);
     CN_CHECK(buf_flush_gen(bt_test_pool(test), test->s.file.slot,
@@ -184,7 +185,7 @@ static void io_error_body(void *arg, uint32_t, int *failed)
     }
     CN_CHECK(bt_seek(&cur, bt_test_pool(test), test->s.sm, &tree, key, BT_GE) == CN_OK);
     bt_cursor_close(&cur);
-    // A flipped temp page fails the read and records nothing: the record names database pages only.
+    // A flipped temp page fails the read and records nothing: the record names only database pages.
     static struct lob_writer writer;
     static uint8_t bytes[3000];
     const struct lob_target target = {.ctx = &test->ctx};
@@ -193,7 +194,7 @@ static void io_error_body(void *arg, uint32_t, int *failed)
     CN_CHECK(lob_write(&writer, (cn_slice){bytes, sizeof bytes}) == CN_OK && lob_write_end(&writer, &loc) == CN_OK);
     bool evicted = false;
     for (uint32_t i = 0; i < 16 && !evicted; i++) {
-        CN_CHECK(buf_clean_step(bt_test_pool(test), 64) == CN_OK);
+        buf_clean_step(bt_test_pool(test), 64);
         evicted = buf_test_evicts(bt_test_pool(test), loc.file, loc.lob.root.page_id);
     }
     CN_CHECK(evicted);
@@ -214,7 +215,8 @@ CN_TEST(u_tree_corruption_seen)
 static cn_status release_once(struct bt_test *test)
 {
     uint64_t epoch = buf_epoch(bt_test_pool(test), test->s.file.slot);
-    return bt_meta_release_step(&test->meta, test->s.sm, &test->s.edit, epoch - 2, nullptr, 0, 64, &test->wait);
+    return bt_meta_release_from(&test->meta, test->s.sm, &test->s.edit, epoch - 2, nullptr, 0, 64,
+                                &(struct bt_release_pos){0}, &test->wait);
 }
 
 static void lob_fail_body(void *arg, uint32_t, int *failed)
@@ -226,7 +228,7 @@ static void lob_fail_body(void *arg, uint32_t, int *failed)
     bt_tree tree;
     const struct fmt_tree_ref empty = {.leaf_kind = FMT_PAGE_LEAF_SLOTTED};
     bt_tree_init(&tree, &empty, TREE_ID, 0);
-    // A two-level large value, put in a tree, published and deleted: its KS_FREED row names it whole.
+    // A two-level large value is put in a tree, published and deleted. Its KS_FREED row names it whole.
     uint64_t owner = bt_test_owner(test);
     const struct lob_target target = {&test->ctx, &test->meta, test->s.sm, owner, test->s.file.slot};
     lob_loc loc;
@@ -240,7 +242,7 @@ static void lob_fail_body(void *arg, uint32_t, int *failed)
     CN_CHECK(bt_test_put(test, &tree, key, (cn_slice){val, (uint64_t)(out.p - val)}, BT_PUT_LOB) == CN_OK);
     CN_CHECK(bt_test_publish_owner(test, owner) == CN_OK);
     CN_CHECK(bt_test_del(test, &tree, key) == CN_OK);
-    // Pages copied beside it in a later epoch, released while the value is not.
+    // Pages copied beside it in a later epoch, which are released while the value is not.
     for (uint32_t id = 2; id < 40; id++)
         CN_CHECK(bt_test_put(test, &tree, bt_test_key(kbuf, id, 0, 0), (cn_slice){bytes, 900}, BT_PUT_UPSERT) == CN_OK);
     bt_test_publish(test);
@@ -249,7 +251,7 @@ static void lob_fail_body(void *arg, uint32_t, int *failed)
     CN_CHECK(buf_flush_gen(pool, test->s.file.slot, buf_epoch(pool, test->s.file.slot) - 1) == CN_OK);
     uint64_t rows = 0, lobs = 0, records = sm_corruption_mark(test->s.sm);
     CN_CHECK(bt_test_freed(test, &rows, &lobs) == CN_OK && lobs == 1 && rows > 1);
-    // The index page fails to read once, then reads flipped: each step skips the value without halting.
+    // The index page fails to read once, then reads flipped. Each step skips the value without halting.
     CN_CHECK(buf_test_evicts(pool, test->s.file.slot, loc.lob.root.page_id));
     read_fails(false);
     CN_CHECK(release_once(test) == CN_OK);

@@ -14,11 +14,14 @@ void cli_dot_parse(char *line, struct cli_dot *out)
         const char *name;
         uint32_t kind;
     } names[] = {
-        {"help", CLI_DOT_HELP},     {"param", CLI_DOT_PARAM},     {"params", CLI_DOT_PARAMS},
-        {"run", CLI_DOT_RUN},       {"format", CLI_DOT_FORMAT},   {"language", CLI_DOT_LANGUAGE},
-        {"timer", CLI_DOT_TIMER},   {"memory", CLI_DOT_MEMORY},   {"open", CLI_DOT_OPEN},
-        {"read", CLI_DOT_READ},     {"quit", CLI_DOT_QUIT},       {"templates", CLI_DOT_TEMPLATES},
-        {"schema", CLI_DOT_SCHEMA}, {"grammar", CLI_DOT_GRAMMAR}, {"output", CLI_DOT_OUTPUT},
+        {"help", CLI_DOT_HELP},     {"param", CLI_DOT_PARAM},
+        {"params", CLI_DOT_PARAMS}, {"run", CLI_DOT_RUN},
+        {"format", CLI_DOT_FORMAT}, {"language", CLI_DOT_LANGUAGE},
+        {"timer", CLI_DOT_TIMER},   {"memory", CLI_DOT_MEMORY},
+        {"open", CLI_DOT_OPEN},     {"read", CLI_DOT_READ},
+        {"quit", CLI_DOT_QUIT},     {"templates", CLI_DOT_TEMPLATES},
+        {"schema", CLI_DOT_SCHEMA}, {"grammar", CLI_DOT_GRAMMAR},
+        {"output", CLI_DOT_OUTPUT}, {"operation", CLI_DOT_OPERATION},
     };
     char *p = line;
     while (dot_blank(*p)) p++;

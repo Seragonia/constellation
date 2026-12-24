@@ -6,7 +6,7 @@
 #include "tmp/tmp_test.h"
 #include "val_lit.h"
 
-/* Every value the decoder reads encodes back to the bytes it was read from. */
+/* Every value that the decoder reads encodes back to the bytes it was read from. */
 CN_TEST(u_val_encode)
 {
     static const char *const texts[] = {
@@ -56,7 +56,7 @@ CN_TEST(u_val_encode)
             printf("  %s: %d\n", texts[i], (int)status);
         CN_CHECK(status == CN_OK && sink.len == len && memcmp(got, want, len) == 0);
     }
-    // Values the decoder refuses, an inline value's length, a large value, and a sink error.
+    // Values that the decoder refuses, the length of an inline value, a large value, and a sink error.
     static uint8_t long_text[2 * FMT_INLINE_VALUE_MAX];
     memset(long_text, 'a', sizeof long_text);
     struct test_sink sink = test_sink_of(got, sizeof got);
@@ -113,14 +113,14 @@ static void builder_body(void *arg, uint32_t, int *failed)
     CN_CHECK(val_src_open(&src, &reader, &out, &test->ctx) == CN_OK && src.len == 5);
     CN_CHECK(src.read_at(&src, 4, piece, 4, &n) == CN_OK && n == 1 && piece[0] == 'z');
     CN_CHECK(src.read_at(&src, 5, piece, 4, &n) == CN_OK && n == 0);
-    // Kept past the turn: the value moves to the caller's bytes and the worker holds no pin.
+    // Kept past the turn: the value moves to the bytes of the caller, and the worker holds no pin.
     static uint8_t kept[FMT_INLINE_VALUE_MAX];
     CN_CHECK(buf_pins_held(test->ctx.pool) == 1);
     val_builder_keep(&builder, &out, kept);
     CN_CHECK(buf_pins_held(test->ctx.pool) == 0);
     CN_CHECK(out.u.s.ptr == kept && out.u.s.len == 5 && memcmp(kept, "ab\xC3\xA9z", 5) == 0);
     val_builder_close(&builder);
-    // A list from item encodings split across appends; its count comes from the items.
+    // A list from item encodings split across appends. Its count comes from the items.
     static uint8_t items[64];
     uint32_t first = 0;
     uint32_t second = 0;
@@ -156,7 +156,7 @@ static void builder_body(void *arg, uint32_t, int *failed)
     CN_CHECK(val_items_next(&rows, &object, &flag) == CN_EOF);
     val_builder_close(&builder);
     lob_drop_temp(&test->ctx, (const lob_loc *)(const void *)out.u.raw);
-    // Broken content, an inline value's length, other tags; the page is freed every time.
+    // Broken content, the length of an inline value, and other tags. The page is freed every time.
     CN_CHECK(val_builder_init(&builder, &test->ctx, FMT_TAG_STRING) == CN_OK);
     CN_CHECK(val_builder_append(&builder, (cn_slice){(const uint8_t *)"\xC3", 1}) == CN_OK);
     CN_CHECK(val_builder_finish(&builder, &out) == CN_ERR_ARGUMENT && out.tag == 0);
@@ -183,7 +183,8 @@ static void builder_body(void *arg, uint32_t, int *failed)
     CN_CHECK(val_builder_finish(&builder, &out) == CN_OK && large_is(&out, FMT_TAG_IRI, FMT_INLINE_VALUE_MAX + 1));
     val_builder_close(&builder);
     lob_drop_temp(&test->ctx, (const lob_loc *)(const void *)out.u.raw);
-    // A string of 3-byte runs "a\xC3\xA9" in 7-byte pieces: characters split by appends and by the check's window.
+    // A string of 3-byte runs "a\xC3\xA9" in 7-byte pieces: its characters are split by appends and by the window of
+    // the check.
     static uint8_t text[3 * 3334];
     for (uint32_t i = 0; i < sizeof text; i += 3) memcpy(text + i, "a\xC3\xA9", 3);
     CN_CHECK(val_builder_init(&builder, &test->ctx, FMT_TAG_STRING) == CN_OK);
@@ -214,7 +215,7 @@ static void builder_body(void *arg, uint32_t, int *failed)
     CN_CHECK(val_builder_append(&builder, (cn_slice){text, 2000}) == CN_OK);
     CN_CHECK(val_builder_finish(&builder, &out) == CN_ERR_ARGUMENT);
     val_builder_close(&builder);
-    // A large list: its value is the head after the tag, then the items; a cut last item is refused.
+    // A large list: its value is the head after the tag, then the items. A cut last item is refused.
     static uint8_t list[200 * 9 + 4];
     uint32_t item = 0;
     CN_CHECK(lit_encode("123456789012", list, 9, &item) && item == 9);
@@ -244,7 +245,7 @@ static void builder_body(void *arg, uint32_t, int *failed)
     CN_CHECK(val_builder_append(&builder, (cn_slice){wide, sizeof wide}) == CN_OK);
     CN_CHECK(val_builder_finish(&builder, &out) == CN_ERR_ARGUMENT);
     val_builder_close(&builder);
-    // An unfinished large value is dropped at close.
+    // An unfinished large value, discarded at close.
     CN_CHECK(val_builder_init(&builder, &test->ctx, FMT_TAG_BYTES) == CN_OK);
     CN_CHECK(val_builder_append(&builder, (cn_slice){text, sizeof text}) == CN_OK);
     val_builder_close(&builder);
@@ -307,8 +308,8 @@ static cn_status slice_read(const struct base_src *src, uint64_t off, uint8_t *d
     return CN_OK;
 }
 
-/* The decimal text parsed into an encoded builder and finished: a small one prints back the same, a large one holds
- * the encoding the parser writes, after its tag. */
+/* The decimal text is parsed into an encoded builder and finished: a small one prints back the same, and a large one
+ * holds the encoding that the parser writes, after its tag. */
 static bool decimal_round_trip(struct tmp_test *test, const char *text, uint64_t len, bool large)
 {
     static uint8_t printed[8192], stored[8192];
@@ -353,7 +354,7 @@ static void encoded_body(void *arg, uint32_t, int *failed)
     static char digits[3001];
     for (uint32_t i = 0; i < 3000; i++) digits[i] = (char)('1' + i % 9);
     CN_CHECK(decimal_round_trip(test, digits, 3000, true));
-    // A limb of 10^9 is refused, inline and large.
+    // A limb of 10^9 is refused, both inline and large.
     static const uint8_t bad[] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x00, 0xCA, 0x9A, 0x3B};
     CN_CHECK(val_builder_init_encoded(&builder, &test->ctx, FMT_TAG_DECIMAL) == CN_OK);
     CN_CHECK(val_builder_append(&builder, (cn_slice){bad, sizeof bad}) == CN_OK);
@@ -383,8 +384,8 @@ static void encoded_body(void *arg, uint32_t, int *failed)
         body_len[level] = (uint32_t)inner;
         uint8_t head[24];
         base_wcursor cur = {head, head + sizeof head};
-        CN_CHECK(fmt_value_head_encode(&(struct fmt_value_head){.count = 1, .byte_len = inner, .tag = FMT_TAG_LIST},
-                                       &cur));
+        CN_CHECK(
+            fmt_value_head_encode(&(struct fmt_value_head){.count = 1, .byte_len = inner, .tag = FMT_TAG_LIST}, &cur));
         inner += (uint64_t)(cur.p - head);
     }
     CN_CHECK(val_builder_init_encoded(&builder, &test->ctx, FMT_TAG_LIST) == CN_OK);
@@ -400,7 +401,7 @@ static void encoded_body(void *arg, uint32_t, int *failed)
     CN_CHECK(val_builder_finish(&builder, &out) == CN_OK && encoded_is(&out, FMT_TAG_LIST, inner - 1));
     val_builder_close(&builder);
     lob_drop_temp(&test->ctx, (const lob_loc *)(const void *)out.u.raw);
-    // Tags without a body take no encoded builder.
+    // Tags without body use no encoded builder.
     CN_CHECK(val_builder_init_encoded(&builder, &test->ctx, FMT_TAG_PROPERTY) == CN_ERR_TYPE);
     val_builder_close(&builder);
     CN_CHECK(val_builder_init_encoded(&builder, &test->ctx, FMT_TAG_INTEGER) == CN_ERR_TYPE);
@@ -417,8 +418,8 @@ CN_TEST(u_val_builder_encoded)
     tmp_test_stop(&test);
 }
 
-/* A temp large value of what u.s holds of a value of inner_tag, as val_builder writes one: a string, bytes or IRI
- * after its length. */
+/* A temp large value of what u.s holds of a value of inner_tag, as val_builder writes one: a string, bytes or IRI after
+ * its length. */
 static val_ref large_of(struct tmp_test *test, uint8_t inner_tag, cn_slice content)
 {
     struct lob_writer writer;
@@ -446,8 +447,8 @@ static struct val_ctx large_ctx;
 static uint8_t left_key[3 << 16];
 static uint8_t right_key[3 << 16];
 
-/* In every mode: the key status and bytes of twin, and val_equal and val_compare against other answering as twin's
- * do, on either side and with large on both. */
+/* In every mode, large has the key status and bytes of twin, and val_equal and val_compare against other answer as
+ * those of twin do, on either side and with large on both. */
 static bool same_as(struct tmp_test *test, const val_ref *large, const val_ref *twin, const val_ref *other)
 {
     const val_ref *got[3][2] = {{large, other}, {other, large}, {large, large}};
@@ -483,7 +484,7 @@ static bool twin(struct tmp_test *test, const val_ref *value, const char *other)
     return same;
 }
 
-/* A large value holding content is corrupt to val_key and to val_compare against itself in mode. */
+/* A large value that holds content is corrupt to val_key and to val_compare against itself in mode. */
 static bool broken(struct tmp_test *test, uint8_t mode, uint8_t tag, cn_slice content)
 {
     val_ref large = large_of(test, tag, content);
@@ -519,8 +520,8 @@ static void put_leb(uint8_t *out, uint32_t *len, uint64_t value)
     *len = (uint32_t)(cur.p - out);
 }
 
-/* A list of n copies of the string text; its key is the list rank, each item's key after an item mark, then the end
- * mark. */
+/* A list of n copies of the string text. Its key is the list rank, the key of each item after an item mark, then the
+ * end mark. */
 static void long_list(struct long_value *out, uint32_t n, const char *text)
 {
     static uint8_t item[FMT_INLINE_VALUE_MAX];
@@ -543,8 +544,8 @@ static void long_list(struct long_value *out, uint32_t n, const char *text)
     put_bytes(out->key, &out->key_len, (const uint8_t[]){0x00}, 1);
 }
 
-/* A map of n keys k00000 up, each to 7; its key is the map rank, each key escaped after an item mark with its value's
- * key, then the end mark. */
+/* A map of n keys k00000 up, each to 7. Its key is the map rank, each key escaped after an item mark with the key of
+ * its value, then the end mark. */
 static void long_map(struct long_value *out, uint32_t n)
 {
     uint8_t number[16];
@@ -573,7 +574,7 @@ static void long_map(struct long_value *out, uint32_t n)
     put_bytes(out->key, &out->key_len, (const uint8_t[]){0x00}, 1);
 }
 
-/* A path of n steps around one loop; its key is the key of no step with the step's key part repeated n times. */
+/* A path of n steps around one loop. Its key is the key of no step with the key part of the step repeated n times. */
 static void long_path(struct long_value *out, uint32_t n)
 {
     uint8_t none_key[256];
@@ -595,8 +596,8 @@ static void long_path(struct long_value *out, uint32_t n)
     put_bytes(out->key, &out->key_len, none_key + none_len - 1, 1);
 }
 
-/* A value past 100 KB keys as built, equals a copy, sorts after its twin one item shorter, and is skipped whole against
- * a string. */
+/* A value past 100 KB keys as built, equals a copy, sorts after its twin that is one item shorter, and is skipped whole
+ * against a string. */
 static bool long_pair(struct tmp_test *test, uint8_t tag, const struct long_value *value,
                       const struct long_value *shorter)
 {
@@ -628,7 +629,7 @@ static void large_body(void *arg, uint32_t, int *failed)
     struct tmp_test *test = arg;
     large_ctx.zones = val_tz_table();
     large_ctx.pool = test->ctx.pool;
-    // Every kind a large value holds, short enough for an inline twin, against itself and a value just after it.
+    // Every kind that a large value holds, short enough for an inline twin, against itself and a value just after it.
     static const char *const pairs[][2] = {
         {"'a\\0b'", "'a\\0c'"},
         {"b'x\\0y'", "b'x\\0z'"},
@@ -667,7 +668,7 @@ static void large_body(void *arg, uint32_t, int *failed)
     long_list(&value, 9000, "'abcdefghij'");
     long_list(&shorter, 8999, "'abcdefghij'");
     CN_CHECK(long_pair(test, FMT_TAG_LIST, &value, &shorter));
-    // Items near an inline value's length, so the window refills before most items.
+    // Items close to the length of an inline value, so the window refills before most items.
     static char wide[1000];
     memset(wide, 'b', sizeof wide);
     wide[0] = '\'';
@@ -679,7 +680,7 @@ static void large_body(void *arg, uint32_t, int *failed)
     long_map(&value, 7000);
     long_map(&shorter, 6999);
     CN_CHECK(long_pair(test, FMT_TAG_MAP, &value, &shorter));
-    // The longer map's last value is null, so against the shorter one the relation is null, as for inline maps.
+    // The last value of the longer map is null, so against the shorter one the relation is null, as for inline maps.
     long_map(&value, 7000);
     uint32_t number_len = (value.len - 5) / 7000 - 7;
     value.len -= number_len - 1;
@@ -703,10 +704,10 @@ static void large_body(void *arg, uint32_t, int *failed)
     long_path(&value, 1800);
     long_path(&shorter, 1799);
     CN_CHECK(long_pair(test, FMT_TAG_PATH, &value, &shorter));
-    // Content that breaks its layout: map keys out of order or twice near the end, a key that is not UTF-8, a list's
-    // byte length, a byte after the last item or step, a long item or key that passes its container's end, a key
-    // length that starts in a long map and ends past it, a string length that disagrees with its content, a decimal's
-    // sign, a literal with a byte after its direction.
+    // Content that breaks its layout: map keys out of order or twice near the end, a key that is not UTF-8, the byte
+    // length of a list, a byte after the last item or step, a long item or key that passes the end of its container, a
+    // key length that starts in a long map and ends past it, a string length that disagrees with its content, the sign
+    // of a decimal, and a literal with a byte after its direction.
     static const char *const swaps[][2] = {{"k06998", "k99999"}, {"k06999", "k06998"}};
     for (uint32_t i = 0; i < 2; i++) {
         long_map(&value, 7000);
@@ -778,7 +779,7 @@ static void large_body(void *arg, uint32_t, int *failed)
     CN_CHECK(tmp_test_balanced(test, 0));
 }
 
-/* Large values of every kind key and compare as their inline twins, past 100 KB too; broken content is corrupt. */
+/* Large values of every kind key and compare as their inline twins, past 100 KB too. Broken content is corrupt. */
 CN_TEST(s_val_large)
 {
     static struct tmp_test test;
@@ -788,8 +789,8 @@ CN_TEST(s_val_large)
     tmp_test_stop(&test);
 }
 
-/* Reads every item of value: a map's keys k00000 up each to 7, or a list's integers from base up. The count, or
- * UINT32_MAX at the first item that differs. */
+/* Reads every item of value: the keys k00000 up of a map, each to 7, or the integers of a list from base up. Returns
+ * the count, or UINT32_MAX at the first item that differs. */
 static uint32_t items_read(struct tmp_test *test, const val_ref *value, bool keys, int64_t base)
 {
     static struct val_items items;
@@ -816,7 +817,7 @@ static void items_body(void *arg, uint32_t, int *failed)
     static struct val_items items;
     val_ref key;
     val_ref item;
-    // Inline: a list, a map, and a nested container that comes whole.
+    // Inline: list, map, container, nested, whole.
     val_ref list = lit("[0, 1, 2]");
     val_ref map = lit("{k00000: 7, k00001: 7}");
     CN_CHECK(items_read(test, &list, false, 0) == 3 && items_read(test, &map, true, 0) == 2);
@@ -876,7 +877,7 @@ static void leb_put(uint8_t *out, uint64_t *len, uint64_t value)
     *len = (uint64_t)(cur.p - out);
 }
 
-/* The rank byte a value's key starts with. */
+/* Rank byte of value's key start. */
 static uint8_t rank_of(const char *text)
 {
     uint8_t key[16];
@@ -905,7 +906,7 @@ static bool string_append(struct val_builder *builder, uint64_t n, uint8_t last)
     return true;
 }
 
-/* That string's key: its rank, its bytes, then 0x00 0x00. */
+/* The key of that string: its rank, its bytes, then 0x00 0x00. */
 static void string_key(uint8_t *key, uint64_t *len, uint64_t n, uint8_t last)
 {
     key[(*len)++] = rank_of("'a'");
@@ -940,7 +941,7 @@ static void key_append(struct val_builder *builder, const char *name, uint8_t *k
     key[(*key_len)++] = 0;
 }
 
-/* A list of three 50 KB strings ending in last, last + 1 and last + 2, and its key. */
+/* A list of three 50 KB strings that end in last, last + 1 and last + 2, and its key. */
 static void three_texts(struct tmp_test *test, uint8_t last, val_ref *out, uint64_t *key_len, int *failed)
 {
     struct val_builder builder;
@@ -990,8 +991,8 @@ static void huge_map(struct tmp_test *test, uint8_t last, val_ref *out, uint64_t
     val_builder_close(&builder);
 }
 
-/* A map of four 1,530-byte keys, each to a 10-byte string: the first key sits in the window, the others run past its
- * end. */
+/* A map of four 1,530-byte keys, each to a 10-byte string: the first key sits in the window, and the others run past
+ * its end. */
 static void long_keys(struct tmp_test *test, val_ref *out, int *failed)
 {
     static uint8_t entry[1532 + 12];
@@ -1011,7 +1012,7 @@ static void long_keys(struct tmp_test *test, val_ref *out, int *failed)
     val_builder_close(&builder);
 }
 
-/* A decimal item of n limbs, the top one top and the others low. */
+/* A decimal item of n limbs, where the top one is top and the others are low. */
 static void decimal_put(uint8_t *out, uint32_t *len, uint32_t n, uint32_t low, uint32_t top)
 {
     put_bytes(out, len, (const uint8_t[]){FMT_TAG_DECIMAL, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 10);
@@ -1024,7 +1025,7 @@ static void decimal_put(uint8_t *out, uint32_t *len, uint32_t n, uint32_t low, u
     }
 }
 
-/* What a builder of kind tag holding bytes finishes with. */
+/* What a builder of kind tag that holds bytes finishes with. */
 static cn_status built(struct tmp_test *test, uint8_t tag, const uint8_t *bytes, uint32_t len)
 {
     struct val_builder builder;
@@ -1058,7 +1059,7 @@ static bool text_is(const struct val_items *items, uint64_t n, uint8_t last, uin
     return off == n;
 }
 
-/* Reads a string's whole content through a reader. */
+/* Reads the whole content of a string through a reader. */
 static uint64_t read_all(struct tmp_test *test, const val_ref *value)
 {
     struct val_reader reader;
@@ -1141,8 +1142,8 @@ static void long_items_body(void *arg, uint32_t, int *failed)
     large_drop(test, &map);
     large_drop(test, &copy);
     large_drop(test, &other);
-    // Two long decimals in one list each read their own limbs; a limb of 10^9, a literal's direction past right to
-    // left and long map keys out of order are refused.
+    // Two long decimals in one list each read their own limbs. A limb of 10^9, a literal's direction past right to left
+    // and long map keys out of order are refused.
     static uint8_t built_items[4000];
     uint32_t used = 0;
     decimal_put(built_items, &used, 301, 0, 1);
@@ -1178,8 +1179,8 @@ static void long_items_body(void *arg, uint32_t, int *failed)
     struct val_builder many;
     CN_CHECK(val_builder_init(&many, &test->ctx, FMT_TAG_MAP) == CN_OK);
     for (uint32_t i = 0; i < 300; i++) {
-        const uint8_t entry[6] = {3, (uint8_t)('0' + i / 100), (uint8_t)('0' + i / 10 % 10), (uint8_t)('0' + i % 10),
-                                  FMT_TAG_STRING, 0};
+        const uint8_t entry[6] = {
+            3, (uint8_t)('0' + i / 100), (uint8_t)('0' + i / 10 % 10), (uint8_t)('0' + i % 10), FMT_TAG_STRING, 0};
         CN_CHECK(val_builder_append(&many, (cn_slice){entry, sizeof entry}) == CN_OK);
     }
     CN_CHECK(val_builder_finish(&many, &map) == CN_OK && map.tag == FMT_TAG_LOB_REF);
@@ -1189,8 +1190,8 @@ static void long_items_body(void *arg, uint32_t, int *failed)
         CN_CHECK(val_items_next(&items, &key, &item) == CN_OK && key.u.s.len == 3 && item.tag == FMT_TAG_STRING);
     CN_CHECK(val_items_next(&items, &key, &item) == CN_EOF);
     large_drop(test, &map);
-    // At 04's threshold: 999 encoded bytes after the tag stay inline, 1,000 and 3,010 are large, each the encoding
-    // after its tag, and a large string written so reads back.
+    // At 04's threshold: 999 encoded bytes after the tag stay inline, while 1,000 and 3,010 are large, each being the
+    // encoding after its tag. A large string written this way reads back.
     static const uint64_t sizes[] = {997, 998, 3008};
     for (uint32_t i = 0; i < 3; i++) {
         struct val_builder builder;
@@ -1228,8 +1229,8 @@ CN_TEST(s_val_long_items)
     tmp_test_stop(&test);
 }
 
-/* Lists nested depth deep: each level holds width items from item, its child at child_at among them, and the innermost
- * one a string of leaf bytes ending in last when leaf is not 0. */
+/* Lists nested depth deep: each level holds width items from item, with its child at child_at among them, and the
+ * innermost one holds a string of leaf bytes that ends in last when leaf is not 0. */
 struct nest {
     uint32_t depth;
     uint32_t width;
@@ -1258,7 +1259,7 @@ static void item_put(const struct nest *nest, uint32_t level, uint32_t index, ui
     *key_len += lit_key(&value, big_want + *key_len, 64);
 }
 
-/* Writes the nest into big_value as a large list's content and its key into big_want. */
+/* Writes the nest into big_value as the content of a large list, and its key into big_want. */
 static val_ref nest_of(struct tmp_test *test, const struct nest *nest, uint64_t *key_len)
 {
     static uint64_t bodies[1024];
@@ -1316,7 +1317,7 @@ static val_ref alternating(uint32_t level, uint32_t, uint8_t variant)
     return null ? (val_ref){.tag = FMT_TAG_NULL} : (val_ref){.tag = FMT_TAG_INTEGER, .u.i = variant % 3 + 1};
 }
 
-/* Page fixes of keying value, 0 unless the key matches big_want. */
+/* The page fixes of keying value, or 0 unless the key matches big_want. */
 static uint64_t key_fixes(struct tmp_test *test, const val_ref *value, uint64_t want_len)
 {
     struct buf_stats before;
@@ -1336,7 +1337,7 @@ static void deep_body(void *arg, uint32_t, int *failed)
     int8_t ord = 0;
     uint8_t rel = 0;
     large_ctx.pool = test->ctx.pool;
-    // 200 deep around a 5 KB string: keyed, equal to a copy, ordered by the string's last byte.
+    // 200 deep around a 5 KB string: keyed, equal to a copy, ordered by the last byte of the string.
     struct nest chain = {.depth = 200, .width = 1, .leaf = 5000, .last = 'q', .item = counted};
     val_ref deep = nest_of(test, &chain, &key_len);
     CN_CHECK(key_fixes(test, &deep, key_len) > 0);
@@ -1390,5 +1391,52 @@ CN_TEST(s_val_deep)
     CN_CHECK(tmp_test_start(&test, 1, 0) == CN_OK);
     test.ctx.runtime = test.base.runtime;
     CN_CHECK(buf_test_run(&test.base, 1, deep_body, &test));
+    tmp_test_stop(&test);
+}
+
+extern uint32_t val_test_refuse;
+
+/* A builder refused a page anywhere: the refusal once, then the end of the statement, never a value with a hole. */
+static void refused_body(void *arg, uint32_t, int *failed)
+{
+    enum : uint32_t { PIECE = 400, PIECES = 6 };
+    struct tmp_test *test = arg;
+    static uint8_t text[PIECE];
+    memset(text, 'a', sizeof text);
+    uint32_t ended = 0;
+    bool refused = true;
+    for (uint32_t at = 1; refused; at++) {
+        struct val_builder builder;
+        val_ref out = {0};
+        val_test_refuse = 0;
+        CN_CHECK(val_builder_init(&builder, &test->ctx, FMT_TAG_STRING) == CN_OK);
+        val_test_refuse = at;
+        cn_status status = CN_OK;
+        for (uint32_t i = 0; i < PIECES && status == CN_OK; i++) {
+            status = val_builder_append(&builder, (cn_slice){text, PIECE});
+            if (status == CN_ERR_NO_FRAME) status = val_builder_append(&builder, (cn_slice){text, PIECE});
+        }
+        if (status == CN_OK) status = val_builder_finish(&builder, &out);
+        if (status == CN_ERR_NO_FRAME) status = val_builder_finish(&builder, &out);
+        refused = val_test_refuse == 0;
+        CN_CHECK(refused ? status == CN_ERR_MEMORY_LIMIT : status == CN_OK);
+        ended += refused;
+        val_test_refuse = 0;
+        val_builder_close(&builder);
+        if (status == CN_OK) {
+            CN_CHECK(large_is(&out, FMT_TAG_STRING, PIECE * PIECES));
+            lob_drop_temp(&test->ctx, (const lob_loc *)(const void *)out.u.raw);
+        }
+    }
+    CN_CHECK(ended > PIECES);
+    CN_CHECK(tmp_test_balanced(test, 0));
+}
+
+CN_TEST(u_val_builder_refused)
+{
+    static struct tmp_test test;
+    CN_CHECK(tmp_test_start(&test, 1, 0) == CN_OK);
+    test.ctx.runtime = test.base.runtime;
+    CN_CHECK(buf_test_run(&test.base, 1, refused_body, &test));
     tmp_test_stop(&test);
 }

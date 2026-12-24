@@ -3,7 +3,7 @@
 
 #include "alg_internal.h"
 
-/* bfs and khop: levels from the sources; rows of level L are unit L. */
+/* bfs and khop: levels from the sources. The rows of level L are unit L. */
 
 enum : uint8_t { BFS_SEED, BFS_EMIT, BFS_EXPAND };
 
@@ -25,6 +25,8 @@ static cn_status bfs_plan_common(struct alg_run *run, struct alg_estimate *out, 
     const char *names[] = {opt};
     CN_TRY(alg_opts_check(core, names, 1));
     CN_TRY(alg_opt_u64(core, opt, def, &bfs->max_level));
+    // A bounded search may read few nodes.
+    if (bfs->max_level == UINT64_MAX) alg_want_adjacency(core, core->args.dir, ALG_W_ANY);
     out->state_bytes = 16 * core->est_nodes;
     out->page_reads_per_pass = core->est_rels;
     out->passes = 1;
@@ -47,9 +49,8 @@ static cn_status bfs_start(struct alg_run *run)
 {
     struct alg_core *core = alg_core_of(run);
     struct bfs *bfs = alg_self(run);
-    uint64_t n = core->n_nodes;
-    CN_TRY(alg_state_array(run, &bfs->level, n, 8, true));
-    CN_TRY(alg_state_array(run, &bfs->order, n, 8, true));
+    CN_TRY(alg_state_array(run, &bfs->level, 8, true));
+    CN_TRY(alg_state_array(run, &bfs->order, 8, true));
     if (!core->all_sources) CN_TRY(alg_sources(run, &bfs->seeds, &bfs->n_seeds));
     bfs->phase = BFS_SEED;
     return CN_OK;
@@ -85,7 +86,7 @@ static cn_status bfs_step(struct alg_run *run, struct sch_wait_desc *wait, bool 
             if (bfs->lo + bfs->at < bfs->hi) {
                 uint64_t rank = 0;
                 CN_TRY(alg_get_u64(&bfs->order, bfs->lo + bfs->at, &rank));
-                val_ref row[2] = {{0}, alg_int_value((int64_t)bfs->level_no)};
+                val_ref row[2] = {{0}, val_int((int64_t)bfs->level_no)};
                 CN_TRY(alg_node_value(core, rank, &row[0]));
                 bfs->at++;
                 ALG_EMIT(run, row, 2);
@@ -135,29 +136,29 @@ static cn_status bfs_step(struct alg_run *run, struct sch_wait_desc *wait, bool 
 static const struct func_column level_cols[] = {ALG_COL("node", FMT_TAG_NODE, false),
                                                 ALG_COL("level", FMT_TAG_INTEGER, false)};
 
-const struct alg_desc alg_bfs = {"bfs", 2, ALG_EXACT, level_cols, 2, sizeof(struct bfs), bfs_plan, bfs_start, bfs_step};
-const struct alg_desc alg_khop = {"khop",    2,         ALG_EXACT, level_cols, 2, sizeof(struct bfs),
-                                  khop_plan, bfs_start, bfs_step};
+const struct alg_desc alg_bfs = {"bfs", 2, 0, level_cols, 2, sizeof(struct bfs), bfs_plan, bfs_start, bfs_step};
+const struct alg_desc alg_khop = {"khop", 2, 0, level_cols, 2, sizeof(struct bfs), khop_plan, bfs_start, bfs_step};
 
-/* A Dijkstra queue entry: the non-negative distance's bits and the rank, big-endian, so memcmp is the order. */
+/* A Dijkstra queue entry: the bits of the non-negative distance, then the rank, both big-endian, so memcmp gives the
+ * order. */
 static void pq_entry(uint8_t out[16], double dist, uint64_t rank)
 {
     uint64_t bits = 0;
     memcpy(&bits, &dist, 8);
-    alg_be64(out, bits);
-    alg_be64(out + 8, rank);
+    base_put_be64(out, bits);
+    base_put_be64(out + 8, rank);
 }
 
 static void pq_entry_read(const uint8_t bytes[16], double *dist, uint64_t *rank)
 {
-    uint64_t bits = alg_rd_be64(bytes);
+    uint64_t bits = base_be64(bytes);
     memcpy(dist, &bits, 8);
-    *rank = alg_rd_be64(bytes + 8);
+    *rank = base_be64(bytes + 8);
 }
 
-/* sssp: Dijkstra for non-negative weights, Bellman-Ford when a weight is negative; one unit. */
+/* sssp: Dijkstra for non-negative weights, Bellman-Ford when a weight is negative. One unit. */
 
-enum : uint8_t { SSSP_CHECK, SSSP_DIJKSTRA, SSSP_BF, SSSP_CYCLE, SSSP_EMIT };
+enum : uint8_t { SSSP_DIJKSTRA, SSSP_BF, SSSP_CYCLE, SSSP_EMIT };
 
 struct sssp_elem {
     double dist;
@@ -171,16 +172,16 @@ struct sssp {
     uint64_t source, cur, at, round, last_changed;
     double cur_d;
     uint8_t phase;
-    bool it_open, changed, negative;
+    bool it_open, changed;
 };
 
-// cppcheck-suppress constParameterCallback ; the alg_desc plan signature
 static cn_status sssp_plan(struct alg_run *run, struct alg_estimate *out)
 {
     struct alg_core *core = alg_core_of(run);
     CN_TRY(alg_opts_check(core, nullptr, 0));
     if (core->all_sources || core->n_sources != 1)
         return alg_fail(core, CN_ERR_ARGUMENT, "sssp needs exactly one source");
+    alg_want_adjacency(core, core->args.dir, ALG_W_ANY);
     out->state_bytes = 16 * core->est_nodes;
     out->page_reads_per_pass = core->est_rels;
     out->passes = 1;
@@ -193,10 +194,10 @@ static cn_status sssp_start(struct alg_run *run)
     struct alg_core *core = alg_core_of(run);
     struct sssp *sssp = alg_self(run);
     CN_TRY(alg_source_rank(core, 0, &sssp->source));
-    CN_TRY(alg_state_array(run, &sssp->dist, core->n_nodes, sizeof(struct sssp_elem), false));
+    CN_TRY(alg_state_array(run, &sssp->dist, sizeof(struct sssp_elem), false));
     const struct sssp_elem src = {0.0, UINT64_MAX};
     CN_TRY(alg_set(&sssp->dist, sssp->source, &src));
-    sssp->phase = core->args.weight_prop != 0 ? SSSP_CHECK : SSSP_DIJKSTRA;
+    sssp->phase = core->adj_negative ? SSSP_BF : SSSP_DIJKSTRA;
     if (sssp->phase == SSSP_DIJKSTRA) {
         uint8_t entry[16];
         CN_TRY(alg_state_pq(run, &sssp->pq, 16));
@@ -206,7 +207,7 @@ static cn_status sssp_start(struct alg_run *run)
     return CN_OK;
 }
 
-/* Relaxes from -> to; ties go to the smaller predecessor. */
+/* Relaxes from -> to. Ties go to the smaller predecessor. */
 static cn_status sssp_relax(struct sssp *sssp, uint64_t from, double from_d, uint64_t dest, double wgt, bool *improved)
 {
     *improved = false;
@@ -223,38 +224,6 @@ static cn_status sssp_relax(struct sssp *sssp, uint64_t from, double from_d, uin
         const struct sssp_elem next = {next_d, from + 1};
         return alg_set(&sssp->dist, dest, &next);
     }
-    return CN_OK;
-}
-
-static cn_status sssp_all_edges(struct alg_run *run, struct sssp *sssp)
-{
-    if (sssp->it_open) return CN_OK;
-    sssp->it_open = true;
-    return alg_edges_open(run, &sssp->it, UINT64_MAX, ALG_DIR_OUT);
-}
-
-static cn_status sssp_check(struct alg_run *run, struct sssp *sssp, struct sch_wait_desc *wait)
-{
-    struct alg_core *core = alg_core_of(run);
-    CN_TRY(sssp_all_edges(run, sssp));
-    struct alg_edge edge;
-    cn_status status = alg_edges_next(&sssp->it, wait, &edge);
-    if (status == CN_EOF) {
-        alg_edges_close(&sssp->it);
-        sssp->it_open = false;
-        sssp->phase = sssp->negative ? SSSP_BF : SSSP_DIJKSTRA;
-        if (!sssp->negative) {
-            uint8_t entry[16];
-            CN_TRY(alg_state_pq(run, &sssp->pq, 16));
-            pq_entry(entry, 0.0, sssp->source);
-            CN_TRY(pc_pq_push(&sssp->pq, entry));
-        }
-        return CN_OK;
-    }
-    CN_TRY(status);
-    double wgt = 0;
-    CN_TRY(alg_weight_checked(core, &edge, ALG_W_ANY, &wgt));
-    if (wgt < 0) sssp->negative = true;
     return CN_OK;
 }
 
@@ -286,8 +255,7 @@ static cn_status sssp_dijkstra(struct alg_run *run, struct sssp *sssp, struct sc
         return CN_OK;
     }
     CN_TRY(status);
-    double wgt = 0;
-    CN_TRY(alg_weight_checked(core, &edge, ALG_W_NONNEG, &wgt));
+    double wgt = alg_edge_weight(&edge);
     bool improved = false;
     CN_TRY(sssp_relax(sssp, sssp->cur, sssp->cur_d, edge.dst, wgt, &improved));
     if (!improved) return CN_OK;
@@ -296,7 +264,7 @@ static cn_status sssp_dijkstra(struct alg_run *run, struct sssp *sssp, struct sc
     return pc_pq_push(&sssp->pq, entry);
 }
 
-/* One edge of a Bellman-Ford round over every relationship, in the run's direction. */
+/* One edge of a Bellman-Ford round, over every relationship in the run's direction. */
 static cn_status sssp_bf_edge(struct sssp *sssp, uint64_t from, uint64_t dest, double wgt)
 {
     struct sssp_elem elem;
@@ -314,7 +282,10 @@ static cn_status sssp_bf_edge(struct sssp *sssp, uint64_t from, uint64_t dest, d
 static cn_status sssp_bf(struct alg_run *run, struct sssp *sssp, struct sch_wait_desc *wait)
 {
     struct alg_core *core = alg_core_of(run);
-    CN_TRY(sssp_all_edges(run, sssp));
+    if (!sssp->it_open) {
+        CN_TRY(alg_edges_open(run, &sssp->it, UINT64_MAX, core->args.dir));
+        sssp->it_open = true;
+    }
     struct alg_edge edge;
     cn_status status = alg_edges_next(&sssp->it, wait, &edge);
     if (status == CN_EOF) {
@@ -332,15 +303,11 @@ static cn_status sssp_bf(struct alg_run *run, struct sssp *sssp, struct sch_wait
         return CN_OK;
     }
     CN_TRY(status);
-    double wgt = 0;
-    CN_TRY(alg_weight_checked(core, &edge, ALG_W_ANY, &wgt));
-    uint8_t dir = core->args.dir;
-    if (dir & ALG_DIR_OUT) CN_TRY(sssp_bf_edge(sssp, edge.src, edge.dst, wgt));
-    if (dir & ALG_DIR_IN) CN_TRY(sssp_bf_edge(sssp, edge.dst, edge.src, wgt));
-    return CN_OK;
+    return sssp_bf_edge(sssp, edge.src, edge.dst, alg_edge_weight(&edge));
 }
 
-/* A node changed in round n lies on or after a negative cycle: n steps back along predecessors land on it. */
+/* A node changed in round n lies on or after a negative cycle: going n steps back along the predecessors lands on the
+ * cycle. */
 static cn_status sssp_cycle(const struct alg_run *run, struct sssp *sssp)
 {
     struct alg_core *core = alg_core_of(run);
@@ -377,7 +344,6 @@ static cn_status sssp_step(struct alg_run *run, struct sch_wait_desc *wait, bool
     struct sssp *sssp = alg_self(run);
     while (!alg_tick(core)) {
         switch (sssp->phase) {
-        case SSSP_CHECK: CN_TRY(sssp_check(run, sssp, wait)); break;
         case SSSP_DIJKSTRA: CN_TRY(sssp_dijkstra(run, sssp, wait)); break;
         case SSSP_BF: CN_TRY(sssp_bf(run, sssp, wait)); break;
         case SSSP_CYCLE: CN_TRY(sssp_cycle(run, sssp)); break;
@@ -390,7 +356,7 @@ static cn_status sssp_step(struct alg_run *run, struct sch_wait_desc *wait, bool
             uint64_t rank = sssp->at++;
             CN_TRY(alg_get(&sssp->dist, rank, &cur));
             if (cur.pred == 0) break;
-            val_ref row[3] = {{0}, alg_float_value(cur.dist), alg_null_value()};
+            val_ref row[3] = {{0}, val_float(cur.dist), val_null()};
             CN_TRY(alg_node_value(core, rank, &row[0]));
             if (cur.pred != UINT64_MAX) CN_TRY(alg_node_value(core, cur.pred - 1, &row[2]));
             ALG_EMIT(run, row, 3);
@@ -403,11 +369,10 @@ static cn_status sssp_step(struct alg_run *run, struct sch_wait_desc *wait, bool
 static const struct func_column sssp_cols[] = {ALG_COL("node", FMT_TAG_NODE, false),
                                                ALG_COL("distance", FMT_TAG_FLOAT, false),
                                                ALG_COL("predecessor", FMT_TAG_NODE, true)};
-const struct alg_desc alg_sssp = {"sssp",    1,          ALG_EXACT, sssp_cols, 3, sizeof(struct sssp),
-                                  sssp_plan, sssp_start, sssp_step};
+const struct alg_desc alg_sssp = {"sssp", 1, 0, sssp_cols, 3, sizeof(struct sssp), sssp_plan, sssp_start, sssp_step};
 
-/* One source's traversal: breadth first in hops, or Dijkstra over float64 sums when weighted. Each element carries
- * the ordinal of the source that wrote it, so nothing is cleared between sources. */
+/* One source's traversal: breadth first in hops, or Dijkstra over float64 sums when weighted. Each element carries the
+ * ordinal of the source that wrote it, so nothing is cleared between sources. */
 struct trav {
     struct pc_array dist; /* stamp u64, distance f64 */
     struct pc_queue queue;
@@ -426,7 +391,7 @@ struct trav_elem {
 static cn_status trav_open(struct alg_run *run, struct trav *trav)
 {
     trav->weighted = alg_core_of(run)->args.weight_prop != 0;
-    return alg_state_array(run, &trav->dist, alg_node_count(run), sizeof(struct trav_elem), false);
+    return alg_state_array(run, &trav->dist, sizeof(struct trav_elem), false);
 }
 
 static cn_status trav_push(struct trav *trav, uint64_t rank, double dist)
@@ -458,7 +423,7 @@ static void trav_end(struct alg_run *run, struct trav *trav)
     trav->it_open = trav->active = false;
 }
 
-/* The next settled node; *got false when the turn is spent; CN_EOF when the source is done. */
+/* The next settled node. *got is false when the turn is spent. CN_EOF when the source is done. */
 static cn_status trav_next(struct alg_run *run, struct trav *trav, uint64_t *rank, double *dist, bool *got)
 {
     struct alg_core *core = alg_core_of(run);
@@ -493,11 +458,9 @@ static cn_status trav_next(struct alg_run *run, struct trav *trav, uint64_t *ran
             continue;
         }
         CN_TRY(status);
-        double wgt = 1.0;
-        if (trav->weighted) CN_TRY(alg_weight_checked(core, &edge, ALG_W_NONNEG, &wgt));
         struct trav_elem next;
         CN_TRY(alg_get(&trav->dist, edge.dst, &next));
-        double next_d = trav->cur_d + wgt;
+        double next_d = trav->cur_d + alg_edge_weight(&edge);
         if (next.stamp == trav->stamp && next.dist <= next_d) continue;
         next = (struct trav_elem){trav->stamp, next_d};
         CN_TRY(alg_set(&trav->dist, edge.dst, &next));
@@ -527,6 +490,7 @@ static cn_status central_plan(struct alg_run *run, struct alg_estimate *out, uin
     struct central *cen = alg_self(run);
     cen->kind = kind;
     CN_TRY(alg_opts_check(core, nullptr, 0));
+    alg_want_adjacency(core, core->args.dir, ALG_W_NONNEG);
     uint64_t sources = core->all_sources ? core->est_nodes : core->n_sources;
     out->state_bytes = 16 * core->est_nodes;
     out->page_reads_per_pass = core->est_rels;
@@ -570,15 +534,15 @@ static cn_status central_score(struct alg_run *run, struct central *cen)
     if (cen->kind == CENTRAL_HARMONIC) {
         score = val_xacc_round(&cen->sum);
     } else if (cen->reached > 1) {
-        // Wasserman-Faust: the reached share of the graph times the mean distance's inverse.
+        // Wasserman-Faust: the reached share of the graph times the inverse of the mean distance.
         double reach = (double)(cen->reached - 1);
         score = (reach / (double)(core->n_nodes - 1)) * (reach / val_xacc_round(&cen->sum));
     }
-    val_ref row[2] = {{0}, alg_float_value(score)};
+    val_ref row[2] = {{0}, val_float(score)};
     CN_TRY(alg_node_value(core, cen->source, &row[0]));
     cen->in_source = false;
     cn_status status = alg_emit(run, row, 2);
-    // A source is one unit; it ends with its row, so a stop there holds no queue or iterator.
+    // A source is one unit. It ends with its row, so a stop there holds no queue or iterator.
     if (status == CN_OK || status == CN_PENDING) alg_unit_end(run);
     return status;
 }
@@ -592,7 +556,7 @@ static cn_status central_settled(const struct alg_run *run, struct central *cen,
         val_xacc_add(&cen->sum, 1.0 / dist);
     } else if (cen->kind == CENTRAL_APSP) {
         uint8_t key[8];
-        alg_be64(key, rank);
+        base_put_be64(key, rank);
         CN_TRY(alg_sort_add(alg_core_of(run), &cen->sort, key, 8, (const uint8_t *)&dist, 8));
     }
     return CN_OK;
@@ -618,9 +582,9 @@ static cn_status apsp_rows(struct alg_run *run, struct central *cen)
     CN_TRY(status);
     double dist = 0;
     memcpy(&dist, payload.ptr, 8);
-    val_ref row[3] = {{0}, {0}, alg_float_value(dist)};
+    val_ref row[3] = {{0}, {0}, val_float(dist)};
     CN_TRY(alg_node_value(core, cen->source, &row[0]));
-    CN_TRY(alg_node_value(core, alg_rd_be64(key.ptr), &row[1]));
+    CN_TRY(alg_node_value(core, base_be64(key.ptr), &row[1]));
     ALG_EMIT(run, row, 3);
     return CN_OK;
 }
@@ -672,8 +636,8 @@ static const struct func_column apsp_cols[] = {ALG_COL("source", FMT_TAG_NODE, f
                                                ALG_COL("distance", FMT_TAG_FLOAT, false)};
 
 const struct alg_desc alg_closeness = {
-    "closeness", 2, ALG_EXACT, score_cols, 2, sizeof(struct central), closeness_plan, central_start, central_step};
+    "closeness", 2, 0, score_cols, 2, sizeof(struct central), closeness_plan, central_start, central_step};
 const struct alg_desc alg_harmonic = {
-    "harmonic", 2, ALG_EXACT, score_cols, 2, sizeof(struct central), harmonic_plan, central_start, central_step};
-const struct alg_desc alg_apsp = {
-    "apsp", 2, ALG_EXACT, apsp_cols, 3, sizeof(struct central), apsp_plan, central_start, central_step};
+    "harmonic", 2, 0, score_cols, 2, sizeof(struct central), harmonic_plan, central_start, central_step};
+const struct alg_desc alg_apsp = {"apsp",        2,           0, apsp_cols, 3, sizeof(struct central), apsp_plan,
+                                  central_start, central_step};

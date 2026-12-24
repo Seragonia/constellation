@@ -1,5 +1,5 @@
-/* Record reads from runs, and the pipeline every output passes through: unique, combine, limit, then the sink, which is
- * a run stream or, for the final output, the slices sort_next returns. */
+/* Record reads from runs, and the pipeline that every output passes through: unique, combine, limit, then the sink. The
+ * sink is a run stream or, for the final output, the slices that sort_next returns. */
 #include "sort_internal.h"
 
 #include <string.h>
@@ -15,10 +15,6 @@ cn_status sort_read_exact(struct sort_state *sst, struct tmp_reader *reader, uin
             return sort_fail(sst, CN_ERR_CORRUPT_TEMP);
         }
         if (status != CN_OK) return sort_fail(sst, status);
-        if (key_x == 0) {
-            base_error_set(sort_err_sink(sst), CN_ERR_CORRUPT_TEMP, 0, "sort run reads nothing");
-            return sort_fail(sst, CN_ERR_CORRUPT_TEMP);
-        }
         got += key_x;
     }
     return CN_OK;
@@ -71,7 +67,7 @@ cn_status sort_read_head(struct sort_state *sst, struct tmp_reader *reader, uint
 }
 
 /* Reads and discards a payload that no output takes. */
-cn_status sort_drain(struct sort_state *sst, struct sort_src src)
+static cn_status sort_drain(struct sort_state *sst, struct sort_src src)
 {
     if (src.reader == nullptr) return CN_OK;
     uint32_t left = src.len;
@@ -83,7 +79,7 @@ cn_status sort_drain(struct sort_state *sst, struct sort_src src)
     return CN_OK;
 }
 
-/* Copies a payload into dst; the payload is in memory or read from the reader. */
+/* Copies a payload into dst; the payload is in memory or is read from the reader. */
 static cn_status sort_payload_copy(struct sort_state *sst, struct sort_src src, uint8_t *dst)
 {
     if (src.reader == nullptr) {
@@ -94,8 +90,8 @@ static cn_status sort_payload_copy(struct sort_state *sst, struct sort_src src, 
 }
 
 /* Equality of two stored user keys: the same length and bytes, and for long keys the same key stream bytes. */
-cn_status sort_keys_equal(struct sort_state *sst, const uint8_t *key_a, uint32_t a_len, const uint8_t *key_b,
-                          uint32_t b_len, bool *equal)
+static cn_status sort_keys_equal(struct sort_state *sst, const uint8_t *key_a, uint32_t a_len, const uint8_t *key_b,
+                                 uint32_t b_len, bool *equal)
 {
     *equal = false;
     if (a_len != b_len) return CN_OK;
@@ -111,7 +107,7 @@ cn_status sort_keys_equal(struct sort_state *sst, const uint8_t *key_a, uint32_t
     return CN_OK;
 }
 
-/* The sink: a record to out, or the final output. limit caps the records one output keeps. */
+/* The sink: a record to out, or the final output. limit caps the number of records that one output keeps. */
 static cn_status sort_emit(struct sort_state *sst, struct tmp_stream *out, const uint8_t *key, uint32_t key_len,
                            uint64_t seq, struct sort_src src)
 {
@@ -167,8 +163,20 @@ cn_status sort_flush_pending(struct sort_state *sst, struct tmp_stream *out)
                      (struct sort_src){.mem = work->acc, .len = sst->pend_acc_len});
 }
 
-/* One record from a source, in key order. unique keeps the first of each key; combine folds each key's payloads into
- * one record with the first seq; a plain sorter passes every record. */
+/* Ends the output stream as a run: its descriptor is the saved stream and the records it holds. */
+cn_status sort_out_end(struct sort_state *sst, uint8_t *desc)
+{
+    struct tmp_stream *out = &sort_work_of(sst)->out_stream;
+    CN_TRY(sort_flush_pending(sst, out));
+    CN_TRY(sort_fail(sst, tmp_stream_seal(out)));
+    tmp_stream_save(out, desc);
+    memcpy(desc + TMP_SAVED_BYTES, &sst->emitted, 8);
+    sst->out_open = false;
+    return CN_OK;
+}
+
+/* One record from a source, in key order. unique keeps the first record of each key, combine folds the payloads of each
+ * key into one record with the first seq, and a plain sorter passes every record. */
 cn_status sort_push(struct sort_state *sst, struct tmp_stream *out, const uint8_t *key, uint32_t key_len, uint64_t seq,
                     struct sort_src src)
 {

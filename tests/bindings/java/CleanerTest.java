@@ -10,8 +10,7 @@ public final class CleanerTest {
         try (Database db = Database.open(null)) {
             forget(db);
             Check.that(db.openHandles()[3] == 100, "100 statements open");
-            long deadline = System.nanoTime() + 30_000_000_000L;
-            while (db.openHandles()[3] > 0 && System.nanoTime() < deadline) {
+            while (db.openHandles()[3] > 0) {
                 System.gc();
                 Thread.sleep(20);
             }
@@ -20,7 +19,8 @@ public final class CleanerTest {
             AtomicReference<Throwable> outcome = new AtomicReference<>();
             Thread worker = new Thread(() -> {
                 try {
-                    db.connect().execute("UNWIND range(1, 1000000000) AS i RETURN count(i)").next();
+                    // Never ends on its own: only the interrupt, before or during the call, stops it.
+                    db.connect().execute("UNWIND range(1, 1000000000000000) AS i RETURN count(i)").next();
                 } catch (Throwable t) {
                     outcome.set(t);
                 }

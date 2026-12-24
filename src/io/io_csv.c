@@ -262,7 +262,8 @@ cn_status io_csv_stream_feed(const struct io_csv_dialect *dialect, struct io_csv
             CN_TRY(feed_field_end(&feed, i));
         } else if (stream->state == CSV_AFTER_QUOTE || stream->state == CSV_QUOTE_SEEN ||
                    (dialect->quote && byte == dialect->quote && stream->state != CSV_FIELD_START)) {
-            const char *error = stream->state == CSV_UNQUOTED ? "quote inside an unquoted field" : "text after a closing quote";
+            const char *error =
+                stream->state == CSV_UNQUOTED ? "quote inside an unquoted field" : "text after a closing quote";
             if (!stream->recover) {
                 *used = i;
                 *found = IO_CSV_BAD;

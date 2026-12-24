@@ -1,6 +1,6 @@
-/* Conformance cases shared by unit_os and unit_os_sim: each row runs against the real layer and os_sim with the same
- * expected status and follow-up state. A row that needs a fault or a crash only one side can make says so in side.
- * The including file defines the side hooks declared below, then calls os_case_run_all. */
+/* Conformance cases shared by unit_os and unit_os_sim: each row runs against the real layer and against os_sim, with
+ * the same expected status and follow-up state. A row that needs a fault or a crash which only one side can make says
+ * so in side. The including file defines the side hooks declared below, then calls os_case_run_all. */
 #ifndef CN_OS_CASES_H
 #define CN_OS_CASES_H
 
@@ -12,7 +12,9 @@
 
 enum { OS_CASE_PATH = 1024, OS_CASE_LONG = 3 * 32768 + 64 };
 
-enum os_case_side : uint8_t { OS_CASE_BOTH, OS_CASE_SIM_ONLY };
+/* OS_CASE_WIN32: Win32 path rules, NTFS name lengths, share modes and the completion port, which os_sim models and
+ * the POSIX layer does not have. */
+enum os_case_side : uint8_t { OS_CASE_BOTH, OS_CASE_SIM_ONLY, OS_CASE_WIN32 };
 
 enum os_case_fault : uint8_t {
     OS_CASE_DIR_FLUSH,         /* the directory flush of the next publish fails with CN_ERR_IO */
@@ -50,24 +52,34 @@ struct os_case {
 
 /* Side hooks. */
 static bool os_case_simulated(void);
-/* A fresh machine or scratch area for row; parent receives the directory rows create their own directory in. */
+/* A fresh machine or scratch area for row. parent receives the directory in which rows create their own directory. */
 static void os_case_parent(uint32_t row, char parent[OS_CASE_PATH]);
-/* Arms fault; a row that needs a fault one side cannot make runs only on the other. */
+/* Arms fault. A row that needs a fault which one side cannot make runs only on the other. */
 static void os_case_arm(enum os_case_fault fault);
 static void os_case_disarm(void);
-/* Simulated power cut that keeps only what was made durable. */
+/* A simulated power cut that keeps only what was made durable. */
 static void os_case_crash(void);
 /* A symbolic link at path to target, made as a directory link when directory is set. */
 static bool os_case_link(const char *path, const char *target, bool directory);
 
+/* The separator of the side's paths: os_sim follows NTFS on every host. */
+static char os_case_sep(void)
+{
+    return os_case_simulated() ? '\\' : OS_SEP[0];
+}
+
+/* rest under root, unless it is absolute; the rows write Win32 separators, which a POSIX path reads as name bytes. */
 static const char *os_case_at(struct os_case_ctx *ctx, const char *rest)
 {
     bool absolute = (rest[0] != 0 && rest[1] == ':') || (rest[0] == '\\' && rest[1] == '\\');
-    snprintf(ctx->path, sizeof(ctx->path), absolute ? "%s%s" : "%s\\%s", absolute ? "" : ctx->root, rest);
+    size_t used = absolute ? 0 : (size_t)snprintf(ctx->path, sizeof(ctx->path), "%s%c", ctx->root, os_case_sep());
+    for (size_t i = 0; rest[i] != 0 && used + 1 < sizeof(ctx->path); i++)
+        ctx->path[used++] = rest[i] == '\\' ? os_case_sep() : rest[i];
+    ctx->path[used] = 0;
     return ctx->path;
 }
 
-/* count copies of the UTF-8 character unit into out. */
+/* Writes count copies of the UTF-8 character unit into out. */
 static void os_case_repeat(char *out, const char *unit, uint32_t count)
 {
     size_t len = strlen(unit);
@@ -159,7 +171,8 @@ static cn_status os_case_long_name(const struct os_case *row, struct os_case_ctx
     return os_dir_create_file(ctx->dir, name, OS_WRITE, &ctx->file, nullptr);
 }
 
-/* The long name is listed whole into the smallest buffer os_dir_next takes, and found again by its full path. */
+/* The long name is listed whole into the smallest buffer that os_dir_next takes, and is found again by its full
+ * path. */
 static bool os_case_long_listed(const struct os_case *row, struct os_case_ctx *ctx)
 {
     static char name[OS_CASE_LONG], listed[OS_DIR_NAME_BYTES], path[OS_CASE_LONG];
@@ -168,39 +181,38 @@ static bool os_case_long_listed(const struct os_case *row, struct os_case_ctx *c
     for (cn_status next = os_dir_next(ctx->dir, true, listed, sizeof(listed), &is_dir); next == CN_OK;
          next = os_dir_next(ctx->dir, false, listed, sizeof(listed), &is_dir))
         seen |= strcmp(listed, name) == 0;
-    snprintf(path, sizeof(path), "%s\\%s", ctx->root, name);
+    snprintf(path, sizeof(path), "%s%c%s", ctx->root, os_case_sep(), name);
     os_file_id id;
     return seen && os_path_identity(path, &id) == CN_OK;
 }
 
 /* A path of exactly flags UTF-16 units, padded with separators, that names big. */
-// cppcheck-suppress constParameterCallback ; the row table fixes the signature
 static cn_status os_case_long_path(const struct os_case *row, struct os_case_ctx *ctx)
 {
     static char path[OS_CASE_LONG];
     size_t root = strlen(ctx->root);
     size_t pad = row->flags - root - strlen("big");
     memcpy(path, ctx->root, root);
-    memset(path + root, '\\', pad);
+    memset(path + root, os_case_sep(), pad);
     memcpy(path + root + pad, "big", 4);
     os_file_id id;
     return os_path_identity(path, &id);
 }
 
 /* A path that climbs out of 200 missing directories back to big. */
-// cppcheck-suppress constParameterCallback ; the row table fixes the signature
 static cn_status os_case_climb(const struct os_case *row, struct os_case_ctx *ctx)
 {
     (void)row;
     static char path[OS_CASE_LONG];
     size_t used = (size_t)snprintf(path, sizeof(path), "%s", ctx->root);
-    for (int i = 0; i < 200; i++) used += (size_t)snprintf(path + used, sizeof(path) - used, "\\x\\..");
-    snprintf(path + used, sizeof(path) - used, "\\big");
+    char sep = os_case_sep();
+    for (int i = 0; i < 200; i++) used += (size_t)snprintf(path + used, sizeof(path) - used, "%cx%c..", sep, sep);
+    snprintf(path + used, sizeof(path) - used, "%cbig", sep);
     os_file_id id;
     return os_path_identity(path, &id);
 }
 
-/* Pools: every slot taken first, so a full pool answers before the name is looked at. */
+/* Pools: every slot is taken first, so a full pool answers before the name is looked at. */
 static cn_status os_case_dirs_full(const struct os_case *row, struct os_case_ctx *ctx)
 {
     for (uint32_t i = 0; i < 7; i++)
@@ -223,7 +235,7 @@ static cn_status os_case_files_full(const struct os_case *row, struct os_case_ct
     }
 }
 
-/* Publish: a file created in root as "stage" renamed to arg. */
+/* Publish: a file created in root as "stage" is renamed to arg. */
 static cn_status os_case_publish(const struct os_case *row, struct os_case_ctx *ctx)
 {
     if (os_dir_create_file(ctx->dir, "stage", OS_WRITE, &ctx->file, nullptr) != CN_OK) return CN_ERR_INTERNAL;
@@ -262,7 +274,7 @@ static bool os_case_renamed(const struct os_case *row, struct os_case_ctx *ctx)
     return ctx->published && os_dir_entry_identity(ctx->dir, row->arg, &id) == CN_OK;
 }
 
-/* After a power cut, the name the flush did not write is gone. */
+/* After a power cut, the name that the flush did not write is gone. */
 static bool os_case_lost_at_crash(const struct os_case *row, struct os_case_ctx *ctx)
 {
     os_file_close(ctx->file);
@@ -304,7 +316,6 @@ static cn_status os_case_thread_count(const struct os_case *row, struct os_case_
     return CN_OK;
 }
 
-// cppcheck-suppress constParameterCallback ; the row table fixes the signature
 static bool os_case_counted_none(const struct os_case *row, struct os_case_ctx *ctx)
 {
     (void)row;
@@ -327,7 +338,8 @@ static bool os_case_cap_free(const struct os_case *row, struct os_case_ctx *ctx)
     return os_process_cap_set((uint64_t)1 << 40) == CN_OK;
 }
 
-/* Sharing: a handle opened with the flags in arg held, then the same file opened with flags; a temp file is new. */
+/* Sharing: a handle opened with the flags in arg is held, then the same file is opened with flags. A temp file is
+ * new. */
 static cn_status os_case_second_open(const struct os_case *row, struct os_case_ctx *ctx)
 {
     uint32_t first = (uint32_t)strtoul(row->arg, nullptr, 10);
@@ -336,7 +348,7 @@ static cn_status os_case_second_open(const struct os_case *row, struct os_case_c
     return os_file_open(os_case_at(ctx, name), row->flags, &ctx->file, nullptr);
 }
 
-/* One call on a handle opened with flags: arg says which. */
+/* One call on a handle opened with flags. arg says which call. */
 static cn_status os_case_handle_call(const struct os_case *row, struct os_case_ctx *ctx)
 {
     if (os_file_open(os_case_at(ctx, "big"), row->flags, &ctx->file, nullptr) != CN_OK) return CN_ERR_INTERNAL;
@@ -353,7 +365,8 @@ static cn_status os_case_handle_call(const struct os_case *row, struct os_case_c
     }
 }
 
-/* One byte read ('r') or written ('w') at the offset after arg's first letter, through a temp file's port. */
+/* One byte is read ('r') or written ('w') at the offset after the first letter of arg, through the port of a temp
+ * file. */
 static cn_status os_case_async(const struct os_case *row, struct os_case_ctx *ctx)
 {
     if (os_file_open(os_case_at(ctx, "t.tmp"), OS_READ | OS_WRITE | OS_TEMP, &ctx->file, nullptr) != CN_OK)
@@ -364,7 +377,7 @@ static cn_status os_case_async(const struct os_case *row, struct os_case_ctx *ct
     os_io *batch = &req, *done = nullptr;
     if (os_io_submit(&batch, 1) != CN_OK) return CN_ERR_INTERNAL;
     uint32_t got = 0;
-    for (uint32_t tries = 0; got == 0 && tries < 100; tries++) got = os_io_collect(&done, 1, 100);
+    while (got == 0) got = os_io_collect(&done, 1, UINT32_MAX);
     return got == 1 ? req.status : CN_ERR_INTERNAL;
 }
 
@@ -384,7 +397,7 @@ static cn_status os_case_remove_lock_held(const struct os_case *row, struct os_c
 {
     if (os_file_open(os_case_at(ctx, row->arg), OS_LOCK_EXCLUSIVE, &ctx->file, nullptr) != CN_OK)
         return CN_ERR_INTERNAL;
-    return row->flags == 0 ? os_dir_remove(ctx->dir, row->arg) : os_dir_clear(ctx->dir);
+    return os_dir_remove(ctx->dir, row->arg);
 }
 
 /* A link to arg is listed as a directory exactly when flags makes it a directory link. */
@@ -399,8 +412,8 @@ static cn_status os_case_link_listed(const struct os_case *row, struct os_case_c
     return CN_ERR_NOT_FOUND;
 }
 
-/* A name another program replaces between a probe and an open: never one an engine handle holds without delete
- * sharing. */
+/* A name that another program replaces between a probe and an open: never one that an engine handle holds without
+ * delete sharing. */
 static cn_status os_case_replace_held(const struct os_case *row, struct os_case_ctx *ctx)
 {
     if (os_file_open(os_case_at(ctx, row->arg), OS_READ, &ctx->file, nullptr) != CN_OK) return CN_ERR_INTERNAL;
@@ -418,7 +431,7 @@ static bool os_case_still_held(const struct os_case *row, struct os_case_ctx *ct
            os_file_identity(ctx->file, &held) == CN_OK && memcmp(&named, &held, sizeof(named)) == 0;
 }
 
-/* A temp file closed with a write in flight: its name goes at the close, the request still completes. */
+/* A temp file closed with a write in flight: its name goes at the close, and the request still completes. */
 static cn_status os_case_temp_inflight(const struct os_case *row, struct os_case_ctx *ctx)
 {
     static alignas(4096) uint8_t page[4096];
@@ -432,52 +445,53 @@ static cn_status os_case_temp_inflight(const struct os_case *row, struct os_case
     os_file_id id;
     cn_status status = os_path_identity(os_case_at(ctx, row->arg), &id);
     uint32_t got = 0;
-    for (uint32_t tries = 0; got == 0 && tries < 100; tries++) got = os_io_collect(&done, 1, 100);
+    while (got == 0) got = os_io_collect(&done, 1, UINT32_MAX);
     return got == 1 ? status : CN_ERR_INTERNAL;
 }
 
 #define OS_CASE_ID(what, path, expected)        {what, OS_CASE_BOTH, os_case_identity, path, 0, expected, nullptr}
+#define OS_CASE_WIN32_ID(what, path, expected)  {what, OS_CASE_WIN32, os_case_identity, path, 0, expected, nullptr}
 #define OS_CASE_NAME(what, run, name, expected) {what, OS_CASE_BOTH, run, name, OS_WRITE, expected, nullptr}
 
 static const struct os_case os_cases[] = {
     // Win32 path parsing of trailing dots, spaces, separators and devices.
     OS_CASE_ID("plain path", "sub\\big", CN_OK),
-    OS_CASE_ID("upper case", "sub\\BIG", CN_OK),
+    OS_CASE_WIN32_ID("upper case", "sub\\BIG", CN_OK),
     OS_CASE_ID("slash separator", "sub/big", CN_OK),
     OS_CASE_ID("doubled separator", "sub\\\\big", CN_OK),
     OS_CASE_ID("dot components", "sub\\.\\.\\big", CN_OK),
-    OS_CASE_ID("inner name loses one trailing dot", "sub.\\big", CN_OK),
+    OS_CASE_WIN32_ID("inner name loses one trailing dot", "sub.\\big", CN_OK),
     OS_CASE_ID("inner name ending in two dots keeps them", "sub..\\big", CN_ERR_NOT_FOUND),
     OS_CASE_ID("inner name of three dots", "...\\big", CN_ERR_NOT_FOUND),
     OS_CASE_ID("inner name keeps a trailing space", "sub \\big", CN_ERR_NOT_FOUND),
     OS_CASE_ID("inner dot then space", "sub. \\big", CN_ERR_NOT_FOUND),
-    OS_CASE_ID("last name loses dots and spaces", "sub\\big. . ", CN_OK),
+    OS_CASE_WIN32_ID("last name loses dots and spaces", "sub\\big. . ", CN_OK),
     OS_CASE_ID("inner name keeps dots and spaces before a separator", "sub\\big. . \\", CN_ERR_NOT_FOUND),
     OS_CASE_ID("dot after a file", "sub\\big\\.", CN_OK),
     OS_CASE_ID("dot dot over a missing name", "sub\\x\\..\\big", CN_OK),
     OS_CASE_ID("a file as a directory", "big\\x", CN_ERR_NOT_FOUND),
     OS_CASE_ID("missing directory", "nodir\\x", CN_ERR_NOT_FOUND),
-    OS_CASE_ID("nul device", "sub\\nul", CN_ERR_NOT_LOCAL),
-    OS_CASE_ID("nul device with dots and spaces", "sub\\NUL . ", CN_ERR_NOT_LOCAL),
-    OS_CASE_ID("nul device with a colon", "sub\\nul:", CN_ERR_NOT_LOCAL),
+    OS_CASE_WIN32_ID("nul device", "sub\\nul", CN_ERR_NOT_LOCAL),
+    OS_CASE_WIN32_ID("nul device with dots and spaces", "sub\\NUL . ", CN_ERR_NOT_LOCAL),
+    OS_CASE_WIN32_ID("nul device with a colon", "sub\\nul:", CN_ERR_NOT_LOCAL),
     OS_CASE_ID("nul as a directory", "sub\\nul\\x", CN_ERR_NOT_FOUND),
     OS_CASE_ID("con is a plain name in a full path", "sub\\con", CN_ERR_NOT_FOUND),
-    OS_CASE_ID("con with a colon", "sub\\con:", CN_ERR_ARGUMENT),
-    OS_CASE_ID("stream name", "sub\\big:", CN_ERR_ARGUMENT),
-    OS_CASE_ID("default data stream", "sub\\big::$DATA", CN_ERR_ARGUMENT),
-    OS_CASE_ID("colon after a missing directory", "nodir\\f:s", CN_ERR_ARGUMENT),
-    {"colon in a create after a missing directory", OS_CASE_BOTH, os_case_open, "nodir\\f:s", OS_WRITE | OS_CREATE_NEW,
+    OS_CASE_WIN32_ID("con with a colon", "sub\\con:", CN_ERR_ARGUMENT),
+    OS_CASE_WIN32_ID("stream name", "sub\\big:", CN_ERR_ARGUMENT),
+    OS_CASE_WIN32_ID("default data stream", "sub\\big::$DATA", CN_ERR_ARGUMENT),
+    OS_CASE_WIN32_ID("colon after a missing directory", "nodir\\f:s", CN_ERR_ARGUMENT),
+    {"colon in a create after a missing directory", OS_CASE_WIN32, os_case_open, "nodir\\f:s", OS_WRITE | OS_CREATE_NEW,
      CN_ERR_ARGUMENT, nullptr},
-    {"colon in a directory open", OS_CASE_BOTH, os_case_dir_open, "nodir\\a:b", 0, CN_ERR_ARGUMENT, nullptr},
-    OS_CASE_ID("drive-relative path", "C:zz_os_case_missing", CN_ERR_NOT_FOUND),
-    OS_CASE_ID("UNC path", "\\\\server\\share\\x", CN_ERR_NOT_LOCAL),
+    {"colon in a directory open", OS_CASE_WIN32, os_case_dir_open, "nodir\\a:b", 0, CN_ERR_ARGUMENT, nullptr},
+    OS_CASE_WIN32_ID("drive-relative path", "C:zz_os_case_missing", CN_ERR_NOT_FOUND),
+    OS_CASE_WIN32_ID("UNC path", "\\\\server\\share\\x", CN_ERR_NOT_LOCAL),
     {"path climbing out of 200 missing directories", OS_CASE_BOTH, os_case_climb, "", 0, CN_OK, nullptr},
     {"path of 32,766 units", OS_CASE_BOTH, os_case_long_path, "", 32766, CN_OK, nullptr},
-    {"path of 32,767 units", OS_CASE_BOTH, os_case_long_path, "", 32767, CN_ERR_ARGUMENT, nullptr},
+    {"path of 32,767 units", OS_CASE_WIN32, os_case_long_path, "", 32767, CN_ERR_ARGUMENT, nullptr},
     // Name limits count UTF-16 units, not bytes.
-    {"name of 255 two-byte characters", OS_CASE_BOTH, os_case_long_name, "\xC3\xA9", 255, CN_OK, os_case_long_listed},
+    {"name of 255 two-byte characters", OS_CASE_WIN32, os_case_long_name, "\xC3\xA9", 255, CN_OK, os_case_long_listed},
     {"name of 256 two-byte characters", OS_CASE_BOTH, os_case_long_name, "\xC3\xA9", 256, CN_ERR_ARGUMENT, nullptr},
-    {"name of 255 three-byte characters", OS_CASE_BOTH, os_case_long_name, "\xE4\xB8\xAD", 255, CN_OK,
+    {"name of 255 three-byte characters", OS_CASE_WIN32, os_case_long_name, "\xE4\xB8\xAD", 255, CN_OK,
      os_case_long_listed},
     {"name of 256 three-byte characters", OS_CASE_BOTH, os_case_long_name, "\xE4\xB8\xAD", 256, CN_ERR_ARGUMENT,
      nullptr},
@@ -490,7 +504,8 @@ static const struct os_case os_cases[] = {
     OS_CASE_NAME("create two components", os_case_create_in, "sub\\x", CN_ERR_ARGUMENT),
     OS_CASE_NAME("create dot", os_case_create_in, ".", CN_ERR_ARGUMENT),
     OS_CASE_NAME("create an existing name", os_case_create_in, "big", CN_ERR_FILE_EXISTS),
-    OS_CASE_NAME("create an existing name in another case", os_case_create_in, "BIG", CN_ERR_FILE_EXISTS),
+    {"create an existing name in another case", OS_CASE_WIN32, os_case_create_in, "BIG", OS_WRITE, CN_ERR_FILE_EXISTS,
+     nullptr},
     OS_CASE_NAME("open a missing name", os_case_open_in, "missing", CN_ERR_NOT_FOUND),
     OS_CASE_NAME("open a directory as a file", os_case_open_in, "sub", CN_ERR_FILE_ACCESS_DENIED),
     {"look up a name ending in a dot", OS_CASE_BOTH, os_case_entry, "x.", 0, CN_ERR_NOT_FOUND, nullptr},
@@ -505,7 +520,8 @@ static const struct os_case os_cases[] = {
     {"full directory pool, bad name", OS_CASE_SIM_ONLY, os_case_dirs_full, "x.", 0, CN_ERR_BUSY, nullptr},
     {"full directory pool, missing path", OS_CASE_SIM_ONLY, os_case_dirs_full, "missing", 1, CN_ERR_BUSY, nullptr},
     {"full directory pool, file path", OS_CASE_SIM_ONLY, os_case_dirs_full, "big", 1, CN_ERR_BUSY, nullptr},
-    {"full directory pool, existing new directory", OS_CASE_SIM_ONLY, os_case_dirs_full, "sub", 2, CN_ERR_BUSY, nullptr},
+    {"full directory pool, existing new directory", OS_CASE_SIM_ONLY, os_case_dirs_full, "sub", 2, CN_ERR_BUSY,
+     nullptr},
     {"full file pool, missing path", OS_CASE_SIM_ONLY, os_case_files_full, "missing", 0, CN_ERR_BUSY, nullptr},
     {"full file pool, missing name", OS_CASE_SIM_ONLY, os_case_files_full, "missing", 1, CN_ERR_BUSY, nullptr},
     {"full file pool, bad new name", OS_CASE_SIM_ONLY, os_case_files_full, "x.", 2, CN_ERR_BUSY, nullptr},
@@ -515,7 +531,7 @@ static const struct os_case os_cases[] = {
     {"publish under a new name", OS_CASE_BOTH, os_case_publish, "final", 0, CN_OK, os_case_listed_as},
     {"publish over an existing name", OS_CASE_BOTH, os_case_publish, "big", 0, CN_ERR_FILE_EXISTS, os_case_big_there},
     {"publish under a bad name", OS_CASE_BOTH, os_case_publish, "x.", 0, CN_ERR_ARGUMENT, os_case_not_published},
-    {"publish a file opened without delete access", OS_CASE_BOTH, os_case_publish_opened, "final", 0,
+    {"publish a file opened without delete access", OS_CASE_WIN32, os_case_publish_opened, "final", 0,
      CN_ERR_FILE_ACCESS_DENIED, os_case_not_published},
     {"publish whose directory flush fails", OS_CASE_BOTH, os_case_publish, "final", OS_CASE_DIR_FLUSH + 1, CN_ERR_IO,
      os_case_renamed},
@@ -530,11 +546,11 @@ static const struct os_case os_cases[] = {
     {"create durable on a handle from before a crash", OS_CASE_SIM_ONLY, os_case_durable_dead, "fresh", 0, CN_ERR_IO,
      nullptr},
     // Faults the real OS can produce.
-    {"direct create that cannot join the port", OS_CASE_BOTH, os_case_port_open, "d.db",
+    {"direct create that cannot join the port", OS_CASE_WIN32, os_case_port_open, "d.db",
      OS_READ | OS_WRITE | OS_CREATE_NEW | OS_DIRECT, CN_ERR_IO, os_case_arg_gone},
-    {"temp create that cannot join the port", OS_CASE_BOTH, os_case_port_open, "t.tmp", OS_READ | OS_WRITE | OS_TEMP,
+    {"temp create that cannot join the port", OS_CASE_WIN32, os_case_port_open, "t.tmp", OS_READ | OS_WRITE | OS_TEMP,
      CN_ERR_IO, os_case_arg_gone},
-    {"direct open that cannot join the port", OS_CASE_BOTH, os_case_port_open, "big", OS_READ | OS_DIRECT, CN_ERR_IO,
+    {"direct open that cannot join the port", OS_CASE_WIN32, os_case_port_open, "big", OS_READ | OS_DIRECT, CN_ERR_IO,
      os_case_big_there},
     {"thread count that cannot list threads", OS_CASE_BOTH, os_case_thread_count, "", 0, CN_OK, os_case_counted_none},
     {"process cap without a job object", OS_CASE_SIM_ONLY, os_case_cap_refused, "", 0, CN_ERR_UNSUPPORTED,
@@ -548,19 +564,17 @@ static const struct os_case os_cases[] = {
      CN_OK, nullptr},
     {"writer under a shared lock, then a reader under one", OS_CASE_BOTH, os_case_second_open, "34",
      OS_READ | OS_LOCK_SHARED, CN_ERR_LOCKED, nullptr},
-    {"exclusive reader, then a reader", OS_CASE_BOTH, os_case_second_open, "65", OS_READ, CN_ERR_LOCKED, nullptr},
-    {"temp file, then a reader", OS_CASE_BOTH, os_case_second_open, "9", OS_READ, CN_ERR_LOCKED, nullptr},
+    {"exclusive reader, then a reader", OS_CASE_WIN32, os_case_second_open, "65", OS_READ, CN_ERR_LOCKED, nullptr},
+    {"temp file, then a reader", OS_CASE_WIN32, os_case_second_open, "9", OS_READ, CN_ERR_LOCKED, nullptr},
     {"resize on a read-only handle", OS_CASE_BOTH, os_case_handle_call, "r4096", OS_READ, CN_ERR_IO, nullptr},
-    {"sync on a read-only handle", OS_CASE_BOTH, os_case_handle_call, "s", OS_READ, CN_ERR_IO, nullptr},
+    {"sync on a read-only handle", OS_CASE_WIN32, os_case_handle_call, "s", OS_READ, CN_ERR_IO, nullptr},
     {"write on a read-only handle", OS_CASE_BOTH, os_case_handle_call, "w0", OS_READ, CN_ERR_IO, nullptr},
     {"read on a write-only handle", OS_CASE_BOTH, os_case_handle_call, "x0", OS_WRITE, CN_ERR_IO, nullptr},
-    {"remove an open file", OS_CASE_BOTH, os_case_remove_held, "big", 0, CN_ERR_LOCKED, os_case_big_there},
-    {"remove an empty directory held open", OS_CASE_BOTH, os_case_remove_held, "", 1, CN_ERR_LOCKED, nullptr},
+    {"remove an open file", OS_CASE_WIN32, os_case_remove_held, "big", 0, CN_ERR_LOCKED, os_case_big_there},
+    {"remove an empty directory held open", OS_CASE_WIN32, os_case_remove_held, "", 1, CN_ERR_LOCKED, nullptr},
     {"remove a file held for its lock only", OS_CASE_BOTH, os_case_remove_lock_held, "big", 0, CN_OK, os_case_arg_gone},
-    {"clear around a file held for its lock only", OS_CASE_BOTH, os_case_remove_lock_held, "sub\\big", 1, CN_OK,
-     os_case_arg_gone},
     // Links.
-    {"list a directory link", OS_CASE_BOTH, os_case_link_listed, "sub", 1, CN_OK, nullptr},
+    {"list a directory link", OS_CASE_WIN32, os_case_link_listed, "sub", 1, CN_OK, nullptr},
     {"list a file link", OS_CASE_BOTH, os_case_link_listed, "big", 0, CN_OK, nullptr},
     {"replace a held name after its probe", OS_CASE_SIM_ONLY, os_case_replace_held, "big", OS_CASE_PROBE_REPLACE, CN_OK,
      os_case_still_held},
@@ -568,7 +582,7 @@ static const struct os_case os_cases[] = {
      os_case_still_held},
     {"temp file closed with a write in flight", OS_CASE_BOTH, os_case_temp_inflight, "t.tmp", 0, CN_ERR_NOT_FOUND,
      nullptr},
-    // The largest NTFS file is 2^44 - 64 KiB.
+    // The largest file on NTFS is 2^44 - 64 KiB.
     {"resize past the largest file", OS_CASE_BOTH, os_case_handle_call, "r17592185978881", OS_READ | OS_WRITE,
      CN_ERR_IO, nullptr},
     {"resize past the largest offset", OS_CASE_BOTH, os_case_handle_call, "r9223372036854775808", OS_READ | OS_WRITE,
@@ -583,7 +597,7 @@ static const struct os_case os_cases[] = {
     {"read at 2^63", OS_CASE_BOTH, os_case_handle_call, "x9223372036854775808", OS_READ, CN_ERR_IO, nullptr},
     {"read at the file pointer offset", OS_CASE_BOTH, os_case_handle_call, "x18446744073709551614", OS_READ, CN_ERR_IO,
      nullptr},
-    {"write ending at the largest file", OS_CASE_BOTH, os_case_handle_call, "w17592185978879", OS_READ | OS_WRITE,
+    {"write ending at the largest file", OS_CASE_WIN32, os_case_handle_call, "w17592185978879", OS_READ | OS_WRITE,
      CN_ERR_DISK_FULL, nullptr},
     {"write past the largest file", OS_CASE_BOTH, os_case_handle_call, "w17592185978880", OS_READ | OS_WRITE, CN_ERR_IO,
      nullptr},
@@ -597,7 +611,7 @@ static const struct os_case os_cases[] = {
     {"async read at 2^63", OS_CASE_BOTH, os_case_async, "r9223372036854775808", 0, CN_ERR_IO, nullptr},
     {"async read at the file pointer offset", OS_CASE_BOTH, os_case_async, "r18446744073709551614", 0, CN_ERR_IO,
      nullptr},
-    {"async write ending at the largest file", OS_CASE_BOTH, os_case_async, "w17592185978879", 0, CN_ERR_DISK_FULL,
+    {"async write ending at the largest file", OS_CASE_WIN32, os_case_async, "w17592185978879", 0, CN_ERR_DISK_FULL,
      nullptr},
     {"async write past the largest file", OS_CASE_BOTH, os_case_async, "w17592185978880", 0, CN_ERR_IO, nullptr},
     {"async write at 2^63", OS_CASE_BOTH, os_case_async, "w9223372036854775808", 0, CN_ERR_IO, nullptr},
@@ -605,14 +619,15 @@ static const struct os_case os_cases[] = {
      nullptr},
 };
 
-/* Opens parent, creates the row's directory in it with sub\big and big, and makes those names durable. */
+/* Opens parent, creates the directory of the row in it with sub\big and big, and makes those names durable. */
 static bool os_case_begin(uint32_t index, struct os_case_ctx *ctx)
 {
     char name[32];
     os_case_parent(index, ctx->parent);
     snprintf(name, sizeof(name), "case%u", index);
     size_t len = strlen(ctx->parent);
-    snprintf(ctx->root, sizeof(ctx->root), "%s%s%s", ctx->parent, ctx->parent[len - 1] == '\\' ? "" : "\\", name);
+    const char sep[2] = {os_case_sep(), 0};
+    snprintf(ctx->root, sizeof(ctx->root), "%s%s%s", ctx->parent, ctx->parent[len - 1] == sep[0] ? "" : sep, name);
     os_dir *top = nullptr, *sub = nullptr;
     os_file *file = nullptr;
     bool verified = false;
@@ -630,14 +645,29 @@ static bool os_case_begin(uint32_t index, struct os_case_ctx *ctx)
     return ok;
 }
 
+/* Removes every entry inside dir, subdirectories emptied first. */
+static bool os_case_empty(const os_dir *dir)
+{
+    char name[OS_DIR_NAME_BYTES];
+    bool is_dir = false;
+    cn_status status;
+    while ((status = os_dir_next(dir, true, name, sizeof(name), &is_dir)) == CN_OK) {
+        os_dir *sub = nullptr;
+        bool ok = !is_dir || os_dir_open_dir(dir, name, &sub) != CN_OK || os_case_empty(sub);
+        os_dir_close(sub);
+        if (!ok || os_dir_remove(dir, name) != CN_OK) return false;
+    }
+    return status == CN_EOF;
+}
+
 static bool os_case_end(uint32_t index, struct os_case_ctx *ctx)
 {
     os_case_disarm();
     os_file_close(ctx->file);
     for (uint32_t i = 0; i < 64; i++) os_file_close(ctx->files[i]);
     for (uint32_t i = 0; i < 8; i++) os_dir_close(ctx->extra[i]);
-    // A crash killed the handles; the next row's fresh machine has nothing left to clean.
-    if (os_dir_clear(ctx->dir) != CN_OK) {
+    // A crash killed the handles, and the fresh machine of the next row has nothing left to clean.
+    if (!os_case_empty(ctx->dir)) {
         os_dir_close(ctx->dir);
         return os_case_simulated();
     }
@@ -655,8 +685,10 @@ static void os_case_run_all(int *failed)
 {
     for (uint32_t i = 0; i < sizeof(os_cases) / sizeof(os_cases[0]); i++) {
         const struct os_case *row = &os_cases[i];
-        // cppcheck-suppress knownConditionTrueFalse ; constant on each side the table is shared between
         if (row->side == OS_CASE_SIM_ONLY && !os_case_simulated()) continue;
+#ifndef _WIN32
+        if (row->side == OS_CASE_WIN32 && !os_case_simulated()) continue;
+#endif
         static struct os_case_ctx ctx;
         memset(&ctx, 0, sizeof(ctx));
         if (!os_case_begin(i, &ctx)) {

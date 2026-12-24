@@ -1,6 +1,7 @@
-/* Parquet VARIANT: a cell's metadata and value binaries become one value, objects as maps and arrays as lists, in two
- * walks with an explicit stack. The first checks every element and measures each container in mirrored order, so
- * read backwards its sizes come in the order the second walk, which writes, opens the containers. */
+/* Parquet VARIANT: a cell's metadata and value binaries become one value, with objects as maps and arrays as lists,
+ * in two walks with an explicit stack. The first walk checks every element and measures each container in mirrored
+ * order. Read backwards, its sizes therefore come in the order in which the second walk, which writes, opens the
+ * containers. */
 #include "io_parquet.h"
 #include "pc.h"
 
@@ -33,7 +34,7 @@ struct vsrc {
     bool sorted;
 };
 
-/* One element's header, positions relative to the value's start. */
+/* One element's header, with positions relative to the start of the value. */
 struct elem {
     uint64_t pos;
     uint64_t size;
@@ -48,7 +49,7 @@ struct elem {
     uint8_t id;
 };
 
-/* A container being walked: its next child counts from 0 in the order of the walk. */
+/* A container being walked; its next child counts from 0 in the order of the walk. */
 struct frame {
     struct elem node;
     uint64_t next;
@@ -86,23 +87,16 @@ static cn_status bad(struct vsrc *src, cn_status code, uint64_t where, const cha
     return code;
 }
 
-static uint64_t le(const uint8_t *bytes, uint32_t n)
-{
-    uint64_t value = 0;
-    for (uint32_t i = 0; i < n; i++) value |= (uint64_t)bytes[i] << (8 * i);
-    return value;
-}
-
 static cn_status cells_exact(struct vsrc *src, uint64_t off, uint8_t *dst, uint32_t len)
 {
     for (uint32_t done = 0, got = 0; done < len; done += got) {
-        CN_TRY(tmp_stream_read_at(&pq_of(src->reader)->cells.live, off + done, dst + done, len - done, &got));
+        CN_TRY(tmp_stream_read_at(&pq_of(src->reader)->cells, off + done, dst + done, len - done, &got));
         if (got == 0) return CN_ERR_CORRUPT_TEMP;
     }
     return CN_OK;
 }
 
-/* n bytes of the value at pos, which must end by end. */
+/* Reads n bytes of the value at pos, which must end by end. */
 static cn_status value_read(struct vsrc *src, uint64_t pos, uint32_t n, uint64_t end, uint8_t *dst)
 {
     if (pos > end || n > end - pos) return bad(src, CN_ERR_IMPORT_CORRUPT, pos, "VARIANT value ends inside an element");
@@ -113,7 +107,7 @@ static cn_status meta_uint(struct vsrc *src, uint64_t index, uint64_t *out)
 {
     uint8_t bytes[4] = {0};
     CN_TRY(cells_exact(src, src->offsets + index * src->meta_off_size, bytes, src->meta_off_size));
-    *out = le(bytes, src->meta_off_size);
+    *out = base_le_n(bytes, src->meta_off_size);
     return CN_OK;
 }
 
@@ -128,7 +122,7 @@ static cn_status meta_open(struct vsrc *src)
     if (src->meta_len < 1 + (uint64_t)src->meta_off_size)
         return bad(src, CN_ERR_IMPORT_CORRUPT, 0, "VARIANT metadata ends in its header");
     CN_TRY(cells_exact(src, src->meta + 1, head + 1, src->meta_off_size));
-    src->dict_size = le(head + 1, src->meta_off_size);
+    src->dict_size = base_le_n(head + 1, src->meta_off_size);
     src->offsets = src->meta + 1 + src->meta_off_size;
     uint64_t header = 1 + (src->dict_size + 2) * src->meta_off_size;
     if (src->dict_size > src->meta_len || header > src->meta_len)
@@ -159,7 +153,7 @@ static cn_status key_span(struct vsrc *src, uint64_t id, uint64_t where, uint64_
     return CN_OK;
 }
 
-/* Bytes [off, off + len) of the cells stream are UTF-8; a sequence cut by a read is read again whole. */
+/* Checks that bytes [off, off + len) of the cells stream are UTF-8; a sequence cut by a read is read again whole. */
 static cn_status utf8_check(struct vsrc *src, uint64_t off, uint64_t len, uint64_t where)
 {
     uint8_t *buf = area(src, PQ_VARIANT_COPY);
@@ -178,7 +172,7 @@ static cn_status utf8_check(struct vsrc *src, uint64_t off, uint64_t len, uint64
     return CN_OK;
 }
 
-/* The order of two dictionary strings by unsigned bytes, then length. */
+/* The order of two dictionary strings, by unsigned bytes, then by length. */
 static cn_status key_order(struct vsrc *src, uint64_t a_off, uint64_t a_len, uint64_t b_off, uint64_t b_len, int *order)
 {
     uint8_t *left = area(src, PQ_VARIANT_COPY);
@@ -202,7 +196,7 @@ static cn_status key_order(struct vsrc *src, uint64_t a_off, uint64_t a_len, uin
 static const uint8_t primitive_data[V_PRIMITIVE_MAX + 1] = {0, 0, 0, 1, 2, 4, 8, 8, 5, 9, 17,
                                                             4, 8, 8, 4, 4, 4, 8, 8, 8, 16};
 
-/* The header of the element at pos, which must end by end; its whole size. */
+/* The header of the element at pos, which must end by end, and its whole size. */
 static cn_status elem_read(struct vsrc *src, uint64_t pos, uint64_t end, struct elem *node)
 {
     uint8_t head[5] = {0};
@@ -215,7 +209,7 @@ static cn_status elem_read(struct vsrc *src, uint64_t pos, uint64_t end, struct 
         node->size = 1 + (uint64_t)primitive_data[node->id];
         if (node->id == 15 || node->id == 16) {
             CN_TRY(value_read(src, pos + 1, 4, end, head + 1));
-            node->size += le(head + 1, 4);
+            node->size += base_le_n(head + 1, 4);
         }
     } else {
         bool large = (node->id >> (node->basic == V_OBJECT ? 4 : 2) & 1) != 0;
@@ -223,13 +217,13 @@ static cn_status elem_read(struct vsrc *src, uint64_t pos, uint64_t end, struct 
         node->off_size = (uint32_t)(node->id & 3) + 1;
         node->id_size = node->basic == V_OBJECT ? (uint32_t)(node->id >> 2 & 3) + 1 : 0;
         CN_TRY(value_read(src, pos + 1, count_size, end, head + 1));
-        node->n = le(head + 1, count_size);
+        node->n = base_le_n(head + 1, count_size);
         node->ids = pos + 1 + count_size;
         if (node->n > end) return bad(src, CN_ERR_IMPORT_CORRUPT, pos, "VARIANT element count past its value");
         node->offs = node->ids + node->n * node->id_size;
         node->fields = node->offs + (node->n + 1) * node->off_size;
         CN_TRY(value_read(src, node->offs + node->n * node->off_size, node->off_size, end, head + 1));
-        node->fields_len = le(head + 1, node->off_size);
+        node->fields_len = base_le_n(head + 1, node->off_size);
         if (node->fields > end) return bad(src, CN_ERR_IMPORT_CORRUPT, pos, "VARIANT value ends inside an element");
         node->size = node->fields - pos + node->fields_len;
     }
@@ -239,22 +233,16 @@ static cn_status elem_read(struct vsrc *src, uint64_t pos, uint64_t end, struct 
 
 static uint32_t put_le(uint8_t *dst, uint64_t value, uint32_t n)
 {
-    for (uint32_t i = 0; i < n; i++) dst[i] = (uint8_t)(value >> (8 * i));
+    base_put_le_n(dst, value, n);
     return n;
-}
-
-static int64_t floor_div(int64_t value, int64_t divisor)
-{
-    int64_t quotient = value / divisor;
-    return quotient - (value % divisor < 0);
 }
 
 /* A timestamp of per ticks a second: seconds and nanoseconds of the datetime body. */
 static uint32_t put_instant(uint8_t *dst, int64_t ticks, int64_t per)
 {
-    int64_t seconds = floor_div(ticks, per);
+    int64_t seconds = base_floor_div(ticks, per);
     uint32_t len = put_le(dst, (uint64_t)seconds, 8);
-    return len + put_le(dst + len, (uint64_t)((ticks - seconds * per) * (1000000000 / per)), 4);
+    return len + put_le(dst + len, (uint64_t)(base_floor_mod(ticks, per) * (1000000000 / per)), 4);
 }
 
 /* A decimal from little-endian two's complement bytes. */
@@ -274,19 +262,7 @@ static uint32_t put_decimal(uint8_t *enc, const uint8_t *bytes, uint32_t width, 
         words[n - 1 - i / 4] |= byte << (8 * (i % 4));
     }
     uint32_t limbs[5];
-    uint32_t count = 0;
-    uint32_t first = 0;
-    while (first < n && words[first] == 0) first++;
-    while (first < n) {
-        uint64_t rest = 0;
-        for (uint32_t i = first; i < n; i++) {
-            uint64_t cur = rest << 32 | words[i];
-            words[i] = (uint32_t)(cur / 1000000000u);
-            rest = cur % 1000000000u;
-        }
-        limbs[count++] = (uint32_t)rest;
-        while (first < n && words[first] == 0) first++;
-    }
+    const uint32_t count = io_decimal_limbs(words, n, limbs, 5);
     enc[0] = FMT_TAG_DECIMAL;
     enc[1] = negative && count != 0;
     uint32_t len = 2 + put_le(enc + 2, scale, 8);
@@ -300,10 +276,10 @@ static uint32_t put_decimal(uint8_t *enc, const uint8_t *bytes, uint32_t width, 
 static bool decimal_encode(const uint8_t *body, uint32_t len, uint8_t enc[PQ_VENC_MAX], uint32_t *enc_len)
 {
     uint32_t count = len < 10 ? 0 : body[9];
-    if (len < 10 || count > 5 || len != 10 + 4 * count || le(body + 1, 8) > 38) return false;
+    if (len < 10 || count > 5 || len != 10 + 4 * count || base_le_n(body + 1, 8) > 38) return false;
     uint32_t words[4] = {0};
     for (uint32_t i = count; i-- > 0;) {
-        uint64_t carry = le(body + 10 + 4 * i, 4);
+        uint64_t carry = base_le_n(body + 10 + 4 * i, 4);
         for (uint32_t k = 0; k < 4; k++) {
             uint64_t cur = (uint64_t)words[k] * 1000000000u + carry;
             words[k] = (uint32_t)cur;
@@ -341,25 +317,23 @@ bool pq_variant_encode(uint8_t tag, const uint8_t *body, uint32_t len, uint8_t e
         n += 8;
         break;
     case FMT_TAG_DATE:
-        ticks = (int64_t)le(body, 8);
+        ticks = (int64_t)base_le_n(body, 8);
         if (ticks < INT32_MIN || ticks > INT32_MAX) return false;
         id = 11;
         n += put_le(enc + 1, (uint64_t)ticks, 4);
         break;
     case FMT_TAG_LOCAL_TIME:
-        ticks = (int64_t)le(body, 8);
+        ticks = (int64_t)base_le_n(body, 8);
         if (ticks % 1000 != 0) return false;
         id = 17;
         n += put_le(enc + 1, (uint64_t)(ticks / 1000), 8);
         break;
     case FMT_TAG_DATETIME:
     case FMT_TAG_LOCAL_DATETIME: {
-        if (tag == FMT_TAG_DATETIME && le(body + 12, 6) != 0) return false;
-        int64_t nanos = (int64_t)le(body + 8, 4);
+        if (tag == FMT_TAG_DATETIME && base_le_n(body + 12, 6) != 0) return false;
+        int64_t nanos = (int64_t)base_le_n(body + 8, 4);
         bool micros = nanos % 1000 == 0;
-        if (ckd_mul(&ticks, (int64_t)le(body, 8), micros ? 1000000 : 1000000000) ||
-            ckd_add(&ticks, ticks, micros ? nanos / 1000 : nanos))
-            return false;
+        if (!io_ticks((int64_t)base_le_n(body, 8), nanos, micros ? 1000000 : 1000000000, &ticks)) return false;
         id = tag == FMT_TAG_DATETIME ? (micros ? 12 : 18) : (micros ? 13 : 19);
         n += put_le(enc + 1, (uint64_t)ticks, 8);
         break;
@@ -387,8 +361,8 @@ bool pq_variant_encode(uint8_t tag, const uint8_t *body, uint32_t len, uint8_t e
     return true;
 }
 
-/* A primitive or short string: its encoding into enc, or for text and bytes its head, the content's place in
- * *content and *content_len. */
+/* Encodes a primitive or a short string into enc; for text and bytes, only the head goes there, and the place of the
+ * content into *content and *content_len. */
 static cn_status prim_encode(struct vsrc *src, const struct elem *node, uint8_t enc[V_ENC_MAX], uint32_t *len,
                              uint64_t *content, uint64_t *content_len)
 {
@@ -418,19 +392,19 @@ static cn_status prim_encode(struct vsrc *src, const struct elem *node, uint8_t 
     case 5:
     case 6:
         i64 = node->id == 3   ? (int8_t)data[0]
-              : node->id == 4 ? (int16_t)le(data, 2)
-              : node->id == 5 ? (int32_t)le(data, 4)
-                              : (int64_t)le(data, 8);
+              : node->id == 4 ? (int16_t)base_le_n(data, 2)
+              : node->id == 5 ? (int32_t)base_le_n(data, 4)
+                              : (int64_t)base_le_n(data, 8);
         enc[0] = FMT_TAG_INTEGER;
         n += put_le(enc + 1, (uint64_t)i64, 8);
         break;
     case 7:
         enc[0] = FMT_TAG_FLOAT;
-        n += put_le(enc + 1, le(data, 8), 8);
+        n += put_le(enc + 1, base_le_n(data, 8), 8);
         break;
     case 14: {
         float single = 0;
-        uint32_t bits = (uint32_t)le(data, 4);
+        uint32_t bits = (uint32_t)base_le_n(data, 4);
         memcpy(&single, &bits, sizeof(single));
         double wide = single;
         uint64_t wide_bits = 0;
@@ -447,21 +421,21 @@ static cn_status prim_encode(struct vsrc *src, const struct elem *node, uint8_t 
         break;
     case 11:
         enc[0] = FMT_TAG_DATE;
-        n += put_le(enc + 1, (uint64_t)(int64_t)(int32_t)le(data, 4), 8);
+        n += put_le(enc + 1, (uint64_t)(int64_t)(int32_t)base_le_n(data, 4), 8);
         break;
     case 12:
     case 18:
         enc[0] = FMT_TAG_DATETIME;
-        n += put_instant(enc + 1, (int64_t)le(data, 8), node->id == 12 ? 1000000 : 1000000000);
+        n += put_instant(enc + 1, (int64_t)base_le_n(data, 8), node->id == 12 ? 1000000 : 1000000000);
         n += put_le(enc + n, 0, 6); // offset 0, no zone
         break;
     case 13:
     case 19:
         enc[0] = FMT_TAG_LOCAL_DATETIME;
-        n += put_instant(enc + 1, (int64_t)le(data, 8), node->id == 13 ? 1000000 : 1000000000);
+        n += put_instant(enc + 1, (int64_t)base_le_n(data, 8), node->id == 13 ? 1000000 : 1000000000);
         break;
     case 17:
-        i64 = (int64_t)le(data, 8);
+        i64 = (int64_t)base_le_n(data, 8);
         if (i64 < 0 || i64 >= VAL_DAY_NANOS / 1000)
             return bad(src, CN_ERR_IMPORT_CORRUPT, node->pos, "VARIANT time outside a day");
         enc[0] = FMT_TAG_LOCAL_TIME;
@@ -521,7 +495,7 @@ static cn_status emit_leb(struct emit *out, struct vsrc *src, uint64_t value)
     return emit(out, src, bytes, (uint64_t)(cur.p - bytes));
 }
 
-/* A container's size in the measuring walk; read backwards in the writing walk. */
+/* A container's size: recorded in the measuring walk, and read backwards in the writing walk. */
 static cn_status size_next(struct walk *walk, uint64_t *size)
 {
     if (walk->n_sizes == 0) return CN_ERR_CORRUPT_TEMP;
@@ -531,7 +505,7 @@ static cn_status size_next(struct walk *walk, uint64_t *size)
         CN_TRY(tmp_stream_read_at(&walk->sizes, walk->n_sizes * 8 + done, bytes + done, 8 - done, &got));
         if (got == 0) return CN_ERR_CORRUPT_TEMP;
     }
-    *size = le(bytes, 8);
+    *size = base_le_n(bytes, 8);
     return CN_OK;
 }
 
@@ -541,18 +515,18 @@ static uint64_t container_size(uint64_t n, uint64_t body)
     return 1 + base_leb128_size(n) + base_leb128_size(body) + body;
 }
 
-/* Child index of container obj: its key (an object's) and its element. */
+/* Child index of container obj: its key (for an object) and its element. */
 static cn_status field_at(struct vsrc *src, const struct elem *obj, uint64_t index, uint64_t *key_off,
                           uint64_t *key_len, uint64_t *key_id, struct elem *node)
 {
     uint8_t bytes[4];
     CN_TRY(value_read(src, obj->offs + index * obj->off_size, obj->off_size, obj->fields, bytes));
-    uint64_t off = le(bytes, obj->off_size);
+    uint64_t off = base_le_n(bytes, obj->off_size);
     if (off >= obj->fields_len)
         return bad(src, CN_ERR_IMPORT_CORRUPT, obj->pos, "VARIANT field offset past its element");
     if (obj->basic == V_OBJECT) {
         CN_TRY(value_read(src, obj->ids + index * obj->id_size, obj->id_size, obj->offs, bytes));
-        *key_id = le(bytes, obj->id_size);
+        *key_id = base_le_n(bytes, obj->id_size);
         CN_TRY(key_span(src, *key_id, obj->pos, key_off, key_len));
     }
     return elem_read(src, obj->fields + off, obj->fields + obj->fields_len, node);
@@ -586,8 +560,9 @@ static cn_status child(struct walk *walk, struct frame *parent, bool measure, st
     return CN_OK;
 }
 
-/* Every element under the container top: measured (checked, children in reverse, each container's children size to
- * walk->sizes as it ends) or written to walk->out after the container's tag. */
+/* Walks every element under the container top. When measuring, the elements are checked, children are taken in reverse,
+ * and the size of each container's children goes to walk->sizes as the container ends; otherwise they are written to
+ * walk->out after the container's tag. */
 static cn_status walk_tree(struct walk *walk, const struct elem *top, bool measure)
 {
     struct vsrc *src = walk->src;
@@ -603,7 +578,7 @@ static cn_status walk_tree(struct walk *walk, const struct elem *top, bool measu
             struct elem node;
             CN_TRY(child(walk, &parent, measure, &node));
             parent.next++;
-            // Each element is its own bytes, so the output stays a bounded multiple of the value.
+            // Each element has its own bytes, so the output stays a bounded multiple of the value.
             parent.used += node.size;
             if (measure && parent.used > parent.node.fields_len)
                 return bad(src, CN_ERR_IMPORT_CORRUPT, node.pos, "VARIANT elements share bytes");
@@ -654,7 +629,7 @@ static cn_status walk_tree(struct walk *walk, const struct elem *top, bool measu
 
 enum job_mode : uint8_t { JOB_TREE, JOB_CONTENT, JOB_RAW };
 
-/* What a large value or an inline one is written from. */
+/* What a large or an inline value is written from. */
 struct job {
     struct walk *walk;
     struct elem top;
@@ -704,21 +679,16 @@ static cn_status job_pieces(void *ctx, io_piece_fn *piece, void *piece_ctx)
     return emit_flush(&walk->out, src);
 }
 
-struct inline_out {
-    uint8_t *buf;
-    uint32_t len;
-};
-
-static cn_status inline_piece(void *ctx, cn_slice piece)
+cn_status pq_inline_piece(void *ctx, cn_slice piece)
 {
-    struct inline_out *out = ctx;
+    struct pq_inline_out *out = ctx;
     if (piece.len > FMT_INLINE_VALUE_MAX - out->len) return CN_ERR_INTERNAL;
     memcpy(out->buf + out->len, piece.ptr, piece.len);
     out->len += (uint32_t)piece.len;
     return CN_OK;
 }
 
-/* The value job writes, of tag and body_len bytes after it, into column col: inline or as a large value. */
+/* Puts the value that job writes, a tag and body_len bytes after it, into column col, inline or as a large value. */
 static cn_status job_set(struct io_reader_state *reader, struct exec_batch *out, uint32_t col, struct job *job,
                          uint8_t tag, uint64_t body_len)
 {
@@ -728,8 +698,8 @@ static cn_status job_set(struct io_reader_state *reader, struct exec_batch *out,
         return io_set_long(reader, out, col, tag, job_pieces, job);
     }
     job->skip = 0;
-    struct inline_out collected = {.buf = area(job->walk->src, PQ_VARIANT_INLINE)};
-    cn_status status = job_pieces(job, inline_piece, &collected);
+    struct pq_inline_out collected = {.buf = area(job->walk->src, PQ_VARIANT_INLINE)};
+    cn_status status = job_pieces(job, pq_inline_piece, &collected);
     job->piece_ctx = nullptr;
     CN_TRY(status);
     val_ref value = {.tag = tag, .u.s = {collected.buf, collected.len}};
@@ -750,9 +720,9 @@ static cn_status primitive_set(struct io_reader_state *reader, struct exec_batch
     }
     val_ref value = {.tag = enc[0]};
     if (enc[0] == FMT_TAG_INTEGER) {
-        value.u.i = (int64_t)le(enc + 1, 8);
+        value.u.i = (int64_t)base_le_n(enc + 1, 8);
     } else if (enc[0] == FMT_TAG_FLOAT) {
-        uint64_t bits = le(enc + 1, 8);
+        uint64_t bits = base_le_n(enc + 1, 8);
         memcpy(&value.u.f, &bits, sizeof(bits));
     } else if (enc[0] == FMT_TAG_DECIMAL) {
         value.u.s = (cn_slice){enc + 1, len - 1};
@@ -762,7 +732,8 @@ static cn_status primitive_set(struct io_reader_state *reader, struct exec_batch
     return exec_batch_cell_set(reader->ctx, out, col, &value);
 }
 
-/* The cell's value checked and its top element read; the field walk's stack and sizes for a container. */
+/* Checks the cell's value and reads its top element; for a container, also opens the stack and the sizes of the field
+ * walk. */
 static cn_status tree_open(struct walk *walk, struct elem *top)
 {
     struct vsrc *src = walk->src;
@@ -786,7 +757,7 @@ static void tree_close(struct walk *walk)
     if (walk->stack_open) pc_stack_close(&walk->stack);
 }
 
-/* The cell's value encoded, tag first: its size, and with piece its bytes. */
+/* The cell's value encoded, tag first: gives its size and, with piece, its bytes. */
 static cn_status tree_value(struct io_reader_state *reader, const struct pq_variant *cell, uint64_t *size,
                             io_piece_fn *piece, void *piece_ctx)
 {
@@ -834,8 +805,8 @@ cn_status pq_variant_write(struct io_reader_state *reader, const struct pq_varia
     return tree_value(reader, cell, &size, piece, piece_ctx);
 }
 
-/* The object a partially shredded VARIANT keeps in its value: field idx's key and its value as a cell of its own. With
- * idx past the fields, only checks the object and gives its field count in *n. */
+/* The object that a partially shredded VARIANT keeps in its value: the key of field idx, and its value as a cell of its
+ * own. With idx past the fields, only checks the object and gives its field count in *n. */
 cn_status pq_variant_field(struct io_reader_state *reader, const struct pq_variant *cell, uint64_t idx,
                            struct pq_vfield *field)
 {
@@ -858,7 +829,7 @@ cn_status pq_variant_field(struct io_reader_state *reader, const struct pq_varia
     struct elem node;
     CN_TRY(field_at(&src, &top, idx, &field->key_off, &field->key_len, &field->id, &node));
     if (idx + 1 < top.n) {
-        // The next key must sort after this one; the fields are walked one at a time, so checked here.
+        // The next key must sort after this one; the fields are walked one at a time, so this is checked here.
         uint64_t next_off = 0;
         uint64_t next_len = 0;
         uint64_t next_id = 0;

@@ -85,7 +85,8 @@ typedef struct {
     uint8_t commit_reserve_owner, system_reserve_owner, system_txn_requested, system_txn_acked;
 } model_state;
 
-/* An action is task * 3 + kind. Kind 0: the task's current op; 1: host returns credit; 2: worker collects an I/O. */
+/* An action is task * 3 + kind. Kind 0 is the task's current op, 1 is the host returning credit, and 2 is the worker
+ * collecting an I/O. */
 #define MODEL_NAME       "resource_waits"
 #define MODEL_MAX_ACTS   TASK_COUNT
 #define MODEL_MAX_STATES (1u << 20)
@@ -241,7 +242,7 @@ static const char *model_apply(const model_state *state, uint32_t action, model_
     return NULL;
 }
 
-/* Invariants of every reached state, and the final-state checks when nothing is enabled. */
+/* The invariants of every reached state, and the final-state checks when nothing is enabled. */
 static const char *model_check(const model_state *state, const uint32_t *actions, int action_count)
 {
     int held = 0, txns = 0;

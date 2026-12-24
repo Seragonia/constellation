@@ -1,5 +1,5 @@
-/* Long keys tied on prefix and length, on os_sim so extent reads can be counted: groups of one key fed together, and
- * a few distinct keys fed interleaved. Equal keys are read about once, not once per comparison. */
+/* Long keys tied on prefix and length, on os_sim so that extent reads can be counted: groups of one key fed together,
+ * and a few distinct keys fed interleaved. Equal keys are read about once, not once per comparison. */
 #include "os_sim.h"
 #include "sort_test.h"
 
@@ -11,8 +11,8 @@ struct reads_run {
     uint64_t reads;
 };
 
-/* Record idx's key: interleaved, one of READS_KEYS keys that differ in their last byte; else four groups fed in turn,
- * of lengths 24, 34, 25 and 24 that differ after the prefix. */
+/* The key of record idx. Interleaved: one of READS_KEYS keys that differ in their last byte. Otherwise: four groups fed
+ * in turn, of lengths 24, 34, 25 and 24, that differ after the prefix. */
 static void reads_key(bool interleaved, uint64_t idx, struct sort_rec *rec)
 {
     memset(rec->key, 'k', READS_KEY_LEN);

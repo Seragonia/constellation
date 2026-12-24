@@ -1,9 +1,9 @@
 #include "exec_internal.h"
 
-/* UpdateQuads (SPARQL 1.1 Update 3.1.3): the delete template over every solution, then the insert template over
- * every solution, so no row's insertion is deleted by another row. With both templates the solutions go to a
- * rewindable spool first; with one, each row is written as it comes. A template quad with an unbound value or a value
- * its position cannot hold is skipped. */
+/* UpdateQuads (SPARQL 1.1 Update 3.1.3): applies the delete template over every solution, then the insert template over
+ * every solution, so no row's insertion is deleted by another row. With both templates, the solutions go to a
+ * rewindable spool first; with only one, each row is written as it comes. A template quad is skipped when it has an
+ * unbound value or a value that its position cannot hold. */
 
 enum : uint8_t { PASS_DELETE, PASS_INSERT, PASS_DONE };
 enum : uint8_t { STEP_EVAL, STEP_IDS, STEP_WRITE };
@@ -50,7 +50,7 @@ enum : uint32_t {
         1u << FMT_TAG_RDF_LITERAL,
 };
 
-/* Subject an IRI or blank node, predicate and graph IRIs, object any RDF term. */
+/* The subject is an IRI or a blank node, the predicate and graph are IRIs, and the object is any RDF term. */
 static bool term_fits(const val_ref *value, uint32_t slot)
 {
     static const uint32_t allowed[4] = {RESOURCE, IRI, RESOURCE | LITERAL, IRI};
@@ -79,7 +79,9 @@ cn_status exec_quad_eval(struct exec_ctx *ctx, plan_ref quad_ref, const struct e
         if (slots[i] == 0) continue;
         struct exec_expr prog;
         status = exec_expr_open(&prog, ctx, slots[i]);
+        const uint64_t made = exec_lobs_mark(ctx->lobs);
         if (status == CN_OK) status = exec_expr_eval(&prog, batch, row, &vals[i]);
+        if (status == CN_OK) status = exec_lob_own(ctx, made, &vals[i]);
         exec_expr_close(&prog);
         if (status != CN_OK) break;
         *fits = term_fits(&vals[i], i);
@@ -120,14 +122,13 @@ static cn_status quads_open(exec_op *oper, struct exec_ctx *ctx)
     return CN_OK;
 }
 
-/* The ids of the quad's terms: interned for an insert; for a delete, found false when a term has none, as then the
- * quad cannot exist. */
+/* The ids of the quad's terms. For an insert, missing terms are interned; for a delete, found is false when a term has
+ * no id, since the quad then cannot exist. */
 static cn_status quad_ids(struct exec_ctx *ctx, struct quads_state *state, uint32_t n, bool *found)
 {
     *found = true;
     for (uint32_t i = 0; i < n; i++)
-        if (state->vals[i].tag == FMT_TAG_BLANK_NODE)
-            CN_ASSERT((uint64_t)state->vals[i].u.i < EXEC_EPHEMERAL_ID_BASE);
+        if (state->vals[i].tag == FMT_TAG_BLANK_NODE) CN_ASSERT((uint64_t)state->vals[i].u.i < EXEC_EPHEMERAL_ID_BASE);
     if (state->pass == PASS_INSERT)
         return store_intern_n(ctx->txn, &state->ws, ctx->wait, FMT_KS_TERM2ID, 0, state->graph, 0, state->vals, n,
                               state->ids);
@@ -136,7 +137,7 @@ static cn_status quad_ids(struct exec_ctx *ctx, struct quads_state *state, uint3
     return CN_OK;
 }
 
-/* The current template over one row, from the quad and step it is at; CN_WAIT keeps them. */
+/* Applies the current template over one row, starting at the quad and step it has reached; CN_WAIT keeps both. */
 static cn_status row_write(exec_op *oper, const struct exec_batch *batch, uint32_t row)
 {
     struct quads_state *state = quads_of(oper);
@@ -180,7 +181,7 @@ static cn_status quads_push(exec_op *oper, struct exec_batch *batch)
     struct quads_state *state = quads_of(oper);
     struct exec_ctx *ctx = exec_op_ctx(oper);
     if (state->spooling) {
-        // The driver gives back the batch's references once pushed: the spool keeps its own.
+        // The driver gives back the batch's references after the push, so the spool keeps its own.
         CN_TRY(exec_batch_ref(ctx, batch));
         cn_status status = exec_spool_write(&state->spool, batch);
         if (status != CN_OK) exec_batch_unref(ctx->lobs, batch);
@@ -217,8 +218,8 @@ static cn_status quads_finish(exec_op *oper)
     }
 }
 
-/* Parked, the state slab stays (it holds the row's place and values) and the cursor's batch goes: the cursor reads
- * its spool again up to its row. */
+/* When parked, the state slab stays (it holds the row's place and values) and the cursor's batch is given back; the
+ * cursor then reads its spool again up to its row. */
 static cn_status quads_park(exec_op *oper)
 {
     struct quads_state *state = quads_of(oper);
@@ -255,5 +256,4 @@ static void quads_close(exec_op *oper)
     priv->state = (mem_slab){0};
 }
 
-const exec_vtab exec_quads_vtab = {quads_open,   quads_push,     quads_finish, quads_park,
-                                   quads_unpark, exec_no_shrink, quads_close};
+const exec_vtab exec_quads_vtab = {quads_open, quads_push, quads_finish, quads_park, quads_unpark, quads_close};

@@ -11,19 +11,12 @@
 enum : uint8_t { CELL_NAME, CELL_LABELS, CELL_PROPS, CELL_OPTIONS, CELL_INNER, CELLS };
 
 /* One built value: a string, list or map of any length; a large one is referenced by the statement while held. */
-struct held {
-    struct val_builder builder;
-    val_ref value;
-    bool open;
-    uint8_t bytes[FMT_INLINE_VALUE_MAX]; /* an inline value, so no page stays pinned past the turn */
-};
-
 struct list_work {
     mem_slab slab;
     struct store_cat_cursor cur;
     struct cat_entry entry;
     struct cat_index index;
-    struct held cell[CELLS];
+    struct exec_held cell[CELLS];
     const char *type; /* of the row not taken; nullptr when none */
 };
 static_assert(sizeof(struct list_work) <= MEM_SLAB_BYTES);
@@ -41,45 +34,16 @@ static cn_status builder_write(struct val_sink *sink, const uint8_t *bytes, uint
     return out->builder != nullptr ? val_builder_append(out->builder, (cn_slice){bytes, n}) : CN_OK;
 }
 
-static void held_close(struct exec_ctx *ctx, struct held *held)
-{
-    if (!held->open) return;
-    if (held->value.tag == FMT_TAG_LOB_REF) exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)held->value.u.raw);
-    val_builder_close(&held->builder);
-    *held = (struct held){0};
-}
-
-static cn_status held_begin(struct exec_ctx *ctx, struct held *held, uint8_t tag)
-{
-    held_close(ctx, held);
-    held->open = true;
-    held->value = (val_ref){.tag = FMT_TAG_NULL};
-    return val_builder_init(&held->builder, &ctx->run, tag);
-}
-
-static cn_status held_end(struct exec_ctx *ctx, struct held *held)
-{
-    CN_TRY(val_builder_finish(&held->builder, &held->value));
-    if (held->value.tag != FMT_TAG_LOB_REF) {
-        val_builder_keep(&held->builder, &held->value, held->bytes);
-        return CN_OK;
-    }
-    const cn_status status = exec_lob_ref(ctx->lobs, (const lob_loc *)(const void *)held->value.u.raw);
-    if (status != CN_OK) lob_drop_temp(&ctx->run, (const lob_loc *)(const void *)held->value.u.raw);
-    if (status != CN_OK) held->value = (val_ref){.tag = FMT_TAG_NULL};
-    return status;
-}
-
 static void work_free(struct exec_ctx *ctx, uint8_t *state)
 {
     struct list_work *work = *(struct list_work **)(void *)state;
     if (work == nullptr) return;
-    for (uint32_t i = 0; i < CELLS; i++) held_close(ctx, &work->cell[i]);
+    for (uint32_t i = 0; i < CELLS; i++) exec_held_close(ctx, &work->cell[i]);
     mem_slab_put(ctx->run.runtime, ctx->run.account, work->slab);
     *(struct list_work **)(void *)state = nullptr;
 }
 
-/* A name as one string item of a list: its length first, so it is read twice. */
+/* A name as one string item of a list. Its length comes first, so the name is read twice. */
 static cn_status name_item(struct exec_ctx *ctx, struct val_builder *builder, uint8_t kind, uint64_t id)
 {
     struct builder_sink count = {.base.write = builder_write};
@@ -92,7 +56,7 @@ static cn_status name_item(struct exec_ctx *ctx, struct val_builder *builder, ui
     return store_name_get(ctx->txn, kind, id, &sink.base);
 }
 
-/* One map entry: the key's length and bytes, then the value's encoding. */
+/* One map entry: the length and bytes of the key, then the encoding of the value. */
 static cn_status map_entry(struct val_builder *builder, const char *key, const val_ref *value)
 {
     const size_t len = strlen(key);
@@ -110,7 +74,7 @@ static val_ref text_value(const char *text)
     return (val_ref){.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)text, strlen(text)}};
 }
 
-/* indexConfig's settings, keys in byte order, as 18-search.md names them. */
+/* The settings of indexConfig, with keys in byte order, as 18-search.md names them. */
 static cn_status config_entries(const struct cat_index *index, struct val_builder *builder)
 {
     if (index->index_kind == CAT_INDEX_VEC) {
@@ -143,25 +107,25 @@ static cn_status config_entries(const struct cat_index *index, struct val_builde
 static cn_status index_row(struct exec_ctx *ctx, struct list_work *work)
 {
     const struct cat_index *index = &work->index;
-    struct held *cell = work->cell;
+    struct exec_held *cell = work->cell;
     struct builder_sink sink = {.base.write = builder_write, .builder = &cell[CELL_NAME].builder};
-    CN_TRY(held_begin(ctx, &cell[CELL_NAME], FMT_TAG_STRING));
+    CN_TRY(exec_held_begin(ctx, &cell[CELL_NAME], FMT_TAG_STRING));
     CN_TRY(store_name_get(ctx->txn, FMT_NAME_SCHEMA, index->id, &sink.base));
-    CN_TRY(held_end(ctx, &cell[CELL_NAME]));
-    CN_TRY(held_begin(ctx, &cell[CELL_LABELS], FMT_TAG_LIST));
+    CN_TRY(exec_held_end(ctx, &cell[CELL_NAME]));
+    CN_TRY(exec_held_begin(ctx, &cell[CELL_LABELS], FMT_TAG_LIST));
     CN_TRY(name_item(ctx, &cell[CELL_LABELS].builder, index->element == CAT_ELEM_REL ? FMT_NAME_RTYPE : FMT_NAME_LABEL,
                      index->label));
-    CN_TRY(held_end(ctx, &cell[CELL_LABELS]));
-    CN_TRY(held_begin(ctx, &cell[CELL_PROPS], FMT_TAG_LIST));
+    CN_TRY(exec_held_end(ctx, &cell[CELL_LABELS]));
+    CN_TRY(exec_held_begin(ctx, &cell[CELL_PROPS], FMT_TAG_LIST));
     for (uint32_t i = 0; i < index->n_props; i++)
         CN_TRY(name_item(ctx, &cell[CELL_PROPS].builder, FMT_NAME_PROPERTY, index->props[i]));
-    CN_TRY(held_end(ctx, &cell[CELL_PROPS]));
-    CN_TRY(held_begin(ctx, &cell[CELL_INNER], FMT_TAG_MAP));
+    CN_TRY(exec_held_end(ctx, &cell[CELL_PROPS]));
+    CN_TRY(exec_held_begin(ctx, &cell[CELL_INNER], FMT_TAG_MAP));
     CN_TRY(config_entries(index, &cell[CELL_INNER].builder));
-    CN_TRY(held_end(ctx, &cell[CELL_INNER]));
-    CN_TRY(held_begin(ctx, &cell[CELL_OPTIONS], FMT_TAG_MAP));
+    CN_TRY(exec_held_end(ctx, &cell[CELL_INNER]));
+    CN_TRY(exec_held_begin(ctx, &cell[CELL_OPTIONS], FMT_TAG_MAP));
     CN_TRY(map_entry(&cell[CELL_OPTIONS].builder, "indexConfig", &cell[CELL_INNER].value));
-    CN_TRY(held_end(ctx, &cell[CELL_OPTIONS]));
+    CN_TRY(exec_held_end(ctx, &cell[CELL_OPTIONS]));
     work->type = index->index_kind == CAT_INDEX_FTS   ? "FULLTEXT"
                  : index->index_kind == CAT_INDEX_VEC ? "VECTOR"
                                                       : "RANGE";
@@ -188,7 +152,7 @@ static cn_status proc_indexes(struct exec_ctx *ctx, const val_ref *, uint32_t, s
                 work->cell[CELL_NAME].value,   text_value(work->type),       text_value(rel ? "RELATIONSHIP" : "NODE"),
                 work->cell[CELL_LABELS].value, work->cell[CELL_PROPS].value, work->cell[CELL_OPTIONS].value};
             CN_TRY(sink->row(sink, row, 6));
-            for (uint32_t i = 0; i < CELLS; i++) held_close(ctx, &work->cell[i]);
+            for (uint32_t i = 0; i < CELLS; i++) exec_held_close(ctx, &work->cell[i]);
             work->type = nullptr;
         }
         const cn_status status = store_constraints_next(ctx->txn, &work->cur, &work->entry);
@@ -211,5 +175,5 @@ static const struct func_column listed[] = {
 cn_status vec_indexes_register(struct exec_funcs *funcs)
 {
     static const uint32_t none[1] = {0};
-    return fts_proc_register(funcs, "db.indexes", proc_indexes, listed, 6, none, 0, 0, 0);
+    return fts_proc_register(funcs, "db.indexes", proc_indexes, listed, 6, none, 0, 0, 0, 0);
 }

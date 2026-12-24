@@ -52,7 +52,7 @@ static const model_config configs[CONFIG_COUNT] = {
      {KEY_BIT(KEY_CATALOG), 0, KEY_BIT(KEY_X)},
      {KEY_BIT(KEY_X), KEY_BIT(KEY_CATALOG), KEY_BIT(KEY_Z)},
      {0, 1, 0}},
-    /* mixed isolation, one serializable transaction among snapshot ones */
+    /* mixed isolation, one serializable transaction amongst snapshot */
     {{ISO_SERIALIZABLE, ISO_SNAPSHOT, ISO_SNAPSHOT},
      {KEY_BIT(KEY_X), KEY_BIT(KEY_Y), 0},
      {KEY_BIT(KEY_Y), KEY_BIT(KEY_X), KEY_BIT(KEY_Z)},
@@ -130,7 +130,7 @@ static model_action act_unpack(uint32_t packed)
     return act;
 }
 
-/* Returns the writer of key visible at snapshot as txn + 1, or 0 for none. */
+/* Returns the writer of key visible at snapshot as txn + 1, or 0 if there is none. */
 static uint8_t visible_writer(const model_state *state, uint8_t snapshot, int key)
 {
     uint8_t best_writer = 0;
@@ -177,8 +177,8 @@ static int validates(const model_state *state, int txn)
         if (other == txn) {
             continue;
         }
-        /* Broken rule: validation looks only at published commits, so an entry does not see
-         * the earlier entries of its own batch. */
+        /* Broken rule: validation looks only at published commits, so an entry does not see the earlier entries of its
+         * own batch. */
 #if CN_MODEL_BROKEN
         int in_scope = state->phase[other] == PHASE_COMMITTED;
 #else

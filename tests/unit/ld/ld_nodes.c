@@ -1,6 +1,6 @@
 /* The node load into an empty graph over the real store and transaction manager: ids in key order from 0, the labels,
- * the properties (the key too), the statistics, a duplicate key that leaves the graph empty, a 100,000-row load that
- * spills every sorter, and a 5,000-byte value stored as a large value. */
+ * the properties (including the key), the statistics, a duplicate key that leaves the graph empty, a 100,000-row load
+ * that spills every sorter, and a 5,000-byte value stored as a large value. */
 #include <stdio.h>
 #include <string.h>
 
@@ -20,12 +20,14 @@ static struct txn_test ld_test;
 static bool keymap_last;
 static bool direct_build_last, ordered_last;
 static uint64_t position_runs_last;
+static uint64_t ex_read_last; /* the existing nodes whose key the last load that succeeded read */
+static uint64_t ex_rows_last; /* the rows it walked to find them */
 static bool rank_map_last;
 static uint8_t phase_last; /* the phase the last run_load's job stopped in */
 static char csv_big[ROWS_BIG * 32];
 static char csv_long[NAME_LONG + 64];
 
-/* An io_source over a byte buffer, read in short pieces so every refill runs. */
+/* An io_source over a byte buffer, read in short pieces so that every refill runs. */
 struct memory_source {
     const uint8_t *bytes;
     uint64_t len;
@@ -36,8 +38,7 @@ static cn_status memory_read(void *ctx, uint8_t *dst, uint32_t cap, uint32_t *n)
 {
     struct memory_source *src = ctx;
     *n = 0;
-    if (src->pos >= src->len)
-        return CN_EOF;
+    if (src->pos >= src->len) return CN_EOF;
     const uint32_t give = cap < 3000 ? cap : 3000;
     *n = src->len - src->pos < give ? (uint32_t)(src->len - src->pos) : give;
     memcpy(dst, src->bytes + src->pos, *n);
@@ -49,22 +50,21 @@ static cn_status memory_read_at(void *ctx, uint64_t off, uint8_t *dst, uint32_t 
 {
     struct memory_source *src = ctx;
     *n = 0;
-    if (off >= src->len)
-        return CN_EOF;
+    if (off >= src->len) return CN_EOF;
     const uint32_t give = cap < 3000 ? cap : 3000;
     *n = src->len - off < give ? (uint32_t)(src->len - off) : give;
     memcpy(dst, src->bytes + off, *n);
     return CN_OK;
 }
 
-// cppcheck-suppress constParameterCallback ; io_source fixes the signature
 static cn_status memory_size(void *ctx, uint64_t *bytes)
 {
     *bytes = ((const struct memory_source *)ctx)->len;
     return CN_OK;
 }
 
-/* One load's spec: a CSV node source with columns id (key, stored), name and age, label Person, key label Person. */
+/* The spec of one load: a CSV node source with columns id (key, stored), name and age, label Person, and key label
+ * Person. */
 struct load_spec {
     struct memory_source memory;
     struct io_source input;
@@ -82,32 +82,29 @@ struct load_spec {
 static cn_status label_name(void *ctx, uint64_t index, cn_slice *out)
 {
     struct load_spec *spec = ctx;
-    if (index != 0)
-        return CN_ERR_ARGUMENT;
+    if (index != 0) return CN_ERR_ARGUMENT;
     *out = spec->label;
     return CN_OK;
 }
 
-/* The node source's column count: 3 (id, name, age) unless a test widens it. Column 0 is the key. */
+/* The column count of the node source: 3 (id, name, age) unless a test widens it. Column 0 is the key. */
 static uint32_t node_columns = 3;
 
 static cn_status column_role(void *ctx, uint64_t index, struct ld_column *out)
 {
     (void)ctx;
-    if (index >= node_columns)
-        return CN_ERR_ARGUMENT;
+    if (index >= node_columns) return CN_ERR_ARGUMENT;
     *out = (struct ld_column){.role = index == 0 ? LD_COL_KEY : LD_COL_PROPERTY};
     return CN_OK;
 }
 
-/* The relationship source's column count: 3 (src, dst, since) unless a test widens it. */
+/* The column count of the relationship source: 3 (src, dst, since) unless a test widens it. */
 static uint32_t rel_columns = 3;
 
 static cn_status rel_column_role(void *ctx, uint64_t index, struct ld_column *out)
 {
     (void)ctx;
-    if (index >= rel_columns)
-        return CN_ERR_ARGUMENT;
+    if (index >= rel_columns) return CN_ERR_ARGUMENT;
     const uint8_t role = index == 0 ? LD_COL_SRC_KEY : index == 1 ? LD_COL_DST_KEY : LD_COL_PROPERTY;
     *out = (struct ld_column){.role = role};
     return CN_OK;
@@ -130,8 +127,7 @@ static cn_status source_of(void *ctx, uint32_t index, struct ld_source *out)
                                   .format = IO_FMT_CSV};
         return CN_OK;
     }
-    if (index != 0)
-        return CN_ERR_ARGUMENT;
+    if (index != 0) return CN_ERR_ARGUMENT;
     *out = (struct ld_source){.input = &spec->input,
                               .options = &spec->options,
                               .labels = {.n = 1, .get = label_name, .ctx = spec},
@@ -146,7 +142,8 @@ static cn_status source_of(void *ctx, uint32_t index, struct ld_source *out)
 static void spec_init(struct load_spec *spec, const char *text, uint64_t len)
 {
     spec->memory = (struct memory_source){.bytes = (const uint8_t *)text, .len = len};
-    spec->input = (struct io_source){.read = memory_read, .read_at = memory_read_at, .size = memory_size, .ctx = &spec->memory, .ordinal = 0};
+    spec->input = (struct io_source){
+        .read = memory_read, .read_at = memory_read_at, .size = memory_size, .ctx = &spec->memory, .ordinal = 0};
     spec->options = (struct io_options){.header = true, .delimiter = ',', .quote = '"'};
     spec->label = (cn_slice){(const uint8_t *)"Person", 6};
     spec->key_label = spec->label;
@@ -156,15 +153,15 @@ static void spec_init(struct load_spec *spec, const char *text, uint64_t len)
 static void rel_spec_init(struct load_spec *spec, const char *text, uint64_t len)
 {
     spec->rel_memory = (struct memory_source){.bytes = (const uint8_t *)text, .len = len};
-    spec->rel_input = (struct io_source){.read = memory_read, .read_at = memory_read_at, .size = memory_size, .ctx = &spec->rel_memory, .ordinal = 1};
+    spec->rel_input = (struct io_source){
+        .read = memory_read, .read_at = memory_read_at, .size = memory_size, .ctx = &spec->rel_memory, .ordinal = 1};
     spec->rel_options = (struct io_options){.header = true, .delimiter = ',', .quote = '"'};
     spec->has_rels = true;
 }
 
 static void spin(const struct sch_wait_desc *wait)
 {
-    while (atomic_load_explicit(wait->word, memory_order_acquire) == wait->value)
-        SwitchToThread();
+    while (atomic_load_explicit(wait->word, memory_order_acquire) == wait->value) cn_test_yield();
 }
 
 static cn_status test_commit(struct ckpt *ckpt, struct txn *txn, struct sch_wait_desc *)
@@ -172,21 +169,19 @@ static cn_status test_commit(struct ckpt *ckpt, struct txn *txn, struct sch_wait
     return txn_test_publish((struct txn_test *)(void *)ckpt, txn);
 }
 
-/* The trees a publish installs, as the checkpoint commit installs them: their KS_TREEDIR rows, then the owner. */
+/* Installs the trees of a publish as the checkpoint commit does: their KS_TREEDIR rows, then the owner. */
 static bool install_published(struct txn *txn)
 {
     uint64_t owner = 0, n = 0;
     txn_tree_fn *tree = nullptr;
     void *ctx = nullptr;
     txn_publish_get(txn, &owner, &n, &tree, &ctx);
-    if (owner == 0 || n == 0)
-        return false;
+    if (owner == 0 || n == 0) return false;
     for (uint64_t i = 0; i < n; i++) {
         uint16_t tag = 0;
         uint64_t graph = 0, index = 0;
         struct fmt_tree_ref ref;
-        if (tree(ctx, i, &tag, &graph, &index, &ref) != CN_OK)
-            return false;
+        if (tree(ctx, i, &tag, &graph, &index, &ref) != CN_OK) return false;
         struct store_key key;
         store_key_treedir(&key, tag, graph, index);
         uint8_t val[64];
@@ -199,37 +194,34 @@ static bool install_published(struct txn *txn)
     return bt_test_publish_owner(&ld_test.b, owner) == CN_OK;
 }
 
-/* Called by run_load after its transaction began and before its job opens, when set. */
+/* When set, run_load calls it after its transaction began and before its job opens. */
 static void (*step_hook)(void);
 static bool deny_growth;
 
-/* Runs the load of job_spec in a transaction of its own; committed on success. The status of the load, and its result. */
-static cn_status run_load(struct ld_spec *job_spec, uint64_t instance_seq_node, mem_account account, struct ld_result *result)
+/* Runs the load of job_spec in a transaction of its own, which is committed on success. Gives the status of the load
+ * and its result. */
+static cn_status run_load(struct ld_spec *job_spec, uint64_t instance_seq_node, mem_account account,
+                          struct ld_result *result)
 {
-    static const _Atomic(uint32_t) no_cancel;
     struct txn *txn = nullptr;
     uint32_t stmt_no = 0;
     CN_TRY(txn_begin(ld_test.mgr, 0, nullptr, 1, &txn));
     cn_status status = txn_stmt_begin(txn, true, &stmt_no);
     struct exec_ctx exec = {.run = ld_test.b.ctx, .txn = txn};
     exec.run.account = account;
-    if (status == CN_OK)
-        status = exec_lobs_open(&exec.lobs, &exec.run);
+    if (status == CN_OK) status = exec_lobs_open(&exec.lobs, &exec.run);
     ld_test.seq_next[FMT_SEQ_NODE] = instance_seq_node;
     ld_test.seq_next[FMT_SEQ_REL_ID] = 0;
     struct ld_env env = {.exec = &exec};
     static struct ld_job job;
-    struct base_error err = {0};
-    if (status == CN_OK && step_hook != nullptr)
-        step_hook();
+    if (status == CN_OK && step_hook != nullptr) step_hook();
     // Admission changes the free grant. Take the remainder only once the transaction has started.
     mem_account hog = 0;
     if (status == CN_OK && deny_growth) {
         status = mem_account_open(exec.run.runtime, 0, UINT32_MAX, &hog);
         deny_growth = false;
     }
-    if (status == CN_OK)
-        status = ld_job_open(&job, &env, job_spec, &no_cancel, &err);
+    if (status == CN_OK) status = ld_job_open(&job, &env, job_spec);
     bool done = false;
     while (status == CN_OK && !done) {
         status = ld_bulk_step(&job, &done);
@@ -244,6 +236,8 @@ static cn_status run_load(struct ld_spec *job_spec, uint64_t instance_seq_node, 
         const struct ld_state *state = (const struct ld_state *)(const void *)job.state;
         keymap_last = state->keymap_used;
         position_runs_last = pc_array_size(&state->positions.arr);
+        ex_read_last = state->ex_read;
+        ex_rows_last = state->ex_rows;
         rank_map_last = state->keymap_used && !state->stream_open[LD_S_KEYS];
         ordered_last = state->keymap_used && state->out_ordered;
         direct_build_last = !state->stream_open[LD_S_IN_SORTED] && !state->stream_open[LD_S_RTYPE_SORTED] &&
@@ -252,8 +246,7 @@ static cn_status run_load(struct ld_spec *job_spec, uint64_t instance_seq_node, 
     }
     ld_job_close(&job);
     if (hog) mem_account_close(exec.run.runtime, hog);
-    if (exec.lobs != nullptr)
-        exec_lobs_close(exec.lobs);
+    if (exec.lobs != nullptr) exec_lobs_close(exec.lobs);
     if (status == CN_OK && result->path == LD_PATH_FAST && result->rows_read != 0 && !install_published(txn))
         status = CN_ERR_INTERNAL;
     status = txn_stmt_end(txn, status);
@@ -270,8 +263,7 @@ static cn_status load_full(const char *text, uint64_t len, const char *rel_text,
 {
     static struct load_spec spec;
     spec_init(&spec, text, len);
-    if (rel_text != nullptr)
-        rel_spec_init(&spec, rel_text, rel_len);
+    if (rel_text != nullptr) rel_spec_init(&spec, rel_text, rel_len);
     const cn_slice graph = {(const uint8_t *)name, strlen(name)};
     struct ld_spec job_spec = {.graph = graph, .n_sources = spec.has_rels ? 2u : 1u, .source = source_of, .ctx = &spec};
     return run_load(&job_spec, instance_seq_node, account, result);
@@ -303,8 +295,7 @@ static cn_status prop_cb(void *ctx, uint64_t prop, cn_slice value_enc, bool is_l
     if (prop == read->want) {
         read->found = true;
         read->lob = is_lob;
-        if (value_enc.len > sizeof prop_bytes)
-            return CN_ERR_ARGUMENT;
+        if (value_enc.len > sizeof prop_bytes) return CN_ERR_ARGUMENT;
         memcpy(read->bytes, value_enc.ptr, value_enc.len);
         read->value = (cn_slice){read->bytes, value_enc.len};
     }
@@ -366,7 +357,7 @@ static uint64_t graph_of(struct txn *txn, const char *name, bool *found)
     return graph;
 }
 
-/* The persons of the small load: ids are the key order from 0, and each carries its labels and properties. */
+/* The persons of the small load: ids follow the key order from 0, and each node carries its labels and properties. */
 static void small_body(void *, uint32_t, int *failed)
 {
     static const char text[] = "id,name,age\n1,Ann,34\n2,Bob,41\n";
@@ -384,7 +375,7 @@ static void small_body(void *, uint32_t, int *failed)
     CN_CHECK(label != 0 && id_prop != 0 && name_prop != 0 && age_prop != 0);
     CN_CHECK(id_prop < name_prop && name_prop < age_prop);
 
-    // Node 0 is key 1 (Ann), node 1 is key 2 (Bob): ids from 0 in key order.
+    // Node 0 is key 1 (Ann) and node 1 is key 2 (Bob): ids from 0 in key order.
     struct prop_read read;
     int64_t value = 0;
 
@@ -395,7 +386,7 @@ static void small_body(void *, uint32_t, int *failed)
     CN_CHECK(node_prop(txn, graph, 1, name_prop, &read) && name_is(read.value, "Bob"));
     CN_CHECK(!node_prop(txn, graph, 2, id_prop, &read));
 
-    // The label of each node, and the counts: nodes, per label, and per property.
+    // The label of each node, and the counts of nodes: in all, per label and per property.
     CN_CHECK(stat_of(txn, graph, STAT_NODES, 0, 0) == 2);
     CN_CHECK(stat_of(txn, graph, STAT_NODES, label, 0) == 2);
     CN_CHECK(stat_of(txn, graph, STAT_PROP_VALUES, name_prop, 1) == 2);
@@ -418,7 +409,7 @@ static void big_body(void *, uint32_t, int *failed)
     len += (size_t)snprintf(csv_big, sizeof csv_big, "id,name,age\n");
     for (uint32_t i = 1; i <= ROWS_BIG; i++)
         len += (size_t)snprintf(csv_big + len, sizeof csv_big - len, "%u,n%u,%u\n", i, i, i % 90);
-    // The load's account is capped, so the sorters of its 100,000 rows must spill.
+    // The account of the load is capped, so the sorters of its 100,000 rows must spill.
     mem_account capped = 0;
     CN_CHECK(mem_account_open(ld_test.b.s.base.runtime, CAPPED_SLABS, CAPPED_SLABS, &capped) == CN_OK);
     struct ld_result result = {0};
@@ -435,7 +426,7 @@ static void big_body(void *, uint32_t, int *failed)
     CN_CHECK(stat_of(txn, graph, STAT_NODES, 0, 0) == ROWS_BIG);
     struct prop_read read;
     int64_t value = 0;
-    // Sampled: the first, a middle one and the last, by their keys.
+    // Sampled: first, middle and last, by keys.
     const uint32_t sample[3] = {0, ROWS_BIG / 2, ROWS_BIG - 1};
     for (uint32_t i = 0; i < 3; i++) {
         CN_CHECK(node_prop(txn, graph, sample[i], id_prop, &read) && decode_int(read.value, &value) &&
@@ -475,11 +466,9 @@ static void long_body(void *, uint32_t, int *failed)
         uint8_t piece[512];
         uint32_t got = 0;
         const cn_status status = val_reader_read(&reader, piece, sizeof piece, &got);
-        for (uint32_t i = 0; i < got; i++)
-            CN_CHECK(piece[i] == 'x');
+        for (uint32_t i = 0; i < got; i++) CN_CHECK(piece[i] == 'x');
         total += got;
-        if (status == CN_EOF)
-            break;
+        if (status == CN_EOF) break;
         CN_CHECK(status == CN_OK);
     }
     CN_CHECK(total == NAME_LONG);
@@ -507,17 +496,14 @@ static void run_fixture(int *failed, void (*body)(void *, uint32_t, int *))
     CN_CHECK(passed);
 }
 
-
 static char csv_rels[ROWS_RELS * 28];
-
 
 static void put_be(uint8_t *at, uint64_t value)
 {
-    for (uint32_t i = 0; i < 8; i++)
-        at[i] = (uint8_t)(value >> (56 - 8 * i));
+    for (uint32_t i = 0; i < 8; i++) at[i] = (uint8_t)(value >> (56 - 8 * i));
 }
 
-/* The example's relationship rows: the rows of one source, keyed by its node ids. */
+/* The relationship rows of the example: the rows of one source, keyed by its node ids. */
 static uint64_t count_rows(struct txn *txn, uint16_t keyspace, uint64_t graph, uint8_t *first, uint32_t first_cap,
                            uint32_t *first_len)
 {
@@ -536,8 +522,7 @@ static uint64_t count_rows(struct txn *txn, uint16_t keyspace, uint64_t graph, u
     *first_len = 0;
     const cn_status opened = store_iter_open(&iter, txn, &ld_test.b.ctx, keyspace, graph, 0, (cn_slice){lo, sizeof lo},
                                              (cn_slice){hi, sizeof hi}, nullptr);
-    if (opened != CN_OK)
-    {
+    if (opened != CN_OK) {
         return UINT64_MAX;
     }
     const struct store_rows *rows = nullptr;
@@ -567,12 +552,12 @@ static bool rel_prop(struct txn *txn, uint64_t graph, uint64_t src, uint64_t typ
                      uint64_t prop, struct prop_read *out)
 {
     *out = (struct prop_read){.want = prop, .bytes = prop_bytes};
-    const struct store_owner owner = {.kind = FMT_TAG_RELATIONSHIP, .graph = graph, .node = src, .type = type,
-                                      .dst = dst, .rel_id = rel};
+    const struct store_owner owner = {
+        .kind = FMT_TAG_RELATIONSHIP, .graph = graph, .node = src, .type = type, .dst = dst, .rel_id = rel};
     return store_element_props(txn, &owner, prop_cb, out) == CN_OK && out->found;
 }
 
-/* The example: two persons and one KNOWS relationship between them, both directions, the property, the statistics; and a
+/* The example: two persons and one KNOWS relationship between them, both directions, the property and the statistics. A
  * target that is not a node fails the load with nothing visible. */
 static void rels_body(void *, uint32_t, int *failed)
 {
@@ -626,10 +611,11 @@ static void rels_body(void *, uint32_t, int *failed)
     CN_CHECK(stat_of(txn, graph, STAT_NODES, 0, 0) == 2);
     txn_rollback(txn);
 
-    // Equal ends retain input order, including a gap between two identical property sets.
+    // Equal ends keep the input order, including a gap between two identical property sets.
     static const char ties[] = "src,dst,since\n2,1,1990\n1,2,2019\n1,2,\n1,2,2021\n";
-    CN_CHECK(load_full(persons, sizeof persons - 1, ties, sizeof ties - 1, "ties", 0, ld_test.b.ctx.account,
-                       &result) == CN_OK && result.rels_loaded == 4 && !ordered_last);
+    CN_CHECK(load_full(persons, sizeof persons - 1, ties, sizeof ties - 1, "ties", 0, ld_test.b.ctx.account, &result) ==
+                 CN_OK &&
+             result.rels_loaded == 4 && !ordered_last);
     CN_CHECK(read_begin(&txn) == CN_OK);
     const uint64_t tied = graph_of(txn, "ties", &found);
     CN_CHECK(found && count_rows(txn, FMT_KS_IN, tied, key, sizeof key, &key_len) == 4);
@@ -640,11 +626,12 @@ static void rels_body(void *, uint32_t, int *failed)
     txn_rollback(txn);
     CN_CHECK(last);
 
-    // A target that is no node fails the load, and the graph does not appear.
+    // A target that is not a node fails the load, and the graph does not appear.
     static const char sparse[] = "id,name,age\n1,Ann,34\n133,Bob,41\n";
     static const char valid[] = "src,dst,since\n133,1,2020\n";
     CN_CHECK(load_full(sparse, sizeof sparse - 1, valid, sizeof valid - 1, "s", 0, ld_test.b.ctx.account, &result) ==
-             CN_OK && result.rels_loaded == 1 && rank_map_last);
+                 CN_OK &&
+             result.rels_loaded == 1 && rank_map_last);
     static const char missing[] = "src,dst,since\n1,9,2020\n";
     CN_CHECK(load_full(sparse, sizeof sparse - 1, missing, sizeof missing - 1, "gap", 0, ld_test.b.ctx.account,
                        &result) == CN_ERR_CONSTRAINT);
@@ -656,7 +643,7 @@ static void rels_body(void *, uint32_t, int *failed)
     txn_rollback(txn);
 }
 
-/* 100,000 nodes and 500,000 relationships on a capped account, so the sorters of the relationship passes spill; the
+/* 100,000 nodes and 500,000 relationships on a capped account, so the sorters of the relationship passes spill. The
  * counts and the reverse, type and property records all come back complete. */
 static void rels_big_body(void *, uint32_t, int *failed)
 {
@@ -719,8 +706,7 @@ static void sort_grant_body(void *, uint32_t, int *failed)
     CN_CHECK(ld_vec_put(&state.keylabels, 0, &label) == CN_OK);
     CN_CHECK(ld_rank_add(&state, &(val_ref){.tag = FMT_TAG_INTEGER, .u.i = 1}) == CN_OK && state.rank_map);
     static const uint8_t payload[32768];
-    for (uint32_t i = 0; i < 16; i++)
-        CN_CHECK(ld_sort_add(&state, payload, 16, i, payload, sizeof payload) == CN_OK);
+    for (uint32_t i = 0; i < 16; i++) CN_CHECK(ld_sort_add(&state, payload, 16, i, payload, sizeof payload) == CN_OK);
     ld_sort_close(&state);
     CN_CHECK(pc_array_park(&state.keylabels.arr) == CN_OK && pc_array_park(&state.keymap.arr) == CN_OK);
     CN_CHECK(mem_grant_of(runtime, exec.run.account) == CAPPED_SLABS + 1);
@@ -729,6 +715,82 @@ static void sort_grant_body(void *, uint32_t, int *failed)
     const uint32_t left = mem_grant_of(runtime, exec.run.account);
     mem_account_close(runtime, exec.run.account);
     CN_CHECK(grant > CAPPED_SLABS && left == CAPPED_SLABS);
+}
+
+/* When the grant cannot grow, a staged stream prefix gives its slabs to the rank map, and the stream reads back in
+ * order. */
+static void rank_unstage_body(void *, uint32_t, int *failed)
+{
+    static struct ld_state state;
+    static uint8_t row[1000], back[1000];
+    struct exec_ctx exec = {.run = ld_test.b.ctx};
+    state.exec = &exec;
+    mem_runtime *runtime = exec.run.runtime;
+    const uint32_t grant = mem_grant_of(runtime, exec.run.account);
+    // The spilled stream's tail, and the copy's tail and reader.
+    CN_CHECK(mem_grant_grow(runtime, exec.run.account, 3));
+    struct ld_keylabel label = {.arity = 1};
+    const mem_slab none = {nullptr};
+    CN_CHECK(ld_vec_open(&state, &state.keylabels, sizeof label) == CN_OK);
+    CN_CHECK(ld_vec_put(&state.keylabels, 0, &label) == CN_OK);
+    CN_CHECK(ld_vec_open(&state, &state.keymap, sizeof none) == CN_OK);
+    CN_CHECK(ld_vec_put(&state.keymap, 0, &none) == CN_OK);
+    CN_CHECK(ld_stream_open(&state, LD_S_PROPS) == CN_OK);
+    mem_account hog;
+    CN_CHECK(mem_account_open(runtime, 0, 0, &hog) == CN_OK);
+    for (uint32_t n = 1u << 20; n; n /= 2)
+        while (mem_grant_grow(runtime, hog, n)) {
+        }
+    CN_CHECK(mem_grant_shrink(runtime, hog, 3) == 3);
+    uint32_t rows = 0;
+    for (; !state.streams[LD_S_PROPS].length || rows % 100; rows++) {
+        memset(row, (int)rows, sizeof row);
+        CN_CHECK(ld_stream_put(&state, LD_S_PROPS, row, sizeof row) == CN_OK);
+    }
+    CN_CHECK(state.staged[0] && !mem_grant_grow(runtime, exec.run.account, 1));
+    state.rank_map = true;
+    const int64_t keys = 2 * (MEM_SLAB_BYTES / 16) * 64 + 5;
+    for (int64_t key = 0; key < keys; key++)
+        CN_CHECK(ld_rank_add(&state, &(val_ref){.tag = FMT_TAG_INTEGER, .u.i = key}) == CN_OK);
+    CN_CHECK(state.rank_map && state.km_slabs == 3 && !state.staged[0]);
+    CN_CHECK(ld_stream_seal(&state, LD_S_PROPS) == CN_OK && ld_reader_open(&state, 0, LD_S_PROPS) == CN_OK);
+    for (uint32_t i = 0; i < rows; i++) {
+        memset(row, (int)i, sizeof row);
+        CN_CHECK(ld_read(&state, 0, back, sizeof back) == CN_OK && memcmp(back, row, sizeof row) == 0);
+    }
+    CN_CHECK(ld_read(&state, 0, back, 1) == CN_EOF);
+    ld_reader_close(&state, 0);
+    ld_stream_drop(&state, LD_S_PROPS);
+    ld_keymap_release(&state);
+    ld_vec_close(&state.keylabels);
+    mem_account_close(runtime, hog);
+    CN_CHECK(mem_grant_shrink(runtime, exec.run.account, 3) == 3 && mem_grant_of(runtime, exec.run.account) == grant);
+}
+
+/* A reader of a sealed stream in temp reads ahead in slabs the grant grows by, and gives them back at its close. */
+static void reader_ahead_body(void *, uint32_t, int *failed)
+{
+    static struct ld_state state;
+    static uint8_t bytes[4096];
+    struct exec_ctx exec = {.run = ld_test.b.ctx};
+    state.exec = &exec;
+    mem_runtime *runtime = exec.run.runtime;
+    const uint32_t grant = mem_grant_of(runtime, exec.run.account);
+    enum : uint32_t { PUTS = 12 * TMP_EXTENT_BYTES / sizeof bytes };
+    CN_CHECK(ld_stream_open(&state, LD_S_KEYS) == CN_OK);
+    for (uint32_t i = 0; i < PUTS; i++) {
+        memset(bytes, (int)i, sizeof bytes);
+        CN_CHECK(ld_stream_put(&state, LD_S_KEYS, bytes, sizeof bytes) == CN_OK);
+    }
+    CN_CHECK(ld_stream_seal(&state, LD_S_KEYS) == CN_OK && ld_reader_open(&state, 0, LD_S_KEYS) == CN_OK);
+    CN_CHECK(state.readers[0].reader.ahead && mem_grant_of(runtime, exec.run.account) == grant + TMP_DEPTH);
+    for (uint32_t i = 0; i < PUTS; i++)
+        CN_CHECK(ld_read(&state, 0, bytes, sizeof bytes) == CN_OK && bytes[0] == (uint8_t)i &&
+                 bytes[4095] == (uint8_t)i);
+    CN_CHECK(ld_read(&state, 0, bytes, 1) == CN_EOF);
+    ld_reader_close(&state, 0);
+    ld_stream_drop(&state, LD_S_KEYS);
+    CN_CHECK(mem_grant_of(runtime, exec.run.account) == grant);
 }
 
 static void vector_grant_body(void *, uint32_t, int *failed)
@@ -769,9 +831,9 @@ static void staged_body(void *, uint32_t, int *failed)
     CN_CHECK(ld_stream_open(&state, LD_S_IN) == CN_OK);
     for (uint32_t i = 0; i < 18000; i++) {
         uint8_t key[16], val[4];
-        put_u64be(key, i % 3);
-        put_u64be(key + 8, (i / 3) % 300);
-        put_u32le(val, i);
+        base_put_be64(key, i % 3);
+        base_put_be64(key + 8, (i / 3) % 300);
+        base_put_le32(val, i);
         CN_CHECK(ld_put_var(&state, LD_S_IN, key, sizeof key, val, 4) == CN_OK);
     }
     CN_CHECK(ld_stream_seal(&state, LD_S_IN) == CN_OK);
@@ -780,7 +842,7 @@ static void staged_body(void *, uint32_t, int *failed)
     state.pay.ptr = result;
     for (uint32_t i = 0; i < 18000; i++) {
         CN_CHECK(ld_build_next(&state, 16) == CN_OK);
-        CN_CHECK(get_u32le(result) == i / 6000 + (i / 20 % 300) * 3 + i % 20 * 900);
+        CN_CHECK(base_le32(result) == i / 6000 + (i / 20 % 300) * 3 + i % 20 * 900);
     }
     CN_CHECK(ld_build_next(&state, 16) == CN_EOF);
     ld_sort_close(&state);
@@ -789,15 +851,15 @@ static void staged_body(void *, uint32_t, int *failed)
     const uint64_t props[] = {7, UINT32_MAX, UINT64_C(1) << 40};
     for (uint32_t i = 0; i < 3; i++) {
         uint8_t key[16];
-        put_u64be(key, props[i]);
-        put_u64be(key + 8, 42);
+        base_put_be64(key, props[i]);
+        base_put_be64(key + 8, 42);
         CN_CHECK(ld_put_var(&state, LD_S_PROPS, key, sizeof key, bytes, 1) == CN_OK);
     }
     CN_CHECK(state.wide[LD_S_PROPS] && ld_stream_seal(&state, LD_S_PROPS) == CN_OK);
     CN_CHECK(ld_pass_sort_props(&state) == CN_OK && !state.radix);
     for (uint32_t i = 0; i < 3; i++) {
         CN_CHECK(ld_build_next(&state, 16) == CN_OK);
-        CN_CHECK(get_u64be(bytes) == props[i] && get_u64be(bytes + 8) == 42);
+        CN_CHECK(base_be64(bytes) == props[i] && base_be64(bytes + 8) == 42);
     }
     CN_CHECK(ld_build_next(&state, 16) == CN_EOF);
     ld_sort_close(&state);
@@ -807,6 +869,16 @@ static void staged_body(void *, uint32_t, int *failed)
 CN_TEST(u_ld_staged_stream)
 {
     run_fixture(failed, staged_body);
+}
+
+CN_TEST(u_ld_rank_unstage)
+{
+    run_fixture(failed, rank_unstage_body);
+}
+
+CN_TEST(u_ld_reader_ahead)
+{
+    run_fixture(failed, reader_ahead_body);
 }
 
 CN_TEST(u_ld_vector_grant)
@@ -824,30 +896,25 @@ CN_TEST(u_ld_rels_scale)
     run_fixture(failed, rels_big_body);
 }
 
-/* Whether a large string value read back through its reference is n bytes of ch. */
+/* Whether a large string value, read back through its reference, is len bytes of ch. */
 static bool lob_is(struct txn *txn, cn_slice value_enc, char ch, uint64_t len)
 {
     lob_loc loc;
-    if (store_row_lob(txn, value_enc, &loc) != CN_OK)
-        return false;
+    if (store_row_lob(txn, value_enc, &loc) != CN_OK) return false;
     val_ref body = {.tag = FMT_TAG_LOB_REF};
     memcpy(body.u.raw, &loc, sizeof loc);
     struct val_reader reader;
     uint64_t total = 0;
-    if (val_reader_open(&reader, &body, &ld_test.b.ctx) != CN_OK)
-        return false;
+    if (val_reader_open(&reader, &body, &ld_test.b.ctx) != CN_OK) return false;
     for (;;) {
         static uint8_t piece[4096];
         uint32_t got = 0;
         const cn_status status = val_reader_read(&reader, piece, sizeof piece, &got);
         for (uint32_t i = 0; i < got; i++)
-            if (piece[i] != (uint8_t)ch)
-                return false;
+            if (piece[i] != (uint8_t)ch) return false;
         total += got;
-        if (status == CN_EOF)
-            break;
-        if (status != CN_OK)
-            return false;
+        if (status == CN_EOF) break;
+        if (status != CN_OK) return false;
     }
     return total == len;
 }
@@ -855,7 +922,7 @@ static bool lob_is(struct txn *txn, cn_slice value_enc, char ch, uint64_t len)
 #define HUGE_BYTES (5u * 1024u * 1024u)
 static char csv_huge[HUGE_BYTES + 128];
 
-/* A 5 MiB string on a node and on a relationship, large values through the temp large value path. */
+/* A 5 MiB string on a node and on a relationship: large values through the temp large value path. */
 static void huge_body(void *, uint32_t, int *failed)
 {
     size_t len = (size_t)snprintf(csv_huge, sizeof csv_huge, "id,name,age\n1,");
@@ -937,16 +1004,15 @@ static void wide_rel_body(void *, uint32_t, int *failed)
 {
     static const char persons[] = "id,name,age\n1,Ann,34\n2,Bob,41\n";
     size_t len = (size_t)snprintf(csv_wide, sizeof csv_wide, "src,dst");
-    for (uint32_t i = 0; i < WIDE_RELS; i++)
-        len += (size_t)snprintf(csv_wide + len, sizeof csv_wide - len, ",p%u", i);
+    for (uint32_t i = 0; i < WIDE_RELS; i++) len += (size_t)snprintf(csv_wide + len, sizeof csv_wide - len, ",p%u", i);
     len += (size_t)snprintf(csv_wide + len, sizeof csv_wide - len, "\n1,2");
     for (uint32_t i = 0; i < WIDE_RELS; i++)
         len += (size_t)snprintf(csv_wide + len, sizeof csv_wide - len, ",%u", i % 9 + 1);
     len += (size_t)snprintf(csv_wide + len, sizeof csv_wide - len, "\n");
     rel_columns = WIDE_RELS + 2;
     struct ld_result result = {0};
-    const cn_status status = load_full(persons, sizeof persons - 1, csv_wide, len, "wide", 0, ld_test.b.ctx.account,
-                                       &result);
+    const cn_status status =
+        load_full(persons, sizeof persons - 1, csv_wide, len, "wide", 0, ld_test.b.ctx.account, &result);
     rel_columns = 3;
     CN_CHECK(status == CN_OK);
     CN_CHECK(result.rels_loaded == 1);
@@ -1022,7 +1088,7 @@ CN_TEST(u_ld_long_key)
     uint8_t key[12], next[12];
     ld_position(key, 65536, UINT64_MAX);
     ld_position(next, 65537, 0);
-    CN_CHECK(get_u64be(key) >> 32 == 65536 && get_u64be(key + 4) == UINT64_MAX && memcmp(key, next, 12) < 0);
+    CN_CHECK(base_be64(key) >> 32 == 65536 && base_be64(key + 4) == UINT64_MAX && memcmp(key, next, 12) < 0);
     run_fixture(failed, key2000_body);
 }
 
@@ -1031,7 +1097,8 @@ CN_TEST(u_ld_wide_rels)
     run_fixture(failed, wide_rel_body);
 }
 
-/* A source of a list load: its text, its kind, its labels, its key label, its type and ends, and the role of each column. */
+/* A source of a list load: its text, its kind, its labels, its key label, its type and ends, and the role of each
+ * column. */
 struct src_desc {
     struct memory_source memory;
     struct io_source input;
@@ -1060,7 +1127,8 @@ static cn_slice text_of(const char *text)
 static void desc_init(struct src_desc *d, const char *text, uint64_t len)
 {
     d->memory = (struct memory_source){.bytes = (const uint8_t *)text, .len = len};
-    d->input = (struct io_source){.read = memory_read, .read_at = memory_read_at, .size = memory_size, .ctx = &d->memory, .ordinal = 0};
+    d->input = (struct io_source){
+        .read = memory_read, .read_at = memory_read_at, .size = memory_size, .ctx = &d->memory, .ordinal = 0};
     d->options = (struct io_options){.header = true, .delimiter = ',', .quote = '"'};
 }
 
@@ -1083,8 +1151,7 @@ static void desc_roles(struct src_desc *d, const uint8_t *roles, uint64_t n)
 static cn_status desc_label(void *ctx, uint64_t index, cn_slice *out)
 {
     const struct src_desc *d = ctx;
-    if (index >= d->n_labels)
-        return CN_ERR_ARGUMENT;
+    if (index >= d->n_labels) return CN_ERR_ARGUMENT;
     *out = d->labels[index];
     return CN_OK;
 }
@@ -1092,8 +1159,7 @@ static cn_status desc_label(void *ctx, uint64_t index, cn_slice *out)
 static cn_status desc_column(void *ctx, uint64_t index, struct ld_column *out)
 {
     const struct src_desc *d = ctx;
-    if (index >= d->n_columns)
-        return CN_ERR_ARGUMENT;
+    if (index >= d->n_columns) return CN_ERR_ARGUMENT;
     *out = (struct ld_column){.role = d->roles[index]};
     return CN_OK;
 }
@@ -1101,8 +1167,7 @@ static cn_status desc_column(void *ctx, uint64_t index, struct ld_column *out)
 static cn_status list_source(void *ctx, uint32_t index, struct ld_source *out)
 {
     const struct list_load *load = ctx;
-    if (index >= load->n)
-        return CN_ERR_ARGUMENT;
+    if (index >= load->n) return CN_ERR_ARGUMENT;
     struct src_desc *d = &load->descs[load->order[index]];
     *out = (struct ld_source){.input = &d->input,
                               .options = &d->options,
@@ -1120,11 +1185,10 @@ static cn_status list_source(void *ctx, uint32_t index, struct ld_source *out)
 }
 
 /* Runs the load of the descriptors, listed by order, into the graph named name. */
-static cn_status load_list(struct src_desc *descs, const uint32_t *order, uint32_t n, const char *name, mem_account account,
-                           struct ld_result *result)
+static cn_status load_list(struct src_desc *descs, const uint32_t *order, uint32_t n, const char *name,
+                           mem_account account, struct ld_result *result)
 {
-    for (uint32_t i = 0; i < n; i++)
-        descs[order[i]].memory.pos = 0;
+    for (uint32_t i = 0; i < n; i++) descs[order[i]].memory.pos = 0;
     static struct list_load load;
     load = (struct list_load){.descs = descs, .order = order, .n = n};
     struct ld_spec job_spec = {.graph = text_of(name), .n_sources = n, .source = list_source, .ctx = &load};
@@ -1142,12 +1206,11 @@ static uint64_t name_id(struct txn *txn, uint8_t kind, const char *name)
 static uint64_t be_of(const uint8_t *at)
 {
     uint64_t value = 0;
-    for (uint32_t i = 0; i < 8; i++)
-        value = value << 8 | at[i];
+    for (uint32_t i = 0; i < 8; i++) value = value << 8 | at[i];
     return value;
 }
 
-/* The rows of a keyspace whose key starts with part, after the graph; the first row's key is copied to first. */
+/* The rows of a keyspace whose key starts with part, after the graph. The key of the first row is copied to first. */
 static uint64_t prefix_rows(struct txn *txn, uint16_t keyspace, uint64_t graph, const uint8_t *part, uint32_t part_len,
                             uint8_t *first, uint32_t first_cap, uint32_t *first_len)
 {
@@ -1182,8 +1245,8 @@ static uint64_t prefix_rows(struct txn *txn, uint16_t keyspace, uint64_t graph, 
     return status == CN_EOF ? total : UINT64_MAX;
 }
 
-/* The load of multi_body, in one graph: Company ACME is node 0 (its label sorts before Person), the Person keys 1, 2 and 3
- * are nodes 1 to 3, whatever the order of the sources. */
+/* The load of multi_body, in one graph: Company ACME is node 0 (its label sorts before Person), the Person keys 1, 2
+ * and 3 are nodes 1 to 3, whatever the order of the sources. */
 static void check_multi_graph(struct txn *txn, const char *name, int *failed)
 {
     bool found = false;
@@ -1209,7 +1272,7 @@ static void check_multi_graph(struct txn *txn, const char *name, int *failed)
     CN_CHECK(node_prop(txn, graph, 2, name_prop, &read) && name_is(read.value, "Bob"));
     CN_CHECK(node_prop(txn, graph, 3, name_prop, &read) && name_is(read.value, "Cy"));
 
-    // KNOWS from Ann to Bob, WORKS_AT from Ann to ACME: each one out and in, once, and its property.
+    // KNOWS from Ann to Bob and WORKS_AT from Ann to ACME: each one out and in, once, with its property.
     const uint64_t knows = name_id(txn, FMT_NAME_RTYPE, "KNOWS"), works = name_id(txn, FMT_NAME_RTYPE, "WORKS_AT");
     CN_CHECK(knows != 0 && works != 0);
     uint8_t part[24], first[64];
@@ -1218,11 +1281,13 @@ static void check_multi_graph(struct txn *txn, const char *name, int *failed)
     put_be(part + 8, knows);
     CN_CHECK(prefix_rows(txn, FMT_KS_OUT, graph, part, 16, first, sizeof first, &first_len) == 1 && first_len == 42);
     const uint64_t knows_rel = be_of(first + 34);
-    CN_CHECK(rel_prop(txn, graph, 1, knows, 2, knows_rel, since, &read) && decode_int(read.value, &value) && value == 2019);
+    CN_CHECK(rel_prop(txn, graph, 1, knows, 2, knows_rel, since, &read) && decode_int(read.value, &value) &&
+             value == 2019);
     put_be(part + 8, works);
     CN_CHECK(prefix_rows(txn, FMT_KS_OUT, graph, part, 16, first, sizeof first, &first_len) == 1);
     const uint64_t works_rel = be_of(first + 34);
-    CN_CHECK(rel_prop(txn, graph, 1, works, 0, works_rel, since, &read) && decode_int(read.value, &value) && value == 2015);
+    CN_CHECK(rel_prop(txn, graph, 1, works, 0, works_rel, since, &read) && decode_int(read.value, &value) &&
+             value == 2015);
     put_be(part, 2);
     put_be(part + 8, knows);
     CN_CHECK(prefix_rows(txn, FMT_KS_IN, graph, part, 16, first, sizeof first, &first_len) == 1);
@@ -1238,8 +1303,8 @@ static void check_multi_graph(struct txn *txn, const char *name, int *failed)
     CN_CHECK(stat_of(txn, graph, STAT_PROP_VALUES, since, 2) == 2);
 }
 
-/* Two Person sources (one of them also a Student) and a Company source, keyed by name, and two relationship sources, one
- * of them listed first. Listed forward and backward, the graphs have the same ids. */
+/* Two Person sources (one of them also a Student) and a Company source, keyed by name, and two relationship sources,
+ * one of them listed first. Whether listed forward or backward, the graphs have the same ids. */
 static void multi_body(void *, uint32_t, int *failed)
 {
     static const char knows[] = "src,dst,since\n1,2,2019\n";
@@ -1307,7 +1372,8 @@ static void composite_body(void *, uint32_t, int *failed)
     static const char links[] = "sa,sb,da,db,w\n1,y,2,x,5\n";
     static const char dup[] = "a,b,v\n1,x,10\n1,x,11\n";
     static const uint8_t item_roles[3] = {LD_COL_KEY, LD_COL_KEY, LD_COL_PROPERTY};
-    static const uint8_t link_roles[5] = {LD_COL_SRC_KEY, LD_COL_SRC_KEY, LD_COL_DST_KEY, LD_COL_DST_KEY, LD_COL_PROPERTY};
+    static const uint8_t link_roles[5] = {LD_COL_SRC_KEY, LD_COL_SRC_KEY, LD_COL_DST_KEY, LD_COL_DST_KEY,
+                                          LD_COL_PROPERTY};
     static struct src_desc descs[2];
     desc_init(&descs[0], items, sizeof items - 1);
     descs[0].kind = LD_NODES;
@@ -1363,8 +1429,8 @@ static void composite_body(void *, uint32_t, int *failed)
     txn_rollback(txn);
 }
 
-/* A node source without a key, listed first, next to a keyed one: the unkeyed nodes take the ids after the keyed ones, in
- * their input order. */
+/* A node source without a key, listed first, next to a keyed one. The unkeyed nodes take the ids after the keyed ones,
+ * in their input order. */
 static void unkeyed_body(void *, uint32_t, int *failed)
 {
     static const char people[] = "id,name\n1,Ann\n2,Bob\n";
@@ -1404,8 +1470,9 @@ static void unkeyed_body(void *, uint32_t, int *failed)
     txn_rollback(txn);
 }
 
-/* Sources with no rows: a node source with only its header alone, and next to a node source with rows; a relationship source
- * with only its header, next to the nodes; a relationship-only load with no rows; and one with rows, whose ends miss. */
+/* Sources with no rows: a node source with only its header, alone and next to a node source with rows. A relationship
+ * source with only its header, next to the nodes. A relationship-only load with no rows, and one with rows whose ends
+ * are missing. */
 static void empty_body(void *, uint32_t, int *failed)
 {
     static const char none[] = "id,name\n";
@@ -1488,7 +1555,7 @@ CN_TEST(u_ld_unkeyed_nodes)
     run_fixture(failed, unkeyed_body);
 }
 
-/* The node source of the label test: its key, a property, and two label columns, over the constant label Person. */
+/* The node source of the label test: its key, a property and two label columns, over the constant label Person. */
 static const uint8_t label_roles[4] = {LD_COL_KEY, LD_COL_PROPERTY, LD_COL_LABEL, LD_COL_LABEL};
 static const char label_rows[] = "id,name,tag,tag2\n1,Ann,Admin,Dev\n2,Bob,,Dev\n3,Cy,,\n4,Dan,Zed,Admin\n";
 static const char label_rows_reversed[] = "id,name,tag,tag2\n4,Dan,Zed,Admin\n3,Cy,,\n2,Bob,,Dev\n1,Ann,Admin,Dev\n";
@@ -1503,8 +1570,8 @@ static void label_source(struct src_desc *d, const char *text)
     desc_roles(d, label_roles, 4);
 }
 
-/* The KS_LABEL rows of one label: a key is the label and the node after the graph, 26 bytes in all (prefix_rows pads its
- * bounds to 42). The first row's node is returned. */
+/* The KS_LABEL rows of one label. A key is the label and the node after the graph, 26 bytes in all (prefix_rows pads
+ * its bounds to 42). The node of the first row is returned. */
 static uint64_t label_rows_of(struct txn *txn, uint64_t graph, uint64_t label, uint64_t *first_node)
 {
     uint8_t lo[26], hi[26];
@@ -1526,8 +1593,7 @@ static uint64_t label_rows_of(struct txn *txn, uint64_t graph, uint64_t label, u
     cn_status status;
     while ((status = store_iter_next_rows(&iter, &rows)) == CN_OK) {
         for (uint32_t i = 0; i < rows->n; i++) {
-            if (total == 0)
-                *first_node = be_of(rows->row[i].key.ptr + 18);
+            if (total == 0) *first_node = be_of(rows->row[i].key.ptr + 18);
             total++;
         }
     }
@@ -1535,8 +1601,8 @@ static uint64_t label_rows_of(struct txn *txn, uint64_t graph, uint64_t label, u
     return status == CN_EOF ? total : UINT64_MAX;
 }
 
-/* One load of text into the graph named name: Admin, Dev and Zed (the data labels, Person the constant) and their counts. The
- * ids of Admin, Dev and Zed go to ids, and the same ids come out of the other order. */
+/* One load of text into the graph named name, with Admin, Dev and Zed (the data labels, while Person is the constant
+ * one) and their counts. The ids of Admin, Dev and Zed go to ids, and the other order gives the same ids. */
 static void label_load(const char *text, const char *name, uint64_t *ids, int *failed)
 {
     static struct src_desc d;
@@ -1564,7 +1630,7 @@ static void label_load(const char *text, const char *name, uint64_t *ids, int *f
     CN_CHECK(stat_of(txn, graph, STAT_NODES, admin, 0) == 2);
     CN_CHECK(stat_of(txn, graph, STAT_NODES, dev, 0) == 2);
     CN_CHECK(stat_of(txn, graph, STAT_NODES, zed, 0) == 1);
-    // Admin is on Ann (node 0) and on Dan (node 3): two rows of the label, the first one of node 0.
+    // Admin is on Ann (node 0) and on Dan (node 3), so the label has two rows, the first for node 0.
     uint64_t first_node = UINT64_MAX;
     CN_CHECK(label_rows_of(txn, graph, admin, &first_node) == 2 && first_node == 0);
     txn_rollback(txn);
@@ -1582,8 +1648,8 @@ static void label_reversed_body(void *, uint32_t, int *failed)
     CN_CHECK(ids[0] == label_fwd[0] && ids[1] == label_fwd[1] && ids[2] == label_fwd[2]);
 }
 
-/* Label columns: zero, one and two labels per row, read back by label and by node, and the same rows in reversed order
- * in a graph of their own give the same label ids. */
+/* Label columns: zero, one and two labels per row, read back by label and by node. The same rows in reversed order, in
+ * a graph of their own, give the same label ids. */
 CN_TEST(u_ld_label_column)
 {
     run_fixture(failed, label_forward_body);
@@ -1597,7 +1663,8 @@ static const char type_rows[] = "src,dst,type,since\n1,2,KNOWS,2019\n2,3,LIKES,2
 static const char type_rows_reversed[] = "src,dst,type,since\n1,3,HATES,2021\n2,3,LIKES,2020\n1,2,KNOWS,2019\n";
 static uint64_t type_fwd[3];
 
-/* One load of the people and rels into the graph named name: the ids of KNOWS, LIKES and HATES go to ids, in byte order. */
+/* One load of the people and rels into the graph named name. The ids of KNOWS, LIKES and HATES go to ids, in byte
+ * order. */
 static void type_load(const char *rels, const char *name, uint64_t *ids, int *failed)
 {
     static struct src_desc descs[2];
@@ -1684,8 +1751,8 @@ static void type_reversed_body(void *, uint32_t, int *failed)
     CN_CHECK(ids[0] == type_fwd[0] && ids[1] == type_fwd[1] && ids[2] == type_fwd[2]);
 }
 
-/* A type column: three types from a column, read back by their types, out, in and the type tree; an empty type cell fails
- * the load and leaves no graph; the same rows in reversed order give the same type ids. */
+/* A type column: three types from a column, read back by type, out, in and in the type tree. An empty type cell fails
+ * the load and leaves no graph. The same rows in reversed order give the same type ids. */
 CN_TEST(u_ld_type_column)
 {
     run_fixture(failed, type_forward_body);
@@ -1706,8 +1773,9 @@ static void append_first(int *failed)
     CN_CHECK(result.nodes_loaded == 1000 && result.path == LD_PATH_FAST);
 }
 
-/* A load into g, which holds nodes: the node ids the store gives continue from the last id taken. */
-static cn_status append_load(const char *text, uint64_t len, const char *rels, uint64_t rels_len, struct ld_result *result)
+/* A load into g, which holds nodes. The node ids that the store gives continue from the last id taken. */
+static cn_status append_load(const char *text, uint64_t len, const char *rels, uint64_t rels_len,
+                             struct ld_result *result)
 {
     return load_full(text, len, rels, rels_len, "g", ld_test.seq_next[FMT_SEQ_NODE], ld_test.b.ctx.account, result);
 }
@@ -1737,7 +1805,8 @@ static void append_body(void *, uint32_t, int *failed)
     CN_CHECK(stat_of(txn, graph, STAT_RELS, 0, 0) == 1);
     CN_CHECK(stat_of(txn, graph, STAT_RELS, type, 0) == 1);
 
-    // The first load's nodes are 0 to 999; the second load's are 1000 to 1499, in key order from key 1001.
+    // The nodes of the first load are 0 to 999, and those of the second load are 1000 to 1499, in key order from key
+    // 1001.
     struct prop_read read;
     int64_t value = 0;
     CN_CHECK(node_prop(txn, graph, 0, id_prop, &read) && decode_int(read.value, &value) && value == 1);
@@ -1767,11 +1836,13 @@ static void append_body(void *, uint32_t, int *failed)
     put_be(want + 8, 1000);
     put_be(want + 16, rel);
     CN_CHECK(memcmp(key + 10, want, 24) == 0);
-    CN_CHECK(rel_prop(txn, graph, 1000, type, 1001, rel, since, &read) && decode_int(read.value, &value) && value == 2020);
+    CN_CHECK(rel_prop(txn, graph, 1000, type, 1001, rel, since, &read) && decode_int(read.value, &value) &&
+             value == 2020);
     txn_rollback(txn);
 }
 
-/* A second load with a duplicate key inside its own source fails as on the fast path; the graph keeps the first load. */
+/* A second load with a duplicate key inside its own source fails as on the fast path, and the graph keeps the first
+ * load. */
 static void append_duplicate_body(void *, uint32_t, int *failed)
 {
     append_first(failed);
@@ -1790,11 +1861,10 @@ static void append_duplicate_body(void *, uint32_t, int *failed)
     txn_rollback(txn);
 }
 
-/* A list load into g, which holds nodes: the node ids the store gives continue from the last id taken. */
+/* A list load into g, which holds nodes. The node ids that the store gives continue from the last id taken. */
 static cn_status append_list(struct src_desc *descs, const uint32_t *order, uint32_t n, struct ld_result *result)
 {
-    for (uint32_t i = 0; i < n; i++)
-        descs[order[i]].memory.pos = 0;
+    for (uint32_t i = 0; i < n; i++) descs[order[i]].memory.pos = 0;
     static struct list_load load;
     load = (struct list_load){.descs = descs, .order = order, .n = n};
     struct ld_spec job_spec = {.graph = text_of("g"), .n_sources = n, .source = list_source, .ctx = &load};
@@ -1825,7 +1895,8 @@ static void existing_ends_body(void *, uint32_t, int *failed)
     size_t pairs = (size_t)snprintf(csv_ends_pairs, sizeof csv_ends_pairs, "src,dst\n");
     for (uint32_t i = 1; i <= 1000; i++) {
         pairs += (size_t)snprintf(csv_ends_pairs + pairs, sizeof csv_ends_pairs - pairs, "%u,%u\n", i, i % 1000 + 1);
-        pairs += (size_t)snprintf(csv_ends_pairs + pairs, sizeof csv_ends_pairs - pairs, "%u,%u\n", i, (i + 1) % 1000 + 1);
+        pairs +=
+            (size_t)snprintf(csv_ends_pairs + pairs, sizeof csv_ends_pairs - pairs, "%u,%u\n", i, (i + 1) % 1000 + 1);
     }
     size_t both = (size_t)snprintf(csv_ends_both, sizeof csv_ends_both, "src,dst\n");
     for (uint32_t i = 0; i < ENDS_BOTH / 2; i++) {
@@ -1849,7 +1920,8 @@ static void existing_ends_body(void *, uint32_t, int *failed)
     static const uint32_t order[3] = {0, 1, 2};
     struct ld_result result = {0};
     CN_CHECK(append_list(descs, order, 3, &result) == CN_OK);
-    CN_CHECK(result.path == LD_PATH_APPEND && result.nodes_loaded == ENDS_NEW && result.rels_loaded == ENDS_PAIRS + ENDS_BOTH);
+    CN_CHECK(result.path == LD_PATH_APPEND && result.nodes_loaded == ENDS_NEW &&
+             result.rels_loaded == ENDS_PAIRS + ENDS_BOTH);
 
     struct txn *txn = nullptr;
     CN_CHECK(read_begin(&txn) == CN_OK);
@@ -1867,7 +1939,8 @@ static void existing_ends_body(void *, uint32_t, int *failed)
     CN_CHECK(count_rows(txn, FMT_KS_OUT, graph, key, sizeof key, &key_len) == ENDS_PAIRS + ENDS_BOTH);
     CN_CHECK(count_rows(txn, FMT_KS_IN, graph, key, sizeof key, &key_len) == ENDS_PAIRS + ENDS_BOTH);
 
-    // Node 0 is key 1 and node 1000 is key 1001; a row from key 1 to key 2, and from key 1001 to key 1 and back.
+    // Node 0 is key 1 and node 1000 is key 1001. There is a row from key 1 to key 2, and one from key 1001 to key 1 and
+    // back.
     struct prop_read read;
     int64_t value = 0;
     CN_CHECK(node_prop(txn, graph, 0, id_prop, &read) && decode_int(read.value, &value) && value == 1);
@@ -1885,7 +1958,8 @@ static void existing_ends_body(void *, uint32_t, int *failed)
     txn_rollback(txn);
 }
 
-/* A second load with a Person key that the graph holds: the duplicate error, and the graph keeps the first load. */
+/* A second load with a Person key that the graph holds gives the duplicate error, and the graph keeps the first
+ * load. */
 static void existing_duplicate_body(void *, uint32_t, int *failed)
 {
     append_first(failed);
@@ -1899,7 +1973,8 @@ static void existing_duplicate_body(void *, uint32_t, int *failed)
     static const uint32_t order[1] = {0};
     struct ld_result result = {0};
     CN_CHECK(append_list(descs, order, 1, &result) == CN_ERR_CONSTRAINT);
-    CN_CHECK(ld_test.b.ctx.error != nullptr && strstr(ld_test.b.ctx.error->message, "already exists in the graph") != nullptr);
+    CN_CHECK(ld_test.b.ctx.error != nullptr &&
+             strstr(ld_test.b.ctx.error->message, "already exists in the graph") != nullptr);
     struct txn *txn = nullptr;
     CN_CHECK(read_begin(&txn) == CN_OK);
     bool found = false;
@@ -1910,7 +1985,7 @@ static void existing_duplicate_body(void *, uint32_t, int *failed)
 }
 
 /* A second load whose only source is a KNOWS source from Person, with no Person node in the load and no constraint on
- * Person in the graph: the end's label has no key to match the graph's nodes with. */
+ * Person in the graph. The label of the end has no key to match the graph's nodes with. */
 static void no_key_body(void *, uint32_t, int *failed)
 {
     append_first(failed);
@@ -1926,7 +2001,8 @@ static void no_key_body(void *, uint32_t, int *failed)
     struct ld_result result = {0};
     CN_CHECK(append_list(descs, order, 1, &result) == CN_ERR_CONSTRAINT);
     CN_CHECK(ld_test.b.ctx.error != nullptr &&
-             strstr(ld_test.b.ctx.error->message, "its end's label Person has no declared key in the graph") != nullptr);
+             strstr(ld_test.b.ctx.error->message, "its end's label Person has no declared key in the graph") !=
+                 nullptr);
     struct txn *txn = nullptr;
     CN_CHECK(read_begin(&txn) == CN_OK);
     bool found = false;
@@ -1976,8 +2052,8 @@ static void fnv_add(uint64_t *hash, const uint8_t *bytes, size_t n)
     }
 }
 
-/* A hash of every row of a keyspace of graph, keys without the tag and the graph, and of the number of rows. Two graphs
- * loaded alike give the same hash. */
+/* A hash of every row of a keyspace of graph, with keys taken without the tag and the graph, and of the number of rows.
+ * Two graphs loaded alike give the same hash. */
 static cn_status digest_rows(struct txn *txn, uint16_t keyspace, uint64_t graph, uint64_t *hash, uint64_t *rows)
 {
     uint8_t lo[10] = {0}, hi[42];
@@ -2007,9 +2083,198 @@ static cn_status digest_rows(struct txn *txn, uint16_t keyspace, uint64_t graph,
     return status == CN_EOF ? CN_OK : status;
 }
 
+enum : uint64_t { PROBE_INDEX = 9001 };
+enum probe_by { BY_VALUE, BY_CONSTRAINT, BY_INDEX, PROBE_RUNS };
+static char probe_nodes[256], probe_rels[512];
+static uint64_t probe_digest[PROBE_RUNS];
+
+/* A uniqueness constraint or an index on Person(id) over the 1,000 persons of append_first, with the KS_KEY entry of
+ * each, as its creation leaves them. BY_VALUE only interns its name, so the names of every run take the same ids. */
+static bool declare_key(enum probe_by by)
+{
+    const bool keyed = by != BY_VALUE;
+    struct txn *txn = nullptr;
+    uint32_t stmt_no = 0;
+    if (txn_begin(ld_test.mgr, 0, nullptr, 1, &txn) != CN_OK || txn_stmt_begin(txn, true, &stmt_no) != CN_OK ||
+        store_stmt_open(txn, &ld_test.b.ctx) != CN_OK)
+        return false;
+    bool found = false;
+    const uint64_t graph = graph_of(txn, "g", &found), label = label_id(txn, "Person"), id = prop_id(txn, "id");
+    struct store_wstate wst = {0};
+    struct sch_wait_desc wait = {0};
+    const val_ref name = {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)"person_id", 9}};
+    uint64_t con = 0;
+    cn_status status = CN_OK;
+    while ((status = store_intern_n(txn, &wst, &wait, FMT_KS_NAMES, FMT_NAME_SCHEMA, 0, 0, &name, 1, &con)) == CN_WAIT)
+        spin(&wait);
+    uint8_t body[64], key[FMT_KEY_MAX];
+    uint8_t cat[11] = {FMT_KS_CATALOG >> 8, FMT_KS_CATALOG & 0xFF, by == BY_INDEX ? CAT_INDEX : CAT_CONSTRAINT};
+    base_wcursor out = {body, body + sizeof body};
+    bool ok = found && label != 0 && id != 0 && status == CN_OK && base_wr_u8(&out, 0) && base_wr_u64le(&out, graph) &&
+              base_wr_u64le(&out, label) && base_wr_u64le(&out, PROBE_INDEX) &&
+              base_wr_u8(&out, by == BY_INDEX ? CAT_INDEX_VALUE : CAT_CONSTRAINT_UNIQUE) &&
+              base_wr_u8(&out, CAT_ELEM_NODE) && base_wr_u8(&out, by == BY_CONSTRAINT) && base_wr_u8(&out, 1) &&
+              base_wr_u64le(&out, id) && base_wr_u16le(&out, 0);
+    put_be(cat + 3, con);
+    const val_ref entry = {.tag = FMT_TAG_BYTES, .u.s = {body, (size_t)(out.p - body)}};
+    wst = (struct store_wstate){0};
+    ok = ok && (!keyed || store_put(txn, &wst, &wait, (cn_slice){cat, sizeof cat}, &entry) == CN_OK);
+    const val_ref none = {.tag = FMT_TAG_NULL};
+    for (uint64_t node = 0; ok && keyed && node < 1000; node++) {
+        const struct store_owner owner = {.kind = FMT_TAG_NODE, .graph = graph, .node = node};
+        uint32_t len = 0;
+        bool present = false, cut = false;
+        wst = (struct store_wstate){0};
+        ok = store_key_entry(txn, PROBE_INDEX, &id, 1, &owner, key, &len, &present, &cut) == CN_OK && present &&
+             store_put(txn, &wst, &wait, (cn_slice){key, len}, &none) == CN_OK;
+    }
+    ok = txn_stmt_end(txn, ok ? CN_OK : CN_ERR_INTERNAL) == CN_OK && ok;
+    if (!ok) {
+        txn_rollback(txn);
+        return false;
+    }
+    return txn_test_commit(&ld_test, txn) == CN_OK;
+}
+
+/* Over append_first's 1,000 persons, keys 1 to 1000, with what by declares on Person(id): 10 new persons (keys 1001 to
+ * 1010), 20 KNOWS rows between a new person and an existing one both ways, and 5 between existing persons. The load
+ * reads the key of the 20 existing persons its ends name, and of no other; the graphs match. Then a load repeating key
+ * 5 fails with the duplicate error. */
+static void probe_run(enum probe_by by, int *failed)
+{
+    append_first(failed);
+    CN_CHECK(declare_key(by));
+    size_t nodes = (size_t)snprintf(probe_nodes, sizeof probe_nodes, "id,name\n");
+    for (uint32_t i = 0; i < 10; i++)
+        nodes += (size_t)snprintf(probe_nodes + nodes, sizeof probe_nodes - nodes, "%u,q%u\n", 1001 + i, i);
+    size_t rels = (size_t)snprintf(probe_rels, sizeof probe_rels, "src,dst\n");
+    for (uint32_t i = 0; i < 10; i++)
+        rels += (size_t)snprintf(probe_rels + rels, sizeof probe_rels - rels, "%u,%u\n%u,%u\n", 1001 + i, 1 + i, 1 + i,
+                                 1001 + i);
+    for (uint32_t i = 0; i < 5; i++)
+        rels += (size_t)snprintf(probe_rels + rels, sizeof probe_rels - rels, "%u,%u\n", 11 + i, 16 + i);
+    static struct src_desc descs[2];
+    desc_init(&descs[0], probe_nodes, nodes);
+    desc_labels(&descs[0], "Person", nullptr);
+    descs[0].key_label = text_of("Person");
+    desc_roles(&descs[0], (const uint8_t[]){LD_COL_KEY, LD_COL_PROPERTY}, 2);
+    descs[0].kind = LD_NODES;
+    desc_init(&descs[1], probe_rels, rels);
+    descs[1].type = text_of("KNOWS");
+    descs[1].src_label = text_of("Person");
+    descs[1].dst_label = text_of("Person");
+    desc_roles(&descs[1], (const uint8_t[]){LD_COL_SRC_KEY, LD_COL_DST_KEY}, 2);
+    descs[1].kind = LD_RELS;
+    static const uint32_t order[2] = {0, 1};
+    struct ld_result result = {0};
+    CN_CHECK(append_list(descs, order, 2, &result) == CN_OK);
+    CN_CHECK(result.path == LD_PATH_APPEND && result.nodes_loaded == 10 && result.rels_loaded == 25);
+    CN_CHECK(ex_read_last == 20 && (by == BY_VALUE ? ex_rows_last <= 1000 : ex_rows_last == 0));
+
+    struct txn *txn = nullptr;
+    CN_CHECK(read_begin(&txn) == CN_OK);
+    bool found = false;
+    const uint64_t graph = graph_of(txn, "g", &found);
+    CN_CHECK(found && stat_of(txn, graph, STAT_NODES, 0, 0) == 1010 && stat_of(txn, graph, STAT_RELS, 0, 0) == 25);
+    static const uint16_t keyspaces[] = {FMT_KS_NODE, FMT_KS_LABEL, FMT_KS_NPROP, FMT_KS_OUT, FMT_KS_IN};
+    uint64_t digest = 1469598103934665603ull;
+    for (uint32_t i = 0; i < sizeof keyspaces / sizeof keyspaces[0]; i++) {
+        uint64_t hash = 0, rows = 0;
+        CN_CHECK(digest_rows(txn, keyspaces[i], graph, &hash, &rows) == CN_OK && rows != 0);
+        fnv_add(&digest, (const uint8_t *)&hash, sizeof hash);
+    }
+    probe_digest[by] = digest;
+    txn_rollback(txn);
+
+    static const char dup[] = "id,name\n5,again\n";
+    desc_init(&descs[0], dup, sizeof dup - 1);
+    CN_CHECK(append_list(descs, order, 1, &result) == CN_ERR_CONSTRAINT);
+    CN_CHECK(ld_test.b.ctx.error != nullptr &&
+             strstr(ld_test.b.ctx.error->message, "already exists in the graph") != nullptr);
+}
+
+static void by_value_body(void *, uint32_t, int *failed)
+{
+    probe_run(BY_VALUE, failed);
+}
+
+static void by_constraint_body(void *, uint32_t, int *failed)
+{
+    probe_run(BY_CONSTRAINT, failed);
+}
+
+static void by_index_body(void *, uint32_t, int *failed)
+{
+    probe_run(BY_INDEX, failed);
+}
+
+CN_TEST(u_ld_append_probe)
+{
+    run_fixture(failed, by_value_body);
+    run_fixture(failed, by_constraint_body);
+    run_fixture(failed, by_index_body);
+    CN_CHECK(probe_digest[BY_VALUE] != 0 && probe_digest[BY_VALUE] == probe_digest[BY_CONSTRAINT] &&
+             probe_digest[BY_VALUE] == probe_digest[BY_INDEX]);
+}
+
+enum : uint32_t { TAIL_ROWS = ROWS_BIG };
+
+/* TAIL_ROWS persons in rising key order and no index. Ten persons with higher keys: the leaves of the key's values are
+ * passed over, but for the last, which the names share, and no key is read. One more with a KNOWS row to the person in
+ * the middle: the leaves below that key are passed over and one existing key is read. A person whose key the graph
+ * holds is still a duplicate. */
+static void append_tail_body(void *, uint32_t, int *failed)
+{
+    size_t len = (size_t)snprintf(csv_big, sizeof csv_big, "id,name\n");
+    for (uint32_t i = 1; i <= TAIL_ROWS; i++)
+        len += (size_t)snprintf(csv_big + len, sizeof csv_big - len, "%u,n%u\n", i, i);
+    struct ld_result result = {0};
+    CN_CHECK(load_text(csv_big, len, "g", 0, ld_test.b.ctx.account, &result) == CN_OK);
+    CN_CHECK(result.nodes_loaded == TAIL_ROWS && result.path == LD_PATH_FAST);
+
+    size_t nodes = (size_t)snprintf(probe_nodes, sizeof probe_nodes, "id,name\n");
+    for (uint32_t i = 1; i <= 10; i++)
+        nodes += (size_t)snprintf(probe_nodes + nodes, sizeof probe_nodes - nodes, "%u,q%u\n", TAIL_ROWS + i, i);
+    CN_CHECK(append_load(probe_nodes, nodes, nullptr, 0, &result) == CN_OK);
+    CN_CHECK(result.path == LD_PATH_APPEND && result.nodes_loaded == 10);
+    CN_CHECK(ex_read_last == 0 && ex_rows_last < TAIL_ROWS / 4);
+
+    nodes = (size_t)snprintf(probe_nodes, sizeof probe_nodes, "id,name\n%u,q\n", TAIL_ROWS + 11);
+    const size_t rels =
+        (size_t)snprintf(probe_rels, sizeof probe_rels, "src,dst,since\n%u,%u,2020\n", TAIL_ROWS + 11, TAIL_ROWS / 2);
+    CN_CHECK(append_load(probe_nodes, nodes, probe_rels, rels, &result) == CN_OK);
+    CN_CHECK(result.nodes_loaded == 1 && result.rels_loaded == 1);
+    CN_CHECK(ex_read_last == 1 && ex_rows_last >= TAIL_ROWS / 2 && ex_rows_last < TAIL_ROWS * 3 / 4);
+
+    nodes = (size_t)snprintf(probe_nodes, sizeof probe_nodes, "id,name\n%u,q\n", TAIL_ROWS / 4);
+    CN_CHECK(append_load(probe_nodes, nodes, nullptr, 0, &result) == CN_ERR_CONSTRAINT);
+}
+
+/* 1,000 persons whose text keys begin alike, and no index: a load that names one of them reads its key only. */
+static void append_alike_body(void *, uint32_t, int *failed)
+{
+    size_t len = (size_t)snprintf(csv_big, sizeof csv_big, "id,name\n");
+    for (uint32_t i = 1; i <= 1000; i++)
+        len += (size_t)snprintf(csv_big + len, sizeof csv_big - len, "person-number-%04u,n%u\n", i, i);
+    struct ld_result result = {0};
+    CN_CHECK(load_text(csv_big, len, "g", 0, ld_test.b.ctx.account, &result) == CN_OK && result.nodes_loaded == 1000);
+    static const char nodes[] = "id,name\nperson-number-2000,q\n";
+    static const char rels[] = "src,dst,since\nperson-number-2000,person-number-0500,2020\n";
+    CN_CHECK(append_load(nodes, sizeof nodes - 1, rels, sizeof rels - 1, &result) == CN_OK);
+    CN_CHECK(result.nodes_loaded == 1 && result.rels_loaded == 1 && ex_read_last == 1);
+}
+
+CN_TEST(u_ld_append_tail)
+{
+    node_columns = 2;
+    run_fixture(failed, append_tail_body);
+    run_fixture(failed, append_alike_body);
+    node_columns = 3;
+}
+
 /* Two Person nodes and a Company with a composite key, and five relationship sources: KNOWS, WORKS_AT (a target with a
- * composite key) and LIKES (a source with a composite key). Loaded with the key map and with it refused, the graphs match,
- * row for row in every keyspace, and the load with the refused map does not resolve through it. */
+ * composite key) and LIKES (a source with a composite key). Loaded with the key map and with it refused, the graphs
+ * match, row for row in every keyspace, and the load with the refused map does not resolve through it. */
 static void keymap_body(void *, uint32_t, int *failed)
 {
     size_t people = (size_t)snprintf(km_people, sizeof km_people, "id,name,age\n");
@@ -2087,7 +2352,7 @@ static void keymap_body(void *, uint32_t, int *failed)
     CN_CHECK(keymap_last && !ordered_last);
     CN_CHECK(on.nodes_loaded == KM_PEOPLE + KM_FIRMS && on.rels_loaded == KM_KNOWS + KM_WORKS + KM_LIKES);
 
-    // Every grant is refused from here: the key map is not built, and the merges resolve the ends.
+    // Every grant is refused from here on, so the key map is not built and the merges resolve the ends.
     deny_growth = true;
     const cn_status status = load_list(descs, order, 5, "k_off", ld_test.b.ctx.account, &off);
     CN_CHECK(status == CN_OK && !keymap_last);
@@ -2098,8 +2363,8 @@ static void keymap_body(void *, uint32_t, int *failed)
     bool found_on = false, found_off = false;
     const uint64_t graph_on = graph_of(txn, "k_on", &found_on), graph_off = graph_of(txn, "k_off", &found_off);
     CN_CHECK(found_on && found_off);
-    static const uint16_t spaces[] = {FMT_KS_NODE,   FMT_KS_LABEL, FMT_KS_NPROP,     FMT_KS_OUT,
-                                      FMT_KS_IN,     FMT_KS_RTYPE, FMT_KS_EPROP,     FMT_KS_STATDELTA};
+    static const uint16_t spaces[] = {FMT_KS_NODE, FMT_KS_LABEL, FMT_KS_NPROP, FMT_KS_OUT,
+                                      FMT_KS_IN,   FMT_KS_RTYPE, FMT_KS_EPROP, FMT_KS_STATDELTA};
     for (uint32_t i = 0; i < sizeof spaces / sizeof spaces[0]; i++) {
         uint64_t hash_on = 0, rows_on = 0, hash_off = 0, rows_off = 0;
         CN_CHECK(digest_rows(txn, spaces[i], graph_on, &hash_on, &rows_on) == CN_OK);
@@ -2112,25 +2377,40 @@ static void keymap_body(void *, uint32_t, int *failed)
     txn_rollback(txn);
 }
 
-/* A relationship to a missing source and one to a missing target: the load fails with the message of the merges, the same
- * with the key map and with it refused, and the graph does not appear. */
-static void keymap_missing_body(void *, uint32_t, int *failed)
+static void missing_same(const char *persons, const char *rels, const char *end, int *failed)
 {
-    static const char persons[] = "id,name,age\n1,Ann,34\n2,Bob,41\n";
-    static const char rels[] = "src,dst,since\n1,2,2019\n1,9,2020\n8,2,2021\n";
     struct ld_result result = {0};
-    CN_CHECK(load_full(persons, sizeof persons - 1, rels, sizeof rels - 1, "mon", 0, ld_test.b.ctx.account, &result) ==
+    CN_CHECK(load_full(persons, strlen(persons), rels, strlen(rels), "mon", 0, ld_test.b.ctx.account, &result) ==
              CN_ERR_CONSTRAINT);
     CN_CHECK(ld_test.b.ctx.error != nullptr);
     char on_message[256] = "";
     snprintf(on_message, sizeof on_message, "%s", ld_test.b.ctx.error->message);
-    CN_CHECK(strstr(on_message, "has no source node") != nullptr);
+    CN_CHECK(strstr(on_message, end) != nullptr);
 
     deny_growth = true;
-    const cn_status off = load_full(persons, sizeof persons - 1, rels, sizeof rels - 1, "moff", 0, ld_test.b.ctx.account,
-                                    &result);
+    const cn_status off =
+        load_full(persons, strlen(persons), rels, strlen(rels), "moff", 0, ld_test.b.ctx.account, &result);
     CN_CHECK(off == CN_ERR_CONSTRAINT);
     CN_CHECK(ld_test.b.ctx.error != nullptr && strcmp(ld_test.b.ctx.error->message, on_message) == 0);
+}
+
+/* Relationships to non-existing sources and targets: load fails with message of merges, same for key map and key map
+ * refused, and graph does not show up. The string keys are not for the integer map, and their ends are missing after
+ * some temp extents of rows. */
+static void keymap_missing_body(void *, uint32_t, int *failed)
+{
+    missing_same("id,name,age\n1,Ann,34\n2,Bob,41\n", "src,dst,since\n1,2,2019\n1,9,2020\n8,2,2021\n",
+                 "has no source node", failed);
+    static const char ends[] = "p1,za,2020\np1,z,2020\np1,z,2021\np2,p1,2022\n";
+    static const char sources[] = "p1,a,2020\nzb,p2,2021\nz,p2,2021\nz,p1,2021\n";
+    size_t len = (size_t)snprintf(km_knows, sizeof km_knows, "src,dst,since\n");
+    for (uint32_t i = 0; i < KM_KNOWS; i++)
+        len += (size_t)snprintf(km_knows + len, sizeof km_knows - len, "p1,p2,2019\n");
+    static const char persons[] = "id,name,age\np1,Ann,34\np2,Bob,41\n";
+    snprintf(km_knows + len, sizeof km_knows - len, "%s", ends);
+    missing_same(persons, km_knows, "has no target node", failed);
+    snprintf(km_knows + len, sizeof km_knows - len, "%s", sources);
+    missing_same(persons, km_knows, "has no source node", failed);
 
     struct txn *txn = nullptr;
     CN_CHECK(read_begin(&txn) == CN_OK);
@@ -2160,8 +2440,8 @@ static const char dup_knows[] = "src,dst,since\n1,2,2019\n5,1000,2020\n60,301,20
 static const uint8_t dup_person_roles[3] = {LD_COL_KEY, LD_COL_PROPERTY, LD_COL_PROPERTY};
 static const uint8_t dup_knows_roles[3] = {LD_COL_SRC_KEY, LD_COL_DST_KEY, LD_COL_PROPERTY};
 
-/* The key of row r of source 0: keys 1 to 100 come three times each, at rows k - 1, k + 99 and k + 199; keys 301 to 1000
- * come once each. */
+/* The key of row r of source 0: keys 1 to 100 come three times each, at rows k - 1, k + 99 and k + 199, and keys 301 to
+ * 1000 come once each. */
 static uint32_t dup_key(uint32_t row)
 {
     return row < 300 ? row % 100 + 1 : row + 1;
@@ -2179,7 +2459,7 @@ static void dup_texts(void)
                                            "%u,s1-k%u,%u\n", k, k, 1000 + k);
 }
 
-/* Source 0 and source 1 are Person sources, then the KNOWS source, in list order. */
+/* Source 0 and source 1 are Person sources, followed by the KNOWS source, in list order. */
 static void dup_descs(struct src_desc *d)
 {
     desc_init(&d[0], csv_dup_first, dup_first_len);
@@ -2201,20 +2481,19 @@ static void dup_descs(struct src_desc *d)
 }
 
 /* Runs the load of the descriptors, listed by order, into the graph named name with the duplicate policy. */
-static cn_status policy_load(struct src_desc *descs, const uint32_t *order, uint32_t n, const char *name, uint8_t policy,
-                             uint64_t instance_seq, struct ld_result *result)
+static cn_status policy_load(struct src_desc *descs, const uint32_t *order, uint32_t n, const char *name,
+                             uint8_t policy, uint64_t instance_seq, struct ld_result *result)
 {
-    for (uint32_t i = 0; i < n; i++)
-        descs[order[i]].memory.pos = 0;
+    for (uint32_t i = 0; i < n; i++) descs[order[i]].memory.pos = 0;
     static struct list_load load;
     load = (struct list_load){.descs = descs, .order = order, .n = n};
-    struct ld_spec job_spec = {.graph = text_of(name), .n_sources = n, .source = list_source, .ctx = &load,
-                               .duplicates = policy};
+    struct ld_spec job_spec = {
+        .graph = text_of(name), .n_sources = n, .source = list_source, .ctx = &load, .duplicates = policy};
     return run_load(&job_spec, instance_seq, ld_test.b.ctx.account, result);
 }
 
-static bool node_is(struct txn *txn, uint64_t graph, uint64_t node, uint64_t name_prop, uint64_t age_prop, const char *text,
-                    int64_t age)
+static bool node_is(struct txn *txn, uint64_t graph, uint64_t node, uint64_t name_prop, uint64_t age_prop,
+                    const char *text, int64_t age)
 {
     struct prop_read read;
     int64_t value = 0;
@@ -2222,8 +2501,9 @@ static bool node_is(struct txn *txn, uint64_t graph, uint64_t node, uint64_t nam
            node_prop(txn, graph, node, age_prop, &read) && decode_int(read.value, &value) && value == age;
 }
 
-/* The kept rows of the policy load: keys 1 to 100 are nodes 0 to 99 and keys 301 to 1000 are nodes 100 to 799. With first,
- * key k keeps row k - 1 of source 0; with last, keys 1 to 50 keep source 1 and keys 51 to 100 keep row k + 199. */
+/* The kept rows of the policy load: keys 1 to 100 are nodes 0 to 99 and keys 301 to 1000 are nodes 100 to 799. With
+ * first, key k keeps row k - 1 of source 0; with last, keys 1 to 50 keep source 1 and keys 51 to 100 keep row k + 199.
+ */
 static void dup_check(struct txn *txn, const char *name, bool last, int *failed)
 {
     bool found = false;
@@ -2247,7 +2527,7 @@ static void dup_check(struct txn *txn, const char *name, bool last, int *failed)
         CN_CHECK(node_is(txn, graph, 100, name_prop, age_prop, "s0-r300", 300));
         CN_CHECK(node_is(txn, graph, 799, name_prop, age_prop, "s0-r999", 999));
     }
-    // The KNOWS rows name the keys 1-2, 5-1000 and 60-301: each end is the kept node of its key.
+    // The KNOWS rows name the keys 1-2, 5-1000 and 60-301. Each end is the kept node of its key.
     struct prop_read read;
     int64_t value = 0;
     CN_CHECK(rel_prop(txn, graph, 0, type, 1, 0, since, &read) && decode_int(read.value, &value) && value == 2019);
@@ -2266,7 +2546,8 @@ static void dup_run(uint8_t policy, const char *name, bool last, int *failed)
     static const uint32_t order[3] = {0, 1, 2};
     struct ld_result result = {0};
     CN_CHECK(policy_load(descs, order, 3, name, policy, 0, &result) == CN_OK);
-    CN_CHECK(result.nodes_loaded == DUP_DISTINCT && result.rels_loaded == 3 && result.duplicates_dropped == DUP_DROPPED);
+    CN_CHECK(result.nodes_loaded == DUP_DISTINCT && result.rels_loaded == 3 &&
+             result.duplicates_dropped == DUP_DROPPED);
     CN_CHECK(result.rows_read ==
              result.nodes_loaded + result.rels_loaded + result.duplicates_dropped + result.rows_rejected);
     struct txn *txn = nullptr;
@@ -2303,8 +2584,8 @@ static void dup_error_body(void *, uint32_t, int *failed)
     txn_rollback(txn);
 }
 
-/* A load into g, which holds the keys 1 to 1000 of append_first: a key the graph holds keeps the graph's node under first,
- * and its load rows are dropped; the key 1001 keeps its first row. */
+/* A load into g, which holds the keys 1 to 1000 of append_first. Under first, a key that the graph holds keeps the
+ * graph's node, and its load rows are dropped. The key 1001 keeps its first row. */
 static void append_first_policy_body(void *, uint32_t, int *failed)
 {
     append_first(failed);
@@ -2332,8 +2613,8 @@ static void append_first_policy_body(void *, uint32_t, int *failed)
     txn_rollback(txn);
 }
 
-/* LAST against a key the graph holds: the graph's node takes the last load row of its key, the earlier rows are dropped,
- * and the key 1001 keeps its last row as a new node. */
+/* LAST against a key that the graph holds: the graph's node takes the last load row of its key, and the earlier rows
+ * are dropped. The key 1001 keeps its last row as a new node. */
 static void append_last_body(void *, uint32_t, int *failed)
 {
     append_first(failed);
@@ -2360,6 +2641,35 @@ static void append_last_body(void *, uint32_t, int *failed)
     txn_rollback(txn);
 }
 
+/* A graph node a load row replaces keeps the labels it had, and the nodes the same load creates after it do not take
+ * them: Old stays on one node. */
+static void append_last_labels_body(void *, uint32_t, int *failed)
+{
+    append_first(failed);
+    static const char *const texts[2] = {"id,name,age\n1000,x,1\n", "id,name,age\n0,a,1\n1000,y,2\n1001,b,3\n"};
+    static const char *const added[2] = {"Old", "New"};
+    for (uint32_t i = 0; i < 2; i++) {
+        static struct src_desc d;
+        desc_init(&d, texts[i], strlen(texts[i]));
+        d.kind = LD_NODES;
+        desc_labels(&d, "Person", added[i]);
+        d.key_label = text_of("Person");
+        desc_roles(&d, dup_person_roles, 3);
+        static const uint32_t order[1] = {0};
+        struct ld_result result = {0};
+        CN_CHECK(policy_load(&d, order, 1, "g", LD_DUP_LAST, ld_test.seq_next[FMT_SEQ_NODE], &result) == CN_OK);
+        CN_CHECK(result.path == LD_PATH_APPEND && result.nodes_loaded == (i == 0 ? 1 : 3));
+    }
+    struct txn *txn = nullptr;
+    CN_CHECK(read_begin(&txn) == CN_OK);
+    bool found = false;
+    uint64_t first_node = UINT64_MAX;
+    const uint64_t graph = graph_of(txn, "g", &found);
+    CN_CHECK(found && label_rows_of(txn, graph, label_id(txn, "Old"), &first_node) == 1 && first_node == 999);
+    CN_CHECK(label_rows_of(txn, graph, label_id(txn, "New"), &first_node) == 3);
+    txn_rollback(txn);
+}
+
 CN_TEST(u_ld_duplicates_policy)
 {
     run_fixture(failed, dup_first_body);
@@ -2367,11 +2677,13 @@ CN_TEST(u_ld_duplicates_policy)
     run_fixture(failed, dup_error_body);
     run_fixture(failed, append_first_policy_body);
     run_fixture(failed, append_last_body);
+    run_fixture(failed, append_last_labels_body);
 }
 
-/* Rejected rows and missing ends. The persons have a row with too few fields, the relationships one too and four ends
- * that are missing or to a node no source has. Skip with a reject sink, the key map on and refused: the same counts and
- * the same reject stream, and the graph equals the one of the same data without the bad rows. */
+/* Rejected rows and missing ends. The persons have a row with too few fields. The relationships have one too, and four
+ * ends that are missing or that point to a node which no source has. The load skips with a reject sink, once with the
+ * key map on and once with it refused: the counts and the reject stream are the same, and the graph equals that of the
+ * same data without the bad rows. */
 struct collect_sink {
     char bytes[4096];
     size_t len;
@@ -2387,8 +2699,7 @@ static const char rej_rels_clean[] = "src,dst,since\n1,2,2019\n6,1,2023\n";
 static cn_status collect_write(void *ctx, const uint8_t *src, uint32_t n)
 {
     struct collect_sink *sink = ctx;
-    if (sink->len + n > sizeof sink->bytes)
-        return CN_ERR_INTERNAL;
+    if (sink->len + n > sizeof sink->bytes) return CN_ERR_INTERNAL;
     memcpy(sink->bytes + sink->len, src, n);
     sink->len += n;
     return CN_OK;
@@ -2399,9 +2710,9 @@ static cn_status collect_finish(void *, bool)
     return CN_OK;
 }
 
-static cn_status reject_load(const char *persons, size_t persons_len, const char *rels, size_t rels_len, const char *name,
-                             struct io_sink *reject, uint64_t limit, uint8_t missing, mem_account account,
-                             struct ld_result *result)
+static cn_status reject_load(const char *persons, size_t persons_len, const char *rels, size_t rels_len,
+                             const char *name, struct io_sink *reject, uint64_t limit, uint8_t missing,
+                             mem_account account, struct ld_result *result)
 {
     static struct src_desc descs[2];
     desc_init(&descs[0], persons, persons_len);
@@ -2433,8 +2744,7 @@ static bool reject_graph_found(const char *name)
 {
     struct txn *txn = nullptr;
     bool found = false;
-    if (read_begin(&txn) != CN_OK)
-        return true;
+    if (read_begin(&txn) != CN_OK) return true;
     graph_of(txn, name, &found);
     txn_rollback(txn);
     return found;
@@ -2458,7 +2768,7 @@ static void reject_body(void *, uint32_t, int *failed)
     const char *no_source = strstr(reject_on_bytes, "\"no source node\"");
     CN_CHECK(no_target != nullptr && no_source != nullptr && no_target < no_source);
     CN_CHECK(strstr(no_source + 1, "\"no source node\"") != nullptr);
-    // A record ends with its closing quote and a newline; a raw record may hold newlines of its own.
+    // A record ends with its closing quote and a newline. A raw record may hold newlines of its own.
     size_t records = 0;
     for (size_t i = 0; i + 1 < reject_on_len; i++)
         records += reject_on_bytes[i] == '"' && reject_on_bytes[i + 1] == '\n';
@@ -2471,10 +2781,11 @@ static void reject_body(void *, uint32_t, int *failed)
     struct txn *txn = nullptr;
     CN_CHECK(read_begin(&txn) == CN_OK);
     bool found_on = false, found_clean = false;
-    const uint64_t graph_on = graph_of(txn, "rej_on", &found_on), graph_clean = graph_of(txn, "rej_clean", &found_clean);
+    const uint64_t graph_on = graph_of(txn, "rej_on", &found_on),
+                   graph_clean = graph_of(txn, "rej_clean", &found_clean);
     CN_CHECK(found_on && found_clean);
-    static const uint16_t spaces[] = {FMT_KS_NODE,  FMT_KS_LABEL, FMT_KS_NPROP, FMT_KS_OUT,
-                                      FMT_KS_IN,    FMT_KS_RTYPE, FMT_KS_EPROP, FMT_KS_STATDELTA};
+    static const uint16_t spaces[] = {FMT_KS_NODE, FMT_KS_LABEL, FMT_KS_NPROP, FMT_KS_OUT,
+                                      FMT_KS_IN,   FMT_KS_RTYPE, FMT_KS_EPROP, FMT_KS_STATDELTA};
     for (uint32_t i = 0; i < sizeof spaces / sizeof spaces[0]; i++) {
         uint64_t hash_on = 0, rows_on = 0, hash_clean = 0, rows_clean = 0;
         CN_CHECK(digest_rows(txn, spaces[i], graph_on, &hash_on, &rows_on) == CN_OK);
@@ -2493,7 +2804,8 @@ static void reject_limit_body(void *, uint32_t, int *failed)
 {
     struct io_sink sink = {.write = collect_write, .finish = collect_finish, .ctx = &collected};
     struct ld_result fail = {0}, nulled = {0};
-    // Past the limit the load fails and publishes nothing; at the limit it succeeds, and without a sink the rows are counted.
+    // Past the limit, the load fails and publishes nothing. At the limit it succeeds, and without a sink the rows are
+    // counted.
     collected.len = 0;
     CN_CHECK(reject_load(rej_persons_dirty, sizeof rej_persons_dirty - 1, rej_rels_dirty, sizeof rej_rels_dirty - 1,
                          "rej_fail", &sink, 4, LD_MISSING_REJECT, ld_test.b.ctx.account, &fail) == CN_ERR_IMPORT_LIMIT);
@@ -2508,23 +2820,20 @@ CN_TEST(u_ld_reject_limit)
     run_fixture(failed, reject_limit_body);
 }
 
-/* The same policies at a size where the key map is refused: REJ_BIG persons, every 100th a row with too few fields, and
- * relationships in a chain, with the rows of every 97th one too short and the ends at the bad persons missing. */
+/* The same policies at a size where the key map is refused: REJ_BIG persons, with too few fields in every 100th row,
+ * and relationships in a chain, where every 97th row is too short and the ends at the bad persons are missing. */
 enum : uint32_t { REJ_BIG = 1500, REJ_BIG_STEP = 100, REJ_BIG_ARITY = 97 };
 static char rej_big_persons[REJ_BIG * 40], rej_big_persons_clean[REJ_BIG * 40];
 static char rej_big_rels[REJ_BIG * 40], rej_big_rels_clean[REJ_BIG * 40];
 static size_t rej_big_persons_len, rej_big_persons_clean_len, rej_big_rels_len, rej_big_rels_clean_len;
 static uint64_t rej_big_nodes, rej_big_rels_ok, rej_big_rejected, rej_big_rows;
 
-/* Kind of relationship i (from i to i + 1): 0 loaded, 1 missing source, 2 missing target, 3 too few fields. */
+/* The kind of relationship i (from i to i + 1): 0 loaded, 1 missing source, 2 missing target, 3 too few fields. */
 static uint32_t rej_big_kind(uint32_t i)
 {
-    if (i % REJ_BIG_ARITY == 0)
-        return 3;
-    if (i % REJ_BIG_STEP == 0)
-        return 1;
-    if ((i + 1) % REJ_BIG_STEP == 0)
-        return 2;
+    if (i % REJ_BIG_ARITY == 0) return 3;
+    if (i % REJ_BIG_STEP == 0) return 1;
+    if ((i + 1) % REJ_BIG_STEP == 0) return 2;
     return 0;
 }
 
@@ -2550,16 +2859,16 @@ static void rej_big_build(void)
         const size_t n = (size_t)snprintf(rej_big_persons + rej_big_persons_len,
                                           sizeof rej_big_persons - rej_big_persons_len, "%u,p%u,%u\n", i, i, i % 90);
         rej_big_persons_len += n;
-        rej_big_persons_clean_len += (size_t)snprintf(rej_big_persons_clean + rej_big_persons_clean_len,
-                                                      sizeof rej_big_persons_clean - rej_big_persons_clean_len,
-                                                      "%u,p%u,%u\n", i, i, i % 90);
+        rej_big_persons_clean_len +=
+            (size_t)snprintf(rej_big_persons_clean + rej_big_persons_clean_len,
+                             sizeof rej_big_persons_clean - rej_big_persons_clean_len, "%u,p%u,%u\n", i, i, i % 90);
         rej_big_nodes++;
     }
     for (uint32_t i = 1; i < REJ_BIG; i++) {
         const uint32_t kind = rej_big_kind(i);
         if (kind == 3) {
-            rej_big_rels_len += (size_t)snprintf(rej_big_rels + rej_big_rels_len, sizeof rej_big_rels - rej_big_rels_len,
-                                                 "%u,%u\n", i, i + 1);
+            rej_big_rels_len += (size_t)snprintf(rej_big_rels + rej_big_rels_len,
+                                                 sizeof rej_big_rels - rej_big_rels_len, "%u,%u\n", i, i + 1);
             rej_big_rejected++;
             continue;
         }
@@ -2570,9 +2879,9 @@ static void rej_big_build(void)
             continue;
         }
         rej_big_rels_ok++;
-        rej_big_rels_clean_len += (size_t)snprintf(rej_big_rels_clean + rej_big_rels_clean_len,
-                                                   sizeof rej_big_rels_clean - rej_big_rels_clean_len, "%u,%u,2019\n", i,
-                                                   i + 1);
+        rej_big_rels_clean_len +=
+            (size_t)snprintf(rej_big_rels_clean + rej_big_rels_clean_len,
+                             sizeof rej_big_rels_clean - rej_big_rels_clean_len, "%u,%u,2019\n", i, i + 1);
     }
 }
 
@@ -2587,8 +2896,8 @@ static const char rej_reason_fields[] = "fewer fields than columns";
 static const char rej_reason_source[] = "no source node";
 static const char rej_reason_target[] = "no target node";
 
-/* The records of a reject stream, in order: "source,row,offset,\"reason\",\"raw\"\n" with the offset empty for a missing
- * end. Returns the count, or SIZE_MAX when a record does not parse. */
+/* The records of a reject stream, in order: "source,row,offset,\"reason\",\"raw\"\n", with the offset empty for a
+ * missing end. Returns the count, or SIZE_MAX when a record does not parse. */
 static size_t rej_parse(const char *bytes, size_t len, struct rej_rec *out, size_t cap)
 {
     size_t n = 0, i = 0;
@@ -2596,22 +2905,19 @@ static size_t rej_parse(const char *bytes, size_t len, struct rej_rec *out, size
         unsigned src = 0;
         unsigned long long row = 0;
         int used = 0;
-        if (n == cap || sscanf(bytes + i, "%u,%llu,%n", &src, &row, &used) != 2 || used <= 0)
-            return SIZE_MAX;
+        if (n == cap || sscanf(bytes + i, "%u,%llu,%n", &src, &row, &used) != 2 || used <= 0) return SIZE_MAX;
         i += (size_t)used;
-        while (i < len && bytes[i] != '"')
-            i++;
+        while (i < len && bytes[i] != '"') i++;
         i++;
         struct rej_rec *rec = &out[n++];
         rec->source = src;
         rec->row = row;
         size_t r = 0;
         for (; i < len && bytes[i] != '"'; i++)
-            if (r + 1 < sizeof rec->reason)
-                rec->reason[r++] = bytes[i];
+            if (r + 1 < sizeof rec->reason) rec->reason[r++] = bytes[i];
         rec->reason[r] = '\0';
         // The closing quote of the reason, the comma and the opening quote of the raw bytes, which end at a quote and a
-        // newline; a doubled quote inside them is one of their own.
+        // newline. A doubled quote inside them is one of their own.
         i += 3;
         while (i < len) {
             if (bytes[i] == '"' && i + 1 < len && bytes[i + 1] == '"') {
@@ -2619,31 +2925,30 @@ static size_t rej_parse(const char *bytes, size_t len, struct rej_rec *out, size
                 continue;
             }
             i++;
-            if (bytes[i - 1] == '"')
-                break;
+            if (bytes[i - 1] == '"') break;
         }
         i++;
     }
     return n;
 }
 
-/* The rejects of rej_big in input order: the persons first (source 0), then the relationships (source 1), each row once,
- * the reader's and the missing ends' in the order of their rows. REJ_ROW_BASE is the row of data row 1. */
+/* The rejects of rej_big in input order: the persons first (source 0), then the relationships (source 1), each row
+ * once, with those of the reader and those for missing ends in the order of their rows. REJ_ROW_BASE is the row of data
+ * row 1. */
 enum : uint32_t { REJ_ROW_BASE = 1 };
 static bool rej_big_expect(const struct rej_rec *got, size_t n)
 {
     size_t k = 0;
     for (uint32_t i = 1; i <= REJ_BIG; i++) {
-        if (i % REJ_BIG_STEP != 0)
-            continue;
-        if (k >= n || got[k].source != 0 || got[k].row != i - 1 + REJ_ROW_BASE || strcmp(got[k].reason, rej_reason_fields) != 0)
+        if (i % REJ_BIG_STEP != 0) continue;
+        if (k >= n || got[k].source != 0 || got[k].row != i - 1 + REJ_ROW_BASE ||
+            strcmp(got[k].reason, rej_reason_fields) != 0)
             return false;
         k++;
     }
     for (uint32_t i = 1; i < REJ_BIG; i++) {
         const uint32_t kind = rej_big_kind(i);
-        if (kind == 0)
-            continue;
+        if (kind == 0) continue;
         const char *reason = kind == 1 ? rej_reason_source : kind == 2 ? rej_reason_target : rej_reason_fields;
         if (k >= n || got[k].source != 1 || got[k].row != i - 1 + REJ_ROW_BASE || strcmp(got[k].reason, reason) != 0)
             return false;
@@ -2658,26 +2963,27 @@ static void reject_big_body(void *, uint32_t, int *failed)
     struct io_sink sink = {.write = collect_write, .finish = collect_finish, .ctx = &collected};
     struct ld_result on = {0}, off = {0}, clean = {0}, fail = {0};
     collected.len = 0;
-    CN_CHECK(reject_load(rej_big_persons, rej_big_persons_len, rej_big_rels, rej_big_rels_len, "rb_on", &sink, UINT64_MAX,
-                         LD_MISSING_REJECT, ld_test.b.ctx.account, &on) == CN_OK);
+    CN_CHECK(reject_load(rej_big_persons, rej_big_persons_len, rej_big_rels, rej_big_rels_len, "rb_on", &sink,
+                         UINT64_MAX, LD_MISSING_REJECT, ld_test.b.ctx.account, &on) == CN_OK);
     CN_CHECK(keymap_last);
     CN_CHECK(on.rows_read == rej_big_rows && on.rows_rejected == rej_big_rejected);
     CN_CHECK(on.nodes_loaded == rej_big_nodes && on.rels_loaded == rej_big_rels_ok);
     CN_CHECK(collected.len <= sizeof reject_on_bytes);
     memcpy(reject_on_bytes, collected.bytes, collected.len);
     reject_on_len = collected.len;
-    // The reader's rejects (too few fields) and the missing ends interleave in one relationship source: the stream is in
-    // input order, sources in list order, rows in their order.
+    // The reader's rejects (too few fields) and the missing ends interleave in one relationship source. The stream is
+    // in input order: sources in list order, and rows in their own order.
     CN_CHECK(rej_parse(reject_on_bytes, reject_on_len, rej_got, REJ_BIG) == rej_big_rejected);
     CN_CHECK(rej_big_expect(rej_got, rej_big_rejected));
 
-    // The key map refused: the same counts, and the same reject stream.
+    // With the key map refused: the same counts and the same reject stream.
     collected.len = 0;
     deny_growth = true;
     const cn_status status = reject_load(rej_big_persons, rej_big_persons_len, rej_big_rels, rej_big_rels_len, "rb_off",
                                          &sink, UINT64_MAX, LD_MISSING_REJECT, ld_test.b.ctx.account, &off);
     CN_CHECK(status == CN_OK && !keymap_last);
-    CN_CHECK(off.rows_read == on.rows_read && off.rows_rejected == on.rows_rejected && off.rels_loaded == on.rels_loaded);
+    CN_CHECK(off.rows_read == on.rows_read && off.rows_rejected == on.rows_rejected &&
+             off.rels_loaded == on.rels_loaded);
     CN_CHECK(collected.len == reject_on_len && memcmp(collected.bytes, reject_on_bytes, reject_on_len) == 0);
 
     CN_CHECK(reject_load(rej_big_persons_clean, rej_big_persons_clean_len, rej_big_rels_clean, rej_big_rels_clean_len,
@@ -2688,8 +2994,8 @@ static void reject_big_body(void *, uint32_t, int *failed)
     bool found_on = false, found_clean = false;
     const uint64_t graph_on = graph_of(txn, "rb_on", &found_on), graph_clean = graph_of(txn, "rb_clean", &found_clean);
     CN_CHECK(found_on && found_clean);
-    static const uint16_t spaces[] = {FMT_KS_NODE,  FMT_KS_LABEL, FMT_KS_NPROP, FMT_KS_OUT,
-                                      FMT_KS_IN,    FMT_KS_RTYPE, FMT_KS_EPROP, FMT_KS_STATDELTA};
+    static const uint16_t spaces[] = {FMT_KS_NODE, FMT_KS_LABEL, FMT_KS_NPROP, FMT_KS_OUT,
+                                      FMT_KS_IN,   FMT_KS_RTYPE, FMT_KS_EPROP, FMT_KS_STATDELTA};
     for (uint32_t i = 0; i < sizeof spaces / sizeof spaces[0]; i++) {
         uint64_t hash_on = 0, rows_on = 0, hash_clean = 0, rows_clean = 0;
         CN_CHECK(digest_rows(txn, spaces[i], graph_on, &hash_on, &rows_on) == CN_OK);
@@ -2758,9 +3064,9 @@ CN_TEST(u_ld_rel_columns_repeat)
     run_fixture(failed, rel_columns_body);
 }
 
-/* Key labels: a node labelled {A} and one labelled {A, B}, both of key label A, share A's ID space, so the same key in
- * both is a duplicate; with distinct keys an end (A, 1) matches the one node of key 1. Ends read as text cast to A's
- * integer keys: '1' and '2' match, and an end 'x' that does not cast fails the load. */
+/* Key labels: a node labelled {A} and one labelled {A, B}, both of key label A, share the ID space of A, so the same
+ * key in both is a duplicate. With distinct keys, an end (A, 1) matches the one node of key 1. Ends read as text are
+ * cast to A's integer keys: '1' and '2' match, and an end 'x' that does not cast fails the load. */
 static void key_label_body(void *, uint32_t, int *failed)
 {
     static const char one_a[] = "id,name\n1,Ann\n";
@@ -2816,15 +3122,14 @@ CN_TEST(u_ld_key_label)
     run_fixture(failed, key_label_body);
 }
 
-/* Points the graph name at instance in a transaction of its own, committed. */
+/* Points the graph name at instance in a transaction of its own, which is committed. */
 static cn_status graph_point(const char *name, uint64_t instance)
 {
     struct txn *txn = nullptr;
     uint32_t stmt_no = 0;
     CN_TRY(txn_begin(ld_test.mgr, 0, nullptr, 1, &txn));
     cn_status status = txn_stmt_begin(txn, true, &stmt_no);
-    if (status == CN_OK)
-        status = store_stmt_open(txn, &ld_test.b.ctx);
+    if (status == CN_OK) status = store_stmt_open(txn, &ld_test.b.ctx);
     struct sch_wait_desc wait = {0};
     struct store_wstate wst = {0};
     const struct base_src src = base_src_slice(&(const cn_slice){(const uint8_t *)name, strlen(name)});
@@ -2833,8 +3138,7 @@ static cn_status graph_point(const char *name, uint64_t instance)
         status = CN_OK;
     }
     status = txn_stmt_end(txn, status);
-    if (status == CN_OK)
-        return txn_test_commit(&ld_test, txn);
+    if (status == CN_OK) return txn_test_commit(&ld_test, txn);
     txn_rollback(txn);
     return status;
 }
@@ -2847,8 +3151,8 @@ static void replace_after_snapshot(void)
     fe_replaced = graph_point("fe", 960) == CN_OK;
 }
 
-/* A commit that changes the target graph after the load's snapshot fails the load at its first pass with CN_ERR_CONFLICT,
- * before its publish; with no such commit the same load into an empty graph publishes. */
+/* A commit that changes the target graph after the load's snapshot fails the load at its first pass with
+ * CN_ERR_CONFLICT, before its publish. With no such commit, the same load into an empty graph publishes. */
 static void fail_early_body(void *, uint32_t, int *failed)
 {
     static const char text[] = "id,name,age\n1,Ann,30\n2,Bob,40\n";

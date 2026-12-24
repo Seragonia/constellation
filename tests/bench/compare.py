@@ -117,8 +117,10 @@ class Engine:
 
     def statement_times(self, out):
         """The seconds of every statement that printed a timing line (Kuzu)."""
-        return [(float(a) * (0.001 if ua == "ms" else 1.0) + float(b) * (0.001 if ub == "ms" else 1.0))
-                for a, ua, b, ub in TIME_LINE.findall(out)]
+        return [
+            (float(a) * (0.001 if ua == "ms" else 1.0) + float(b) * (0.001 if ub == "ms" else 1.0))
+            for a, ua, b, ub in TIME_LINE.findall(out)
+        ]
 
     def mark_times(self, out):
         return [int(x) / 1e6 for x in DUCK_MARK.findall(out)]
@@ -133,8 +135,16 @@ class Engine:
             return rows, errors
         rows, errors, block = [], [], []
         for line in lines:
-            if (not line.strip() or "Pipelines" in line or "Progress" in line or line.startswith("[")
-                    or line.startswith("Time:") or line.startswith("Opening") or line.startswith("Enter ") or line.startswith("mode set")):
+            if (
+                not line.strip()
+                or "Pipelines" in line
+                or "Progress" in line
+                or line.startswith("[")
+                or line.startswith("Time:")
+                or line.startswith("Opening")
+                or line.startswith("Enter ")
+                or line.startswith("mode set")
+            ):
                 continue
             if TUPLES_LINE.fullmatch(line):
                 rows.extend(block[1:])
@@ -176,140 +186,348 @@ def pair_to(k, n):
 # name, executions, kind, DuckDB text, Kuzu text, DuckDB check text or None, Kuzu check text or None.
 # Placeholders: {p} the first start (a property id: the engine id minus one), {q} the second, {s} the name 'p{p}'.
 READS = [
-    ("point_by_engine_id", STARTS, "engine",
-     "SELECT age FROM person WHERE rowid = {p};",
-     "MATCH (n:Person) WHERE offset(id(n)) = {p} RETURN n.age;", None, None),
-    ("point_by_id_property", PROP_LOOKUPS, "prop",
-     "SELECT age FROM person WHERE id = {p};",
-     "MATCH (n:Person) WHERE n.id = {p} RETURN n.age;", None, None),
-    ("point_by_name_unindexed", PROP_LOOKUPS, "name",
-     "SELECT age FROM person WHERE name = '{s}';",
-     "MATCH (n:Person) WHERE n.name = '{s}' RETURN n.age;", None, None),
-    ("filter_points_1pct", 1, "none",
-     "SELECT count(*) FROM person WHERE points < 100;",
-     "MATCH (n:Person) WHERE n.points < 100 RETURN count(*);", None, None),
-    ("filter_points_50pct", 1, "none",
-     "SELECT count(*) FROM person WHERE points < 5000;",
-     "MATCH (n:Person) WHERE n.points < 5000 RETURN count(*);", None, None),
-    ("filter_city_equal", 1, "none",
-     "SELECT count(*) FROM person WHERE city = 'city07';",
-     "MATCH (n:Person) WHERE n.city = 'city07' RETURN count(*);", None, None),
-    ("filter_bio_prefix", 1, "none",
-     "SELECT count(*) FROM person WHERE starts_with(bio, 'eng');",
-     "MATCH (n:Person) WHERE n.bio STARTS WITH 'eng' RETURN count(*);", None, None),
-    ("filter_active_flag", 1, "none",
-     "SELECT count(*) FROM person WHERE active = true;",
-     "MATCH (n:Person) WHERE n.active = true RETURN count(*);", None, None),
-    ("filter_join_date_range", 1, "none",
-     "SELECT count(*) FROM person WHERE joined >= DATE '2020-01-01' AND joined < DATE '2022-01-01';",
-     "MATCH (n:Person) WHERE n.joined >= date('2020-01-01') AND n.joined < date('2022-01-01') RETURN count(*);",
-     None, None),
-    ("filter_conjunction_of_three", 1, "none",
-     "SELECT count(*) FROM person WHERE points < 5000 AND city = 'city07' AND active = true;",
-     "MATCH (n:Person) WHERE n.points < 5000 AND n.city = 'city07' AND n.active = true RETURN count(*);",
-     None, None),
-    ("filter_return_100_rows", 1, "none",
-     "SELECT name, age, city FROM person WHERE points < 5000 LIMIT 100;",
-     "MATCH (n:Person) WHERE n.points < 5000 RETURN n.name, n.age, n.city LIMIT 100;", None, None),
-    ("agg_count_all", 1, "none",
-     "SELECT count(*) FROM person;", "MATCH (n:Person) RETURN count(*);", None, None),
-    ("agg_int_sum_avg_min_max", 1, "none",
-     "SELECT sum(points), avg(points), min(points), max(points) FROM person;",
-     "MATCH (n:Person) RETURN sum(n.points), avg(n.points), min(n.points), max(n.points);", None, None),
-    ("agg_float_sum_avg_min_max", 1, "none",
-     "SELECT sum(score), avg(score), min(score), max(score) FROM person;",
-     "MATCH (n:Person) RETURN sum(n.score), avg(n.score), min(n.score), max(n.score);", None, None),
-    ("agg_count_distinct_city", 1, "none",
-     "SELECT count(DISTINCT city) FROM person;",
-     "MATCH (n:Person) RETURN count(DISTINCT n.city);", None, None),
-    ("agg_group_city", 1, "none",
-     "SELECT city, count(*) AS c, avg(age) AS a FROM person GROUP BY city;",
-     "MATCH (n:Person) RETURN n.city AS city, count(*) AS c, avg(n.age) AS a;", None, None),
-    ("agg_group_age_city", 1, "none",
-     "SELECT age, city, count(*) AS c FROM person GROUP BY age, city;",
-     "MATCH (n:Person) RETURN n.age AS age, n.city AS city, count(*) AS c;", None, None),
-    ("agg_group_having", 1, "none",
-     "SELECT city, count(*) AS c, avg(age) AS a FROM person GROUP BY city HAVING avg(age) > 47.5;",
-     "MATCH (n:Person) WITH n.city AS city, count(*) AS c, avg(n.age) AS a WHERE a > 47.5 RETURN city, c, a;",
-     None, None),
-    ("agg_global_filtered", 1, "none",
-     "SELECT count(*), sum(score), avg(age) FROM person WHERE points < 5000;",
-     "MATCH (n:Person) WHERE n.points < 5000 RETURN count(*), sum(n.score), avg(n.age);", None, None),
-    ("sort_top10_int", 1, "none",
-     "SELECT id, age FROM person ORDER BY age DESC, id LIMIT 10;",
-     "MATCH (n:Person) RETURN n.id AS id, n.age AS age ORDER BY age DESC, id LIMIT 10;", None, None),
-    ("sort_top10_string", 1, "none",
-     "SELECT id, name FROM person ORDER BY name LIMIT 10;",
-     "MATCH (n:Person) RETURN n.id AS id, n.name AS name ORDER BY name LIMIT 10;", None, None),
-    ("sort_top100_two_keys", 1, "none",
-     "SELECT id, points FROM person ORDER BY points DESC, id LIMIT 100;",
-     "MATCH (n:Person) RETURN n.id AS id, n.points AS points ORDER BY points DESC, id LIMIT 100;", None, None),
-    ("sort_all_rows", 1, "none",
-     "SELECT count(*) FROM (SELECT id, points FROM person ORDER BY points, id);",
-     "MATCH (n:Person) WITH n.id AS id, n.points AS points ORDER BY points, id LIMIT 1000000000 RETURN count(*);",
-     "SELECT id, points FROM person ORDER BY points, id;",
-     "MATCH (n:Person) RETURN n.id AS id, n.points AS points ORDER BY points, id;"),
-    ("distinct_low_card_city", 1, "none",
-     "SELECT DISTINCT city FROM person;",
-     "MATCH (n:Person) RETURN DISTINCT n.city;", None, None),
-    ("distinct_high_card_name", 1, "none",
-     "SELECT count(*) FROM (SELECT DISTINCT name FROM person);",
-     "MATCH (n:Person) WITH DISTINCT n.name AS name RETURN count(*);",
-     "SELECT DISTINCT name FROM person;", "MATCH (n:Person) RETURN DISTINCT n.name;"),
-    ("join_works_at_company_filter", 1, "none",
-     "SELECT count(*) FROM works_at w JOIN company c ON c.id = w.dst WHERE c.name = 'co17';",
-     "MATCH (p:Person)-[:WORKS_AT]->(c:Company) WHERE c.name = 'co17' RETURN count(*);", None, None),
-    ("join_same_city_neighbour", 1, "none",
-     "SELECT count(DISTINCT a.id) FROM knows k JOIN person a ON a.id = k.src JOIN person b ON b.id = k.dst "
-     "WHERE a.city = b.city;",
-     "MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.city = b.city RETURN count(DISTINCT a);", None, None),
-    ("join_friends_of_friends_all", 1, "none",
-     "SELECT count(*) FROM knows k1 JOIN knows k2 ON k2.src = k1.dst;",
-     "MATCH (a:Person)-[:KNOWS]->()-[:KNOWS]->(b:Person) RETURN count(*);", None, None),
-    ("join_triangles", 1, "none",
-     "SELECT count(*) FROM knows k1 JOIN knows k2 ON k2.src = k1.dst JOIN knows k3 ON k3.src = k2.dst "
-     "AND k3.dst = k1.src;",
-     "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)-[:KNOWS]->(a) RETURN count(*);", None, None),
-    ("optional_knows_active", 1, "none",
-     "SELECT count(*), count(x.qid) FROM person p LEFT JOIN (SELECT k.src AS src, q.id AS qid FROM knows k "
-     "JOIN person q ON q.id = k.dst WHERE q.active = true) x ON x.src = p.id WHERE p.points < 1000;",
-     "MATCH (p:Person) WHERE p.points < 1000 OPTIONAL MATCH (p)-[:KNOWS]->(q:Person) WHERE q.active = true "
-     "RETURN count(*), count(q);", None, None),
-    ("join_same_age_pairs", 1, "none",
-     "SELECT count(*) FROM person a JOIN person b ON a.age = b.age AND a.id < b.id;",
-     "MATCH (a:Person), (b:Person) WHERE a.age = b.age AND a.id < b.id RETURN count(*);", None, None),
-    ("hop1_count", STARTS, "engine",
-     "SELECT count(*) FROM knows WHERE src = {p};",
-     "MATCH (a:Person)-[:KNOWS]->(b) WHERE a.id = {p} RETURN count(b);", None, None),
-    ("hop2_count_distinct", STARTS, "engine",
-     "SELECT count(DISTINCT k2.dst) FROM knows k1 JOIN knows k2 ON k2.src = k1.dst WHERE k1.src = {p};",
-     "MATCH (a:Person)-[:KNOWS]->()-[:KNOWS]->(b) WHERE a.id = {p} RETURN count(DISTINCT b);", None, None),
-    ("var_length_1_3", PATH_STARTS, "engine",
-     "WITH RECURSIVE r(node, depth) AS (SELECT dst, 1 FROM knows WHERE src = {p} UNION "
-     "SELECT k.dst, r.depth + 1 FROM r JOIN knows k ON k.src = r.node WHERE r.depth < 3) "
-     "SELECT count(DISTINCT node) FROM r;",
-     "MATCH (a:Person)-[:KNOWS*1..3]->(b) WHERE a.id = {p} RETURN count(DISTINCT b);", None, None),
-    ("var_length_1_3_filter_nodes", PATH_STARTS, "engine",
-     "WITH RECURSIVE r(node, depth) AS (SELECT k.dst, 1 FROM knows k JOIN person p ON p.id = k.dst "
-     "WHERE k.src = {p} AND p.points < 5000 AND (SELECT points FROM person WHERE id = {p}) < 5000 UNION "
-     "SELECT k.dst, r.depth + 1 FROM r JOIN knows k ON k.src = r.node JOIN person p ON p.id = k.dst "
-     "WHERE r.depth < 3 AND p.points < 5000) SELECT count(DISTINCT node) FROM r;",
-     "MATCH p = (a:Person)-[:KNOWS*1..3]->(b) WHERE a.id = {p} AND all(x IN nodes(p) WHERE x.points < 5000) "
-     "RETURN count(DISTINCT b);", None, None),
-    ("shortest_path", PATH_STARTS, "pair",
-     "WITH RECURSIVE r(node, depth) AS (SELECT {p}::BIGINT, 0 UNION SELECT k.dst, r.depth + 1 FROM r "
-     "JOIN knows k ON k.src = r.node WHERE r.depth < 20) SELECT min(depth) FROM r WHERE node = {q} "
-     "AND depth > 0 HAVING min(depth) IS NOT NULL;",
-     "MATCH p = (a:Person)-[:KNOWS* SHORTEST 1..30]->(b:Person) WHERE a.id = {p} AND b.id = {q} RETURN length(p);",
-     None, None),
-    ("all_shortest_paths", PAIRS, "pair",
-     "WITH RECURSIVE dist(node, depth) AS (SELECT {p}::BIGINT, 0 UNION SELECT k.dst, dist.depth + 1 FROM dist "
-     "JOIN knows k ON k.src = dist.node WHERE dist.depth < 20), len AS (SELECT min(depth) AS l FROM dist "
-     "WHERE node = {q} AND depth > 0), walks(node, depth) AS (SELECT {p}::BIGINT, 0 UNION ALL SELECT k.dst, "
-     "w.depth + 1 FROM walks w JOIN knows k ON k.src = w.node JOIN len ON w.depth < len.l) "
-     "SELECT count(*) FROM walks w JOIN len ON w.depth = len.l WHERE w.node = {q};",
-     "MATCH p = (a:Person)-[:KNOWS* ALL SHORTEST 1..30]->(b:Person) WHERE a.id = {p} AND b.id = {q} RETURN count(p);",
-     None, None),
+    (
+        "point_by_engine_id",
+        STARTS,
+        "engine",
+        "SELECT age FROM person WHERE rowid = {p};",
+        "MATCH (n:Person) WHERE offset(id(n)) = {p} RETURN n.age;",
+        None,
+        None,
+    ),
+    (
+        "point_by_id_property",
+        PROP_LOOKUPS,
+        "prop",
+        "SELECT age FROM person WHERE id = {p};",
+        "MATCH (n:Person) WHERE n.id = {p} RETURN n.age;",
+        None,
+        None,
+    ),
+    (
+        "point_by_name_unindexed",
+        PROP_LOOKUPS,
+        "name",
+        "SELECT age FROM person WHERE name = '{s}';",
+        "MATCH (n:Person) WHERE n.name = '{s}' RETURN n.age;",
+        None,
+        None,
+    ),
+    (
+        "filter_points_1pct",
+        1,
+        "none",
+        "SELECT count(*) FROM person WHERE points < 100;",
+        "MATCH (n:Person) WHERE n.points < 100 RETURN count(*);",
+        None,
+        None,
+    ),
+    (
+        "filter_points_50pct",
+        1,
+        "none",
+        "SELECT count(*) FROM person WHERE points < 5000;",
+        "MATCH (n:Person) WHERE n.points < 5000 RETURN count(*);",
+        None,
+        None,
+    ),
+    (
+        "filter_city_equal",
+        1,
+        "none",
+        "SELECT count(*) FROM person WHERE city = 'city07';",
+        "MATCH (n:Person) WHERE n.city = 'city07' RETURN count(*);",
+        None,
+        None,
+    ),
+    (
+        "filter_bio_prefix",
+        1,
+        "none",
+        "SELECT count(*) FROM person WHERE starts_with(bio, 'eng');",
+        "MATCH (n:Person) WHERE n.bio STARTS WITH 'eng' RETURN count(*);",
+        None,
+        None,
+    ),
+    (
+        "filter_active_flag",
+        1,
+        "none",
+        "SELECT count(*) FROM person WHERE active = true;",
+        "MATCH (n:Person) WHERE n.active = true RETURN count(*);",
+        None,
+        None,
+    ),
+    (
+        "filter_join_date_range",
+        1,
+        "none",
+        "SELECT count(*) FROM person WHERE joined >= DATE '2020-01-01' AND joined < DATE '2022-01-01';",
+        "MATCH (n:Person) WHERE n.joined >= date('2020-01-01') AND n.joined < date('2022-01-01') RETURN count(*);",
+        None,
+        None,
+    ),
+    (
+        "filter_conjunction_of_three",
+        1,
+        "none",
+        "SELECT count(*) FROM person WHERE points < 5000 AND city = 'city07' AND active = true;",
+        "MATCH (n:Person) WHERE n.points < 5000 AND n.city = 'city07' AND n.active = true RETURN count(*);",
+        None,
+        None,
+    ),
+    (
+        "filter_return_100_rows",
+        1,
+        "none",
+        "SELECT name, age, city FROM person WHERE points < 5000 LIMIT 100;",
+        "MATCH (n:Person) WHERE n.points < 5000 RETURN n.name, n.age, n.city LIMIT 100;",
+        None,
+        None,
+    ),
+    ("agg_count_all", 1, "none", "SELECT count(*) FROM person;", "MATCH (n:Person) RETURN count(*);", None, None),
+    (
+        "agg_int_sum_avg_min_max",
+        1,
+        "none",
+        "SELECT sum(points), avg(points), min(points), max(points) FROM person;",
+        "MATCH (n:Person) RETURN sum(n.points), avg(n.points), min(n.points), max(n.points);",
+        None,
+        None,
+    ),
+    (
+        "agg_float_sum_avg_min_max",
+        1,
+        "none",
+        "SELECT sum(score), avg(score), min(score), max(score) FROM person;",
+        "MATCH (n:Person) RETURN sum(n.score), avg(n.score), min(n.score), max(n.score);",
+        None,
+        None,
+    ),
+    (
+        "agg_count_distinct_city",
+        1,
+        "none",
+        "SELECT count(DISTINCT city) FROM person;",
+        "MATCH (n:Person) RETURN count(DISTINCT n.city);",
+        None,
+        None,
+    ),
+    (
+        "agg_group_city",
+        1,
+        "none",
+        "SELECT city, count(*) AS c, avg(age) AS a FROM person GROUP BY city;",
+        "MATCH (n:Person) RETURN n.city AS city, count(*) AS c, avg(n.age) AS a;",
+        None,
+        None,
+    ),
+    (
+        "agg_group_age_city",
+        1,
+        "none",
+        "SELECT age, city, count(*) AS c FROM person GROUP BY age, city;",
+        "MATCH (n:Person) RETURN n.age AS age, n.city AS city, count(*) AS c;",
+        None,
+        None,
+    ),
+    (
+        "agg_group_having",
+        1,
+        "none",
+        "SELECT city, count(*) AS c, avg(age) AS a FROM person GROUP BY city HAVING avg(age) > 47.5;",
+        "MATCH (n:Person) WITH n.city AS city, count(*) AS c, avg(n.age) AS a WHERE a > 47.5 RETURN city, c, a;",
+        None,
+        None,
+    ),
+    (
+        "agg_global_filtered",
+        1,
+        "none",
+        "SELECT count(*), sum(score), avg(age) FROM person WHERE points < 5000;",
+        "MATCH (n:Person) WHERE n.points < 5000 RETURN count(*), sum(n.score), avg(n.age);",
+        None,
+        None,
+    ),
+    (
+        "sort_top10_int",
+        1,
+        "none",
+        "SELECT id, age FROM person ORDER BY age DESC, id LIMIT 10;",
+        "MATCH (n:Person) RETURN n.id AS id, n.age AS age ORDER BY age DESC, id LIMIT 10;",
+        None,
+        None,
+    ),
+    (
+        "sort_top10_string",
+        1,
+        "none",
+        "SELECT id, name FROM person ORDER BY name LIMIT 10;",
+        "MATCH (n:Person) RETURN n.id AS id, n.name AS name ORDER BY name LIMIT 10;",
+        None,
+        None,
+    ),
+    (
+        "sort_top100_two_keys",
+        1,
+        "none",
+        "SELECT id, points FROM person ORDER BY points DESC, id LIMIT 100;",
+        "MATCH (n:Person) RETURN n.id AS id, n.points AS points ORDER BY points DESC, id LIMIT 100;",
+        None,
+        None,
+    ),
+    (
+        "sort_all_rows",
+        1,
+        "none",
+        "SELECT count(*) FROM (SELECT id, points FROM person ORDER BY points, id);",
+        "MATCH (n:Person) WITH n.id AS id, n.points AS points ORDER BY points, id LIMIT 1000000000 RETURN count(*);",
+        "SELECT id, points FROM person ORDER BY points, id;",
+        "MATCH (n:Person) RETURN n.id AS id, n.points AS points ORDER BY points, id;",
+    ),
+    (
+        "distinct_low_card_city",
+        1,
+        "none",
+        "SELECT DISTINCT city FROM person;",
+        "MATCH (n:Person) RETURN DISTINCT n.city;",
+        None,
+        None,
+    ),
+    (
+        "distinct_high_card_name",
+        1,
+        "none",
+        "SELECT count(*) FROM (SELECT DISTINCT name FROM person);",
+        "MATCH (n:Person) WITH DISTINCT n.name AS name RETURN count(*);",
+        "SELECT DISTINCT name FROM person;",
+        "MATCH (n:Person) RETURN DISTINCT n.name;",
+    ),
+    (
+        "join_works_at_company_filter",
+        1,
+        "none",
+        "SELECT count(*) FROM works_at w JOIN company c ON c.id = w.dst WHERE c.name = 'co17';",
+        "MATCH (p:Person)-[:WORKS_AT]->(c:Company) WHERE c.name = 'co17' RETURN count(*);",
+        None,
+        None,
+    ),
+    (
+        "join_same_city_neighbour",
+        1,
+        "none",
+        "SELECT count(DISTINCT a.id) FROM knows k JOIN person a ON a.id = k.src JOIN person b ON b.id = k.dst "
+        "WHERE a.city = b.city;",
+        "MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.city = b.city RETURN count(DISTINCT a);",
+        None,
+        None,
+    ),
+    (
+        "join_friends_of_friends_all",
+        1,
+        "none",
+        "SELECT count(*) FROM knows k1 JOIN knows k2 ON k2.src = k1.dst;",
+        "MATCH (a:Person)-[:KNOWS]->()-[:KNOWS]->(b:Person) RETURN count(*);",
+        None,
+        None,
+    ),
+    (
+        "join_triangles",
+        1,
+        "none",
+        "SELECT count(*) FROM knows k1 JOIN knows k2 ON k2.src = k1.dst JOIN knows k3 ON k3.src = k2.dst "
+        "AND k3.dst = k1.src;",
+        "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)-[:KNOWS]->(a) RETURN count(*);",
+        None,
+        None,
+    ),
+    (
+        "optional_knows_active",
+        1,
+        "none",
+        "SELECT count(*), count(x.qid) FROM person p LEFT JOIN (SELECT k.src AS src, q.id AS qid FROM knows k "
+        "JOIN person q ON q.id = k.dst WHERE q.active = true) x ON x.src = p.id WHERE p.points < 1000;",
+        "MATCH (p:Person) WHERE p.points < 1000 OPTIONAL MATCH (p)-[:KNOWS]->(q:Person) WHERE q.active = true "
+        "RETURN count(*), count(q);",
+        None,
+        None,
+    ),
+    (
+        "join_same_age_pairs",
+        1,
+        "none",
+        "SELECT count(*) FROM person a JOIN person b ON a.age = b.age AND a.id < b.id;",
+        "MATCH (a:Person), (b:Person) WHERE a.age = b.age AND a.id < b.id RETURN count(*);",
+        None,
+        None,
+    ),
+    (
+        "hop1_count",
+        STARTS,
+        "engine",
+        "SELECT count(*) FROM knows WHERE src = {p};",
+        "MATCH (a:Person)-[:KNOWS]->(b) WHERE a.id = {p} RETURN count(b);",
+        None,
+        None,
+    ),
+    (
+        "hop2_count_distinct",
+        STARTS,
+        "engine",
+        "SELECT count(DISTINCT k2.dst) FROM knows k1 JOIN knows k2 ON k2.src = k1.dst WHERE k1.src = {p};",
+        "MATCH (a:Person)-[:KNOWS]->()-[:KNOWS]->(b) WHERE a.id = {p} RETURN count(DISTINCT b);",
+        None,
+        None,
+    ),
+    (
+        "var_length_1_3",
+        PATH_STARTS,
+        "engine",
+        "WITH RECURSIVE r(node, depth) AS (SELECT dst, 1 FROM knows WHERE src = {p} UNION "
+        "SELECT k.dst, r.depth + 1 FROM r JOIN knows k ON k.src = r.node WHERE r.depth < 3) "
+        "SELECT count(DISTINCT node) FROM r;",
+        "MATCH (a:Person)-[:KNOWS*1..3]->(b) WHERE a.id = {p} RETURN count(DISTINCT b);",
+        None,
+        None,
+    ),
+    (
+        "var_length_1_3_filter_nodes",
+        PATH_STARTS,
+        "engine",
+        "WITH RECURSIVE r(node, depth) AS (SELECT k.dst, 1 FROM knows k JOIN person p ON p.id = k.dst "
+        "WHERE k.src = {p} AND p.points < 5000 AND (SELECT points FROM person WHERE id = {p}) < 5000 UNION "
+        "SELECT k.dst, r.depth + 1 FROM r JOIN knows k ON k.src = r.node JOIN person p ON p.id = k.dst "
+        "WHERE r.depth < 3 AND p.points < 5000) SELECT count(DISTINCT node) FROM r;",
+        "MATCH p = (a:Person)-[:KNOWS*1..3]->(b) WHERE a.id = {p} AND all(x IN nodes(p) WHERE x.points < 5000) "
+        "RETURN count(DISTINCT b);",
+        None,
+        None,
+    ),
+    (
+        "shortest_path",
+        PATH_STARTS,
+        "pair",
+        "WITH RECURSIVE r(node, depth) AS (SELECT {p}::BIGINT, 0 UNION SELECT k.dst, r.depth + 1 FROM r "
+        "JOIN knows k ON k.src = r.node WHERE r.depth < 20) SELECT min(depth) FROM r WHERE node = {q} "
+        "AND depth > 0 HAVING min(depth) IS NOT NULL;",
+        "MATCH p = (a:Person)-[:KNOWS* SHORTEST 1..30]->(b:Person) WHERE a.id = {p} AND b.id = {q} RETURN length(p);",
+        None,
+        None,
+    ),
+    (
+        "all_shortest_paths",
+        PAIRS,
+        "pair",
+        "WITH RECURSIVE dist(node, depth) AS (SELECT {p}::BIGINT, 0 UNION SELECT k.dst, dist.depth + 1 FROM dist "
+        "JOIN knows k ON k.src = dist.node WHERE dist.depth < 20), len AS (SELECT min(depth) AS l FROM dist "
+        "WHERE node = {q} AND depth > 0), walks(node, depth) AS (SELECT {p}::BIGINT, 0 UNION ALL SELECT k.dst, "
+        "w.depth + 1 FROM walks w JOIN knows k ON k.src = w.node JOIN len ON w.depth < len.l) "
+        "SELECT count(*) FROM walks w JOIN len ON w.depth = len.l WHERE w.node = {q};",
+        "MATCH p = (a:Person)-[:KNOWS* ALL SHORTEST 1..30]->(b:Person) "
+        "WHERE a.id = {p} AND b.id = {q} RETURN count(p);",
+        None,
+        None,
+    ),
 ]
 
 
@@ -343,7 +561,7 @@ def pass_durations(eng, out, k, passes):
     times = eng.statement_times(out)
     if len(times) < passes * k:
         return None
-    return tuple(sum(times[i * k:(i + 1) * k]) for i in range(passes))
+    return tuple(sum(times[i * k : (i + 1) * k]) for i in range(passes))
 
 
 def warm_pass(eng, stmts, budget):
@@ -352,7 +570,7 @@ def warm_pass(eng, stmts, budget):
     mark = eng.timing_mark()
     done, seconds, rows, batch = 0, 0.0, [], 20
     while done < len(stmts) and (done == 0 or seconds < budget):
-        chunk = stmts[done:done + batch]
+        chunk = stmts[done : done + batch]
         out, _, _ = run_shell(eng.args, eng.head + passes_script(eng, "\n".join(chunk) + "\n", mark, 1))
         got = pass_durations(eng, out, len(chunk), 1)
         found, errors = eng.rows_and_errors(out)
@@ -446,7 +664,7 @@ def file_bytes(db):
 
 NO_EQUIVALENT = {
     ("kuzu", "point_by_engine_id"): "Kuzu's offset of a node does not follow the load order: offset k is not person k "
-                                    "(the sums differ), so there is no engine-id lookup",
+    "(the sums differ), so there is no engine-id lookup",
 }
 
 
@@ -472,8 +690,11 @@ def do_reads(eng, csv_dir):
             sys.stdout.flush()
             continue
         if error is not None:
-            word = "UNSUPPORTED" if re.search(r"Parser|Binder|syntax|[Nn]ot (supported|implemented)|[Uu]nsupported",
-                                              error) else "FAILED"
+            word = (
+                "UNSUPPORTED"
+                if re.search(r"Parser|Binder|syntax|[Nn]ot (supported|implemented)|[Uu]nsupported", error)
+                else "FAILED"
+            )
             print("%s\t%s\t%s" % (word, name, error))
             sys.stdout.flush()
             continue
@@ -490,8 +711,10 @@ def do_reads(eng, csv_dir):
             print("FAILED\t%s\ttiming output not parsed" % name)
             sys.stdout.flush()
             continue
-        print("RESULT\t%s\t%d\t%.6f\t%d\t%d\t%.9g" % (name, done, statistics.median(passes), len(passes), len(rows),
-                                                      sum_numbers(rows)))
+        print(
+            "RESULT\t%s\t%d\t%.6f\t%d\t%d\t%.9g"
+            % (name, done, statistics.median(passes), len(passes), len(rows), sum_numbers(rows))
+        )
         sys.stdout.flush()
 
 
@@ -505,10 +728,11 @@ def write_statements(engine, n, name, k):
     if name.startswith("write_create_rel"):
         a, b = pair_from(k, n), pair_to(k, n)
         if engine == "duckdb":
-            return ["INSERT INTO knows SELECT p.id, q.id FROM person p, person q WHERE p.rowid = %d AND q.rowid = %d;"
-                    % (a, b)]
-        return ["MATCH (a:Person), (b:Person) WHERE a.id = %d AND b.id = %d "
-                "CREATE (a)-[:KNOWS]->(b);" % (a, b)]
+            return [
+                "INSERT INTO knows SELECT p.id, q.id FROM person p, person q WHERE p.rowid = %d AND q.rowid = %d;"
+                % (a, b)
+            ]
+        return ["MATCH (a:Person), (b:Person) WHERE a.id = %d AND b.id = %d " "CREATE (a)-[:KNOWS]->(b);" % (a, b)]
     if name.startswith("write_update_node"):
         score = repr(0.5 + float(k))
         if engine == "duckdb":
@@ -518,13 +742,14 @@ def write_statements(engine, n, name, k):
         a, b = pair_from(k, n), pair_to(k, n)
         if engine == "duckdb":
             return ["DELETE FROM knows WHERE src = %d AND dst = %d;" % (a, b)]
-        return ["MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE a.id = %d AND b.id = %d DELETE r;"
-                % (a, b)]
+        return ["MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE a.id = %d AND b.id = %d DELETE r;" % (a, b)]
     if name.startswith("write_delete_node"):
         if engine == "duckdb":
-            return ["DELETE FROM knows WHERE src = %d OR dst = %d;" % (k, k),
-                    "DELETE FROM works_at WHERE src = %d;" % k,
-                    "DELETE FROM person WHERE rowid = %d;" % k]
+            return [
+                "DELETE FROM knows WHERE src = %d OR dst = %d;" % (k, k),
+                "DELETE FROM works_at WHERE src = %d;" % k,
+                "DELETE FROM person WHERE rowid = %d;" % k,
+            ]
         return ["MATCH (n:Person) WHERE n.id = %d DETACH DELETE n;" % k]
     if name.startswith("write_bulk_update"):
         if engine == "duckdb":
@@ -532,18 +757,22 @@ def write_statements(engine, n, name, k):
         return ["MATCH (n:Person) SET n.score = n.score + 1;"]
     if name.startswith("write_bulk_delete_10pct_txn"):
         if engine == "duckdb":
-            return ["DELETE FROM knows WHERE src IN (SELECT id FROM person WHERE points < 1000) OR dst IN "
-                    "(SELECT id FROM person WHERE points < 1000);",
-                    "DELETE FROM works_at WHERE src IN (SELECT id FROM person WHERE points < 1000);",
-                    "DELETE FROM person WHERE points < 1000;"]
+            return [
+                "DELETE FROM knows WHERE src IN (SELECT id FROM person WHERE points < 1000) OR dst IN "
+                "(SELECT id FROM person WHERE points < 1000);",
+                "DELETE FROM works_at WHERE src IN (SELECT id FROM person WHERE points < 1000);",
+                "DELETE FROM person WHERE points < 1000;",
+            ]
         return ["MATCH (n:Person) WHERE n.points < 1000 DETACH DELETE n;"]
     if name.startswith("write_bulk_delete_10pct_auto"):
         band = "points >= 1000 AND points < 2000"
         if engine == "duckdb":
-            return ["DELETE FROM knows WHERE src IN (SELECT id FROM person WHERE %s) OR dst IN "
-                    "(SELECT id FROM person WHERE %s);" % (band, band),
-                    "DELETE FROM works_at WHERE src IN (SELECT id FROM person WHERE %s);" % band,
-                    "DELETE FROM person WHERE %s;" % band]
+            return [
+                "DELETE FROM knows WHERE src IN (SELECT id FROM person WHERE %s) OR dst IN "
+                "(SELECT id FROM person WHERE %s);" % (band, band),
+                "DELETE FROM works_at WHERE src IN (SELECT id FROM person WHERE %s);" % band,
+                "DELETE FROM person WHERE %s;" % band,
+            ]
         return ["MATCH (n:Person) WHERE n.points >= 1000 AND n.points < 2000 DETACH DELETE n;"]
     raise ValueError(name)
 
@@ -568,11 +797,16 @@ WRITES = [
 
 def count_queries(engine):
     if engine == "duckdb":
-        return [("persons", "SELECT count(*) FROM person;"), ("knows", "SELECT count(*) FROM knows;"),
-                ("works_at", "SELECT count(*) FROM works_at;")]
-    return [("persons", "MATCH (n:Person) RETURN count(*);"),
-            ("knows", "MATCH ()-[r:KNOWS]->() RETURN count(*);"),
-            ("works_at", "MATCH ()-[r:WORKS_AT]->() RETURN count(*);")]
+        return [
+            ("persons", "SELECT count(*) FROM person;"),
+            ("knows", "SELECT count(*) FROM knows;"),
+            ("works_at", "SELECT count(*) FROM works_at;"),
+        ]
+    return [
+        ("persons", "MATCH (n:Person) RETURN count(*);"),
+        ("knows", "MATCH ()-[r:KNOWS]->() RETURN count(*);"),
+        ("works_at", "MATCH ()-[r:WORKS_AT]->() RETURN count(*);"),
+    ]
 
 
 def print_counts(eng, when):
@@ -595,8 +829,8 @@ def do_writes(eng, n):
         mark = eng.timing_mark()
         if eng.name == "duckdb":
             if txn:
-                # Inside a transaction every timestamp is the transaction's start, so the statements are timed as the
-                # wall time of the session with them minus the wall time of the same session without them.
+                # Inside a transaction every timestamp is the start of the transaction, so the statements are timed as
+                # the wall time of the session with them minus the wall time of the same session without them.
                 _, base_wall, _ = run_shell(eng.args, eng.head + "BEGIN;\nCOMMIT;\n")
                 out, full_wall, _ = run_shell(eng.args, eng.head + "BEGIN;\n" + "\n".join(body) + "\nCOMMIT;\n")
                 seconds = full_wall - base_wall
@@ -624,8 +858,11 @@ def do_writes(eng, n):
 
 
 def do_cold(eng):
-    query = ("SELECT age FROM person WHERE rowid = 0;" if eng.name == "duckdb"
-             else "MATCH (n:Person) WHERE offset(id(n)) = 0 RETURN n.age;")
+    query = (
+        "SELECT age FROM person WHERE rowid = 0;"
+        if eng.name == "duckdb"
+        else "MATCH (n:Person) WHERE offset(id(n)) = 0 RETURN n.age;"
+    )
     walls = []
     for _ in range(3):
         if eng.name == "constellation":
@@ -633,9 +870,10 @@ def do_cold(eng):
         else:
             _, wall, _ = run_shell(eng.args, eng.head + query + "\n")
         walls.append(wall)
-    print("COLD	%s	median_wall	%.6f	min	%.6f	max	%.6f" % (eng.name, statistics.median(walls), min(walls),
-                                                                max(walls)))
-
+    print(
+        "COLD	%s	median_wall	%.6f	min	%.6f	max	%.6f"
+        % (eng.name, statistics.median(walls), min(walls), max(walls))
+    )
 
 
 def main():

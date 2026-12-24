@@ -1,5 +1,5 @@
-/* The rank checker over latches, gates and turns: wrong orders, latches held across waits and edits left open at a
- * turn end trap. */
+/* The rank checker over latches, gates and turns: wrong orders, latches held across waits, and edits left open at the
+ * end of a turn all trap. */
 #include "sch_test.h"
 
 static enum sch_turn_result latched_turn(void *state, struct sch_wait_desc *, cn_status *status)
@@ -21,7 +21,8 @@ static enum sch_turn_result open_edit_turn(void *state, struct sch_wait_desc *wa
     return *status == CN_WAIT ? SCH_WAIT : SCH_DONE; // traps: the turn ends with the edit open
 }
 
-/* Runs turn as the only task of a one-worker scheduler, which the trap ends; *sch is set before the turn runs. */
+/* Runs turn as the only task of a one-worker scheduler and waits for the trap to end the process; *sch is set before
+ * the turn runs. */
 static void rank_checker_turn(sch_turn_fn *turn, void *state, struct sch **sch)
 {
     struct sch_test test;
@@ -31,7 +32,8 @@ static void rank_checker_turn(sch_turn_fn *turn, void *state, struct sch **sch)
     *sch = test.sch;
     if (sch_owner_open(test.sch, SCH_TICKETS_DEFAULT, nullptr, &owner) == CN_OK &&
         sch_task_spawn(test.sch, owner, SCH_CLASS_STATEMENT, turn, state, &task) == CN_OK) {
-        sch_test_sleep(10000);
+        _Atomic uint32_t never = 0;
+        for (;;) os_park(&never, 0, UINT32_MAX);
     }
 }
 
@@ -78,7 +80,7 @@ static void rank_checker_child(const char *mode)
         static struct open_edit edit;
         rank_checker_turn(open_edit_turn, &edit, &edit.sch);
     }
-    ExitProcess(0);
+    _Exit(0);
 }
 
 struct page_read {
@@ -90,7 +92,6 @@ struct page_read {
     _Atomic uint32_t done;
 };
 
-// cppcheck-suppress constParameterCallback ; os_io.complete fixes the signature
 static void page_read_complete(os_io *req)
 {
     struct page_read *read = req->owner;
@@ -124,8 +125,8 @@ CN_TEST(u_sch_rank_checker)
     CN_CHECK(os_test_child("u_sch_rank_checker", "edit_open", "") != 0);
     CN_CHECK(os_test_child("u_sch_rank_checker", "none", "") == 0);
 
-    // The staged-run hold: the space-map leaf pinned with BUF_PIN first, which takes no rank, then the path (parent,
-    // then child), then the leaf latched; and a try toward a lower rank.
+    // The staged-run hold: first the space-map leaf pinned with BUF_PIN, which takes no rank, then the path (parent,
+    // then child), then the leaf latched. Also a try toward a lower rank.
     _Atomic uint32_t parent = 0, child = 0, leaf = 0, clock_frame = 0;
     sch_latch_shared(&parent, OS_RANK_TREE_LATCH);
     sch_latch_excl(&child, OS_RANK_TREE_LATCH);
@@ -142,7 +143,8 @@ CN_TEST(u_sch_rank_checker)
     sch_latch_release_shared(&parent, OS_RANK_TREE_LATCH);
     CN_CHECK(os_rank_held() == 0);
 
-    // An edit that waits for a page read with no latch held passes, and the collector ran the read's handler once.
+    // An edit that waits for a page read with no latch held passes, and the collector has run the handler of the read
+    // once.
     static struct sch_test_file pages;
     static struct page_read read;
     CN_CHECK(sch_test_file_open(&pages, "sch_rank"));
@@ -154,7 +156,7 @@ CN_TEST(u_sch_rank_checker)
     read.sch = test.sch;
     CN_CHECK(sch_owner_open(test.sch, SCH_TICKETS_DEFAULT, nullptr, &owner) == CN_OK);
     CN_CHECK(sch_task_spawn(test.sch, owner, SCH_CLASS_STATEMENT, page_read_turn, &read, &task) == CN_OK);
-    CN_CHECK(sch_test_wait_count(&read.done, 1));
+    sch_test_wait_count(&read.done, 1);
     CN_CHECK(read.status == CN_OK && read.handled == 1);
     sch_owner_close(test.sch, owner);
     sch_test_stop(&test);

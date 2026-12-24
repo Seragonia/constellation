@@ -1,4 +1,4 @@
-/* Page and log block checksums and rules, log record sizes and the batch limits. */
+/* The checksums and rules of pages and log blocks, the sizes of log records, and the batch limits. */
 #include "cn_test.h"
 #include "fmt.h"
 
@@ -24,7 +24,8 @@ static struct fmt_page_hdr page_hdr(uint8_t page_type, uint16_t level, uint16_t 
     return (struct fmt_page_hdr){0, page_type, 0, level, (uint64_t)1 << 35, 77, 0xDEADBEEF, 3, free_off};
 }
 
-/* The encoder writes exactly the raw bytes of a header the check accepts, and refuses one it refuses. */
+/* The encoder writes exactly the raw bytes of a header that the check accepts, and refuses one that the check
+ * refuses. */
 static bool encoder_agrees(const struct fmt_page_hdr *hdr, bool valid)
 {
     uint8_t bytes[FMT_PAGE_HDR_BYTES];
@@ -56,7 +57,7 @@ CN_TEST(u_fmt_page_check)
     page[FMT_PAGE_SIZE - 1] ^= 1;
     CN_CHECK(fmt_page_check(page, FMT_PAGE_SIZE, DB_SEED, &hdr, &err) == CN_ERR_CORRUPT_PAGE);
 
-    // Each broken rule is refused by the check with its name and by the encoder.
+    // Each broken rule is refused by the check, with its name, and by the encoder.
     static const uint8_t reserved_types[] = {0, 1, 2, 6, 10, 14, 255};
     static const uint16_t outside[] = {0, FMT_PAGE_HDR_BYTES - 1, FMT_PAGE_SIZE + 1};
     struct page_case cases[16];
@@ -66,7 +67,8 @@ CN_TEST(u_fmt_page_check)
     for (uint32_t i = 0; i < sizeof outside / sizeof outside[0]; i++)
         cases[n++] =
             (struct page_case){page_hdr(FMT_PAGE_LOB_DATA, 0, outside[i]), "page: free_off outside the page body"};
-    // No page flag is defined; a leaf, and any page outside a tree's inner levels, has level 0; an inner page 1 to 34.
+    // No page flag is defined. A leaf, and any page outside the inner levels of a tree, has level 0. An inner page has
+    // level 1 to 34.
     cases[n] = (struct page_case){page_hdr(FMT_PAGE_LEAF_SLOTTED, 0, 32), "page: flags not zero"};
     cases[n++].hdr.flags = 1;
     cases[n++] = (struct page_case){page_hdr(FMT_PAGE_LEAF_PACKED, 1, 32), "page: level not the page type's"};
@@ -82,7 +84,8 @@ CN_TEST(u_fmt_page_check)
         CN_CHECK(encoder_agrees(&cases[i].hdr, false));
     }
 
-    // free_off is an offset: a full LOB_DATA page has it at the page end, PS - 32 content bytes; an empty one at 32.
+    // free_off is an offset: a full LOB_DATA page has it at the page end, after PS - 32 content bytes, and an empty one
+    // has it at 32.
     static const struct fmt_page_hdr valid[] = {
         {0, FMT_PAGE_LOB_DATA, 0, 0, 1, 1, 1, 0, FMT_PAGE_SIZE},
         {0, FMT_PAGE_LOB_DATA, 0, 0, 1, 1, 1, 0, FMT_PAGE_HDR_BYTES},
@@ -101,7 +104,8 @@ static struct fmt_log_hdr log_sample(void)
     return (struct fmt_log_hdr){0, FMT_LOG_MAGIC, 9, 17, 4, 1, 2, 0, 100, 0x12345678, 0};
 }
 
-/* Writes a log block header field by field, so that it can break any rule, a payload of 0x33 bytes, then seals. */
+/* Writes a log block header field by field, so that it can break any rule, then a payload of 0x33 bytes, then seals the
+ * block. */
 static void log_seal(const struct fmt_log_hdr *hdr)
 {
     memset(page, 0, sizeof page);
@@ -133,13 +137,13 @@ CN_TEST(u_fmt_log_block_check)
     CN_CHECK(fmt_log_block_check(page, FMT_PAGE_SIZE, LOG_SEED ^ 1, &back, &err) == CN_ERR_CORRUPT_LOG &&
              back.epoch == 0);
 
-    // A byte after the payload, sealed, still breaks the rule that the rest is zero.
+    // A byte after the payload, even when sealed, breaks the rule that the rest is zero.
     page[FMT_LOG_HDR_BYTES + 100] = 1;
     fmt_log_block_seal(page, FMT_PAGE_SIZE, LOG_SEED);
     CN_CHECK(fmt_log_block_check(page, FMT_PAGE_SIZE, LOG_SEED, &back, &err) == CN_ERR_CORRUPT_LOG);
     CN_CHECK(strcmp(err.message, "log block: byte after the payload not zero") == 0);
 
-    // Each broken header rule is refused by the check with its name and by the encoder.
+    // Each broken header rule is refused by the check, with its name, and by the encoder.
     static const char *const rules[] = {
         "log block: magic, flags or reserved field",           "log block: magic, flags or reserved field",
         "log block: magic, flags or reserved field",           "log block: payload_len beyond the block",
@@ -194,21 +198,21 @@ CN_TEST(u_fmt_log_sizes)
     CN_CHECK(fmt_log_record_size(FMT_REC_TXN_BEGIN, 0, 0) == FMT_TXN_BEGIN_BYTES);
     CN_CHECK(fmt_log_record_size(FMT_REC_SEQ, 0, 0) == FMT_SEQ_RECORD_BYTES);
     CN_CHECK(fmt_log_record_size(FMT_REC_TXN_COMMIT, 0, 0) == FMT_TXN_COMMIT_BYTES);
-    // A record no batch can hold has size 0, whatever its lengths: nothing traps.
+    // A record which no batch can hold has size 0, whatever the lengths: nothing traps.
     CN_CHECK(fmt_log_record_size(0x07, 2, 0) == 0 && fmt_log_record_size(FMT_REC_DEL, 1, 0) == 0);
     CN_CHECK(fmt_log_record_size(FMT_REC_ADD, FMT_KEY_MAX + 1, 0) == 0 &&
              fmt_log_record_size(FMT_REC_DEL, UINT64_MAX, 0) == 0);
     CN_CHECK(fmt_log_record_size(FMT_REC_PUT, 2, FMT_BATCH_PAYLOAD_MAX + 1) == 0);
     CN_CHECK(fmt_log_record_size(FMT_REC_PUT, UINT64_MAX, UINT64_MAX) == 0);
     CN_CHECK(fmt_log_record_size(FMT_REC_PUT, 2, 0) == 0);
-    // The largest PUT is a whole batch: type, key length, 2-byte key, 3-byte value length, value.
+    // The largest PUT is a whole batch, with type, key length, 2-byte key, 3-byte value length and value.
     CN_CHECK(fmt_log_record_size(FMT_REC_PUT, 2, FMT_BATCH_PAYLOAD_MAX - 7) == FMT_BATCH_PAYLOAD_MAX);
     CN_CHECK(fmt_log_record_size(FMT_REC_PUT, 2, FMT_BATCH_PAYLOAD_MAX - 6) == 0);
-    // DEL and ADD carry no value, so val_len does not count.
+    // DEL and ADD do not carry any value, so val_len does not count.
     CN_CHECK(fmt_log_record_size(FMT_REC_DEL, 2, UINT64_MAX) == 4);
     CN_CHECK(fmt_log_record_size(FMT_REC_ADD, 2, UINT64_MAX) == 12);
 
-    uint32_t default_blocks = FMT_LOG_BYTES_DEFAULT / FMT_PAGE_SIZE;
+    uint32_t default_blocks = (8u << 20) / FMT_PAGE_SIZE;
     uint32_t min_blocks = FMT_LOG_BYTES_MIN / FMT_PAGE_SIZE;
     CN_CHECK(fmt_batch_blocks_max(default_blocks) == 256 && fmt_batch_blocks_max(min_blocks) == 16);
     CN_CHECK(fmt_batch_blocks_max(1023) == 255 && fmt_batch_blocks_max(FMT_LOG_BYTES_MAX / FMT_PAGE_SIZE) == 256);
@@ -216,7 +220,7 @@ CN_TEST(u_fmt_log_sizes)
     CN_CHECK(payload_max == 1038320);
     CN_CHECK(fmt_batch_payload_max(FMT_PAGE_SIZE, min_blocks) == 16 * (FMT_PAGE_SIZE - FMT_LOG_HDR_BYTES) - 16);
 
-    // One PUT sized so its transaction is exactly the batch limit fits; one byte more does not.
+    // One PUT sized so that its transaction is exactly the batch limit fits, and one byte more does not.
     uint64_t frame = FMT_TXN_BEGIN_BYTES + FMT_TXN_COMMIT_BYTES;
     // A PUT head is a DEL record of the same key, then the 3-byte value length.
     uint64_t value_len = payload_max - frame - fmt_log_record_size(FMT_REC_DEL, 20, 0) - 3;

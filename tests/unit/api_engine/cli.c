@@ -1,6 +1,6 @@
-/* The CLI's memory over a real runtime: the chains of slabs the CLI keeps values in, bump allocation, and the slabs its
- * account grows beyond the initial grant. The CLI enables its account before the first open. Files live under
- * out/api_scratch and are deleted. */
+/* The CLI's memory over a real runtime: the chains of slabs in which the CLI keeps values, bump allocation, and the
+ * slabs that its account grows beyond the initial grant. The CLI enables its account before the first open. Files live
+ * under out/api_scratch and are deleted. */
 #include "engine_test.h"
 
 #include "api_cli.h"
@@ -12,7 +12,7 @@ enum : uint64_t { CLI_TEST_BYTES = 3u << 20, CLI_TEST_SLABS = 100 };
 CN_TEST(u_api_cli_chain)
 {
     static const uint64_t sizes[] = {1, 7, 4099, 65537, 70001};
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     struct cli_chain chain = {0};
     uint8_t *source = malloc(CLI_TEST_BYTES);
@@ -55,14 +55,14 @@ CN_TEST(u_api_cli_chain)
     CN_CHECK(chain.first == nullptr && chain.len == 0);
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(cn_cli_slab_get(&slabs[0]) == CN_ERR_HANDLE_CLOSED);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
     free(source);
 }
 
 /* The CLI's account grows while a connection is open, as it does in the program. */
 CN_TEST(u_api_cli_grow_connected)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     uint8_t *slabs[CLI_TEST_SLABS];
@@ -74,5 +74,5 @@ CN_TEST(u_api_cli_grow_connected)
     for (uint32_t i = 0; i < CLI_TEST_SLABS; i++) cn_cli_slab_put(slabs[i]);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }

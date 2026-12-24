@@ -1,5 +1,5 @@
-/* u_cypher_tables: the keyword, punctuation and error tables keep the order the scanner and lang_error_find rely on,
- * and quote_name round-trips backticks. */
+/* u_cypher_tables: the keyword, punctuation and error tables keep the order that the scanner and lang_error_find rely
+ * on, and quote_name round-trips backticks. */
 #include "cypher_test.h"
 
 #include "exec.h"

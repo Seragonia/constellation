@@ -4,7 +4,8 @@
 static const struct func_column component_cols[] = {ALG_COL("node", FMT_TAG_NODE, false),
                                                     ALG_COL("component", FMT_TAG_INTEGER, false)};
 
-/* Union-find: parent + 1, 0 for a root; the smaller rank becomes the root, so a root is its set's smallest id. */
+/* Union-find: stores parent + 1, or 0 for a root. The smaller rank becomes the root, so a root is the smallest id of
+ * its set. */
 static cn_status uf_find(struct pc_array *parent, uint64_t node, uint64_t *root)
 {
     for (;;) {
@@ -37,13 +38,12 @@ static cn_status emit_component(struct alg_run *run, uint64_t rank, uint64_t roo
     struct alg_core *core = alg_core_of(run);
     uint64_t id = 0;
     CN_TRY(alg_core_id(core, root_rank, &id));
-    val_ref row[2] = {{0}, alg_int_value((int64_t)id)};
+    val_ref row[2] = {{0}, val_int((int64_t)id)};
     CN_TRY(alg_node_value(core, rank, &row[0]));
     ALG_EMIT(run, row, 2);
     return CN_OK;
 }
 
-// cppcheck-suppress constParameterPointer ; the plans that call it keep the alg_desc signature
 static cn_status no_options(struct alg_run *run, struct alg_estimate *out, uint64_t bytes_per_node, bool resumable)
 {
     struct alg_core *core = alg_core_of(run);
@@ -56,27 +56,24 @@ static cn_status no_options(struct alg_run *run, struct alg_estimate *out, uint6
     return CN_OK;
 }
 
-/* wcc */
-
-enum : uint64_t { WCC_UNIT_EDGES = 1ull << 20 };
+/* wcc: one pass over the relationships as they are stored, so it asks for no adjacency. */
 
 struct wcc {
     struct pc_array parent;
     struct alg_edge_iter it;
-    uint64_t at, edges;
-    bool edges_done, it_open;
+    uint64_t at;
+    bool edges_done;
 };
 
 static cn_status wcc_plan(struct alg_run *run, struct alg_estimate *out)
 {
-    return no_options(run, out, 8, true);
+    return no_options(run, out, 8, false);
 }
 
 static cn_status wcc_start(struct alg_run *run)
 {
     struct wcc *wcc = alg_self(run);
-    CN_TRY(alg_state_array(run, &wcc->parent, alg_node_count(run), 8, true));
-    wcc->it_open = true;
+    CN_TRY(alg_state_array(run, &wcc->parent, 8, false));
     return alg_edges_open(run, &wcc->it, UINT64_MAX, ALG_DIR_OUT);
 }
 
@@ -90,14 +87,12 @@ static cn_status wcc_step(struct alg_run *run, struct sch_wait_desc *wait, bool 
             cn_status status = alg_edges_next(&wcc->it, wait, &edge);
             if (status == CN_EOF) {
                 alg_edges_close(&wcc->it);
-                wcc->it_open = false;
                 wcc->edges_done = true;
                 continue;
             }
             CN_TRY(status);
             bool joined = false;
             CN_TRY(uf_union(&wcc->parent, edge.src, edge.dst, &joined));
-            if (++wcc->edges % WCC_UNIT_EDGES == 0) alg_unit_end(run);
             continue;
         }
         if (wcc->at == core->n_nodes) {
@@ -111,8 +106,7 @@ static cn_status wcc_step(struct alg_run *run, struct sch_wait_desc *wait, bool 
     return CN_OK;
 }
 
-const struct alg_desc alg_wcc = {"wcc",    1,         ALG_EXACT, component_cols, 2, sizeof(struct wcc),
-                                 wcc_plan, wcc_start, wcc_step};
+const struct alg_desc alg_wcc = {"wcc", 1, 0, component_cols, 2, sizeof(struct wcc), wcc_plan, wcc_start, wcc_step};
 
 /* scc: Tarjan with explicit stacks. A call frame keeps the parent's place in its adjacency, not an iterator. */
 
@@ -133,17 +127,17 @@ struct scc {
 
 static cn_status scc_plan(struct alg_run *run, struct alg_estimate *out)
 {
+    alg_want_adjacency(alg_core_of(run), alg_core_of(run)->args.dir, ALG_W_ANY);
     return no_options(run, out, 64, false);
 }
 
 static cn_status scc_start(struct alg_run *run)
 {
     struct scc *scc = alg_self(run);
-    uint64_t n = alg_node_count(run);
-    CN_TRY(alg_state_array(run, &scc->index, n, 8, false));
-    CN_TRY(alg_state_array(run, &scc->low, n, 8, false));
-    CN_TRY(alg_state_array(run, &scc->label, n, 8, false));
-    CN_TRY(alg_state_array(run, &scc->min_rank, n, 8, false));
+    CN_TRY(alg_state_array(run, &scc->index, 8, false));
+    CN_TRY(alg_state_array(run, &scc->low, 8, false));
+    CN_TRY(alg_state_array(run, &scc->label, 8, false));
+    CN_TRY(alg_state_array(run, &scc->min_rank, 8, false));
     CN_TRY(alg_state_stack(run, &scc->stack, 8));
     return alg_state_stack(run, &scc->calls, sizeof(struct scc_frame));
 }
@@ -258,18 +252,7 @@ static cn_status scc_step(struct alg_run *run, struct sch_wait_desc *wait, bool 
     return CN_OK;
 }
 
-const struct alg_desc alg_scc = {"scc",    1,         ALG_EXACT, component_cols, 2, sizeof(struct scc),
-                                 scc_plan, scc_start, scc_step};
-
-/* Simple-view degree. */
-static cn_status simple_degree(struct alg_core *core, uint64_t rank, uint64_t *degree)
-{
-    uint64_t low = 0, high = 0;
-    CN_TRY(alg_get_u64(&core->adj_off, rank, &low));
-    CN_TRY(alg_get_u64(&core->adj_off, rank + 1, &high));
-    *degree = high - low;
-    return CN_OK;
-}
+const struct alg_desc alg_scc = {"scc", 1, 0, component_cols, 2, sizeof(struct scc), scc_plan, scc_start, scc_step};
 
 /* kcore: Batagelj-Zaversnik bucket peeling on the simple view. */
 
@@ -291,11 +274,10 @@ static cn_status kcore_plan(struct alg_run *run, struct alg_estimate *out)
 static cn_status kcore_start(struct alg_run *run)
 {
     struct kcore *kcore = alg_self(run);
-    uint64_t n = alg_node_count(run);
-    CN_TRY(alg_state_array(run, &kcore->deg, n, 8, true));
-    CN_TRY(alg_state_array(run, &kcore->pos, n, 8, true));
-    CN_TRY(alg_state_array(run, &kcore->vert, n, 8, true));
-    return alg_state_array(run, &kcore->bin, n + 1, 8, true);
+    CN_TRY(alg_state_array(run, &kcore->deg, 8, true));
+    CN_TRY(alg_state_array(run, &kcore->pos, 8, true));
+    CN_TRY(alg_state_array(run, &kcore->vert, 8, true));
+    return alg_state_array(run, &kcore->bin, 8, true);
 }
 
 static cn_status kcore_add(struct pc_array *arr, uint64_t idx, int64_t delta)
@@ -332,8 +314,9 @@ static cn_status kcore_phase(struct alg_run *run, struct kcore *kcore, bool *don
     switch (kcore->phase) {
     case KC_DEGREE: {
         if (kcore->at == n) return kcore->at = 0, kcore->phase = KC_PREFIX, CN_OK;
-        uint64_t deg = 0;
-        CN_TRY(simple_degree(core, kcore->at, &deg));
+        uint64_t low = 0, high = 0;
+        CN_TRY(alg_adj_range(core, 0, kcore->at, &low, &high));
+        const uint64_t deg = high - low;
         CN_TRY(alg_set_u64(&kcore->deg, kcore->at, deg));
         CN_TRY(kcore_add(&kcore->bin, deg, 1));
         if (deg > kcore->max_deg) kcore->max_deg = deg;
@@ -378,7 +361,7 @@ static cn_status kcore_phase(struct alg_run *run, struct kcore *kcore, bool *don
             uint64_t deg = 0;
             CN_TRY(alg_get_u64(&kcore->deg, kcore->cur, &deg));
             if (deg != kcore->cur_deg) {
-                // A degree is one unit; the next call opens the node's edges, so a stop here holds no iterator.
+                // A degree is one unit. The next call opens the node's edges, so a stop here holds no iterator.
                 alg_unit_end(run);
                 kcore->cur_deg = deg;
                 return CN_OK;
@@ -404,7 +387,7 @@ static cn_status kcore_phase(struct alg_run *run, struct kcore *kcore, bool *don
         }
         uint64_t rank = kcore->at++, deg = 0;
         CN_TRY(alg_get_u64(&kcore->deg, rank, &deg));
-        val_ref row[2] = {{0}, alg_int_value((int64_t)deg)};
+        val_ref row[2] = {{0}, val_int((int64_t)deg)};
         CN_TRY(alg_node_value(core, rank, &row[0]));
         ALG_EMIT(run, row, 2);
         return CN_OK;
@@ -421,8 +404,8 @@ static cn_status kcore_step(struct alg_run *run, struct sch_wait_desc *, bool *d
 
 static const struct func_column kcore_cols[] = {ALG_COL("node", FMT_TAG_NODE, false),
                                                 ALG_COL("coreness", FMT_TAG_INTEGER, false)};
-const struct alg_desc alg_kcore = {
-    "kcore", 1, ALG_EXACT | ALG_SIMPLE_VIEW, kcore_cols, 2, sizeof(struct kcore), kcore_plan, kcore_start, kcore_step};
+const struct alg_desc alg_kcore = {"kcore",    1,           ALG_SIMPLE_VIEW, kcore_cols, 2, sizeof(struct kcore),
+                                   kcore_plan, kcore_start, kcore_step};
 
 /* msf: Kruskal over (weight, source id, target id, rel_id). */
 
@@ -432,7 +415,6 @@ struct msf {
     struct pc_array parent;
     struct sorter sort;
     struct alg_edge_iter it;
-    uint32_t wlen;
     uint8_t phase;
     uint8_t wbuf[FMT_INLINE_VALUE_MAX + 48];
 };
@@ -448,7 +430,7 @@ static cn_status msf_start(struct alg_run *run)
 {
     struct msf *msf = alg_self(run);
     const struct sort_spec spec = {.slabs = ALG_SORT_SLABS, .prefix_len = MSF_KEY, .limit = UINT64_MAX};
-    CN_TRY(alg_state_array(run, &msf->parent, alg_node_count(run), 8, false));
+    CN_TRY(alg_state_array(run, &msf->parent, 8, false));
     CN_TRY(alg_state_sorter(run, &msf->sort, &spec));
     return alg_edges_open(run, &msf->it, UINT64_MAX, ALG_DIR_OUT);
 }
@@ -468,7 +450,7 @@ static cn_status buf_write(struct val_sink *sink, const uint8_t *bytes, uint32_t
     return CN_OK;
 }
 
-/* Orders doubles by memcmp: flip every bit of a negative, the sign bit of the rest. */
+/* Orders doubles by memcmp: flips every bit of a negative, and only the sign bit of the rest. */
 static uint64_t f64_key(double num)
 {
     uint64_t bits = 0;
@@ -484,16 +466,16 @@ static cn_status msf_add(const struct alg_run *run, struct msf *msf, const struc
     uint64_t ids[4];
     alg_edges_rel(&msf->it, ids);
     uint8_t key[MSF_KEY];
-    alg_be64(key, f64_key(wgt));
-    alg_be64(key + 8, ids[0]);
-    alg_be64(key + 16, ids[2]);
-    alg_be64(key + 24, ids[3]);
-    // Payload: ranks of both ends, the type, then the weight's value encoding.
+    base_put_be64(key, f64_key(wgt));
+    base_put_be64(key + 8, ids[0]);
+    base_put_be64(key + 16, ids[2]);
+    base_put_be64(key + 24, ids[3]);
+    // Payload: the ranks of both ends, the type, then the value encoding of the weight.
     memcpy(msf->wbuf, &edge->src, 8);
     memcpy(msf->wbuf + 8, &edge->dst, 8);
     memcpy(msf->wbuf + 16, &ids[1], 8);
     struct buf_sink sink = {.base = {.write = buf_write}, .buf = msf->wbuf, .len = 24, .cap = sizeof msf->wbuf};
-    const val_ref one = alg_int_value(1);
+    const val_ref one = val_int(1);
     CN_TRY(val_encode(edge->weight.tag == FMT_TAG_NULL ? &one : &edge->weight, &sink.base));
     return alg_sort_add(core, &msf->sort, key, MSF_KEY, msf->wbuf, sink.len);
 }
@@ -507,7 +489,7 @@ static cn_status msf_take(struct alg_run *run, struct msf *msf, cn_slice key, cn
     bool joined = false;
     CN_TRY(uf_union(&msf->parent, lhs, rhs, &joined));
     if (!joined) return CN_OK;
-    uint64_t ids[4] = {alg_rd_be64(key.ptr + 8), 0, alg_rd_be64(key.ptr + 16), alg_rd_be64(key.ptr + 24)};
+    uint64_t ids[4] = {base_be64(key.ptr + 8), 0, base_be64(key.ptr + 16), base_be64(key.ptr + 24)};
     memcpy(&ids[1], payload.ptr + 16, 8);
     val_ref row[2] = {alg_rel_value(core, ids), {0}};
     base_cursor cur = {payload.ptr + 24, payload.ptr + payload.len};
@@ -551,9 +533,9 @@ static cn_status msf_step(struct alg_run *run, struct sch_wait_desc *wait, bool 
 
 static const struct func_column msf_cols[] = {ALG_COL("relationship", FMT_TAG_RELATIONSHIP, false),
                                               ALG_COL("weight", FMT_TAG_FLOAT, false)};
-const struct alg_desc alg_msf = {"msf", 1, ALG_EXACT, msf_cols, 2, sizeof(struct msf), msf_plan, msf_start, msf_step};
+const struct alg_desc alg_msf = {"msf", 1, 0, msf_cols, 2, sizeof(struct msf), msf_plan, msf_start, msf_step};
 
-/* topological_sort and has_cycle: Kahn, the smallest ready id first. */
+/* topological_sort and has_cycle: Kahn, with the smallest ready id first. */
 
 enum : uint8_t { TOPO_INDEGREE, TOPO_READY, TOPO_DRAIN, TOPO_END };
 
@@ -568,13 +550,14 @@ struct topo {
 
 static cn_status topo_plan(struct alg_run *run, struct alg_estimate *out)
 {
+    alg_want_adjacency(alg_core_of(run), alg_core_of(run)->args.dir, ALG_W_ANY);
     return no_options(run, out, 8, false);
 }
 
 static cn_status has_cycle_plan(struct alg_run *run, struct alg_estimate *out)
 {
     ((struct topo *)alg_self(run))->cycle_only = true;
-    CN_TRY(no_options(run, out, 8, false));
+    CN_TRY(topo_plan(run, out));
     out->rows_lo = 1;
     return CN_OK;
 }
@@ -582,23 +565,22 @@ static cn_status has_cycle_plan(struct alg_run *run, struct alg_estimate *out)
 static cn_status topo_start(struct alg_run *run)
 {
     struct topo *topo = alg_self(run);
-    CN_TRY(alg_state_array(run, &topo->indeg, alg_node_count(run), 8, false));
+    CN_TRY(alg_state_array(run, &topo->indeg, 8, false));
     CN_TRY(alg_state_pq(run, &topo->ready, 8));
     topo->it_open = true;
-    return alg_edges_open(run, &topo->it, UINT64_MAX, ALG_DIR_OUT);
+    return alg_edges_open(run, &topo->it, UINT64_MAX, alg_core_of(run)->args.dir);
 }
 
 static cn_status topo_push(struct topo *topo, uint64_t rank)
 {
     uint8_t key[8];
-    alg_be64(key, rank);
+    base_put_be64(key, rank);
     return pc_pq_push(&topo->ready, key);
 }
 
 static cn_status topo_phase(struct alg_run *run, struct topo *topo, bool *done)
 {
     struct alg_core *core = alg_core_of(run);
-    uint8_t dir = core->args.dir;
     switch (topo->phase) {
     case TOPO_INDEGREE: {
         struct alg_edge edge;
@@ -610,9 +592,7 @@ static cn_status topo_phase(struct alg_run *run, struct topo *topo, bool *done)
             return CN_OK;
         }
         CN_TRY(status);
-        if (dir & ALG_DIR_OUT) CN_TRY(kcore_add(&topo->indeg, edge.dst, 1));
-        if (dir & ALG_DIR_IN) CN_TRY(kcore_add(&topo->indeg, edge.src, 1));
-        return CN_OK;
+        return kcore_add(&topo->indeg, edge.dst, 1);
     }
     case TOPO_READY: {
         if (topo->at == core->n_nodes) return topo->phase = TOPO_DRAIN, CN_OK;
@@ -628,11 +608,11 @@ static cn_status topo_phase(struct alg_run *run, struct topo *topo, bool *done)
             cn_status status = pc_pq_pop_min(&topo->ready, key);
             if (status == CN_EOF) return topo->phase = TOPO_END, CN_OK;
             CN_TRY(status);
-            topo->cur = alg_rd_be64(key);
-            CN_TRY(alg_edges_open(run, &topo->it, topo->cur, dir));
+            topo->cur = base_be64(key);
+            CN_TRY(alg_edges_open(run, &topo->it, topo->cur, core->args.dir));
             topo->it_open = true;
             if (!topo->cycle_only) {
-                val_ref row[2] = {{0}, alg_int_value((int64_t)topo->emitted)};
+                val_ref row[2] = {{0}, val_int((int64_t)topo->emitted)};
                 CN_TRY(alg_node_value(core, topo->cur, &row[0]));
                 topo->emitted++;
                 ALG_EMIT(run, row, 2);
@@ -677,15 +657,15 @@ static cn_status topo_step(struct alg_run *run, struct sch_wait_desc *, bool *do
 }
 
 static const struct func_column topo_cols[] = {ALG_COL("node", FMT_TAG_NODE, false),
-                                               ALG_COL("order", FMT_TAG_INTEGER, false)};
+                                               ALG_COL("position", FMT_TAG_INTEGER, false)};
 static const struct func_column cycle_cols[] = {{"has_cycle", 9, 1u << FMT_TAG_TRUE | 1u << FMT_TAG_FALSE}};
-const struct alg_desc alg_topological_sort = {"topological_sort",  1,         ALG_EXACT,  topo_cols, 2,
+const struct alg_desc alg_topological_sort = {"topological_sort",  1,         0,          topo_cols, 2,
                                               sizeof(struct topo), topo_plan, topo_start, topo_step};
-const struct alg_desc alg_has_cycle = {"has_cycle",    1,          ALG_EXACT, cycle_cols, 1, sizeof(struct topo),
+const struct alg_desc alg_has_cycle = {"has_cycle",    1,          0,        cycle_cols, 1, sizeof(struct topo),
                                        has_cycle_plan, topo_start, topo_step};
 
-/* coloring: greedy in id order, the smallest colour no coloured neighbour has. seen[c] holds the rank + 1 of the node
- * that last met colour c, so no array is cleared between nodes. */
+/* coloring: greedy in id order, taking the smallest colour that no coloured neighbour has. seen[c] holds the rank + 1
+ * of the node that last met colour c, so no array is cleared between nodes. */
 
 struct coloring {
     struct pc_array color; /* colour + 1; 0 uncoloured */
@@ -703,9 +683,8 @@ static cn_status coloring_plan(struct alg_run *run, struct alg_estimate *out)
 static cn_status coloring_start(struct alg_run *run)
 {
     struct coloring *clr = alg_self(run);
-    uint64_t n = alg_node_count(run);
-    CN_TRY(alg_state_array(run, &clr->color, n, 8, false));
-    return alg_state_array(run, &clr->seen, n + 1, 8, false);
+    CN_TRY(alg_state_array(run, &clr->color, 8, false));
+    return alg_state_array(run, &clr->seen, 8, false);
 }
 
 static cn_status coloring_phase(struct alg_run *run, struct coloring *clr, bool *done)
@@ -745,7 +724,7 @@ static cn_status coloring_phase(struct alg_run *run, struct coloring *clr, bool 
         clr->phase = 3;
         return CN_OK;
     }
-    val_ref row[2] = {{0}, alg_int_value((int64_t)clr->probe)};
+    val_ref row[2] = {{0}, val_int((int64_t)clr->probe)};
     CN_TRY(alg_node_value(core, clr->at, &row[0]));
     clr->at++;
     clr->phase = 0;
@@ -762,18 +741,12 @@ static cn_status coloring_step(struct alg_run *run, struct sch_wait_desc *, bool
 
 static const struct func_column coloring_cols[] = {ALG_COL("node", FMT_TAG_NODE, false),
                                                    ALG_COL("color", FMT_TAG_INTEGER, false)};
-const struct alg_desc alg_coloring = {"coloring",
-                                      1,
-                                      ALG_EXACT | ALG_SIMPLE_VIEW,
-                                      coloring_cols,
-                                      2,
-                                      sizeof(struct coloring),
-                                      coloring_plan,
-                                      coloring_start,
-                                      coloring_step};
+const struct alg_desc alg_coloring = {
+    "coloring",   1, ALG_SIMPLE_VIEW, coloring_cols, 2, sizeof(struct coloring), coloring_plan, coloring_start,
+    coloring_step};
 
-/* triangle_count and local_clustering: for u, mark N(u); for each v > u in N(u), each w > v in N(v) that is marked
- * closes the triangle u < v < w, counted once and added to all three. */
+/* triangle_count and local_clustering: for u, mark N(u). For each v > u in N(u), each marked w > v in N(v) closes the
+ * triangle u < v < w, which is counted once and added to all three. */
 
 enum : uint8_t { TRI_MARK, TRI_OUTER, TRI_INNER, TRI_EMIT };
 
@@ -800,9 +773,8 @@ static cn_status clustering_plan(struct alg_run *run, struct alg_estimate *out)
 static cn_status triangle_start(struct alg_run *run)
 {
     struct triangles *tri = alg_self(run);
-    uint64_t n = alg_node_count(run);
-    CN_TRY(alg_state_array(run, &tri->count, n, 8, false));
-    return alg_state_array(run, &tri->mark, n, 8, false);
+    CN_TRY(alg_state_array(run, &tri->count, 8, false));
+    return alg_state_array(run, &tri->mark, 8, false);
 }
 
 static cn_status triangle_emit(struct alg_run *run, struct triangles *tris)
@@ -810,12 +782,13 @@ static cn_status triangle_emit(struct alg_run *run, struct triangles *tris)
     struct alg_core *core = alg_core_of(run);
     uint64_t tri = 0;
     CN_TRY(alg_get_u64(&tris->count, tris->u, &tri));
-    val_ref row[2] = {{0}, alg_int_value((int64_t)tri)};
+    val_ref row[2] = {{0}, val_int((int64_t)tri)};
     if (tris->clustering) {
-        uint64_t deg = 0;
-        CN_TRY(simple_degree(core, tris->u, &deg));
+        uint64_t low = 0, high = 0;
+        CN_TRY(alg_adj_range(core, 0, tris->u, &low, &high));
+        const uint64_t deg = high - low;
         double pairs = (double)deg * (double)(deg - 1);
-        row[1] = alg_float_value(deg < 2 ? 0.0 : 2.0 * (double)tri / pairs);
+        row[1] = val_float(deg < 2 ? 0.0 : 2.0 * (double)tri / pairs);
     }
     CN_TRY(alg_node_value(core, tris->u, &row[0]));
     tris->u++;
@@ -894,18 +867,12 @@ static const struct func_column triangle_cols[] = {ALG_COL("node", FMT_TAG_NODE,
                                                    ALG_COL("triangles", FMT_TAG_INTEGER, false)};
 static const struct func_column clustering_cols[] = {ALG_COL("node", FMT_TAG_NODE, false),
                                                      ALG_COL("coefficient", FMT_TAG_FLOAT, false)};
-const struct alg_desc alg_triangle_count = {"triangle_count",
-                                            1,
-                                            ALG_EXACT | ALG_SIMPLE_VIEW,
-                                            triangle_cols,
-                                            2,
-                                            sizeof(struct triangles),
-                                            triangle_plan,
-                                            triangle_start,
-                                            triangle_step};
+const struct alg_desc alg_triangle_count = {
+    "triangle_count", 1, ALG_SIMPLE_VIEW, triangle_cols, 2, sizeof(struct triangles), triangle_plan, triangle_start,
+    triangle_step};
 const struct alg_desc alg_local_clustering = {"local_clustering",
                                               1,
-                                              ALG_EXACT | ALG_SIMPLE_VIEW,
+                                              ALG_SIMPLE_VIEW,
                                               clustering_cols,
                                               2,
                                               sizeof(struct triangles),

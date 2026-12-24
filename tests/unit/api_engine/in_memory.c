@@ -1,27 +1,18 @@
-/* In-memory databases over the real engine: separate per open, held in the temp file, gone at close. */
+/* In-memory databases over the real engine: separate for each open, held in the temp file, and gone at close. */
 #include "engine_test.h"
 
 #include "ckpt.h"
+#include "os_internal.h"
 #include "tmp.h"
 #include <stdlib.h>
-#include "os_internal.h"
 
-/* The number of entries in dir, "." and ".." aside. */
+/* The number of entries in dir (aside from "." and ".."). */
 static uint32_t entries(const char *dir)
 {
-    char pattern[MAX_PATH];
-    snprintf(pattern, sizeof pattern, "%s/*", dir);
-    WIN32_FIND_DATAA found;
-    HANDLE find = FindFirstFileA(pattern, &found);
-    if (find == INVALID_HANDLE_VALUE) return 0;
-    uint32_t n = 0;
-    do n += strcmp(found.cFileName, ".") != 0 && strcmp(found.cFileName, "..") != 0;
-    while (FindNextFileA(find, &found));
-    FindClose(find);
-    return n;
+    return cn_test_entries(dir, "", true, nullptr, 0) + cn_test_entries(dir, "", false, nullptr, 0);
 }
 
-/* Creates n nodes, each with a string of its number then 900 bytes, in one statement. Strings this short stay inline,
+/* Creates n nodes in one statement, each with a string of its number then 900 bytes. Strings this short stay inline,
  * which loads much faster than large values in a debug build. */
 static cn_status load(cn_conn conn, uint32_t n)
 {
@@ -47,29 +38,32 @@ static cn_status load(cn_conn conn, uint32_t n)
     return status;
 }
 
-/* A null path, an empty path and ":memory:" are three separate databases in the temp directory, gone at close; a
- * graph ten times the memory limit is loaded and read through the temp file; temp_max_bytes fails a load cleanly. */
+/* A null path, an empty path and ":memory:" are three separate databases in the temp directory, gone at close. A graph
+ * ten times the memory limit is loaded and read through the temp file. temp_max_bytes fails a load cleanly. */
 CN_TEST(u_api_in_memory)
 {
-    char dir[MAX_PATH];
-    snprintf(dir, sizeof dir, "%s/inmem_%lu", CN_SCRATCH_DIR, GetCurrentProcessId());
-    CreateDirectoryA(CN_SCRATCH_DIR, nullptr);
-    CreateDirectoryA(dir, nullptr);
+    char dir[CN_TEST_PATH];
+    snprintf(dir, sizeof dir, "%s/inmem_%lu", CN_SCRATCH_DIR, cn_test_pid());
+    cn_test_mkdir(CN_SCRATCH_DIR);
+    cn_test_mkdir(dir);
     cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
                                .struct_size = sizeof options,
+                               .busy_timeout_ms = UINT32_MAX,
                                .memory_limit = 32ull << 20,
                                .threads = 2,
                                .temp_dir = dir,
                                .temp_dir_len = strlen(dir)};
     // A crashed in-memory database: its directory, its owner record with no opener left, and a file in it.
-    char dead[MAX_PATH], file[MAX_PATH];
+    static char dead[CN_TEST_PATH], file[CN_TEST_PATH];
     snprintf(dead, sizeof dead, "%s/cn-%032d-%032d", dir, 7, 9);
-    CN_CHECK(CreateDirectoryA(dead, nullptr) != 0);
+    CN_CHECK(cn_test_mkdir(dead));
+    uint8_t record[64] = {[15] = 7, [31] = 9};
     for (uint32_t i = 0; i < 2; i++) {
         snprintf(file, sizeof file, "%s/%s", dead, i == 0 ? "owner" : "data");
-        HANDLE made = CreateFileA(file, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-        CN_CHECK(made != INVALID_HANDLE_VALUE);
-        CloseHandle(made);
+        FILE *made = fopen(file, "wbx");
+        CN_CHECK(made != nullptr);
+        const bool put = i == 1 || fwrite(record, 1, sizeof record, made) == sizeof record;
+        CN_CHECK(fclose(made) == 0 && put);
     }
     const char *paths[3] = {nullptr, "", ":memory:"};
     struct os_counters before, after;
@@ -83,7 +77,7 @@ CN_TEST(u_api_in_memory)
         snprintf(text, sizeof text, "UNWIND range(1, %u) AS i CREATE (:A)", i + 1);
         CN_CHECK(exec_text(conn[i], text) == CN_OK);
     }
-    CN_CHECK(GetFileAttributesA(dead) == INVALID_FILE_ATTRIBUTES); // the first open swept it
+    CN_CHECK(!cn_test_exists(dead)); // the first open swept it
     CN_CHECK(entries(dir) == 3);
     for (uint32_t i = 0; i < 3; i++) CN_CHECK(query_i64(conn[i], "MATCH (a:A) RETURN count(a)") == i + 1);
 
@@ -103,7 +97,7 @@ CN_TEST(u_api_in_memory)
     }
     CN_CHECK(entries(dir) == 0);
 
-    // Past temp_max_bytes a load fails with CN_ERR_TEMP_FULL and the database stays usable.
+    // Past temp_max_bytes, a load fails with CN_ERR_TEMP_FULL and the database stays usable.
     options.temp_max_bytes = 24ull << 20;
     CN_CHECK(cn_open(nullptr, 0, &options, &db[0], nullptr) == CN_OK);
     CN_CHECK(cn_connect(db[0], &conn[0], nullptr) == CN_OK);
@@ -113,7 +107,7 @@ CN_TEST(u_api_in_memory)
     if (status != CN_ERR_TEMP_FULL) printf("  load %u of 5,000 nodes: status %u\n", loads, (unsigned)status);
     CN_CHECK(status == CN_ERR_TEMP_FULL);
 #ifdef CKPT_TEMP_SHARES_FILE
-    // One budget: the file and the temp streams together, the file's bytes counted in temp_bytes.
+    // One budget for the file and the temp streams together, with the file's bytes counted in temp_bytes.
     struct cn_memory_stats stats = {.struct_size = sizeof stats};
     CN_CHECK(cn_memory_stats(db[0], &stats) == CN_OK);
     CN_CHECK(stats.temp_bytes <= options.temp_max_bytes && stats.temp_bytes >= options.temp_max_bytes / 2);
@@ -121,32 +115,37 @@ CN_TEST(u_api_in_memory)
     CN_CHECK(query_i64(conn[0], "MATCH (n:N) RETURN count(n)") >= 0);
     CN_CHECK(cn_disconnect(conn[0]) == CN_OK && cn_close(db[0]) == CN_OK);
     CN_CHECK(entries(dir) == 0);
-    RemoveDirectoryA(dir);
+    cn_test_rmdir(dir);
 }
 
 CN_TEST(u_api_in_memory_cwd)
 {
-    char old[MAX_PATH], dir[MAX_PATH];
-    CN_CHECK(GetCurrentDirectoryA(MAX_PATH, old) > 0);
+    char old[CN_TEST_PATH], dir[CN_TEST_PATH];
+    CN_CHECK(cn_test_cwd(old, sizeof old));
     scratch_path(dir, sizeof dir, "cwd");
-    CN_CHECK(CreateDirectoryA(dir, nullptr) && SetCurrentDirectoryA(dir));
-    cn_open_options opts = {.struct_size = sizeof opts, .memory_limit = 64ull << 20, .threads = 2};
+    CN_CHECK(cn_test_mkdir(dir) && cn_test_chdir(dir));
+    cn_open_options opts = {
+        .struct_size = sizeof opts, .busy_timeout_ms = UINT32_MAX, .memory_limit = 64ull << 20, .threads = 2};
     cn_db db;
     cn_conn conn;
     bool ok = cn_open(nullptr, 0, &opts, &db, nullptr) == CN_OK && cn_connect(db, &conn, nullptr) == CN_OK &&
               exec_text(conn, "CREATE (:A)") == CN_OK && entries(".") == 0;
-    CN_CHECK(SetCurrentDirectoryA(old));
-    CN_CHECK(cn_close(db) == CN_OK && RemoveDirectoryA(dir) && ok);
+    CN_CHECK(cn_test_chdir(old));
+    CN_CHECK(cn_close(db) == CN_OK && cn_test_rmdir(dir) && ok);
 }
 
 CN_TEST(u_api_temp_cap_floor)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     scratch_path(path, sizeof path, "cap_floor");
     cn_db db;
     cn_error error;
-    cn_open_options opts = {.struct_size = sizeof opts, .threads = 2, .memory_limit = 64ull << 20,
-                            .flags = CN_OPEN_ALLOW_UNVERIFIED_FS, .temp_max_bytes = 100000};
+    cn_open_options opts = {.struct_size = sizeof opts,
+                            .busy_timeout_ms = UINT32_MAX,
+                            .threads = 2,
+                            .memory_limit = 64ull << 20,
+                            .flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                            .temp_max_bytes = 100000};
     CN_CHECK(cn_open(path, strlen(path), &opts, &db, &error) == CN_ERR_ARGUMENT);
     const char *msg = cn_error_message(&error);
     CN_CHECK(strstr(msg, "temp_max_bytes") && strstr(msg, "minimum"));
@@ -166,7 +165,36 @@ CN_TEST(u_api_temp_cap_floor)
         cn_value value;
         CN_CHECK(cn_result_next(result[i], &batch, nullptr) == CN_OK);
         CN_CHECK(cn_batch_value(batch, 0, 0, &value) == CN_OK && value.u.i64 == 1 && cn_batch_release(batch) == CN_OK);
-        CN_CHECK(cn_result_close(result[i]) == CN_OK && cn_stmt_close(stmt[i]) == CN_OK && cn_disconnect(conn[i]) == CN_OK);
+        CN_CHECK(cn_result_close(result[i]) == CN_OK && cn_stmt_close(stmt[i]) == CN_OK &&
+                 cn_disconnect(conn[i]) == CN_OK);
     }
-    CN_CHECK(cn_close(db) == CN_OK && DeleteFileA(path));
+    CN_CHECK(cn_close(db) == CN_OK && cn_test_remove(path));
+}
+
+/* The blocks past the file pool's first: those from the runtime's memory account, returned, and those the OS gave, in
+ * *from_os. */
+static uint32_t sourced_blocks(uint32_t *from_os)
+{
+    uint32_t sourced = 0;
+    *from_os = 0;
+    for (struct os_pool_block *block = atomic_load(&os_state.file_pool.first.next); block != nullptr;
+         block = atomic_load(&block->next))
+        block->sourced ? sourced++ : (*from_os)++;
+    return sourced;
+}
+
+CN_TEST(u_api_file_pool_budget)
+{
+    // 32 in-memory databases hold more files than the first block of the OS layer's file pool: the blocks past it are
+    // slabs of the runtime's memory account, and the runtime's end gives every one back.
+    enum { HELD = 32 };
+    static cn_db held[HELD];
+    const cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS, .struct_size = sizeof options};
+    uint32_t os_before = 0, os_during = 0, os_after = 0;
+    CN_CHECK(sourced_blocks(&os_before) == 0);
+    for (uint32_t i = 0; i < HELD; i++) CN_CHECK(cn_open(nullptr, 0, &options, &held[i], nullptr) == CN_OK);
+    const uint32_t during = sourced_blocks(&os_during);
+    for (uint32_t i = 0; i < HELD; i++) CN_CHECK(cn_close(held[i]) == CN_OK);
+    const uint32_t after = sourced_blocks(&os_after);
+    CN_CHECK(during != 0 && os_during == os_before && after == 0 && os_after == os_before);
 }

@@ -1,4 +1,4 @@
-/* Root record: encode and decode, every slot rule, both slots, version refusal. */
+/* Root record: encode and decode, every slot rule, both slots, and version refusal. */
 #include "cn_test.h"
 #include "fmt.h"
 
@@ -59,7 +59,7 @@ static cn_status decode(const uint8_t *rec, size_t len, struct fmt_root *out, st
     return fmt_root_decode(input, (uint64_t)FILE_PAGES * FMT_PAGE_SIZE, out, err);
 }
 
-/* Writes width bytes of value little-endian at offset, as a field of a root record. */
+/* Writes width bytes of value, little-endian, at offset, as a field of a root record. */
 static void put_field(uint8_t *rec, uint32_t offset, uint32_t width, uint64_t value)
 {
     for (uint32_t i = 0; i < width; i++) rec[offset + i] = (uint8_t)(value >> (8 * i));
@@ -104,6 +104,27 @@ CN_TEST(u_fmt_root_decode)
              strcmp(err.message, "root: file_pages beyond the file size") == 0);
 }
 
+/* The creation record checks as one, never as a root prologue, and any changed byte voids it. */
+CN_TEST(u_fmt_creation_record)
+{
+    static const uint8_t id[16] = {1, 2, 3};
+    uint8_t rec[FMT_PROLOGUE_BYTES];
+    fmt_creation_encode(id, rec);
+    struct fmt_prologue prologue;
+    CN_CHECK(fmt_creation_check((base_cursor){rec, rec + sizeof rec}));
+    CN_CHECK(fmt_prologue_check((base_cursor){rec, rec + sizeof rec}, &prologue) == CN_ERR_CORRUPT_ROOT);
+    CN_CHECK(!fmt_creation_check((base_cursor){rec, rec + sizeof rec - 1}));
+    for (uint32_t i = 0; i < sizeof rec; i++) {
+        rec[i] ^= 0x10;
+        CN_CHECK(!fmt_creation_check((base_cursor){rec, rec + sizeof rec}));
+        rec[i] ^= 0x10;
+    }
+    static struct fmt_root root;
+    static uint8_t full[FMT_ROOT_BYTES];
+    root_sample(&root);
+    CN_CHECK(fmt_root_encode(&root, full) && !fmt_creation_check((base_cursor){full, full + sizeof full}));
+}
+
 #define ROOT_RESERVED  "root: reserved byte not zero or tree reference invalid"
 #define ROOT_REFERENCE "root: page reference in the slot or log area or beyond file_pages"
 #define ROOT_VERSION   "root: unknown format_major or feature_incompat bit"
@@ -111,7 +132,7 @@ CN_TEST(u_fmt_root_decode)
 #define ROOT_PIN       "root: pin past n_pins not zero"
 #define ROOT_WRITER    "root: writer_version not printable ASCII then zero padded"
 
-/* Byte offsets of the fields the cases break; pins start at 624 and take 104 bytes each. */
+/* Byte offsets of the fields that the cases break. The pins start at 624 and take 104 bytes each. */
 enum : uint32_t {
     AT_EPOCH = 72,
     AT_CKPT_CSN = 80,
@@ -293,9 +314,9 @@ CN_TEST(u_fmt_root_rules)
     memset(root.writer_version, '~', sizeof root.writer_version);
     CN_CHECK(fmt_root_encode(&root, rec) && decode(rec, sizeof rec, &back, &err) == CN_OK);
 
-    // Reserved bytes, an invalid tree reference and torn bytes, with checksums recomputed or not.
-    // Pads too: sm_height's (225, 231), n_pins' (300, 303), and those of the meta, delta and last pin's tree
-    // references.
+    // Reserved bytes, an invalid tree reference and torn bytes, with or without recomputed checksums. The pads are
+    // covered too: those of sm_height (225, 231), of n_pins (300, 303), and of the tree references of the meta, the
+    // delta and the last pin.
     static const uint32_t reserved_offsets[] = {48,  59,  124, 225, 231, 240, 271, 296,  300,
                                                 303, 304, 368, 623, 149, 191, 983, 1056, 4091};
     for (uint32_t i = 0; i < sizeof reserved_offsets / sizeof reserved_offsets[0]; i++) {
@@ -315,7 +336,7 @@ CN_TEST(u_fmt_root_rules)
     rec[30] = 0x41;
     CN_CHECK(decode(rec, sizeof rec, &back, &err) == CN_ERR_CORRUPT_ROOT && strcmp(err.message, ROOT_PROLOGUE) == 0);
 
-    // A slot is read as one transfer of the sector size; its bytes after the root record are zero.
+    // A slot is read as a single transfer of the sector size, with zero bytes after the root record.
     static uint8_t slot[2 * FMT_ROOT_BYTES];
     root_sample(&root);
     CN_CHECK(fmt_root_encode(&root, slot));
@@ -373,14 +394,14 @@ CN_TEST(u_fmt_root_bootstrap)
         CN_CHECK(fmt_root_encode(&root, file_head + FMT_SLOT_B_OFFSET));
         root.generation = 5;
         CN_CHECK(fmt_root_encode(&root, file_head + FMT_SLOT_A_OFFSET));
-        // Slot A torn: its second half never reached the disk.
+        // Slot A is torn: its second half never reached the disk.
         memset(file_head + FMT_ROOT_BYTES / 2, 0, FMT_ROOT_BYTES / 2);
         CN_CHECK(decode(file_head + FMT_SLOT_A_OFFSET, sectors[i], &slot_a, &err) == CN_ERR_CORRUPT_ROOT);
         CN_CHECK(decode(file_head + FMT_SLOT_B_OFFSET, sectors[i], &slot_b, &err) == CN_OK);
         CN_CHECK(slot_b.generation == 4);
     }
 
-    // Two valid slots of one file agree on db_id; a slot of another database beside them is refused.
+    // Two valid slots of one file agree on db_id. A slot of another database beside them is refused.
     root_sample(&root);
     CN_CHECK(fmt_root_encode(&root, file_head + FMT_SLOT_A_OFFSET));
     root.prologue.db_id[0] ^= 1;
@@ -389,7 +410,8 @@ CN_TEST(u_fmt_root_bootstrap)
     CN_CHECK(decode(file_head + FMT_SLOT_B_OFFSET, FMT_ROOT_BYTES, &slot_b, &err) == CN_OK);
     CN_CHECK(fmt_prologues_agree(&slot_a.prologue, &slot_a.prologue));
     CN_CHECK(!fmt_prologues_agree(&slot_a.prologue, &slot_b.prologue));
-    // page_size and format_major too: this build reads one of each, so such a pair is compared as decoded structs.
+    // page_size and format_major must agree too. This build reads only one of each, so such a pair is compared as
+    // decoded structs.
     struct fmt_prologue other = slot_a.prologue;
     other.page_size = 16384;
     CN_CHECK(!fmt_prologues_agree(&slot_a.prologue, &other));
@@ -412,7 +434,7 @@ CN_TEST(u_fmt_version_refuse)
     memset(file_head, 0, sizeof file_head);
     root_sample(&root);
     CN_CHECK(fmt_root_encode(&root, file_head + FMT_SLOT_B_OFFSET));
-    // A newer format may lay out its body differently: its prologue alone refuses it, before any body rule.
+    // A newer format may lay out its body differently, so its prologue alone refuses it, before any body rule.
     static const struct {
         uint32_t offset;
         uint32_t value;

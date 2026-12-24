@@ -11,10 +11,10 @@ import os
 
 from . import _constellation as _c
 from ._values import BYTES as _BYTES
-from ._values import DECIMAL as _DECIMAL
 from ._values import (
     CONTAINERS,
     LARGE,
+    RECORDS,
     Duration,
     Node,
     Path,
@@ -27,6 +27,8 @@ from ._values import (
     encode,
     head,
 )
+from ._values import DECIMAL as _DECIMAL
+from ._values import LOCAL_DATETIME as _LOCAL_DATETIME
 from ._values import STRING as _STRING
 
 __all__ = [
@@ -110,6 +112,11 @@ ERR_EXPORT_LOSSY = 603
 ERR_UNSUPPORTED_RDF12 = 604
 ERR_INTERNAL = 901
 
+_BIND_REASONS = {
+    ERR_UNSUPPORTED: "a node, relationship or path cannot be a parameter",
+    ERR_UNKNOWN_ZONE: "the engine does not know the time zone of the value",
+}
+
 CODE_NAMES = {v: "CN_" + k for k, v in dict(globals()).items() if k.startswith(("ERR_", "COMMIT_UNKNOWN"))}
 
 OPEN_READ_ONLY, OPEN_CREATE, OPEN_MUST_EXIST, OPEN_REQUIRE_SERIALIZABLE = 0x01, 0x02, 0x04, 0x08
@@ -119,6 +126,7 @@ OPENCYPHER, GQL, GREMLIN, SPARQL, GRAPHQL = 1, 2, 4, 5, 6
 CONN_READ_ONLY, CONN_TEMPLATES_ONLY = 1, 2
 CHECK_PAGES, CHECK_FULL = 1, 2
 OPT_RESULT_CREDIT_BYTES, OPT_PRIORITY, OPT_TIMEOUT_MS, OPT_EXPLAIN_GRANT_BYTES = 1, 2, 3, 4
+OPT_GRAPHQL_OPERATION = 1  # set to a str
 ARROW_ERROR, ARROW_REFERENCE, ARROW_HOST = 0, 1, 2
 (
     SCALAR,
@@ -137,6 +145,7 @@ ARROW_ERROR, ARROW_REFERENCE, ARROW_HOST = 0, 1, 2
     TRIPLE_END,
 ) = range(1, 15)
 _INT64_MIN, _INT64_MAX = -(2**63), 2**63 - 1
+_DAY_NS = 86_400 * 1_000_000_000
 _UINT64_MAX = 2**64 - 1  # a streamed value's length: unknown, ended by end()
 _EVENTS_PER_READ = 16  # the extension reads at most this many events per call
 KIND_NAMES = ("", "database", "connection", "statement", "builder", "result", "batch", "lob", "reader", "writer")
@@ -145,7 +154,7 @@ KIND_NAMES = ("", "database", "connection", "statement", "builder", "result", "b
 class Error(Exception):
     """An engine error with its code, detail, phase, position (None when unknown) and diagnostics."""
 
-    def __init__(  # noqa: PLR0913 - the fields of cn_error
+    def __init__(
         self,
         message="",
         *,
@@ -182,6 +191,26 @@ def version():
     return _c.version()
 
 
+def _plain(value):
+    """An array or numpy scalar as its tolist() value, except datetime64 and timedelta64 in nanoseconds, whose tolist()
+    is an int: they keep their type."""
+    if not (hasattr(value, "__array_interface__") and hasattr(value, "tolist")):
+        return value
+    if value.dtype.kind in "Mm" and value.dtype.str.endswith("[ns]"):
+        return _from_nanos(value.astype("int64").tolist(), value.dtype.kind == "M")
+    return value.tolist()
+
+
+def _from_nanos(item, stamp):
+    if isinstance(item, list):
+        return [_from_nanos(one, stamp) for one in item]
+    if item == _INT64_MIN:  # NaT
+        return None
+    if stamp:
+        return Temporal(_LOCAL_DATETIME, *divmod(item, _DAY_NS))
+    return Duration(0, 0, *divmod(item, 1_000_000_000))
+
+
 class _Closing:
     def __enter__(self):
         return self
@@ -197,7 +226,7 @@ class Database(_c.Database, _Closing):
         self._add_template(name, language, text)
 
     def grant(self, directory, *, read=True, write=False):
-        self._grant(directory, (1 if read else 0) | (2 if write else 0))
+        self._grant(os.fspath(directory), (1 if read else 0) | (2 if write else 0))
 
     def commit_outcome(self, token):
         """(outcome, csn) of a transaction token: 1 committed, 2 not committed, 3 in progress, 4 expired."""
@@ -216,7 +245,7 @@ class Database(_c.Database, _Closing):
     def memory_stats(self):
         names = (
             "scope limit arena_bytes arena_committed engine_peak image_bytes stack_bytes cache_bytes result_bytes "
-            "plan_cache_bytes statement_bytes reserve_bytes commit_failures os_cap_hits admissions_waiting "
+            "statement_bytes reserve_bytes commit_failures admissions_waiting "
             "process_private_bytes process_peak_bytes temp_bytes temp_max_bytes oldest_view_age_ms "
             "oldest_view_held_bytes oldest_txn_age_ms durable_pins"
         )
@@ -236,7 +265,7 @@ class Database(_c.Database, _Closing):
         return {KIND_NAMES[k]: n for k, n in enumerate(self._open_handles()) if 0 < k < len(KIND_NAMES)}
 
 
-def open(  # noqa: PLR0913 - mirrors cn_open and its options
+def open(
     path=None,
     *,
     flags=0,
@@ -275,7 +304,8 @@ def open(  # noqa: PLR0913 - mirrors cn_open and its options
         max_txn_age_ms,
         durability,
     )
-    return _c._open(None if path is None else os.fspath(path), temp_dir, options)
+    paths = [None if p is None else os.fspath(p) for p in (path, temp_dir)]
+    return _c._open(*paths, options)
 
 
 class Connection(_c.Connection, _Closing):
@@ -316,15 +346,25 @@ class Statement(_c.Statement, _Closing):
     def bind(self, name, value):
         """Binds by Python type: int (int64, else decimal), float, str, bytes, None, bool, Decimal, the datetime
         types, uuid.UUID, the value types of this package, list, tuple, array, and dict with str keys."""
-        if hasattr(value, "__array_interface__") and hasattr(value, "tolist"):
-            value = value.tolist()
-        if self._bind(name, value):
-            return
-        if isinstance(value, list | tuple | dict) and not hasattr(value, "_fields"):
-            with self.bind_writer(name) as writer:
-                writer.value(value)
-        else:
-            self._bind_record(name, encode(value))
+        value = _plain(value)
+        try:
+            if self._bind(name, value):
+                return
+            if isinstance(value, list | tuple | dict) and not isinstance(value, RECORDS):
+                with self.bind_writer(name) as writer:
+                    writer.value(value)
+            else:
+                self._bind_record(name, encode(value))
+        except Error as error:
+            # The engine's bind calls return a code only, so the reason is told here.
+            if not error.name:
+                error.name = name
+                detail = _BIND_REASONS.get(error.code) or str(error).partition(": ")[2]
+                if error.code == ERR_ARGUMENT and name not in self.param_names():
+                    detail = "the statement has no such parameter"
+                label = CODE_NAMES.get(error.code, f"CN_ERROR_{error.code}")
+                error.args = (f"{label}: parameter {name!r}{': ' + detail if detail else ''}",)
+            raise
 
     def bind_text(self, name, type_code, text):
         """Text parsed by the engine as that type, never guessed."""
@@ -340,20 +380,15 @@ class Statement(_c.Statement, _Closing):
 
     def execute(self, params=None):
         for name, value in (params or {}).items():
-            try:
-                self.bind(name, value)
-            except Error as error:
-                if error.code == ERR_ARGUMENT and not error.name:
-                    error.name = name
-                    error.args = (f"{error} while binding parameter {name!r}",)
-                raise
+            self.bind(name, value)
         return self._execute()
 
 
 class Result(_c.Result, _Closing):
-    """An iterator of batches. A held batch counts against the statement's credit: release it when done."""
+    """An iterator of batches. A held batch counts against the statement's credit: release it when done. Arrow arrays
+    are copied into host memory (ARROW_HOST), so pa.table(result) may keep all of them."""
 
-    arrow_large_values = ARROW_ERROR
+    arrow_large_values = ARROW_HOST
     _owner = None
     _pending = ()
     _width = 0
@@ -376,7 +411,16 @@ class Result(_c.Result, _Closing):
         return batch
 
     def next_batch(self):
-        """The next batch, or None at the end."""
+        """The next batch, or None at the end. Refused while rows that fetchmany read ahead are left."""
+        self._no_pending()
+        return self._next_batch()
+
+    def _no_pending(self):
+        # A batch cannot start inside the batch those rows came from, so the rows are fetched first.
+        if self._pending:
+            raise Error("rows read ahead by fetchmany are left; fetch them first", code=ERR_MISUSE)
+
+    def _next_batch(self):
         batch = super().next_batch()
         if batch is not None:
             if not self._width:
@@ -389,7 +433,7 @@ class Result(_c.Result, _Closing):
         rows = list(self._pending[:size])
         self._pending = self._pending[size:]
         while len(rows) < size:
-            batch = self.next_batch()
+            batch = self._next_batch()
             if batch is None:
                 break
             with batch:
@@ -398,6 +442,11 @@ class Result(_c.Result, _Closing):
             rows += more[:need]
             self._pending = more[need:]
         return rows
+
+    def fetchone(self):
+        """The next row as a tuple, or None at the end."""
+        rows = self.fetchmany(1)
+        return rows[0] if rows else None
 
     def fetchall(self, max_rows=10_000):
         """Every row, refusing more than max_rows (None: no bound)."""
@@ -414,6 +463,7 @@ class Result(_c.Result, _Closing):
         return dict(zip(names.split(), self._summary(), strict=True))
 
     def __arrow_c_stream__(self, requested_schema=None):
+        self._no_pending()
         return self._arrow_stream(self.arrow_large_values)
 
     def close(self):
@@ -476,7 +526,8 @@ def _large(lob, kind, budget):
     if kind == _BYTES:
         return data
     if kind == _DECIMAL:
-        # The lob is the decimal's text; without a point or an exponent its scale is 0, which a small cell gives as int.
+        # The lob holds the decimal's text. Without a point or an exponent its scale is 0, and a small cell returns such
+        # a value as int.
         text = data.decode("ascii")
         value = decimal.Decimal(text)
         return value if "." in text or "E" in text else int(value)
@@ -556,37 +607,49 @@ class ValueReader(_c.ValueReader, _Closing):
         event, value = item
         if type(value) is tuple:
             kind, flags = head(value[0])
-            # A container's begin event carries its type and count, which the events that follow give anyway.
+            # A container's begin event carries its type and count, which the following events give anyway.
             value = None if kind in CONTAINERS else LargeValue(self, kind) if flags & LARGE else decode(value[0])
         return event, value
 
     def build(self, max_bytes=1 << 20):
         """The whole value as Python objects, within max_bytes of string and bytes data."""
-        stack, keys, root, budget = [], [], None, max_bytes
+        stack, root, budget = [], None, max_bytes
         for event, item in self:
             if event == END:
                 break
             if event in (LIST_BEGIN, MAP_BEGIN, PATH_BEGIN, TRIPLE_BEGIN):
-                stack.append((event, {} if event == MAP_BEGIN else []))
+                stack.append([event, {} if event == MAP_BEGIN else [], _NO_KEY])
                 continue
             value = _large(self._lob(), item.type, budget) if isinstance(item, LargeValue) else item
             if isinstance(value, str | bytes):
                 budget -= len(value)
                 if budget < 0:
                     raise ValueTooLargeError(f"value is above {max_bytes} bytes")
-            if event == MAP_KEY:
-                keys.append(value)
-                continue
             if event in (LIST_END, MAP_END, PATH_END, TRIPLE_END):
-                begun, items = stack.pop()
+                begun, items, _ = stack.pop()
                 value = Path(items) if begun == PATH_BEGIN else Triple(*items) if begun == TRIPLE_BEGIN else items
             if not stack:
                 root = value
+            elif event == MAP_KEY or (isinstance(stack[-1][1], dict) and stack[-1][2] is _NO_KEY):
+                # A Gremlin map key that is a list or a map comes as the container itself, in the key's place.
+                stack[-1][2] = _hashable(value)
             elif isinstance(stack[-1][1], dict):
-                stack[-1][1][keys.pop()] = value
+                stack[-1][1][stack[-1][2]] = value
+                stack[-1][2] = _NO_KEY
             else:
                 stack[-1][1].append(value)
         return root
+
+
+_NO_KEY = object()
+
+
+def _hashable(value):
+    if isinstance(value, list):
+        return tuple(_hashable(item) for item in value)
+    if isinstance(value, dict):
+        return tuple((key, _hashable(item)) for key, item in value.items())
+    return value
 
 
 class ValueWriter(_c.ValueWriter, _Closing):
@@ -595,7 +658,8 @@ class ValueWriter(_c.ValueWriter, _Closing):
 
     def scalar(self, value):
         fast = value is None or isinstance(value, bool | float | str | bytes)
-        self._scalar(value if fast or (type(value) is int and _INT64_MIN <= value <= _INT64_MAX) else (encode(value),))
+        fast = fast or (isinstance(value, int) and _INT64_MIN <= value <= _INT64_MAX)
+        self._scalar(value if fast else (encode(value),))
         return self
 
     def begin_list(self):
@@ -624,18 +688,21 @@ class ValueWriter(_c.ValueWriter, _Closing):
 
     def value(self, value):
         """A scalar, a list or tuple, or a dict with str keys."""
+        value = _plain(value)
         if isinstance(value, dict):
             if not all(isinstance(key, str) for key in value):
                 raise TypeError("map keys must be str")
             self.begin_map()
-            # The engine stores a map's entries in key byte order and takes them in that order.
+            # The engine stores a map's entries in key byte order and expects them in that order.
             for key, item in sorted(value.items(), key=lambda entry: entry[0].encode()):
                 self.key(key).value(item)
             return self.end()
-        if isinstance(value, list | tuple) and not hasattr(value, "_fields"):
+        if isinstance(value, list | tuple) and not isinstance(value, RECORDS):
             self.begin_list()
-            for item in value:
-                self.value(item)
+            items, at = list(value), 0
+            while (at := self._scalars(items, at)) < len(items):
+                self.value(items[at])
+                at += 1
             return self.end()
         return self.scalar(value)
 

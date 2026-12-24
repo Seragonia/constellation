@@ -6,12 +6,12 @@ static bool text_is(const cn_value *value, uint32_t style, uint64_t offset, cons
     char buf[256];
     uint32_t n = 0;
     uint8_t done = 0;
-    return cn_value_text(value, style, offset, buf, sizeof buf, &n, &done) == CN_OK && done == 1 &&
-           n == strlen(want) && memcmp(buf, want, n) == 0;
+    return cn_value_text(value, style, offset, buf, sizeof buf, &n, &done) == CN_OK && done == 1 && n == strlen(want) &&
+           memcmp(buf, want, n) == 0;
 }
 
-/* Each element kind prints as float64 or integer text, plainly and as JSON, from an offset; a cell from a statement
- * prints the same; an unknown element kind is refused. */
+/* Each element kind prints as float64 or integer text, plainly and as JSON, from an offset. A cell from a statement
+ * prints the same. An unknown element kind is refused. */
 CN_TEST(u_api_engine_vector_text)
 {
     const float f32[] = {1.5f, 2.0f, -3.0f};
@@ -35,7 +35,7 @@ CN_TEST(u_api_engine_vector_text)
     uint8_t done = 0;
     CN_CHECK(cn_value_text(&v, CN_TEXT_PLAIN, 0, buf, sizeof buf, &n, &done) == CN_ERR_ARGUMENT);
 
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -49,5 +49,5 @@ CN_TEST(u_api_engine_vector_text)
     CN_CHECK(cn_batch_value(batch, 0, 0, &v) == CN_OK && text_is(&v, CN_TEXT_PLAIN, 0, "[1.5, 2.0, -3.0]"));
     CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }

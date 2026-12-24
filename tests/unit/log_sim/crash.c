@@ -1,4 +1,4 @@
-/* Crashes on os_sim at every write and sync of a batch workload: the scan finds exactly the acknowledged batches, or
+/* Crashes on os_sim at every write and sync of a batch workload. The scan finds exactly the acknowledged batches, or
  * one more whose writes all landed, and never reports a torn tail as corruption. */
 #include "log_test.h"
 #include "os_sim.h"
@@ -14,10 +14,10 @@ struct crash_run {
     bool unreadable;
 };
 
-// Scans that met a sector the crash left unreadable: the open fails with the read error and loses nothing.
+// Scans that met a sector which the crash left unreadable: the open fails with the read error and loses nothing.
 static uint32_t unreadable_scans;
 
-/* Writes the workload until a batch fails; acked counts the batches whose sync returned. */
+/* Writes the workload until a batch fails. acked counts the batches whose sync returned. */
 static void workload_body(void *arg, uint32_t, int *)
 {
     struct crash_run *run = arg;
@@ -36,7 +36,8 @@ static void scan_body(void *arg, uint32_t, int *failed)
     struct crash_run *run = arg;
     struct log_test *test = &run->test;
     static struct log_scan scan;
-    cn_status status = log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE, nullptr);
+    cn_status status =
+        log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE, nullptr);
     if (status == CN_ERR_IO && (run->policy & OS_SIM_CRASH_UNREADABLE) != 0) {
         unreadable_scans++;
         run->unreadable = true;
@@ -52,7 +53,7 @@ static void scan_body(void *arg, uint32_t, int *failed)
     CN_CHECK(log_scan_next_txn(&scan, &view) == CN_EOF);
 }
 
-/* One run: crash at call nth of call_class (0: no crash), reopen and scan. */
+/* One run: crash at call nth of call_class (0: no crash), then reopen and scan. */
 static bool crash_once(struct crash_run *run, uint32_t call_class, uint64_t nth, uint32_t policy, uint64_t choice)
 {
     os_sim_reset(nth * 131 + choice * 7 + policy);
@@ -78,7 +79,7 @@ static bool crash_once(struct crash_run *run, uint32_t call_class, uint64_t nth,
 CN_TEST(f_log_scan_crash)
 {
     static struct crash_run run;
-    // A run without a crash acknowledges every batch and counts the calls to crash at.
+    // A run without a crash acknowledges every batch and counts the calls at which to crash.
     CN_CHECK(crash_once(&run, OS_SIM_CALL_WRITE, 0, OS_SIM_CRASH_LOSE, 0) && run.acked == WORKLOAD_BATCHES);
     os_sim_reset(0);
     memset(&run, 0, sizeof(run));

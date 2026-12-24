@@ -1,5 +1,5 @@
-/* Codecs against independent encoders (pyarrow, zstandard, gzip), in every split of input and output, and their
- * refusals: sizes, checksums, truncation and trailing bytes. */
+/* Codecs against independent encoders (pyarrow, zstandard, gzip), in every split of input and output, and what they
+ * refuse: sizes, checksums, truncation and trailing bytes. */
 #include "io_test.h"
 
 enum : uint32_t { VECTOR_MAX = 400000 };
@@ -65,7 +65,7 @@ static void roundtrip_body(void *arg, uint32_t, int *failed)
             uint32_t packed_len = io_test_file(name, g_packed, VECTOR_MAX);
             CN_CHECK(packed_len != UINT32_MAX);
             for (uint32_t pick = 0; pick < 4; pick++) {
-                // Byte-at-a-time output only on the small inputs: it is slow, not different.
+                // Byte-at-a-time output only on the small inputs, because it is slow and tests nothing different.
                 if (pieces[pick] == 1 && plain_len > 1000) continue;
                 struct io_run run = {.in_piece = pieces[pick], .out_piece = pieces[(pick + 1) % 4]};
                 uint64_t expect = kinds[k].codec == IO_CODEC_GZIP ? UINT64_MAX : plain_len;
@@ -79,7 +79,8 @@ static void roundtrip_body(void *arg, uint32_t, int *failed)
                 CN_CHECK(tmp_test_balanced(&test->base, 0));
             }
         }
-        // Our Snappy encoder, read back by our decoder; the harness reads it with an independent one.
+        // The output of the built-in Snappy encoder, read back by the built-in decoder. The harness reads it with an
+        // independent one.
         struct io_run enc = {.in_piece = 5000, .out_piece = 3000};
         CN_CHECK(io_test_run(test, IO_CODEC_SNAPPY, false, plain_len, g_plain, plain_len, g_packed, VECTOR_MAX, &enc) ==
                  CN_OK);
@@ -89,7 +90,7 @@ static void roundtrip_body(void *arg, uint32_t, int *failed)
                  CN_OK);
         CN_CHECK(dec.out_len == plain_len && memcmp(g_out, g_plain, plain_len) == 0);
         if (plain_len > 1000) CN_CHECK(enc.out_len < plain_len / 2);
-        // zstd keeping its output in temp: within its 4 slabs, then the sealed stream holds the plain bytes.
+        // zstd keeps its output in temp within its 4 slabs, and the sealed stream then holds the plain bytes.
         snprintf(name, sizeof(name), "p%u.zst", sizes[size_index]);
         uint32_t packed_len = io_test_file(name, g_packed, VECTOR_MAX);
         uint32_t base = tmp_test_slabs(&test->base);
@@ -155,7 +156,7 @@ static void sizes_body(void *arg, uint32_t, int *failed)
         // The declared output length one too high and one too low.
         CN_CHECK(refused(test, codec, plain_len + 1, len, CN_ERR_IMPORT_CORRUPT, UINT64_MAX));
         CN_CHECK(refused(test, codec, plain_len - 1, len, CN_ERR_IMPORT_CORRUPT, UINT64_MAX));
-        // Cut by one byte, and one byte of garbage after the end.
+        // The input cut by one byte, and one byte of garbage after the end.
         CN_CHECK(refused(test, codec, UINT64_MAX, len - 1, CN_ERR_IMPORT_CORRUPT, UINT64_MAX));
         CN_CHECK(len < VECTOR_MAX);
         g_packed[len] = 0x5A;
@@ -165,8 +166,8 @@ static void sizes_body(void *arg, uint32_t, int *failed)
     CN_CHECK(refused(test, IO_CODEC_GZIP, UINT64_MAX, 16, CN_ERR_IMPORT_CORRUPT, UINT64_MAX));
     CN_CHECK(refused(test, IO_CODEC_ZSTD, UINT64_MAX, 16, CN_ERR_IMPORT_CORRUPT, UINT64_MAX));
     CN_CHECK(refused(test, IO_CODEC_SNAPPY, UINT64_MAX, 16, CN_ERR_IMPORT_CORRUPT, UINT64_MAX));
-    // Checksums one bit off: the gzip CRC (8 bytes before the end of the first member's trailer is the CRC), the
-    // zstd content checksum (the first frame's last 4 bytes), the LZ4 frame's header and content checksums.
+    // Checksums that are one bit off: the gzip CRC (8 bytes before the end of the first member's trailer), the zstd
+    // content checksum (the last 4 bytes of the first frame), and the header and content checksums of the LZ4 frame.
     uint32_t len = io_test_file("p1000.gz", g_packed, VECTOR_MAX);
     uint32_t second = 0;
     for (uint32_t i = 10; i + 1 < len; i++)
@@ -177,14 +178,14 @@ static void sizes_body(void *arg, uint32_t, int *failed)
     len = io_test_file("p1000.lz4frame", g_packed, VECTOR_MAX);
     g_packed[6] ^= 1; // the header checksum covers the descriptor
     CN_CHECK(refused(test, IO_CODEC_LZ4_FRAME, UINT64_MAX, len, CN_ERR_IMPORT_CORRUPT, 7));
-    // A size field one too high in each length-carrying format.
+    // A size field one too high in each format that carries a length.
     len = io_test_file("p1000.snappy", g_packed, VECTOR_MAX);
     g_packed[0] = (uint8_t)(g_packed[0] + 1);
     CN_CHECK(refused(test, IO_CODEC_SNAPPY, UINT64_MAX, len, CN_ERR_IMPORT_CORRUPT, UINT64_MAX));
     len = io_test_file("p1000.lz4hadoop", g_packed, VECTOR_MAX);
     g_packed[3] = (uint8_t)(g_packed[3] + 1);
     CN_CHECK(refused(test, IO_CODEC_LZ4_HADOOP, UINT64_MAX, len, CN_ERR_IMPORT_CORRUPT, UINT64_MAX));
-    // Each zstd frame's content checksum and size: flip a bit of the last byte of the first frame's checksum.
+    // The content checksum and size of each zstd frame: flips a bit in the last byte of the first frame's checksum.
     len = io_test_file("p1000.zst", g_packed, VECTOR_MAX);
     uint32_t skip = 0;
     for (uint32_t i = 0; i + 4 < len; i++)
@@ -204,7 +205,8 @@ CN_TEST(u_io_codec_sizes)
 }
 
 /* Every zlib allocation goes through mem_tp_alloc, which refuses anything above one chunk slab, so a codec that runs
- * never asked for more; gzip written is zlib's own output for the stated parameters, which the generator reads back. */
+ * never asked for more. The gzip that is written is zlib's own output for the stated parameters, and the generator
+ * reads it back. */
 static void pieces_body(void *arg, uint32_t, int *failed)
 {
     struct io_test *test = arg;

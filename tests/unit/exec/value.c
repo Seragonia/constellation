@@ -44,7 +44,6 @@ static plan_ref null_v(void)
 }
 
 /* Appends a value as text: lists [a,b], maps {k:v}, - for null, t and f. */
-// NOLINTNEXTLINE(misc-no-recursion): test values nest a few levels
 static void text_of(const val_ref *value, char *out, size_t cap, size_t *len)
 {
     int n = 0;
@@ -134,7 +133,7 @@ static void lists_and_maps(int *failed)
     CN_CHECK(gives(expr(PLAN_EXPR_INDEX, 0, 2, none, two), "-") && gives(expr(PLAN_EXPR_INDEX, 0, 2, list, none), "-"));
     CN_CHECK(fails(expr(PLAN_EXPR_INDEX, 0, 2, list, exec_test_str(&fixture, "a")), CN_ERR_TYPE,
                    EXEC_DETAIL_INDEX_NOT_INTEGER));
-    // Slices: an absent bound is child 0; negative bounds count from the end and clamp.
+    // Slices: an absent bound is child 0. Negative bounds count from the end and clamp.
     CN_CHECK(
         gives(exec_test_expr(&fixture, PLAN_EXPR_SLICE, 0, 0, 0, 3, list, exec_test_int(&fixture, 1), minus), "[2,3]"));
     CN_CHECK(gives(exec_test_expr(&fixture, PLAN_EXPR_SLICE, 0, 0, 0, 3, list, (plan_ref)0, two), "[1,2]"));
@@ -155,7 +154,7 @@ static void lists_and_maps(int *failed)
     CN_CHECK(gives(expr(PLAN_EXPR_IN, 0, 2, none, ints(0, five)), "f") &&
              gives(expr(PLAN_EXPR_IN, 0, 2, two, none), "-"));
     CN_CHECK(fails(expr(PLAN_EXPR_IN, 0, 2, two, two), CN_ERR_TYPE, EXEC_DETAIL_OPERAND_TYPE));
-    // Maps: keys in byte order, the last of equal keys kept; .key and ['key'] read them.
+    // Maps: the keys are in byte order, and the last of equal keys is kept. .key and ['key'] read them.
     const plan_ref map = map3(pair("zeta", two), pair("alpha", list), pair("zeta", minus));
     CN_CHECK(gives(map, "{alpha:[1,2,3,4,5],zeta:-2}"));
     CN_CHECK(gives(prop("zeta", map), "-2") && gives(prop("beta", map), "-"));
@@ -213,7 +212,8 @@ static plan_ref unbound_on_miss(plan_ref case_ref)
     return case_ref;
 }
 
-/* + on two values that are not both numbers: lists append on either side, strings join, anything else is refused. */
+/* + on two values that are not both numbers: lists append on either side, strings join, and anything else is
+ * refused. */
 static void plus(int *failed)
 {
     const int64_t two[] = {1, 2};
@@ -313,7 +313,7 @@ static void quantifiers(int *failed)
     CN_CHECK(gives(expr(PLAN_EXPR_QUANTIFIER, PLAN_QUANT_SINGLE, 2, list, gt2), "t") &&
              gives(expr(PLAN_EXPR_QUANTIFIER, PLAN_QUANT_ALL, 2, ints(0, values), gt2), "t"));
     CN_CHECK(gives(expr(PLAN_EXPR_QUANTIFIER, PLAN_QUANT_ANY, 2, none, gt2), "-"));
-    // A null item leaves the answer unknown unless another decides it.
+    // A null item leaves the answer unknown unless another item decides it.
     const plan_ref with_null = exec_test_expr(&fixture, PLAN_EXPR_LIST, 0, 0, 0, 2, exec_test_int(&fixture, 3), none);
     CN_CHECK(gives(expr(PLAN_EXPR_QUANTIFIER, PLAN_QUANT_ALL, 2, with_null, gt2), "-") &&
              gives(expr(PLAN_EXPR_QUANTIFIER, PLAN_QUANT_ANY, 2, with_null, gt2), "t"));
@@ -334,7 +334,7 @@ static void quantifiers(int *failed)
     CN_CHECK(gives(expr(PLAN_EXPR_QUANTIFIER, PLAN_QUANT_NONE, 2, list,
                         expr(PLAN_EXPR_QUANTIFIER, PLAN_QUANT_ALL, 2, list, y_le_x)),
                    "f"));
-    // A body of 300 steps puts the loop's jumps across instruction blocks.
+    // A body of 300 steps puts the jumps of the loop across instruction blocks.
     plan_ref sum = local(0);
     for (uint32_t i = 0; i < 150; i++) sum = expr(PLAN_EXPR_ARITH, PLAN_ARITH_ADD, 2, sum, exec_test_int(&fixture, 1));
     const plan_ref long_body = expr(PLAN_EXPR_COMPARE, PLAN_CMP_EQ, 2, sum, exec_test_int(&fixture, 153));
@@ -409,7 +409,7 @@ static void elements(struct exec_batch *batch, int *failed)
     CN_CHECK(gives(prop("age", start), "41") && gives(prop("age", rel_col), "old") && gives(prop("age", end), "-"));
     CN_CHECK(gives(expr(PLAN_EXPR_INDEX, 0, 2, start, exec_test_str(&fixture, "age")), "41") &&
              gives(expr(PLAN_EXPR_INDEX, 0, 2, start, exec_test_str(&fixture, "nope")), "-"));
-    // A name the database lacks is looked up once, then again only after the statement interns a name.
+    // A name that the database lacks is looked up once, then again only after the statement interns a name.
     struct exec_expr compiled;
     val_ref value;
     CN_CHECK(exec_expr_open(&compiled, &fixture.ctx, prop("born", start)) == CN_OK);
@@ -425,7 +425,7 @@ static void elements(struct exec_batch *batch, int *failed)
                  value.u.i == 1984);
     CN_CHECK(store_dbl.name_finds == finds + 2);
     exec_expr_close(&compiled);
-    // Label tests: names, the wildcard, AND and NOT; a relationship answers with its type.
+    // Label tests: names, the wildcard, AND and NOT. A relationship answers with its type.
     const plan_ref is_person = expr(PLAN_EXPR_HAS_LABELS, 0, 2, start, label(FMT_NAME_LABEL, "Person"));
     const plan_ref m_any = expr(PLAN_EXPR_HAS_LABELS, 0, 2, end, expr(PLAN_EXPR_WILDCARD, 0, 0, 0, 0));
     const plan_ref not_both =
@@ -438,7 +438,7 @@ static void elements(struct exec_batch *batch, int *failed)
     CN_CHECK(gives(expr(PLAN_EXPR_HAS_LABELS, 0, 2, null_v(), label(FMT_NAME_LABEL, "Person")), "-"));
     CN_CHECK(fails(expr(PLAN_EXPR_HAS_LABELS, 0, 2, exec_test_int(&fixture, 1), label(FMT_NAME_LABEL, "Person")),
                    CN_ERR_TYPE, EXEC_DETAIL_OPERAND_TYPE));
-    // A deleted element's property or label read is an error, not null.
+    // Reading a property or a label of a deleted element is an error, not null.
     CN_CHECK(store_node_delete(nullptr, &wstate, nullptr, GRAPH, other, true) == CN_OK);
     CN_CHECK(fails(prop("age", end), CN_ERR_ENTITY_NOT_FOUND, EXEC_DETAIL_DELETED_ENTITY));
     CN_CHECK(fails(expr(PLAN_EXPR_HAS_LABELS, 0, 2, end, label(FMT_NAME_LABEL, "Person")), CN_ERR_ENTITY_NOT_FOUND,

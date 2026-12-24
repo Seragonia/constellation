@@ -26,7 +26,7 @@ void txn_index_insert(struct txn_mgr *mgr, struct txn *txn)
     *index_slot(mgr, i) = txn;
 }
 
-/* Linear probing with backward shift, so no tombstone ever fills the table. */
+/* linear probing, backwards shift (so no tombstone ever gets to fill the table); */
 void txn_index_remove(struct txn_mgr *mgr, uint64_t id)
 {
     uint32_t mask = mgr->index_slots - 1, hole = id_hash(id) & mask;
@@ -35,7 +35,7 @@ void txn_index_remove(struct txn_mgr *mgr, uint64_t id)
         struct txn *txn = *index_slot(mgr, i);
         if (txn == nullptr) break;
         uint32_t home = id_hash(txn->rw->id) & mask;
-        // Move t into the hole unless its home lies cyclically in (hole, i].
+        // Moves t into the hole unless its home lies cyclically in (hole, i].
         if (((i - home) & mask) >= ((i - hole) & mask)) {
             *index_slot(mgr, hole) = txn;
             hole = i;
@@ -49,19 +49,17 @@ static struct txn_cache_entry *cache_entry(struct txn_mgr *mgr, uint64_t id)
     return txn_array_at(&mgr->cache, (uint32_t)(id % mgr->cache.count));
 }
 
-void txn_cache_put(struct txn_mgr *mgr, uint64_t id, uint64_t csn, uint64_t nonce, uint8_t flags)
+void txn_cache_put(struct txn_mgr *mgr, uint64_t id, uint64_t csn)
 {
     struct txn_cache_entry *entry = cache_entry(mgr, id);
     uint32_t seq = atomic_load_explicit(&entry->seq, memory_order_relaxed);
-    // A fill that meets another writer is dropped: the cache is only a shortcut.
+    // A fill that meets another writer is dropped, since the cache is only a shortcut.
     if ((seq & 1) != 0 || !atomic_compare_exchange_strong_explicit(&entry->seq, &seq, seq + 1, memory_order_acquire,
                                                                    memory_order_relaxed))
         return;
     atomic_thread_fence(memory_order_release);
     atomic_store_explicit(&entry->txn_id, id, memory_order_relaxed);
     atomic_store_explicit(&entry->csn, csn, memory_order_relaxed);
-    atomic_store_explicit(&entry->nonce, nonce, memory_order_relaxed);
-    atomic_store_explicit(&entry->flags, flags, memory_order_relaxed);
     atomic_store_explicit(&entry->seq, seq + 2, memory_order_release);
 }
 
@@ -78,26 +76,21 @@ static bool cache_get(struct txn_mgr *mgr, uint64_t id, uint64_t *csn)
 
 void txn_suffix(uint8_t out[FMT_VERSION_SUFFIX_BYTES], uint64_t id, uint32_t stmt)
 {
-    base_wcursor wcur = {out, out + FMT_VERSION_SUFFIX_BYTES};
-    bool ok = base_wr_u64be(&wcur, ~id) && base_wr_u32be(&wcur, ~stmt);
-    CN_ASSERT(ok);
+    base_put_be64(out, ~id);
+    base_put_be32(out + 8, ~stmt);
 }
 
 void txn_suffix_read(const uint8_t *suffix, uint64_t *id, uint32_t *stmt)
 {
-    base_cursor rcur = {suffix, suffix + FMT_VERSION_SUFFIX_BYTES};
-    bool ok = base_rd_u64be(&rcur, id) && base_rd_u32be(&rcur, stmt);
-    CN_ASSERT(ok);
-    *id = ~*id;
-    *stmt = ~*stmt;
+    *id = ~base_be64(suffix);
+    *stmt = ~base_be32(suffix + 8);
 }
 
 void txn_status_key(uint8_t key[TXN_STATUS_KEY_BYTES], uint64_t id)
 {
-    base_wcursor wcur = {key, key + TXN_STATUS_KEY_BYTES};
-    bool ok =
-        base_wr_u8(&wcur, FMT_KS_STATUS >> 8) && base_wr_u8(&wcur, FMT_KS_STATUS & 0xFF) && base_wr_u64be(&wcur, id);
-    CN_ASSERT(ok);
+    key[0] = FMT_KS_STATUS >> 8;
+    key[1] = FMT_KS_STATUS & 0xFF;
+    base_put_be64(key + 2, id);
 }
 
 void txn_status_row(uint8_t key[TXN_STATUS_KEY_BYTES], uint8_t val[FMT_STATUS_ROW_BYTES], uint64_t id,
@@ -109,7 +102,39 @@ void txn_status_row(uint8_t key[TXN_STATUS_KEY_BYTES], uint8_t val[FMT_STATUS_RO
     CN_ASSERT(ok);
 }
 
-/* Registered writers always use the live meta tree. */
+cn_status txn_delta_walk_step(struct txn_mgr *mgr, struct txn_delta_walk *walk, bool *done)
+{
+    enum : uint32_t { STEP_ENTRIES = 4096 };
+    const struct txn_env *env = mgr->env;
+    // A later writer has a greater id than those active now, so what it installs behind the walk changes nothing.
+    uint64_t bound = 0;
+    if (walk->oldest == 0) txn_ckpt_capture(mgr, &bound, &walk->oldest);
+    bt_cursor cur;
+    cn_status status = bt_seek(&cur, env->pool, env->sm, &mgr->delta, (cn_slice){walk->key, walk->len},
+                               walk->len == 0 ? BT_GE : BT_GT);
+    for (uint32_t i = 0; status == CN_OK && i < STEP_ENTRIES; i++) {
+        cn_slice key, val;
+        bool lob = false;
+        status = bt_entry(&cur, &key, &val, &lob);
+        if (status == CN_OK && (key.len < 2 + FMT_VERSION_SUFFIX_BYTES || key.len > sizeof walk->key))
+            status = CN_ERR_CORRUPT_PAGE;
+        if (status != CN_OK) break;
+        uint64_t writer = 0;
+        uint32_t stmt = 0;
+        txn_suffix_read(key.ptr + key.len - FMT_VERSION_SUFFIX_BYTES, &writer, &stmt);
+        if (writer < walk->oldest) walk->oldest = writer;
+        if (i + 1 == STEP_ENTRIES) {
+            memcpy(walk->key, key.ptr, key.len);
+            walk->len = (uint32_t)key.len;
+        }
+        status = bt_next(&cur);
+    }
+    bt_cursor_close(&cur);
+    *done = status == CN_EOF;
+    return *done ? CN_OK : status;
+}
+
+/* registered writers always use live meta tree; */
 static const bt_tree *status_tree(struct txn *txn)
 {
     const struct txn_env *env = txn->mgr->env;
@@ -149,9 +174,8 @@ static cn_status status_row(struct txn *txn, uint64_t id, bool guarded, struct t
             status = CN_ERR_CORRUPT_PAGE;
         if (status == CN_OK) {
             bool outcome_only = (row.flags & FMT_STATUS_OUTCOME_ONLY) != 0;
-            *out = (struct txn_status){
-                .csn = row.csn, .state = outcome_only ? TXN_ABORTED : TXN_COMMITTED, .flags = row.flags};
-            if (!outcome_only) txn_cache_put(txn->mgr, id, row.csn, row.nonce, row.flags);
+            *out = (struct txn_status){.csn = row.csn, .state = outcome_only ? TXN_ABORTED : TXN_COMMITTED};
+            if (!outcome_only) txn_cache_put(txn->mgr, id, row.csn);
         }
     }
     bt_cursor_close(&cur);
@@ -204,11 +228,11 @@ cn_status txn_miss_wait(struct txn *txn, bt_cursor *cur)
     uint64_t id = txn->miss_id;
     txn->miss_id = 0;
     struct txn_status outcome;
-    // A status lookup that missed closed its own cursor; otherwise cur named the page.
+    // A status lookup that missed closed its own cursor. Otherwise cur named the page.
     return id != 0 ? txn_status_get(txn, id, false, &outcome) : bt_miss_wait(cur);
 }
 
-/* Another transaction's version the caller cannot install over: active, committing, or committed after S. */
+/* another version of a transaction which the caller cannot install over (active, committing or committed since S); */
 static bool blocks(const struct txn *txn, const struct txn_status *outcome)
 {
     return outcome->state == TXN_ACTIVE || outcome->state == TXN_COMMITTING ||
@@ -228,10 +252,10 @@ static cn_status install_check(struct txn *txn, bt_cursor *miss, cn_slice key, b
     const struct txn_rw *part = txn->rw;
     bt_tree *delta = &txn->mgr->delta;
     bool same = false;
-    cn_status status = resume ? bt_seek_from(miss, key, BT_GE, &same)
-                              : bt_guard_seek(miss, env->pool, env->sm, delta, key);
+    cn_status status =
+        resume ? bt_seek_from(miss, key, BT_GE, &same) : bt_guard_seek(miss, env->pool, env->sm, delta, key);
     if (next && status == CN_EOF) return CN_EOF;
-    // An all-aborted group can exhaust the cursor. Bound this check by its starting leaf even then.
+    // A group whose versions are all aborted can exhaust the cursor. Even then, bound this check by its starting leaf.
     if (first_leaf) *first_leaf = bt_cursor_leaf(miss);
     for (; status == CN_OK; status = bt_group_next(miss, key)) {
         cn_slice entry_key, entry_val;
@@ -272,7 +296,7 @@ cn_status txn_install_leaf(struct txn *txn, struct sm_edit *edit, bt_cursor *mis
         if (full.len < 2 + FMT_VERSION_SUFFIX_BYTES || full.len > FMT_KEY_MAX + FMT_VERSION_SUFFIX_BYTES)
             return CN_ERR_ARGUMENT;
     }
-    // All keys stay guarded. A lower bound past several logical keys proves the whole gap empty.
+    // All keys stay guarded. A lower bound past several logical keys proves that the whole gap is empty.
     cn_slice next = {0};
     uint64_t leaf = 0;
     for (uint32_t i = 0; i < count; i++) {
@@ -306,7 +330,7 @@ cn_status txn_install(struct txn *txn, struct sm_edit *edit, bt_cursor *miss, cn
     uint8_t full[FMT_KEY_MAX + FMT_VERSION_SUFFIX_BYTES];
     memcpy(full, key.ptr, key.len);
     // A sum keeps one running entry per transaction, under statement 0 as replay writes it, so a read of the counter
-    // walks one entry per transaction, not one per statement.
+    // walks one entry per transaction and not one per statement.
     const bool sum = (bt_flags & BT_PUT_ADD) != 0;
     txn_suffix(full + key.len, part->id, sum ? 0 : txn->stmt);
     cn_slice versioned = {full, key.len + FMT_VERSION_SUFFIX_BYTES};

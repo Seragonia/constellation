@@ -1,6 +1,6 @@
-/* MATCH and patterns, and the sub-plans of EXISTS, COUNT, COLLECT, pattern predicates and pattern comprehensions.
- * A pattern is walked once to place its operators and columns; its inline properties and WHERE parts then bind as
- * expressions, one frame each, into the pattern's predicate. */
+/* MATCH and patterns, and the sub-plans of EXISTS, COUNT, COLLECT, pattern predicates and pattern comprehensions. A
+ * pattern is walked once to place its operators and columns. Its inline properties and WHERE parts are then bound as
+ * expressions, one frame each, into the predicate of the pattern. */
 #include "cy_bind.h"
 
 #include <string.h>
@@ -63,7 +63,7 @@ static cn_status and_predicate(struct cy_bind *bind, struct cy_bind_frame *frame
     return cy_and(bind, frame->out, predicate, &frame->out);
 }
 
-/* Inline properties: a map literal; a parameter is refused in MATCH and MERGE. */
+/* Inline properties: a map literal. A parameter is refused in MATCH and MERGE. */
 static cn_status props_check(struct cy_bind *bind, plan_ref props)
 {
     struct lang_ast node;
@@ -89,14 +89,14 @@ static cn_status in_list(struct cy_bind *bind, plan_ref list, uint64_t item, boo
 
 static bool kind_fits(const struct cy_var *var, uint8_t kind)
 {
-    if (var->kind == kind || kind == BIND_KIND_ANY) return true;
+    if (var->kind == kind) return true;
     if (var->kind != BIND_KIND_VALUE) return false;
     uint32_t tags = var->type.tags & ~CY_NULL;
     return var->type.tags == CY_ANY || tags == 0 || tags == cy_kind_type(kind).tags;
 }
 
-/* An element's variable: found bound (*col its column), or absent (*found false). A variable of another kind
- * conflicts; in a pattern predicate a new named variable is undefined. */
+/* An element's variable: found bound (*col is its column) or absent (*found is false). A variable of another kind is a
+ * conflict; in a pattern predicate, a new named variable is undefined. */
 static cn_status element_var(struct walk *walk, plan_ref var_ref, uint8_t kind, struct cy_var *var, bool *found)
 {
     struct cy_bind *bind = walk->bind;
@@ -120,15 +120,15 @@ static cn_status declare_var(struct cy_bind *bind, plan_ref var_ref, uint8_t kin
     struct lang_ast node;
     if (var_ref == 0) return CN_OK;
     CN_TRY(cy_ast(bind, var_ref, &node));
-    return cy_declare(bind, &node, kind, type, col, nullptr);
+    return cy_declare(bind, &node, kind, type, col);
 }
 
 struct swalk;
 static cn_status end_tests(struct swalk *walker, plan_ref labels, plan_ref props, plan_ref where, uint32_t col,
                            bool props_below, bool where_below);
 
-/* A node: its column, scanned when it starts the path unbound; its labels a predicate otherwise. The last node of a
- * search has its tests in the search, its properties too unless props_below moves them below it. */
+/* A node: its column, scanned when the node starts the path unbound; otherwise its labels become a predicate. The last
+ * node of a search has its tests in the search, and its properties too unless props_below moves them below it. */
 static cn_status node_element(struct walk *walk, plan_ref ref, bool first, uint32_t *col, bool *bound,
                               struct swalk *search, bool props_below, bool where_below)
 {
@@ -196,7 +196,7 @@ static cn_status list_concat(struct cy_bind *bind, plan_ref *out, plan_ref list)
     return CN_OK;
 }
 
-/* The bounds of a variable length: plain * is one or more. */
+/* The bounds of a variable length: plain * means one or more. */
 static cn_status length_bounds(struct cy_bind *bind, plan_ref range_ref, int64_t *lower, int64_t *upper)
 {
     struct lang_ast range;
@@ -215,8 +215,8 @@ static cn_status length_bounds(struct cy_bind *bind, plan_ref range_ref, int64_t
     return CN_OK;
 }
 
-/* The PathSearch mode: the GQL path mode the selector carries, else TRAIL; under REPEATABLE ELEMENTS no mode is WALK,
- * and otherwise WALK is TRAIL, since the match's relationships differ anyway. */
+/* The PathSearch mode: the GQL path mode that the selector carries, else TRAIL. Under REPEATABLE ELEMENTS, no mode
+ * means WALK. Otherwise WALK means TRAIL, because the relationships of the match differ anyway. */
 static cn_status path_mode(struct walk *walk, plan_ref selector, uint8_t *mode)
 {
     struct lang_ast sel = {0};
@@ -234,8 +234,8 @@ static cn_status endless_walk(struct cy_bind *bind, uint64_t pos)
                    "an unbounded quantifier under REPEATABLE ELEMENTS needs a selector or a path mode other than WALK");
 }
 
-/* A variable-length relationship: a chain automaton whose states count the hops, accepting from lower to upper; an
- * unbounded length loops on its last state. */
+/* Variable length relationship: one move, which repeats on its state between the hop bounds when it may be taken more
+ * than once. */
 static cn_status var_length(struct walk *walk, const struct lang_ast *rel, uint32_t from, uint32_t dest, bool to_bound,
                             uint32_t rel_col, plan_ref *transition)
 {
@@ -257,29 +257,20 @@ static cn_status var_length(struct walk *walk, const struct lang_ast *rel, uint3
     if (search.mode == PLAN_PATH_WALK && upper < 0) return endless_walk(bind, rel->offset);
     if (!(walk->mode & CY_PF_REPEATABLE))
         CN_TRY(list_concat(bind, &search.bound_rels, walk->frame->keep[1])); // later relationships join keep[1]
-    uint64_t last = upper < 0 ? (uint64_t)(lower > 0 ? lower : 1) : (uint64_t)upper;
-    if (last > 1) {
+    const bool repeats = upper < 0 || upper > 1;
+    if (repeats) {
         search.min_hops = (uint64_t)lower;
         search.max_hops = upper < 0 ? 0 : (uint64_t)upper;
-        lower = 0;
-        upper = -1;
-        last = 0;
+        lower = upper = 0;
     }
     *transition = 0;
-    for (uint64_t state = 0; state < last || (upper < 0 && state == last); state++) {
-        uint64_t next = state < last ? state + 1 : state;
-        struct plan_path_transition step = {.from_state = (uint32_t)state,
-                                            .to_state = (uint32_t)next,
-                                            .direction = direction_of(rel->op),
-                                            .rel_binding = 1,
-                                            .types = types_expr};
-        plan_ref ref = 0;
-        CN_TRY(cy_new(bind, &step, sizeof step, &ref));
-        CN_TRY(cy_append(bind, &search.transitions, ref));
-        if (*transition == 0) *transition = ref;
+    if (repeats || upper == 1) {
+        struct plan_path_transition step = {
+            .to_state = repeats ? 0u : 1u, .direction = direction_of(rel->op), .rel_binding = 1, .types = types_expr};
+        CN_TRY(cy_new(bind, &step, sizeof step, transition));
+        CN_TRY(cy_append(bind, &search.transitions, *transition));
     }
-    for (uint64_t state = (uint64_t)(lower > 0 ? lower : 0); state <= last; state++)
-        CN_TRY(cy_append(bind, &search.accepting, state));
+    for (int64_t state = lower; state <= upper; state++) CN_TRY(cy_append(bind, &search.accepting, (uint64_t)state));
     CN_TRY(cy_append(bind, &search.bindings, rel_col));
     CN_TRY(cy_source(bind, &input));
     CN_TRY(cy_node(bind, PLAN_OP_PATH_SEARCH, input, &search, sizeof search, &bind->ctx.plan));
@@ -350,7 +341,7 @@ static cn_status rel_element(struct walk *walk, plan_ref ref, uint32_t from, pla
     return pend(bind, walk->frame, PEND_WHERE, where, 0, 0);
 }
 
-/* A path variable: a registry call over the path's elements, in a column of its own. */
+/* A path variable: a registry call over the elements of the path, in a column of its own. */
 cn_status cy_path_value(struct cy_bind *bind, plan_ref var_ref, plan_ref cols, uint64_t pos)
 {
     uint64_t count = 0;
@@ -364,7 +355,7 @@ cn_status cy_path_value(struct cy_bind *bind, plan_ref var_ref, plan_ref cols, u
         CN_TRY(cy_column(bind, (uint32_t)col, &column));
         CN_TRY(cy_expr_add(bind, args[0], column));
     }
-    CN_TRY(cy_call(bind, pos, "path", args, 1, true, &call));
+    CN_TRY(cy_call(bind, pos, "path", args, 1, &call));
     CN_TRY(cy_append(bind, &items, call));
     uint32_t col = bind->ctx.n_cols;
     CN_TRY(cy_project(bind, items, true, col + 1));
@@ -373,9 +364,9 @@ cn_status cy_path_value(struct cy_bind *bind, plan_ref var_ref, plan_ref cols, u
 
 /* Searches */
 
-/* A path with a selector or a quantified part is one PathSearch from its first node to its last. The walk lays the
- * elements in between out as a template in path order, with T_OPEN and T_CLOSE around each quantified part; the
- * automaton is built from it once the element tests are bound. */
+/* A path with a selector or a quantified part is one PathSearch from its first node to its last. The walk lays out the
+ * elements in between as a template in path order, with T_OPEN and T_CLOSE around each quantified part. The automaton
+ * is built from the template once the element tests are bound. */
 enum : uint8_t { T_NODE = 1, T_REL, T_OPEN, T_CLOSE };
 struct cy_telem {
     uint8_t kind;
@@ -416,7 +407,8 @@ struct swalk {
     bool unbounded;   /* a group repeats without an upper bound */
 };
 
-/* A search path's names: those it declares (its elements' and its own variable) and those it reads elsewhere. */
+/* The names of a search path: those it declares (the variables of its elements and its own) and those it reads
+ * elsewhere. */
 struct snames {
     plan_ref path;
     plan_ref declared;
@@ -459,7 +451,8 @@ static cn_status names_step(struct cy_bind *bind, struct pc_stack *todo, const s
     return CN_OK;
 }
 
-/* The names under out->path: with decl, as a path that declares its elements' names; else as an expression. */
+/* The names under out->path: with decl, read as a path that declares the names of its elements, else as an
+ * expression. */
 static cn_status path_names(struct cy_bind *bind, struct snames *out, uint64_t decl)
 {
     struct pc_stack todo;
@@ -507,7 +500,6 @@ struct quant {
     plan_ref var;
     plan_ref body;
     uint8_t elem;
-    bool negate;
 };
 
 static bool name_is(const char *text, size_t len, const char *want)
@@ -556,7 +548,6 @@ static cn_status quant_form(struct cy_bind *bind, plan_ref ref, bool *is, struct
     CN_TRY(cy_ast(bind, var_ref, &var));
     CN_TRY(cy_name(bind, &var, 0, &q->var));
     q->ast = ref;
-    q->negate = node.op == CY_KW_NONE;
     *is = true;
     return CN_OK;
 }
@@ -608,7 +599,7 @@ static cn_status quant_route(struct cy_bind *bind, const struct quant *q, plan_r
     return CN_OK;
 }
 
-/* A test reading a search walked after this one: a selection cannot depend on another, and without one the test
+/* A test that reads a search walked after this one. A selection cannot depend on another; without a selection, the test
  * filters after the pattern, as it would after both searches. */
 static cn_status reads_later(struct swalk *walker, uint8_t kind, plan_ref ast, uint32_t col, plan_ref target,
                              bool *done)
@@ -706,7 +697,7 @@ static cn_status test_pend(struct swalk *walker, plan_ref test)
     return elem_pend(walker, &q);
 }
 
-/* The element of the template that binds col, at UINT32_MAX when none. */
+/* The element of the template that binds col; UINT32_MAX when there is none. */
 static cn_status telem_of_col(struct cy_bind *bind, plan_ref elems, uint64_t col, uint32_t *idx, struct cy_telem *out)
 {
     uint64_t count = 0;
@@ -734,7 +725,7 @@ static cn_status telem_of_ref(struct cy_bind *bind, plan_ref elems, plan_ref tar
     return CN_OK;
 }
 
-/* Whether group inner (1 + the index of its T_OPEN) lies inside group outer. */
+/* Whether group inner (1 plus its T_OPEN index) is inside group outer. */
 static cn_status group_inside(struct cy_bind *bind, plan_ref elems, uint32_t inner, uint32_t outer, bool *inside)
 {
     *inside = false;
@@ -748,7 +739,8 @@ static cn_status group_inside(struct cy_bind *bind, plan_ref elems, uint32_t inn
     return CN_OK;
 }
 
-/* A quantifier's repetitions: + is one or more, * any number, {m,n} with m 0 and n unbounded when left out. */
+/* The repetitions of a quantifier: + means one or more and * any number. In {m,n}, an omitted m is 0 and an omitted n
+ * is unbounded. */
 static cn_status group_bounds(struct cy_bind *bind, plan_ref range_ref, int64_t *lower, int64_t *upper)
 {
     struct lang_ast range;
@@ -767,8 +759,8 @@ static cn_status group_bounds(struct cy_bind *bind, plan_ref range_ref, int64_t 
     return CN_OK;
 }
 
-/* A group nested in another, and the group around it, take the positions where their repetitions start, so that a
- * test can tell which repetition of one holds a repetition of the other. */
+/* A group nested in another, and the group around it, record the positions where their repetitions start, so that a
+ * test can tell which repetition of one holds a given repetition of the other. */
 static cn_status group_mark(struct swalk *walker, uint32_t group)
 {
     struct cy_bind *bind = walker->walk->bind;
@@ -806,8 +798,8 @@ static cn_status close_group(struct swalk *walker, uint32_t open)
     return cy_write(bind, ref, &tel, sizeof tel);
 }
 
-/* A node or relationship of the template: a test on its move and, when named, a binding. A variable the search binds
- * already gets a binding of its own, equal to the first at the end. */
+/* A node or relationship of the template: a test on its move and, when it is named, a binding. A variable that the
+ * search already binds gets another binding, which must equal the first at the end. */
 static cn_status search_element(struct swalk *walker, plan_ref ref, uint32_t group)
 {
     struct walk *walk = walker->walk;
@@ -885,7 +877,7 @@ static cn_status search_element(struct swalk *walker, plan_ref ref, uint32_t gro
     return pend_search(walker, PEND_SEARCH_WHERE, where, 0, telem_ref);
 }
 
-/* A relationship of the template, inside a group for its quantifier and one for its variable length. */
+/* A relationship of the template, inside one group for its quantifier and one for its variable length. */
 static cn_status search_rel(struct swalk *walker, plan_ref ref, uint32_t group, plan_ref quantifier)
 {
     struct cy_bind *bind = walker->walk->bind;
@@ -911,8 +903,8 @@ static cn_status search_rel(struct swalk *walker, plan_ref ref, uint32_t group, 
     return CN_OK;
 }
 
-/* Where the template walk stands: a path's children [i, end), in the group open - 1 (0: none, for the path itself
- * or a parenthesized part without quantifier), its elements in group. */
+/* The position of the template walk: the children [i, end) of a path, in the group open - 1 (0 means none, for the path
+ * itself or a parenthesized part without a quantifier), with its elements in group. */
 struct tcur {
     plan_ref path;
     uint64_t i;
@@ -997,7 +989,7 @@ static cn_status selector_of(struct cy_bind *bind, plan_ref selector, uint8_t *o
     return CN_OK;
 }
 
-/* The uses of the variable name under from, the declaration among them. */
+/* The number of uses of the variable name under from, including its declaration. */
 static cn_status name_uses(struct cy_bind *bind, plan_ref from, plan_ref name, uint64_t *count)
 {
     struct pc_stack todo;
@@ -1025,8 +1017,8 @@ static cn_status name_uses(struct cy_bind *bind, plan_ref from, plan_ref name, u
     pc_stack_close(&todo);
     return status == CN_EOF ? CN_OK : status;
 }
-/* Whether a path variable is read: used in the statement other than as its declaration, and other than inside the
- * quantifier tests that moved onto the search. A path with no variable is not read. */
+/* Whether a path variable is read, meaning used in the statement other than as its declaration and other than inside
+ * the quantifier tests that moved onto the search. A path without a variable is not read. */
 static cn_status path_read(struct walk *walk, const struct lang_ast *path, plan_ref var_ref, bool *read)
 {
     struct cy_bind *bind = walk->bind;
@@ -1059,7 +1051,7 @@ static cn_status path_read(struct walk *walk, const struct lang_ast *path, plan_
     return CN_OK;
 }
 
-/* Binds a property of a search's start or bound end, from its inline map, into the Filter below the search. */
+/* Binds a property from the inline map of a search's start or bound end into the Filter below the search. */
 static cn_status props_pend(struct swalk *walker, plan_ref props, uint32_t col, plan_ref filter)
 {
     struct cy_bind *bind = walker->walk->bind;
@@ -1123,8 +1115,8 @@ static cn_status start_pend(struct swalk *walker, plan_ref list, plan_ref filter
     return CN_OK;
 }
 
-/* Whether an inline WHERE of a search's node reads that node and nothing another element of the statement's searches
- * declares, so it can go below the search. */
+/* Whether an inline WHERE of a search's node reads that node and nothing that another element of the statement's
+ * searches declares, so that it can go below the search. */
 static cn_status node_where_below(struct walk *walk, plan_ref where, plan_ref name, bool *below)
 {
     struct cy_bind *bind = walk->bind;
@@ -1160,7 +1152,7 @@ static cn_status node_where_below(struct walk *walk, plan_ref where, plan_ref na
     return CN_OK;
 }
 
-/* An inline WHERE of a search's node, bound into the Filter below the search, as a start conjunct is. */
+/* An inline WHERE of a search's node, bound into the Filter below the search as a start conjunct is. */
 static cn_status where_pend(struct swalk *walker, plan_ref where, plan_ref filter)
 {
     struct cy_bind *bind = walker->walk->bind;
@@ -1247,10 +1239,8 @@ static cn_status search_walk(struct walk *walk, plan_ref path_ref, const struct 
         CN_TRY(cy_effect(bind, bind->ctx.plan, false, PLAN_EFFECT_NODE_EXISTENCE));
     }
     if (after != 0 || start_props != 0 || start_where_below) CN_TRY(start_filter_node(bind, &after_filter));
-    struct plan_path_search search = {.graph = bind->graph,
-                                      .from_col = walker.srch.from_col,
-                                      .path_col = PLAN_COL_NONE,
-                                      .uniq_scope = walk->uniq};
+    struct plan_path_search search = {
+        .graph = bind->graph, .from_col = walker.srch.from_col, .path_col = PLAN_COL_NONE, .uniq_scope = walk->uniq};
     CN_TRY(path_mode(walk, selector, &search.mode));
     if (!(walk->mode & CY_PF_REPEATABLE)) CN_TRY(list_concat(bind, &search.bound_rels, walk->frame->keep[1]));
     walker.srch.first_col = bind->ctx.n_cols;
@@ -1317,7 +1307,7 @@ static cn_status search_walk(struct walk *walk, plan_ref path_ref, const struct 
 
 /* Automaton */
 
-/* A group being unrolled: its next copy, the state its optional copies skip to, the state its loop returns to. */
+/* A group being unrolled: its next copy, the state its optional copies skip to, and the state its loop returns to. */
 struct gframe {
     uint32_t open;
     uint32_t close;
@@ -1366,7 +1356,7 @@ static cn_status move_add(struct abuild *bld, uint32_t dest, const struct cy_tel
     return CN_OK;
 }
 
-/* A copy of the group b->g starts with the move that takes its position when the group has one (group_mark). */
+/* A copy of the group b->g starts with the move that takes its position, when the group has one (group_mark). */
 static cn_status copy_start(struct abuild *bld)
 {
     struct cy_telem open;
@@ -1378,8 +1368,8 @@ static cn_status copy_start(struct abuild *bld)
     return move_add(bld, bld->n_states++, &mark);
 }
 
-/* Starts the next copy of the group b->g, or leaves it: lower copies, then optional ones that may skip to the end,
- * or one that loops for no upper bound. */
+/* Starts the next copy of the group b->g, or leaves the group. The lower copies come first, then optional ones that may
+ * skip to the end, or one that loops when there is no upper bound. */
 static cn_status group_next(struct abuild *bld)
 {
     struct gframe *grp = &bld->grp;
@@ -1409,7 +1399,7 @@ static cn_status automaton_step(struct abuild *bld)
     plan_ref ref = 0;
     CN_TRY(telem_get(bld->bind, bld->srch->elems, bld->i, &ref, &tel));
     if (tel.kind == T_OPEN) {
-        // A single repeated hop can count distance in the search instead of allocating a state per hop.
+        // A single repeated hop can count the distance in the search instead of allocating a state for each hop.
         if (bld->i == 0 && tel.close == 2 && (tel.upper > 1 || tel.lower > 1)) {
             uint64_t count = 0;
             CN_TRY(plan_list_count(bld->bind->arena, bld->srch->elems, &count));
@@ -1439,7 +1429,7 @@ static cn_status automaton_step(struct abuild *bld)
     return move_add(bld, bld->n_states++, &tel);
 }
 
-/* The home group of a test of target, an element or a group of the template (0: none). */
+/* The home group of a test of target, which is an element or a group of the template (0: none). */
 static cn_status home_group(struct cy_bind *bind, plan_ref elems, plan_ref target, uint32_t *home_at,
                             struct cy_telem *home, uint32_t *group)
 {
@@ -1450,8 +1440,8 @@ static cn_status home_group(struct cy_bind *bind, plan_ref elems, plan_ref targe
     return CN_OK;
 }
 
-/* Types the group variables for a test of target: in its group and the groups around it each is its current element,
- * elsewhere (and after the search, target 0) the list of its elements in path order. */
+/* Types the group variables for a test of target. In its group and the groups around it, each variable is its current
+ * element. Elsewhere, and after the search (target 0), it is the list of its elements in path order. */
 static cn_status search_types(struct cy_bind *bind, plan_ref search_ref, plan_ref target)
 {
     struct cy_search srch;
@@ -1479,7 +1469,7 @@ static cn_status search_types(struct cy_bind *bind, plan_ref search_ref, plan_re
     return CN_OK;
 }
 
-/* The variables a search declares, between its tests' locals and its columns. */
+/* Moves the variables that a search declares between the locals of its tests and its columns. */
 static cn_status search_vars(struct cy_bind *bind, const struct cy_search *srch, bool to_locals)
 {
     uint64_t count = 0;
@@ -1499,8 +1489,8 @@ static cn_status search_vars(struct cy_bind *bind, const struct cy_search *srch,
     return CN_OK;
 }
 
-/* While a search's tests bind, the variables it declares are locals and the row ends before them, so a subquery in a
- * test runs inline in the search with the input row and imports the elements it reads. */
+/* While a search's tests are bound, the variables it declares are locals and the row ends before them. A subquery in a
+ * test therefore runs inline in the search with the input row, and imports the elements it reads. */
 static cn_status tests_open(struct cy_bind *bind, plan_ref search_ref)
 {
     struct cy_search srch;
@@ -1516,7 +1506,7 @@ static cn_status tests_open(struct cy_bind *bind, plan_ref search_ref)
     return cy_write(bind, search_ref, &srch, sizeof srch);
 }
 
-/* The tests are bound: the variables are columns again, and the inline sub-plans follow the search's input. */
+/* The tests are bound: the variables are columns again, and the inline sub-plans follow the input of the search. */
 static cn_status tests_close(struct cy_bind *bind, struct cy_search *srch)
 {
     uint64_t count = 0;
@@ -1573,14 +1563,14 @@ static cn_status search_finish(struct cy_bind *bind, plan_ref search_ref)
 /* Routing the tests */
 
 /* What an expression reads of a search: its template columns, its end node or path (late), columns after it, a
- * subquery, its first node. */
+ * subquery, and its first node. */
 struct reads {
     plan_ref cols;
     bool late;
     bool after; /* a search walked after it */
 };
 
-/* Queues the children of expr, an inline subquery's values among them. */
+/* Queues the children of expr, including the values of an inline subquery. */
 static cn_status queue_children(struct cy_bind *bind, const struct plan_expr *expr, plan_ref *queue, uint64_t *count)
 {
     for (uint32_t j = 0; j < expr->child_count; j++) {
@@ -1613,10 +1603,10 @@ static cn_status reads_of(struct cy_bind *bind, plan_ref root, const struct cy_s
     return CN_OK;
 }
 
-/* Rewrites the expression under root in place: columns from[k] read to[k]; with wrap, the expression moves into a
- * quantifier over the local at slot, the locals at slot and above moving one deeper, and the columns of the group read
- * their element at the index the local gives; with record_cols, the local is a record: the index, then the value of
- * each of record_cols. */
+/* Rewrites the expression under root in place: columns from[k] become to[k]. With wrap, the expression moves into a
+ * quantifier over the local at slot: the locals at slot and above move one deeper, and the columns of the group read
+ * their element at the index that the local gives. With record_cols, the local is a record: the index, then the value
+ * of each of record_cols. */
 struct remap {
     uint32_t from[3];
     uint32_t to[3];
@@ -1693,9 +1683,9 @@ static uint32_t marker_of(const struct cy_telem *tel)
     return tel->kind == T_REL ? PLAN_PATH_COL_REL : PLAN_PATH_COL_TO;
 }
 
-/* The move that can test an expression of the template element at home that reads the template columns cols: home's
- * own when it reads no other element, else a relationship of home's group whose ends are the others (*at UINT32_MAX
- * when none). */
+/* The move that can test an expression of the template element at home that reads the template columns cols: home's own
+ * move when it reads no other element, else a relationship of home's group whose ends are the other elements (*at is
+ * UINT32_MAX when there is none). */
 static cn_status one_move(struct cy_bind *bind, const struct cy_search *srch, uint32_t home_at, plan_ref cols,
                           uint32_t *idx, struct remap *map)
 {
@@ -1733,9 +1723,9 @@ static cn_status one_move(struct cy_bind *bind, const struct cy_search *srch, ui
     return CN_OK;
 }
 
-/* A test of a group that reads none of its elements holds vacuously when the group repeats zero times: *col gets a
- * list of the group to count them, its positions when it holds only other groups, or *once is set when the group
- * repeats at least once. */
+/* A test of a group that reads none of its elements holds vacuously when the group repeats zero times. *col gets a list
+ * of the group to count the repetitions, which is its positions when it holds only other groups; or *once is set when
+ * the group repeats at least once. */
 static cn_status group_list(struct cy_bind *bind, plan_ref elems, uint32_t group, uint64_t *col, bool *once)
 {
     struct cy_telem tel;
@@ -1759,11 +1749,11 @@ static cn_status indices(struct cy_bind *bind, uint64_t pos, uint32_t col, plan_
 {
     plan_ref args[2] = {0}, list = 0, size = 0, one = 0;
     CN_TRY(cy_column(bind, col, &list));
-    CN_TRY(cy_call(bind, pos, "size", &list, 1, true, &size));
+    CN_TRY(cy_call(bind, pos, "size", &list, 1, &size));
     CN_TRY(cy_int(bind, 1, &one));
     CN_TRY(cy_int(bind, 0, &args[0]));
     CN_TRY(cy_expr2(bind, PLAN_EXPR_ARITH, PLAN_ARITH_SUB, size, one, &args[1]));
-    return cy_call(bind, pos, "range", args, 2, true, out);
+    return cy_call(bind, pos, "range", args, 2, out);
 }
 
 static cn_status list_of(struct cy_bind *bind, plan_ref list, plan_ref filter, plan_ref value, plan_ref *out)
@@ -1774,7 +1764,7 @@ static cn_status list_of(struct cy_bind *bind, plan_ref list, plan_ref filter, p
     return cy_expr_add(bind, *out, value);
 }
 
-/* The element of the list in col at the index the local at slot gives. */
+/* The element of the list in col at the index given by the local at slot. */
 static cn_status at_local(struct cy_bind *bind, uint32_t col, uint32_t slot, plan_ref *out)
 {
     plan_ref list = 0, local = 0;
@@ -1784,7 +1774,7 @@ static cn_status at_local(struct cy_bind *bind, uint32_t col, uint32_t slot, pla
 }
 
 /* Which repetition of the group whose starts are in marks holds the position at: size([q IN marks WHERE q < at]) - 1,
- * q the local at slot. */
+ * where q is the local at slot. */
 static cn_status rep_of(struct cy_bind *bind, uint64_t pos, uint32_t marks, plan_ref at, uint32_t slot, plan_ref *out)
 {
     plan_ref list = 0, local = 0, test = 0, before = 0, size = 0, one = 0;
@@ -1792,7 +1782,7 @@ static cn_status rep_of(struct cy_bind *bind, uint64_t pos, uint32_t marks, plan
     CN_TRY(cy_expr_new(bind, PLAN_EXPR_LOCAL, 0, slot, 0, &local));
     CN_TRY(cy_expr2(bind, PLAN_EXPR_COMPARE, PLAN_CMP_LT, local, at, &test));
     CN_TRY(list_of(bind, list, test, 0, &before));
-    CN_TRY(cy_call(bind, pos, "size", &before, 1, true, &size));
+    CN_TRY(cy_call(bind, pos, "size", &before, 1, &size));
     CN_TRY(cy_int(bind, 1, &one));
     return cy_expr2(bind, PLAN_EXPR_ARITH, PLAN_ARITH_SUB, size, one, out);
 }
@@ -1841,7 +1831,7 @@ static cn_status nest_value(struct cy_bind *bind, uint64_t pos, plan_ref telems,
     return list_of(bind, reps, test, value, out);
 }
 
-/* The innermost group around both a and b, a itself when b lies in it; 0 for none. */
+/* The innermost group around both a and b; a itself when b lies in it, and 0 when there is none. */
 static cn_status common_group(struct cy_bind *bind, plan_ref elems, uint32_t a, uint32_t b, uint32_t *out)
 {
     bool inside = false;
@@ -1857,10 +1847,10 @@ static cn_status common_group(struct cy_bind *bind, plan_ref elems, uint32_t a, 
     return CN_OK;
 }
 
-/* A test inside a group whose elements are not all on one move: at the end, over the lists, for every repetition
- * (all(i IN range(0, size(list) - 1) WHERE test with each element of the group read at i)). A group that shares an
- * outer group with the test's is read at that repetition through a record per repetition (nest_value); another group
- * stands for its whole list. */
+/* A test inside a group whose elements are not all on one move. It runs at the end, over the lists, for every
+ * repetition (all(i IN range(0, size(list) - 1) WHERE test with each element of the group read at i)). A group that
+ * shares an outer group with the test's group is read at that repetition, through one record per repetition
+ * (nest_value). Any other group stands for its whole list. */
 static cn_status per_repetition(struct cy_bind *bind, const struct cy_search *srch, uint32_t group, plan_ref cols,
                                 uint64_t pos, plan_ref *expr)
 {
@@ -1907,8 +1897,8 @@ static cn_status per_repetition(struct cy_bind *bind, const struct cy_search *sr
     return cy_expr2(bind, PLAN_EXPR_QUANTIFIER, PLAN_QUANT_ALL, list, *expr, expr);
 }
 
-/* A test bound while the search's variables were locals reads them as their columns again; its own locals move back
- * below them. */
+/* A test that was bound while the search's variables were locals reads them as columns again, and its own locals move
+ * back below them. */
 static cn_status columns_back(struct cy_bind *bind, plan_ref root, const struct cy_search *srch)
 {
     uint32_t n_slots = srch->end_col - srch->first_col;
@@ -1932,8 +1922,8 @@ static cn_status columns_back(struct cy_bind *bind, plan_ref root, const struct 
     return CN_OK;
 }
 
-/* A test with a subquery that filters the paths after the search: a Project after it computes the test, holding the
- * sub-plans the test's subqueries took; the other tests' stay with the search. */
+/* A test with a subquery that filters the paths after the search. A Project after the search computes it and holds the
+ * sub-plans that its subqueries took; those of the other tests stay with the search. */
 static cn_status hoist_test(struct cy_bind *bind, plan_ref *expr)
 {
     plan_ref queue = 0, mine_plans = 0, mine_exprs = 0, keep_plans = 0, keep_exprs = 0;
@@ -1968,7 +1958,8 @@ static cn_status hoist_test(struct cy_bind *bind, plan_ref *expr)
     return status;
 }
 
-/* A bound test of a search element, group or path: on one move when it can be, else on each path reaching the end. */
+/* A bound test of a search element, group or path: on one move when that is possible, else on each path that reaches
+ * the end. */
 static cn_status search_test(struct cy_bind *bind, struct cy_bind_frame *frame, const struct cy_pending *pending,
                              uint64_t pos, plan_ref expr)
 {
@@ -1993,15 +1984,14 @@ static cn_status search_test(struct cy_bind *bind, struct cy_bind_frame *frame, 
         return cy_write(bind, ref, &tel, sizeof tel);
     }
     if (group != 0) CN_TRY(per_repetition(bind, &srch, group, reads.cols, pos, &expr));
-    // With a selector the test holds before it picks paths: its subqueries run in the search, on each path it accepts.
+    // With a selector, the test must hold before the selector picks paths, so its subqueries run in the search, on each
+    // path that it accepts.
     bool after = reads.after || (subqueries != 0 && srch.selector == PLAN_SELECT_ALL);
     if (subqueries != 0 && after) CN_TRY(hoist_test(bind, &expr));
     if (after) return and_predicate(bind, frame, expr); // over the lists, after the searches
     CN_TRY(cy_and(bind, srch.accept, expr, &srch.accept));
     return cy_write(bind, pending->search, &srch, sizeof srch);
 }
-
-static cn_status path_ends(struct cy_bind *bind, plan_ref path_ref, plan_ref *start, plan_ref *end);
 
 static cn_status where_starts(struct cy_bind *bind, plan_ref where, plan_ref path_ref, bool *out)
 {
@@ -2083,7 +2073,7 @@ static cn_status where_quantifies(struct cy_bind *bind, plan_ref where, plan_ref
     return CN_OK;
 }
 
-/* A search, not an Expand, so that the quantifier tests reach its moves. */
+/* A search rather than an Expand, so that the quantifier tests reach its moves. */
 static cn_status quantified_path(struct cy_bind *bind, plan_ref path_ref, plan_ref where, bool *out)
 {
     struct lang_ast path, var;
@@ -2114,7 +2104,7 @@ static cn_status quantified_path(struct cy_bind *bind, plan_ref path_ref, plan_r
     return CN_OK;
 }
 
-/* Whether a path lowers into one PathSearch: it has a selector or a quantified part. */
+/* Whether a path lowers into one PathSearch, because it has a selector or a quantified part. */
 static cn_status is_search(struct cy_bind *bind, const struct lang_ast *path, bool *search)
 {
     uint64_t count = 0;
@@ -2177,10 +2167,10 @@ static cn_status path_walk(struct walk *walk, plan_ref path_ref, bool as_search)
     return cy_path_value(bind, var_ref, cols, path.offset);
 }
 
-/* The order of a pattern's paths: those without a search first, so a search's tests find their variables in its input
- * row; then each search after the searches whose variables its tests read. */
+/* The order of a pattern's paths. Those without a search come first, so that the tests of a search find their variables
+ * in its input row. Each search then comes after the searches whose variables its tests read. */
 
-/* Whether the search path has a selector that keeps some of its paths only. */
+/* Whether the search path has a selector that keeps only some of its paths. */
 static cn_status selective(struct cy_bind *bind, plan_ref path_ref, uint8_t *out)
 {
     struct lang_ast path;
@@ -2294,9 +2284,9 @@ static cn_status start_route(struct cy_bind *bind, plan_ref ref, plan_ref search
     return CN_OK;
 }
 
-/* The WHERE conjuncts that read a search with a selector are its tests, so they hold before it selects (15-opencypher,
- * relevant predicates): each goes to the first such search it reads, walked after the others it reads. *rest gets the
- * conjuncts that filter after the pattern. */
+/* The WHERE conjuncts that read a search with a selector are tests of that search, so they hold before it selects
+ * (15-opencypher, relevant predicates). Each goes to the first such search it reads, which is walked after the others
+ * it reads. *rest gets the conjuncts that filter after the pattern. */
 static cn_status where_split(struct cy_bind *bind, plan_ref where, plan_ref searches, plan_ref *rest)
 {
     plan_ref queue = 0;
@@ -2346,7 +2336,7 @@ static cn_status where_split(struct cy_bind *bind, plan_ref where, plan_ref sear
     return CN_OK;
 }
 
-/* The names the searches not walked yet declare and pick does not. */
+/* The names that the searches not yet walked declare and that pick does not. */
 static cn_status later_names(struct cy_bind *bind, plan_ref searches, uint64_t pick, plan_ref *out)
 {
     struct snames cand, other;
@@ -2370,8 +2360,8 @@ static cn_status later_names(struct cy_bind *bind, plan_ref searches, uint64_t p
     return CN_OK;
 }
 
-/* Walks the searches, each once no search left declares what its tests read; searches that read each other go in
- * text order, and the tests of the earlier one that read the later filter after the pattern. */
+/* Walks the searches, each one when no remaining search declares what its tests read. Searches that read each other go
+ * in text order, and the tests of the earlier one that read the later one filter after the pattern. */
 static cn_status walk_searches(struct walk *walk, plan_ref searches, plan_ref where, plan_ref *rest)
 {
     walk->searches = searches;
@@ -2506,8 +2496,8 @@ static cn_status pattern_next(struct cy_bind *bind, struct cy_bind_frame *frame)
     return cy_done(bind);
 }
 
-/* A value that varies by row cannot enter the search's transitions, which see only the relationship and its target:
- * every relationship of the list must have it, after the search. */
+/* A value that varies by row cannot be part of the search's transitions, which see only the relationship and its
+ * target. Every relationship of the list must have it, and this is checked after the search. */
 static cn_status varlen_filter(struct cy_bind *bind, struct cy_bind_frame *frame, uint32_t rels_col, plan_ref name,
                                plan_ref value)
 {
@@ -2520,7 +2510,7 @@ static cn_status varlen_filter(struct cy_bind *bind, struct cy_bind_frame *frame
     return and_predicate(bind, frame, all);
 }
 
-/* A property value arrived: key = value on the element, or on each relationship of a variable length. */
+/* A property value has arrived: key = value on the element, or on each relationship of a variable length. */
 static cn_status pattern_value(struct cy_bind *bind, struct cy_bind_frame *frame)
 {
     struct cy_val got = bind->value;
@@ -2557,6 +2547,7 @@ static cn_status pattern_value(struct cy_bind *bind, struct cy_bind_frame *frame
     if (pending.kind == PEND_SEARCH_PROPS) return search_test(bind, frame, &pending, node.offset, test);
     if (pending.kind == PEND_START_PROPS) return start_test(bind, pending.target, test);
     if (!varlen) return and_predicate(bind, frame, test);
+    if (pending.target == 0) return CN_OK; // *0 has no hop to test
     struct plan_path_transition step;
     CN_TRY(cy_read(bind, pending.target, &step, sizeof step));
     CN_TRY(cy_and(bind, step.predicate, test, &step.predicate));
@@ -2602,7 +2593,7 @@ cn_status cy_pattern_step(struct cy_bind *bind)
 
 enum : uint8_t { M_ENTER = 0, M_PATTERN, M_WHERE };
 
-/* The filter of the pattern and WHERE, uniqueness of the relationships, and for OPTIONAL MATCH the Apply. */
+/* The filter of the pattern and WHERE, the uniqueness of the relationships and, for OPTIONAL MATCH, the Apply. */
 static cn_status match_finish(struct cy_bind *bind, struct cy_bind_frame *frame)
 {
     uint64_t n_rels = 0;
@@ -2669,7 +2660,7 @@ cn_status cy_match_step(struct cy_bind *bind)
 
 enum : uint8_t { SP_ENTER = 0, SP_BODY, SP_WHERE, SP_PROJECT };
 
-/* The inner plan's one column: COUNT counts its rows, COLLECT and a comprehension collect a value. */
+/* The one column of the inner plan: COUNT counts its rows; COLLECT and a comprehension collect a value. */
 static cn_status sub_aggregate(struct cy_bind *bind, uint64_t pos, const char *name, plan_ref arg, plan_ref *plan)
 {
     plan_ref args = 0, item = 0;
@@ -2681,8 +2672,8 @@ static cn_status sub_aggregate(struct cy_bind *bind, uint64_t pos, const char *n
     return cy_node(bind, PLAN_OP_AGGREGATE, *plan, &group, sizeof group, plan);
 }
 
-/* A pattern comprehension's list keeps its null values, which collect() drops: the registry's fold does that, under
- * its Gremlin name, which no openCypher text can call. */
+/* The list of a pattern comprehension keeps its null values, which collect() drops. The registry's fold keeps them; it
+ * is called under its Gremlin name, which no openCypher text can call. */
 static cn_status keep_nulls(struct cy_bind *bind, plan_ref value, plan_ref *plan)
 {
     static const uint8_t fold[] = "fold";
@@ -2738,7 +2729,7 @@ static cn_status sub_finish(struct cy_bind *bind, struct cy_bind_frame *frame, p
     return cy_done(bind);
 }
 
-/* The path column of shortestPath's one search, its last. */
+/* The path column of the only search of shortestPath, which is its last column. */
 static cn_status path_column(struct cy_bind *bind, plan_ref searches, plan_ref *out)
 {
     uint64_t ref = 0;
@@ -2748,7 +2739,8 @@ static cn_status path_column(struct cy_bind *bind, plan_ref searches, plan_ref *
     return cy_column(bind, srch.end_col - 1, out);
 }
 
-/* The comprehension variables an inline subquery reads become variables of its Argument columns, after the row's. */
+/* The comprehension variables that an inline subquery reads become variables of its Argument columns, after those of
+ * the row. */
 static cn_status import_locals(struct cy_bind *bind)
 {
     uint64_t count = 0;
@@ -2771,8 +2763,8 @@ static cn_status import_locals(struct cy_bind *bind)
     return CN_OK;
 }
 
-/* EXISTS, COUNT and COLLECT over a query or a pattern, a pattern predicate, a pattern comprehension: a plan over the
- * current row, which the context places in an Apply, or, reading comprehension variables, runs inline. */
+/* EXISTS, COUNT and COLLECT over a query or a pattern, a pattern predicate, or a pattern comprehension: a plan over the
+ * current row. The context places it in an Apply, or it runs inline when it reads comprehension variables. */
 cn_status cy_subplan_step(struct cy_bind *bind)
 {
     struct cy_bind_frame *frame = &bind->top;

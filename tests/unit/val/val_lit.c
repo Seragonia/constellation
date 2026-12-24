@@ -1,4 +1,4 @@
-/* Test literals to fmt value encodings, with an explicit stack for nesting. */
+/* Turns test literals into fmt value encodings, with an explicit stack for nesting. */
 #include "val_lit.h"
 
 #include <math.h>
@@ -77,7 +77,7 @@ static bool starts(const char *text, const char *word)
     return strncmp(text, word, strlen(word)) == 0;
 }
 
-/* (a, b, ...) of integers after a name; *count gets how many. */
+/* Reads the integers (a, b, ...) after a name. *count gets how many there are. */
 static const char *args_read(const char *text, int64_t *args, uint32_t max, uint32_t *count)
 {
     *count = 0;
@@ -190,7 +190,8 @@ static const struct fixed_kind fixed_kinds[] = {
     {"bn", FMT_TAG_BLANK_NODE, {8}},
 };
 
-/* A fixed-size value; inside a path a node or relationship goes without its tag, a relationship with its direction. */
+/* A fixed-size value. Inside a path, a node or relationship goes without its tag, and a relationship goes with its
+ * direction. */
 static const char *fixed_read(const char *text, struct writer *writer, bool in_path)
 {
     bool reversed = *text == '<';
@@ -252,7 +253,7 @@ static const char *key_read(const char *text, struct writer *writer)
     return *text == ':' ? text + 1 : nullptr;
 }
 
-/* Moves the container's body right by its head's size and writes the head before it. */
+/* Moves the body of the container right by the size of its head and writes the head before it. */
 static void close_frame(struct writer *writer, const struct frame *frame)
 {
     uint8_t head[24];

@@ -228,81 +228,45 @@ static bool is_container(const val_ref *value)
     return tag == FMT_TAG_LIST || tag == FMT_TAG_SET || tag == FMT_TAG_MAP;
 }
 
-/* The open containers of a value written as JSON, in slabs chained as it nests. */
-struct json_level {
-    struct fn_iter iter;
-    uint8_t first;
-};
-struct json_slab {
-    mem_slab self;
-    struct json_slab *below;
-    uint64_t used_below;
-    struct json_level levels[];
-};
-enum : uint64_t { JSON_LEVELS = (MEM_SLAB_BYTES - sizeof(struct json_slab)) / sizeof(struct json_level) };
-
-static cn_status json_push(struct exec_ctx *ctx, struct json_slab **top, uint64_t *used, const val_ref *value,
-                           struct val_builder *out)
+static cn_status json_push(struct fn_levels *levels, const val_ref *value, struct val_builder *out)
 {
-    if (*top == nullptr || *used == JSON_LEVELS) {
-        mem_slab slab;
-        CN_TRY(mem_slab_get(ctx->run.runtime, ctx->run.account, &slab));
-        struct json_slab *next = slab.ptr;
-        *next = (struct json_slab){.self = slab, .below = *top, .used_below = *used};
-        *top = next;
-        *used = 0;
-    }
-    struct json_level *level = &(*top)->levels[*used];
-    level->first = 1;
-    CN_TRY(fn_iter_open(&level->iter, ctx, value));
-    (*used)++;
-    return out == nullptr ? CN_OK : put_char(out, level->iter.tag == FMT_TAG_MAP ? '{' : '[');
-}
-
-static void json_pop(struct exec_ctx *ctx, struct json_slab **top, uint64_t *used)
-{
-    fn_iter_close(&(*top)->levels[--*used].iter);
-    if (*used != 0) return;
-    struct json_slab *below = (*top)->below;
-    *used = (*top)->used_below;
-    mem_slab_put(ctx->run.runtime, ctx->run.account, (*top)->self);
-    *top = below;
+    CN_TRY(fn_levels_push(levels, value));
+    return out == nullptr ? CN_OK : put_char(out, fn_tag(value) == FMT_TAG_MAP ? '{' : '[');
 }
 
 static cn_status put_value(struct exec_ctx *ctx, struct val_builder *out, const val_ref *value, bool as_id);
 
 /* A list, set or map as JSON to any depth, or with out null only whether JSON holds every item. */
-/* Writes a list or map as JSON, or with out null only checks that JSON holds it; *null_item tells whether an item of
- * the outer list is null. */
+/* Writes a list or map as JSON, or, when out is null, only checks that JSON can hold it; *null_item tells whether an
+ * item of the outer list is null. */
 static cn_status put_container(struct exec_ctx *ctx, struct val_builder *out, const val_ref *value, bool *fits,
                                bool *null_item)
 {
-    struct json_slab *top = nullptr;
-    uint64_t used = 0;
+    struct fn_levels levels = {.ctx = ctx};
+    struct fn_level *level = nullptr;
     *fits = true;
     *null_item = false;
-    cn_status status = json_push(ctx, &top, &used, value, out);
-    while (status == CN_OK && top != nullptr) {
-        struct json_level *level = &top->levels[used - 1];
+    cn_status status = json_push(&levels, value, out);
+    while (status == CN_OK && (level = fn_levels_top(&levels)) != nullptr) {
         val_ref key, item;
         status = fn_iter_next(&level->iter, &key, &item);
         if (status == CN_EOF) {
             uint8_t closer = level->iter.tag == FMT_TAG_MAP ? '}' : ']';
-            json_pop(ctx, &top, &used);
+            fn_levels_pop(&levels);
             status = out == nullptr ? CN_OK : put_char(out, closer);
             continue;
         }
         if (status != CN_OK) break;
         if (out != nullptr) {
-            if (!level->first) status = put_char(out, ',');
+            if (level->begun) status = put_char(out, ',');
             if (status == CN_OK && key.tag != FMT_TAG_NULL) status = put_json_string(ctx, out, &key);
             if (status == CN_OK && key.tag != FMT_TAG_NULL) status = put_char(out, ':');
         }
-        level->first = 0;
+        level->begun = true;
         if (status != CN_OK) break;
-        if (used == 1 && item.tag == FMT_TAG_NULL) *null_item = true;
+        if (levels.used == 1 && item.tag == FMT_TAG_NULL) *null_item = true;
         if (is_container(&item)) {
-            status = json_push(ctx, &top, &used, &item, out);
+            status = json_push(&levels, &item, out);
         } else if (!json_holds(&item) || (item.tag == FMT_TAG_FLOAT && !isfinite(item.u.f))) {
             *fits = false;
             break;
@@ -310,7 +274,7 @@ static cn_status put_container(struct exec_ctx *ctx, struct val_builder *out, co
             status = put_value(ctx, out, &item, false);
         }
     }
-    while (top != nullptr) json_pop(ctx, &top, &used);
+    while (fn_levels_top(&levels) != nullptr) fn_levels_pop(&levels);
     return status;
 }
 
@@ -514,7 +478,7 @@ static cn_status scalar_entry(struct exec_ctx *ctx, struct tree_state *st, struc
     } else if (value.tag == FMT_TAG_FLOAT && !isfinite(value.u.f)) {
         error = msg_float;
     } else if (is_container(&value)) {
-        // Checked whole first, so a value JSON cannot hold leaves no part written.
+        // The value is checked whole first, so one that JSON cannot hold leaves no part written.
         bool fits = true, null_item = false;
         CN_TRY(put_container(ctx, nullptr, &value, &fits, &null_item));
         if (!fits) error = msg_value;
@@ -598,15 +562,15 @@ static cn_status member_open(struct exec_ctx *ctx, struct tree_frame *f, const s
     CN_TRY(put_char(&f->out, ':'));
     if ((fld->flags & PLAN_TREE_FIELD_LIST) == 0) return CN_OK;
     if ((fld->flags & PLAN_TREE_FIELD_ITEM_NON_NULL) == 0) return put_char(&f->out, '[');
-    // A failed item nulls the whole list, so the items wait until the list ends.
+    // A failed item makes the whole list null, so the items wait until the list ends.
     CN_TRY(val_builder_init(&f->list, &ctx->run, FMT_TAG_STRING));
     f->list_open = 1;
     f->list_failed = 0;
     return put_char(&f->list, '[');
 }
 
-/* Ends the open child list: null when an item failed under ITEM_NON_NULL, which fails this frame too when the list
- * is NON_NULL. */
+/* Ends the open child list. The list is null when an item failed under ITEM_NON_NULL, which also fails this frame when
+ * the list is NON_NULL. */
 static cn_status list_close(struct exec_ctx *ctx, struct tree_state *st, struct tree_frame *f,
                             const struct plan_tree_field *fld)
 {
@@ -831,7 +795,7 @@ static cn_status tree_push(exec_op *oper, struct exec_batch *input)
     struct tree_state *st = tree_of(oper);
     for (uint32_t idx = 0; idx < exec_live_count(input); idx++) {
         uint32_t row = exec_live_row(input, idx);
-        CN_TRY(consume(ctx, st, input, row));
+        CN_TRY(exec_no_retry(consume(ctx, st, input, row))); // it writes as it reads
     }
     return CN_OK;
 }
@@ -843,7 +807,7 @@ static cn_status tree_finish(exec_op *oper)
     if (st->phase == TREE_DONE) return CN_EOF;
     if (st->phase == TREE_BUILD) {
         if (!st->first.frames[0].started) return CN_ERR_INTERNAL;
-        CN_TRY(tree_build(ctx, st));
+        CN_TRY(exec_no_retry(tree_build(ctx, st)));
         st->phase = TREE_EMIT;
     }
     struct exec_batch *out = exec_out(oper);
@@ -875,5 +839,4 @@ static void tree_close(exec_op *oper)
     priv->state = (mem_slab){0};
 }
 
-const exec_vtab exec_tree_vtab = {tree_open,    tree_push,      tree_finish, exec_no_park,
-                                  exec_no_park, exec_no_shrink, tree_close};
+const exec_vtab exec_tree_vtab = {tree_open, tree_push, tree_finish, exec_no_park, exec_no_park, tree_close};

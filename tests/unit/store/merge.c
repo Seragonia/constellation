@@ -44,7 +44,7 @@ static void value_of(uint8_t *buf, uint32_t id, uint64_t txn)
 {
     buf[0] = FMT_TAG_BYTES;
     for (uint32_t i = 1; i < VAL_BYTES; i++) buf[i] = (uint8_t)((uint64_t)id * 31 + txn * 7 + i);
-    // The writer's id in clear, so values of two versions never collide.
+    // The id of the writer in clear, so that the values of two versions never collide.
     for (uint32_t i = 0; i < 2; i++) buf[1 + i] = (uint8_t)(txn >> (8 * i));
 }
 
@@ -186,7 +186,7 @@ static bool round_ok(struct bt_test *test, const bt_tree *delta, const bt_tree *
             uint8_t buf[VAL_BYTES];
             value_of(buf, id, kind == FMT_DELTA_VALUE ? txn : 0);
             ok = value.len == VAL_BYTES && memcmp(value.ptr, buf, VAL_BYTES) == 0;
-            // A row read from the base names its leaf; one from the delta names none.
+            // A row read from the base names its leaf, and one read from the delta names none.
             ok = ok && (kind == FMT_DELTA_VALUE) == (merge.out_leaf == 0);
         }
         id++;
@@ -224,7 +224,7 @@ static void merge_body(void *arg, uint32_t, int *failed)
             if (round % 4 == 1) low = 0;
             CN_CHECK(round_ok(test, &delta, &base, tag, sum, &rdr, low, high));
         }
-        // A failed status read fails the read, never ends it early.
+        // A failed status read fails the read, and never ends it early.
         struct reader rdr = {.snapshot = 600, .own = UINT64_MAX, .fail_at = 40};
         CN_CHECK(round_ok(test, &delta, &base, tag, sum, &rdr, 0, KEYS));
     }

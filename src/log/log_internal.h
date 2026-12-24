@@ -1,4 +1,4 @@
-/* What the writer and the scan share: block checksum seeds and places. */
+/* What the writer and the scan share: the seeds and places of the block checksums. */
 #ifndef CN_LOG_INTERNAL_H
 #define CN_LOG_INTERNAL_H
 
@@ -6,11 +6,7 @@
 
 static inline uint32_t log_db_seed(const struct fmt_root *root)
 {
-    base_cursor cur = {root->prologue.db_id, root->prologue.db_id + sizeof(uint32_t)};
-    uint32_t low = 0;
-    bool read = base_rd_u32le(&cur, &low);
-    CN_ASSERT(read);
-    return low;
+    return base_le32(root->prologue.db_id);
 }
 
 static inline uint32_t log_block_seed(uint32_t db_seed, uint64_t epoch)

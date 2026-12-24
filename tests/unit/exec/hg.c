@@ -1,5 +1,6 @@
 #include "cn_test.h"
 #include "exec_test.h"
+#include "refused.h"
 
 static struct exec_test fixture;
 
@@ -60,7 +61,7 @@ static cn_status hg_merge(void *ctx, struct exec_hg_rec *acc, const struct exec_
     return CN_OK;
 }
 
-/* The plain model of the ops: the keys hit, their totals and the arrival number of each key's first op. */
+/* The plain model of the ops: the keys hit, their totals and the arrival number of the first op of each key. */
 static void model_build(uint32_t keys, uint32_t ops, uint64_t seed)
 {
     uint64_t st = seed;
@@ -110,13 +111,17 @@ static void model_copy(struct exec_hg_rec *rec, struct hg_out *dst)
     dst->seq = rec->seq;
 }
 
-/* Every record in order; after park_at records (when not 0) the table is parked. */
+/* Every record in order. After park_at records (when not 0) the table is parked. */
 static cn_status model_collect(struct exec_hg *hg, uint64_t park_at, struct hg_out *out, uint64_t *n)
 {
     struct exec_hg_rec *rec = nullptr;
     *n = 0;
     cn_status status = exec_hg_next(hg, &rec);
-    while (status == CN_OK) {
+    while (status == CN_OK || status == CN_ERR_NO_FRAME) {
+        if (status == CN_ERR_NO_FRAME) {
+            status = exec_hg_next(hg, &rec);
+            continue;
+        }
         if (*n == HG_KEYS) return CN_ERR_INTERNAL;
         model_copy(rec, &out[*n]);
         (*n)++;
@@ -175,7 +180,7 @@ static void model_body(void *, uint32_t, int *failed)
     CN_CHECK(exec_hg_test_moved - moved < HG_MOVES_MAX);
     CN_CHECK(model_pass(4096, HG_KEYS, 60000, HG_SEED, 0, out_b, &n_b, &spills_b) == CN_OK);
     CN_CHECK(spills_a > 0 && spills_b == 0);
-    // A key met again after a spill takes a new arrival number, so only the unspilled run's are the model's.
+    // A key met again after a spill takes a new arrival number, so only those of the unspilled run match the model.
     CN_CHECK(model_check(out_a, n_a, false));
     CN_CHECK(model_check(out_b, n_b, true));
     bool same = n_a == n_b;
@@ -194,7 +199,8 @@ static void cancel_body(void *, uint32_t, int *failed)
     exec_hg_test_fixed = true;
     for (int multi = 0; multi <= 1; multi++) {
         struct exec_hg *hg = nullptr;
-        struct exec_hg_spec spec = {.min_slabs = EXEC_HG_MIN_SLABS, .multi = multi, .merge = multi ? nullptr : hg_merge};
+        struct exec_hg_spec spec = {
+            .min_slabs = EXEC_HG_MIN_SLABS, .multi = multi, .merge = multi ? nullptr : hg_merge};
         CN_CHECK(exec_hg_open(&hg, &fixture.ctx.run, &spec) == CN_OK);
         for (uint64_t k = 0; k < 60000; k++) {
             struct exec_hg_rec *rec;
@@ -277,6 +283,32 @@ CN_TEST(u_exec_hg_park)
 {
     CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
     bool ok = exec_test_run(&fixture, park_body);
+    exec_test_stop(&fixture);
+    exec_hg_test_fixed = false;
+    CN_CHECK(ok);
+}
+
+/* A read of a spilled partition refused: every record of the model, or the end of the statement. */
+static void hg_refused_body(void *, uint32_t, int *failed)
+{
+    uint64_t n = 0, spills = 0;
+    uint32_t ended = 0;
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    model_build(HG_KEYS, 20000, HG_SEED);
+    exec_hg_test_fixed = true;
+    for (uint32_t at = 0; exec_refuse_next(REFUSE_HG, &at, 4);) {
+        cn_status status = model_pass(EXEC_HG_MIN_SLABS, HG_KEYS, 20000, HG_SEED, 0, out_a, &n, &spills);
+        ended += status == CN_ERR_MEMORY_LIMIT;
+        CN_CHECK(status == CN_ERR_MEMORY_LIMIT || (status == CN_OK && model_check(out_a, n, false)));
+    }
+    CN_CHECK(ended > 0);
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_exec_hg_refused)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, hg_refused_body);
     exec_test_stop(&fixture);
     exec_hg_test_fixed = false;
     CN_CHECK(ok);

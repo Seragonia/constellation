@@ -1,7 +1,7 @@
 #include "exec_internal.h"
 
-/* Values the evaluator reads and builds: element properties, map lookups, lists, maps, membership, indexes and
- * slices. Results borrow the running evaluation's bytes or are counted temp large values. */
+/* Values that the evaluator reads and builds: element properties, map lookups, lists, maps, membership, indexes and
+ * slices. Results borrow the bytes of the running evaluation or are counted temp large values. */
 
 static cn_status null_out(val_ref *out)
 {
@@ -14,8 +14,7 @@ static cn_status type_error(struct exec_ctx *ctx, uint32_t detail)
     return exec_error(ctx, CN_ERR_TYPE, detail, nullptr, 0);
 }
 
-/* Moves a borrowed body into the evaluation's bytes, so it outlives the item walk or callback that lent it. */
-static cn_status keep(struct exec_ctx *ctx, val_ref *value)
+cn_status exec_value_keep(struct exec_ctx *ctx, val_ref *value)
 {
     if (exec_tag_body(value->tag) != EXEC_BODY_BYTES || value->u.s.len == 0) return CN_OK;
     uint8_t *bytes = nullptr;
@@ -49,7 +48,8 @@ cn_status fn_out_list(struct fn_out *out, const val_ref *value)
         uint32_t got;
         CN_TRY(lob_read(out->ctx->run.pool, nullptr, loc, 0, head, sizeof head, &got));
         cur = (base_cursor){head, head + got};
-    } else cur = (base_cursor){value->u.s.ptr, value->u.s.ptr + value->u.s.len};
+    } else
+        cur = (base_cursor){value->u.s.ptr, value->u.s.ptr + value->u.s.len};
     uint64_t count, bytes;
     if (!base_rd_leb128(&cur, &count) || !base_rd_leb128(&cur, &bytes)) return CN_ERR_INTERNAL;
     out->count += count;
@@ -66,9 +66,9 @@ cn_status fn_out_list(struct fn_out *out, const val_ref *value)
     return CN_OK;
 }
 
-/* Cypher's + on two values that are not both numbers: with a list on either side the other's items or the other
- * value follow in order, two strings join, a string and a number join with the number as its text, and the rest is a
- * temporal sum. */
+/* Cypher's + on two values that are not both numbers. With a list on either side, the items of the other list or the
+ * other value are joined in order. Two strings are joined, and a string and a number are joined with the number as its
+ * text. Anything else is a temporal sum. */
 cn_status exec_value_add(struct exec_ctx *ctx, const val_ref *left, const val_ref *right, val_ref *out)
 {
     const val_ref *sides[] = {left, right};
@@ -126,19 +126,11 @@ static cn_status prop_take(void *arg, uint64_t prop, cn_slice value_enc, bool is
 {
     struct prop_find *find = arg;
     if (prop != find->key) return CN_OK;
-    if (is_lob) {
-        lob_loc loc;
-        CN_TRY(store_row_lob(find->ctx->txn, value_enc, &loc));
-        *find->out = (val_ref){.tag = FMT_TAG_LOB_REF};
-        memcpy(find->out->u.raw, &loc, sizeof loc);
-        return CN_OK;
-    }
-    base_cursor cur = {value_enc.ptr, value_enc.ptr + value_enc.len};
-    if (!val_decode(&cur, find->out) || cur.p != cur.end) return CN_ERR_CORRUPT_PAGE;
-    return keep(find->ctx, find->out);
+    CN_TRY(store_row_value(find->ctx->txn, value_enc, is_lob, find->out));
+    return exec_value_keep(find->ctx, find->out);
 }
 
-cn_status exec_value_prop(struct exec_ctx *ctx, const val_ref *element, uint64_t key, val_ref *out)
+struct store_owner exec_owner_of(const val_ref *element)
 {
     const uint8_t *raw = element->u.raw;
     struct store_owner owner = {.kind = element->tag, .graph = exec_u64_at(raw, 0), .node = exec_u64_at(raw, 1)};
@@ -147,6 +139,12 @@ cn_status exec_value_prop(struct exec_ctx *ctx, const val_ref *element, uint64_t
         owner.dst = exec_u64_at(raw, 3);
         owner.rel_id = exec_u64_at(raw, 4);
     }
+    return owner;
+}
+
+cn_status exec_value_prop(struct exec_ctx *ctx, const val_ref *element, uint64_t key, val_ref *out)
+{
+    const struct store_owner owner = exec_owner_of(element);
     *out = (val_ref){.tag = FMT_TAG_NULL};
     struct prop_find find = {ctx, key, out};
     struct exec_prop_slot *slot = element->tag == FMT_TAG_NODE ? exec_stmt_prop_slot(ctx, owner.node, key) : nullptr;
@@ -170,7 +168,7 @@ cn_status exec_value_prop(struct exec_ctx *ctx, const val_ref *element, uint64_t
     return prop_take(&find, key, (cn_slice){value, len}, is_lob);
 }
 
-/* The property a string names, null when the database holds no such name. */
+/* The property that a string names, or null when the database holds no such name. */
 static cn_status prop_by_name(struct exec_ctx *ctx, const val_ref *element, const val_ref *key, val_ref *out)
 {
     struct val_reader reader;
@@ -192,18 +190,17 @@ cn_status exec_value_get(struct exec_ctx *ctx, const val_ref *map, const val_ref
     cn_status status = fn_iter_open(&iter, ctx, map);
     if (status != CN_OK) return status == CN_ERR_TYPE ? type_error(ctx, EXEC_DETAIL_OPERAND_TYPE) : status;
     while ((status = fn_iter_next(&iter, &name, &value)) == CN_OK) {
-        status = val_equal(&name, key, iter.tag == FMT_TAG_VALUE_MAP ? VAL_CMP_GREMLIN : VAL_CMP_CYPHER,
-                           ctx->vals, &tri);
+        status =
+            val_equal(&name, key, iter.tag == FMT_TAG_VALUE_MAP ? VAL_CMP_GREMLIN : VAL_CMP_CYPHER, ctx->vals, &tri);
         if (status != CN_OK || tri == 1) break;
     }
-    if (status == CN_OK) status = keep(ctx, &value);
+    if (status == CN_OK) status = exec_value_keep(ctx, &value);
     if (status == CN_OK) *out = value;
     fn_iter_close(&iter);
     return status == CN_EOF ? null_out(out) : status;
 }
 
-/* A key of any length: its LEB128 length, then its bytes. */
-static cn_status key_add(struct fn_out *map, struct exec_ctx *ctx, const val_ref *key)
+cn_status fn_out_map_key(struct fn_out *map, struct exec_ctx *ctx, const val_ref *key)
 {
     if (map->tag == FMT_TAG_VALUE_MAP) return fn_out_item(map, key);
     if (key->tag == FMT_TAG_STRING) return fn_out_key(map, key->u.s.ptr, key->u.s.len);
@@ -251,7 +248,7 @@ cn_status exec_value_map(struct exec_ctx *ctx, val_ref *pairs, uint32_t n, val_r
             status = key_order(ctx, &pairs[at], &pairs[at + 2], &ord);
             if (status != CN_OK || ord == 0) continue;
         }
-        status = key_add(&map, ctx, &pairs[at]);
+        status = fn_out_map_key(&map, ctx, &pairs[at]);
         if (status == CN_OK) status = fn_out_item(&map, &pairs[at + 1]);
     }
     if (status == CN_OK) return fn_out_end(&map, out);
@@ -282,9 +279,9 @@ cn_status exec_value_map_join(struct exec_ctx *ctx, const val_ref *lower, const 
         int8_t ord = ends[0] != CN_OK ? 1 : -1;
         if (ends[0] == CN_OK && ends[1] == CN_OK) status = key_order(ctx, &keys[0], &keys[1], &ord);
         const int side = ord >= 0;
-        if (status == CN_OK) status = key_add(&map, ctx, &keys[side]);
+        if (status == CN_OK) status = fn_out_map_key(&map, ctx, &keys[side]);
         if (status == CN_OK) status = fn_out_item(&map, &values[side]);
-        // An equal key leaves both sides; the one written was upper's.
+        // An equal key is taken from both sides; the entry written was that of upper.
         for (int step = 0; step < 2 && status == CN_OK; step++) {
             if (step != side && ord != 0) continue;
             ends[step] = fn_iter_next(&iters[step], &keys[step], &values[step]);
@@ -314,7 +311,7 @@ cn_status exec_value_list(struct exec_ctx *ctx, const val_ref *items, uint32_t n
     return status;
 }
 
-/* Opens a list operand: CN_EOF for null, which gives null. */
+/* Opens a list operand; CN_EOF for null, for which the result is null. */
 static cn_status list_open(struct fn_iter *iter, struct exec_ctx *ctx, const val_ref *list)
 {
     if (fn_is_null(list)) return CN_EOF;
@@ -374,8 +371,79 @@ static cn_status in_encode(struct exec_ctx *ctx, uint8_t mode, const val_ref *va
     return val_key(value, mode, ctx->run.pool, &key->sink);
 }
 
-cn_status exec_in_probe(struct exec_ctx *ctx, struct pc_array *array, uint64_t base, uint64_t count,
-                        uint8_t mode, const val_ref *value, bool insert, bool *found)
+void exec_long_key_reset(struct exec_long_key *key)
+{
+    if (key->tail_open) tmp_stream_drop(&key->tail);
+    key->tail_open = 0;
+    key->len = 0;
+}
+
+cn_status exec_long_key_store(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
+{
+    struct exec_long_key *key = ((struct exec_key_sink *)sink)->key;
+    if (key->len < EXEC_KEY_WINDOW) {
+        uint32_t room = EXEC_KEY_WINDOW - (uint32_t)key->len;
+        uint32_t part = n < room ? n : room;
+        memcpy(key->window + key->len, bytes, part);
+        key->len += part;
+        bytes += part;
+        n -= part;
+    }
+    if (n == 0) return CN_OK;
+    if (!key->tail_open) {
+        CN_TRY(tmp_stream_create(key->run, TMP_REWINDABLE, &key->tail));
+        key->tail_open = 1;
+    }
+    CN_TRY(tmp_stream_append(&key->tail, (cn_slice){bytes, n}));
+    key->len += n;
+    return CN_OK;
+}
+
+cn_status exec_long_key_seal(struct exec_long_key *key)
+{
+    return key->tail_open ? tmp_stream_seal(&key->tail) : CN_OK;
+}
+
+cn_status exec_long_key_compare(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
+{
+    struct exec_key_sink *cmp = (struct exec_key_sink *)sink;
+    const struct exec_long_key *key = cmp->key;
+    while (n > 0 && cmp->sign == 0) {
+        if (cmp->pos >= key->len) {
+            cmp->sign = 1;
+            break;
+        }
+        uint8_t chunk[512];
+        const uint8_t *ref = chunk;
+        uint64_t avail = key->len - cmp->pos;
+        uint32_t part = avail < n ? (uint32_t)avail : n;
+        if (cmp->pos < EXEC_KEY_WINDOW) {
+            uint32_t room = EXEC_KEY_WINDOW - (uint32_t)cmp->pos;
+            part = part < room ? part : room;
+            ref = key->window + cmp->pos;
+        } else {
+            uint32_t got = 0;
+            part = part < sizeof chunk ? part : (uint32_t)sizeof chunk;
+            CN_TRY(tmp_stream_read_at(&cmp->key->tail, cmp->pos - EXEC_KEY_WINDOW, chunk, part, &got));
+            if (got != part) return CN_ERR_INTERNAL;
+        }
+        int diff = memcmp(bytes, ref, part);
+        if (diff != 0) cmp->sign = diff < 0 ? -1 : 1;
+        cmp->pos += part;
+        bytes += part;
+        n -= part;
+    }
+    return CN_OK;
+}
+
+int exec_long_key_sign(const struct exec_key_sink *cmp)
+{
+    if (cmp->sign != 0) return cmp->sign;
+    return cmp->pos < cmp->key->len ? -1 : 0;
+}
+
+cn_status exec_in_probe(struct exec_ctx *ctx, struct pc_array *array, uint64_t base, uint64_t count, uint8_t mode,
+                        const val_ref *value, bool insert, bool *found)
 {
     struct in_key key = {.sink = {in_bytes}};
     CN_TRY(in_encode(ctx, mode, value, &key));
@@ -392,7 +460,8 @@ cn_status exec_in_probe(struct exec_ctx *ctx, struct pc_array *array, uint64_t b
                 if (tail < base + slots) tail = base + slots;
                 struct in_key full = {.sink = {in_bytes}, .array = array, .at = tail * sizeof slot, .insert = !*found};
                 CN_TRY(in_encode(ctx, mode, value, &full));
-                if (full.insert && full.at % sizeof slot) CN_TRY(pc_array_set(array, full.at / sizeof slot, &full.slot));
+                if (full.insert && full.at % sizeof slot)
+                    CN_TRY(pc_array_set(array, full.at / sizeof slot, &full.slot));
                 key.slot.tail = tail;
                 if (full.different) {
                     pos = (pos + 1) % slots;
@@ -424,7 +493,7 @@ cn_status exec_value_in(struct exec_ctx *ctx, uint8_t mode, const val_ref *item,
     return CN_OK;
 }
 
-/* A list position: negative counts from the end; false when it falls outside [0, count]. */
+/* A list position; a negative index counts from the end. false when it falls outside [0, count]. */
 static bool position(int64_t index, uint64_t count, uint64_t *pos)
 {
     if (index >= 0) {
@@ -437,7 +506,8 @@ static bool position(int64_t index, uint64_t count, uint64_t *pos)
     return true;
 }
 
-/* A large list's head does not reach fn_iter, so it is counted by a second read, only for a negative position. */
+/* The head of a large list does not reach fn_iter, so the list is counted by a second read, and only for a negative
+ * position. */
 static cn_status items_count(struct exec_ctx *ctx, const struct fn_iter *iter, const val_ref *list, uint64_t *count)
 {
     *count = iter->count;
@@ -469,7 +539,7 @@ cn_status exec_value_index(struct exec_ctx *ctx, const val_ref *subject, const v
     cn_status status = index->u.i < 0 ? items_count(ctx, &iter, subject, &count) : CN_OK;
     if (status == CN_OK) status = position(index->u.i, count, &pos) && pos < count ? CN_OK : CN_EOF;
     for (uint64_t i = 0; status == CN_OK && i <= pos; i++) status = fn_iter_next(&iter, &key, &value);
-    if (status == CN_OK) status = keep(ctx, &value);
+    if (status == CN_OK) status = exec_value_keep(ctx, &value);
     if (status == CN_OK) *out = value;
     fn_iter_close(&iter);
     return status == CN_EOF ? null_out(out) : status;
@@ -502,5 +572,34 @@ cn_status exec_value_slice(struct exec_ctx *ctx, const val_ref *list, const val_
     fn_iter_close(&iter);
     if (status == CN_OK) return fn_out_end(&items, out);
     fn_out_close(&items);
+    return status;
+}
+
+void exec_held_close(struct exec_ctx *ctx, struct exec_held *held)
+{
+    if (!held->open) return;
+    if (held->value.tag == FMT_TAG_LOB_REF) exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)held->value.u.raw);
+    val_builder_close(&held->builder);
+    *held = (struct exec_held){0};
+}
+
+cn_status exec_held_begin(struct exec_ctx *ctx, struct exec_held *held, uint8_t tag)
+{
+    exec_held_close(ctx, held);
+    held->open = true;
+    held->value = (val_ref){.tag = FMT_TAG_NULL};
+    return val_builder_init(&held->builder, &ctx->run, tag);
+}
+
+cn_status exec_held_end(struct exec_ctx *ctx, struct exec_held *held)
+{
+    CN_TRY(val_builder_finish(&held->builder, &held->value));
+    if (held->value.tag != FMT_TAG_LOB_REF) {
+        val_builder_keep(&held->builder, &held->value, held->bytes);
+        return CN_OK;
+    }
+    const cn_status status = exec_lob_ref(ctx->lobs, (const lob_loc *)(const void *)held->value.u.raw);
+    if (status != CN_OK) lob_drop_temp(&ctx->run, (const lob_loc *)(const void *)held->value.u.raw);
+    if (status != CN_OK) held->value = (val_ref){.tag = FMT_TAG_NULL};
     return status;
 }

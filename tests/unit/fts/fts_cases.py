@@ -213,7 +213,7 @@ def score_cases(rng: random.Random) -> list[str]:
 
 def main() -> None:
     getcontext().prec = 60
-    rng = random.Random(1801)  # noqa: S311 - a fixed seed keeps the cases reproducible; nothing here is secret
+    rng = random.Random(1801)
     db = sqlite3.connect(":memory:")
     configs, texts, tokens = [], [], []
     for index, (kind, rd, cs, chars, seps) in enumerate(CONFIGS):
@@ -222,14 +222,16 @@ def main() -> None:
             f"{len(seps.encode())}, {kind}, {rd}, {cs}}},"
         )
         options = option_text(kind, rd, cs, chars, seps)
-        samples = ["".join(rng.choice(WORDS) + rng.choice(GAPS) for _ in range(rng.randint(0, 12)))
-                   for _ in range(TEXTS_PER_CONFIG)]
+        samples = [
+            "".join(rng.choice(WORDS) + rng.choice(GAPS) for _ in range(rng.randint(0, 12)))
+            for _ in range(TEXTS_PER_CONFIG)
+        ]
         if (kind, rd) == (1, 0):
             samples.append("ΟΔΟΣ οδος")
         if (kind, rd) == (PORTER, 1):
             samples.append("aꩩed")
         for text in samples:
-            # SQLite Porter drops one of two equal UTF-8 continuation bytes in this stem.
+            # SQLite Porter drops one of the two equal UTF-8 continuation bytes in this stem.
             got = [("aꩩ".encode(), 0)] if text == "aꩩed" else tokens_of(db, options, text)
             raw = text.encode("utf-8", "surrogatepass")
             texts.append(f"{{{c_string(raw)}, {index}, {len(raw)}, {len(tokens)}, {len(got)}}},")

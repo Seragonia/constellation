@@ -3,7 +3,8 @@
 #include "cli.h"
 #include "cn_test.h"
 
-/* Splits text fed in pieces of piece bytes and joins the statements with '|', blanks trimmed at both ends. */
+/* Split the text that is fed in pieces of piece bytes and join the statements with '|', keeping a body as the CLI
+ * does: only once the statement has text.  Blank lines are trimmed at both ends. */
 static void cli_test_split(uint32_t lang, const char *text, uint64_t piece, char *joined)
 {
     struct cli_split split;
@@ -14,8 +15,10 @@ static void cli_test_split(uint32_t lang, const char *text, uint64_t piece, char
         uint64_t n = len - at < piece ? len - at : piece;
         uint64_t body = 0, used = 0;
         bool ended = cli_split_scan(&split, (const uint8_t *)text + at, n, &body, &used);
-        memcpy(current + current_len, text + at, body);
-        current_len += body;
+        if (ended || cli_split_pending(&split)) {
+            memcpy(current + current_len, text + at, body);
+            current_len += body;
+        }
         at += used;
         if (!ended) continue;
         uint64_t start = 0, end = current_len;
@@ -59,6 +62,10 @@ CN_TEST(u_cli_statement_end)
     CN_CHECK(cli_test_split_is(CN_LANG_OPENCYPHER, "MATCH (`a;b`) // c;\nRETURN 1 /* ; */;",
                                "MATCH (`a;b`) // c;\nRETURN 1 /* ; */|"));
     CN_CHECK(cli_test_split_is(CN_LANG_OPENCYPHER, "RETURN 'it''s;';", "RETURN 'it''s;'|"));
+    // Comments before a statement's text are not part of it, and leave nothing pending.
+    CN_CHECK(cli_test_split_is(CN_LANG_OPENCYPHER, "// a;\n/* b; */\nRETURN 1;", "RETURN 1|"));
+    CN_CHECK(cli_test_split_is(CN_LANG_OPENCYPHER, "// a\n", ""));
+    CN_CHECK(cli_test_split_is(CN_LANG_GQL, "-- a\nSELECT 1 - 2;", "SELECT 1 - 2|"));
     CN_CHECK(cli_test_split_is(CN_LANG_OPENCYPHER, "RETURN 8/2; RETURN 1 /*/; */;", "RETURN 8/2|RETURN 1 /*/; */|"));
     CN_CHECK(cli_test_split_is(CN_LANG_OPENCYPHER, "RETURN 1\n\nRETURN 2", "RETURN 1\n\nRETURN 2$"));
     CN_CHECK(cli_test_split_is(CN_LANG_GQL, "SELECT 1 -- ;\n;", "SELECT 1 -- ;|"));
@@ -102,6 +109,8 @@ CN_TEST(u_cli_options)
                           "--no-history",
                           "--explain",
                           "--templates-only",
+                          "--operation",
+                          "ByName",
                           "db.cn",
                           "ASK {}"};
     CN_CHECK(cli_args_parse(sizeof full / sizeof full[0], full, &opts, nullptr, nullptr, &message, &bad) == CN_OK);
@@ -110,6 +119,7 @@ CN_TEST(u_cli_options)
     CN_CHECK(opts.format == CLI_FORMAT_CSV && opts.open_flags == (CN_OPEN_READ_ONLY | CN_OPEN_IMAGE_ONLY));
     CN_CHECK(opts.busy_timeout_ms == 250 && opts.json_typed && opts.no_history && opts.statement_flags == CN_EXPLAIN);
     CN_CHECK(opts.conn_restrict == (CN_CONN_READ_ONLY | CN_CONN_TEMPLATES_ONLY));
+    CN_CHECK(strcmp(opts.operation, "ByName") == 0);
     CN_CHECK(strcmp(opts.db, "db.cn") == 0 && strcmp(opts.statement, "ASK {}") == 0);
 
     const char *defaults[] = {"constellation", "db"};
@@ -197,7 +207,6 @@ CN_TEST(u_cli_param_parse)
 static uint8_t cli_test_sink[1024];
 static uint32_t cli_test_sink_len;
 
-// cppcheck-suppress constParameterCallback ; the type of cli_out.flush
 static cn_status cli_test_flush(void *ctx, const uint8_t *bytes, uint32_t n)
 {
     if (ctx != nullptr) return CN_ERR_IO;
@@ -206,7 +215,7 @@ static cn_status cli_test_flush(void *ctx, const uint8_t *bytes, uint32_t n)
     return CN_OK;
 }
 
-/* A value's bytes read through cli_out_piece in reads of at most step bytes. */
+/* The bytes of a value, read through cli_out_piece in reads of at most step bytes. */
 struct cli_test_src {
     const uint8_t *text;
     uint64_t n;
@@ -226,7 +235,7 @@ static cn_status cli_test_read(void *ctx, uint64_t offset, uint8_t *dst, uint32_
 
 static bool cli_test_escape; /* the pieces are written as under --escape-controls */
 
-/* The piece written in mode, with cut and hex, read in reads of every size and written 3 bytes at a flush: every split
+/* The piece written in mode, with cut and hex, read in reads of every size and written 3 bytes per flush. Every split
  * gives the same text. */
 static bool cli_test_piece_is(uint32_t mode, bool hex, uint32_t cut, const char *text, uint64_t n, const char *expected)
 {
@@ -280,7 +289,10 @@ CN_TEST(u_cli_output_text)
     // Under --escape-controls the escapes come first and the format then encodes them; JSON text keeps JSON's escapes.
     // NOLINTBEGIN(misc-misleading-bidirectional): as above
     cli_test_escape = true;
-    CN_CHECK(cli_test_piece_is(CLI_OUT_CSV, false, 0, "a\x1b" "b", 3, "a\\u{1B}b"));
+    CN_CHECK(cli_test_piece_is(CLI_OUT_CSV, false, 0,
+                               "a\x1b"
+                               "b",
+                               3, "a\\u{1B}b"));
     CN_CHECK(cli_test_piece_is(CLI_OUT_CSV, false, 0, "x\ny", 3, "\"x\\u{0A}y\""));
     CN_CHECK(cli_test_piece_is(CLI_OUT_JSON, false, 0, "\x1b\xe2\x80\xae", 4, "\"\\\\u{1B}\\\\u{202E}\""));
     CN_CHECK(cli_test_piece_is(CLI_OUT_JSON_TEXT, false, 0, "[\"\xe2\x80\xae\xff\"]", 8, "[\"\\u202e\\ufffd\"]"));
@@ -293,7 +305,7 @@ CN_TEST(u_cli_output_text)
     CN_CHECK(cli_test_piece_is(CLI_OUT_RAW, true, 0, (const char *)bytes, 3, "00ff41"));
     CN_CHECK(cli_test_piece_is(CLI_OUT_JSON, true, 0, (const char *)bytes, 3, "\"00ff41\""));
     CN_CHECK(cli_test_piece_is(CLI_OUT_CSV, true, 0, "", 0, "\"\""));
-    // A table cell shows its first characters: a character is a UTF-8 sequence or one ill-formed byte.
+    // A table cell shows its first characters. A character is a UTF-8 sequence or one ill-formed byte.
     CN_CHECK(cli_test_piece_is(CLI_OUT_RAW, false, 3, "abcdef", 6, "abc"));
     CN_CHECK(cli_test_piece_is(CLI_OUT_TERMINAL, false, 2,
                                "\xc3\xa9\xff"
@@ -343,6 +355,7 @@ CN_TEST(u_cli_dot_parse)
     CN_CHECK(cli_test_dot(".format   csv", CLI_DOT_FORMAT, "format", "csv"));
     CN_CHECK(cli_test_dot(".RUN x", CLI_DOT_UNKNOWN, "RUN", "x"));
     CN_CHECK(cli_test_dot("..x", CLI_DOT_UNKNOWN, ".x", ""));
+    CN_CHECK(cli_test_dot(".operation ByName", CLI_DOT_OPERATION, "operation", "ByName"));
     CN_CHECK(cli_test_dot(".templates", CLI_DOT_TEMPLATES, "templates", ""));
     CN_CHECK(cli_test_dot(".", CLI_DOT_UNKNOWN, "", ""));
 }

@@ -49,16 +49,16 @@ static void clean_no_latch_body(void *arg, uint32_t, int *failed)
     buf_epoch_set(test->pool, run->db.slot, 1);
     buf_frame *frame = nullptr;
     CN_CHECK(buf_test_new(test, &run->db, 5, 1, &frame) == CN_OK);
-    if (strcmp(buf_test_mode(), "latched") == 0) (void)buf_clean_step(test->pool, BUF_BATCH); // traps
+    if (strcmp(buf_test_mode(), "latched") == 0) buf_clean_step(test->pool, BUF_BATCH); // traps
     buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
-    CN_CHECK(buf_clean_step(test->pool, BUF_BATCH) == CN_OK);
+    buf_clean_step(test->pool, BUF_BATCH);
     CN_CHECK(buf_test_stats(test).frames_dirty == 0);
     // Clean but written, or clean but pinned, the frame stays.
     CN_CHECK(!buf_test_evicts(test->pool, run->db.slot, 5));
-    // Changed while its write is in flight: the completion leaves it dirty and the next batch writes it again.
+    // Changed while its write is in flight: the completion leaves it dirty, and the next batch writes it again.
     CN_CHECK(clean_modify(run, 5, 1, 2) == CN_OK);
-    CN_CHECK(buf_clean_step(test->pool, BUF_BATCH) == CN_OK);
-    CN_CHECK(buf_clean_step(test->pool, 0) == CN_OK);
+    buf_clean_step(test->pool, BUF_BATCH);
+    buf_clean_step(test->pool, 0);
     struct buf_stats stats = buf_test_stats(test);
     CN_CHECK(stats.pages_written == 2 && stats.frames_dirty == 0);
     CN_CHECK(buf_test_disk_fill(test, &run->db, 5) == 2);
@@ -87,11 +87,11 @@ static void flush_inflight_body(void *arg, uint32_t, int *failed)
         buf_frame *frame = nullptr;
         CN_CHECK(buf_test_new(test, &run->db, page_id, 1, &frame) == CN_OK);
         buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
-        CN_CHECK(buf_clean_step(test->pool, BUF_BATCH) == CN_OK);
+        buf_clean_step(test->pool, BUF_BATCH);
         CN_CHECK(clean_modify(run, page_id, gen, 2) == CN_OK);
         buf_epoch_advance(test->pool, run->db.slot);
-        if (before == 1) CN_CHECK(buf_clean_step(test->pool, 0) == CN_OK);
-        // A page of the new epoch stays dirty: the flush writes only frozen ones.
+        if (before == 1) buf_clean_step(test->pool, 0);
+        // A page of the new epoch stays dirty, because the flush writes only frozen ones.
         CN_CHECK(buf_test_new(test, &run->db, 100 + before, 3, &frame) == CN_OK);
         buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
         uint64_t written = buf_test_stats(test).pages_written;
@@ -127,14 +127,14 @@ static void claim_setup_body(void *arg, uint32_t, int *failed)
     run->written = buf_test_stats(test).pages_written;
 }
 
-/* Two cleaners and a flush race for the page; afterwards exactly one write happened. */
+/* Two cleaners and a flush race for the page. Afterwards exactly one write has happened. */
 static void claim_race_body(void *arg, uint32_t index, int *failed)
 {
     struct clean_run *run = arg;
     struct buf_test *test = &run->test;
     if (index < 2) {
-        CN_CHECK(buf_clean_step(test->pool, BUF_BATCH) == CN_OK);
-        CN_CHECK(buf_clean_step(test->pool, 0) == CN_OK);
+        buf_clean_step(test->pool, BUF_BATCH);
+        buf_clean_step(test->pool, 0);
     } else {
         CN_CHECK(buf_flush_gen(test->pool, run->db.slot, buf_epoch(test->pool, run->db.slot) - 1) == CN_OK);
         CN_CHECK(buf_test_stats(test).frames_dirty == 0);
@@ -184,8 +184,9 @@ static cn_status shrink_fill(struct clean_run *run, uint64_t first, uint64_t n)
         CN_TRY(buf_test_new(&run->test, &run->db, id, (uint8_t)id, &frame));
         buf_unfix(run->test.pool, frame, BUF_EXCLUSIVE);
     }
-    while (buf_test_stats(&run->test).frames_dirty != 0) CN_TRY(buf_clean_step(run->test.pool, BUF_BATCH));
-    return buf_clean_step(run->test.pool, 0);
+    while (buf_test_stats(&run->test).frames_dirty != 0) buf_clean_step(run->test.pool, BUF_BATCH);
+    buf_clean_step(run->test.pool, 0);
+    return CN_OK;
 }
 
 static void shrink_grow_body(void *arg, uint32_t, int *failed)
@@ -204,7 +205,7 @@ static void shrink_grow_body(void *arg, uint32_t, int *failed)
     struct mem_admission queue = {0};
     mem_account account = 0;
     const uint32_t wanted = 100;
-    // A pinned frame keeps the first cache group the release tries: the frames it took from that group go back.
+    // A pinned frame keeps the first cache group that the release tries, and the frames taken from that group go back.
     buf_frame *held = nullptr;
     uint32_t first = 0;
     while (buf_frame_at(pool, first)->list != BUF_LIST_CACHE) first += BUF_GROUP_FRAMES;
@@ -215,14 +216,14 @@ static void shrink_grow_body(void *arg, uint32_t, int *failed)
     CN_CHECK(mem_grant_shrink_request(test->runtime, MEM_ACC_CACHE) > 0);
     for (uint32_t step = 0; step < 4 && mem_admit(test->runtime, wanted, wanted, 0, &queue, &account) == CN_WAIT;
          step++)
-        CN_CHECK(buf_clean_step(pool, 0) == CN_OK);
+        buf_clean_step(pool, 0);
     CN_CHECK(account != 0 && mem_grant_shrink_request(test->runtime, MEM_ACC_CACHE) == 0);
     uint32_t shrunk = atomic_load_explicit(&pool->frames_attached, memory_order_relaxed);
     CN_CHECK(shrunk < attached && shrink_consistent(pool));
     buf_unfix(pool, held, BUF_PIN);
     mem_account_close(test->runtime, account);
 
-    // The cache grows back into the freed slabs; every page still reads back as its own.
+    // The cache grows back into the freed slabs, and every page still reads back as its own.
     CN_CHECK(shrink_fill(run, arena_pages, attached) == CN_OK);
     CN_CHECK(atomic_load_explicit(&pool->frames_attached, memory_order_relaxed) > shrunk && shrink_consistent(pool));
     for (uint64_t id = 0; id < arena_pages + attached; id += 97) {
@@ -242,7 +243,7 @@ CN_TEST(u_buf_shrink_grow)
     clean_close(&run);
 }
 
-/* The cache grows into every free slab with dirty pages, then an account of several slabs opens: the cache writes its
+/* The cache grows into every free slab with dirty pages, then an account of several slabs opens. The cache writes its
  * pages and gives whole groups back. */
 static void account_dirty_body(void *arg, uint32_t, int *failed)
 {
@@ -312,7 +313,7 @@ static void dirty_read_body(void *arg, uint32_t, int *failed)
         }
         misses = buf_test_stats(test).misses - before;
     }
-    // Without the batches, the clean frames stay one batch's worth and every read of the cycle misses.
+    // Without the batches, the clean frames stay at one batch's worth and every read of the cycle misses.
     CN_CHECK(misses * 10 < set);
     // The dirty pages still read back as written.
     for (uint64_t page = dirty_at; page < id; page += 97) {

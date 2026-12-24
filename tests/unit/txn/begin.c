@@ -32,24 +32,28 @@ CN_TEST(u_txn_begin_gate)
     uint32_t stmt_no;
     CN_CHECK(txn_begin(mgr, 0, nullptr, 1, &old) == CN_OK);
     const uint32_t sets[] = {TXN_GATE_DELTA, TXN_GATE_CKPT, TXN_GATE_DELTA | TXN_GATE_CKPT};
+    struct sch_wait_desc wait = {0};
     for (uint32_t i = 0; i < 3; i++) {
         gate_bits(mgr, sets[i], true);
-        CN_CHECK(txn_begin(mgr, 0, nullptr, 1, &txn) == CN_ERR_BUSY && txn == nullptr);
-        CN_CHECK(txn_begin(mgr, TXN_SERIALIZABLE, nullptr, 3, &txn) == CN_ERR_BUSY && txn == nullptr);
-        // Readers and transactions already begun never wait.
+        CN_CHECK(txn_begin_task(mgr, 0, 0, nullptr, &wait, &txn) == CN_WAIT && txn == nullptr);
+        CN_CHECK(txn_begin_task(mgr, TXN_SERIALIZABLE, 0, nullptr, &wait, &txn) == CN_WAIT && txn == nullptr);
+        // Readers, transactions already begun and the next transaction of a statement that commits as it goes never
+        // wait.
         CN_CHECK(txn_begin(mgr, TXN_READ_ONLY, nullptr, 1, &reader) == CN_OK);
         txn_rollback(reader);
         CN_CHECK(txn_stmt_begin(old, true, &stmt_no) == CN_OK && txn_stmt_end(old, CN_OK) == CN_OK);
+        CN_CHECK(txn_begin(mgr, TXN_AUTOCOMMIT | TXN_CONTINUES, nullptr, 1, &txn) == CN_OK);
+        txn_rollback(txn);
         if (i == 2) {
             gate_bits(mgr, TXN_GATE_DELTA, false);
-            CN_CHECK(txn_begin(mgr, 0, nullptr, 1, &txn) == CN_ERR_BUSY);
+            CN_CHECK(txn_begin_task(mgr, 0, 0, nullptr, &wait, &txn) == CN_WAIT);
         }
         gate_bits(mgr, sets[i], false);
         CN_CHECK(txn_begin(mgr, 0, nullptr, 1, &txn) == CN_OK);
         txn_rollback(txn);
     }
     txn_rollback(old);
-    // A bit with a status returns it; a cancel ends the wait.
+    // A bit with a status returns it, and a cancel ends the wait.
     txn_begin_gate_set(mgr, TXN_GATE_DELTA, true, CN_ERR_DISK_FULL);
     CN_CHECK(txn_begin(mgr, 0, nullptr, 1000, &txn) == CN_ERR_DISK_FULL && txn == nullptr);
     txn_begin_gate_set(mgr, TXN_GATE_DELTA, true, CN_OK);
@@ -58,7 +62,6 @@ CN_TEST(u_txn_begin_gate)
     txn_begin_gate_set(mgr, TXN_GATE_DELTA, false, CN_OK);
     CN_CHECK(txn_begin(mgr, TXN_AUTOCOMMIT, nullptr, 1, &old) == CN_OK);
     CN_CHECK(txn_rebuild_fence(old, false) == CN_OK);
-    struct sch_wait_desc wait = {0};
     CN_CHECK(txn_begin_task(mgr, 0, 0, nullptr, &wait, &txn) == CN_WAIT && wait.word);
     CN_CHECK(txn_begin(mgr, 0, nullptr, 1, &txn) == CN_ERR_BUSY);
     CN_CHECK(txn_begin(mgr, 0, &cancel, 1000, &txn) == CN_ERR_CANCELLED);
@@ -68,7 +71,8 @@ CN_TEST(u_txn_begin_gate)
     CN_CHECK(txn_begin(mgr, 0, nullptr, 1, &txn) == CN_OK);
     txn_rollback(txn);
     txn_rollback(old);
-    // A clear from a worker wakes a parked BEGIN.
+    // A clear from a worker wakes a parked BEGIN, and the time the gate held it does not count toward its 1 ms busy
+    // timeout.
     txn_begin_gate_set(mgr, TXN_GATE_CKPT, true, CN_OK);
     struct sch_owner *owner = nullptr;
     struct sch_task *task = nullptr;
@@ -76,7 +80,7 @@ CN_TEST(u_txn_begin_gate)
     CN_CHECK(sch_task_spawn(test->b.s.base.sch, owner, SCH_CLASS_STATEMENT, clear_turn, test, &task) == CN_OK);
     uint64_t start = os_now_monotonic_ns();
     atomic_store_explicit(&clear_go, 1, memory_order_release);
-    cn_status status = txn_begin(mgr, 0, nullptr, 10000, &txn);
+    cn_status status = txn_begin(mgr, 0, nullptr, 1, &txn);
     uint64_t waited = os_now_monotonic_ns() - start;
     sch_owner_close(test->b.s.base.sch, owner);
     CN_CHECK(status == CN_OK && waited >= 20000000);
@@ -94,7 +98,7 @@ static void views_publish(struct txn_test *test)
     sch_gate_release(&test->b.s.gate);
 }
 
-/* Every head a reader on its own epoch: publications still never wait, and all slots come back. */
+/* Every head is a reader on its own epoch: publications still never wait, and all slots come back. */
 static void views_body(void *arg, uint32_t, int *failed)
 {
     struct txn_test *test = arg;
@@ -118,7 +122,7 @@ static void views_body(void *arg, uint32_t, int *failed)
         txn_rollback(readers[i]);
     }
     CN_CHECK(txn_view_epochs(mgr, epochs, 4096) == 0);
-    // Every slot is free again: the table fills once more.
+    // Every slot free again: table fills again.
     for (uint32_t i = 0; i < n; i++) {
         CN_CHECK(txn_begin(mgr, TXN_READ_ONLY, nullptr, 1, &readers[i]) == CN_OK);
         views_publish(test);
@@ -134,13 +138,61 @@ CN_TEST(u_txn_views_never_wait)
     txn_test_stop(test);
 }
 
+static void rebuild_release(void *, uint32_t) {}
+
+/* A rebuild whose installation started, over the live delta without the versions it folded. */
+static cn_status rebuild_install(struct txn_test *test, struct txn **out)
+{
+    mem_account account = 0;
+    mem_slab slab;
+    CN_TRY(mem_account_open(test->b.s.base.runtime, 1, 1, &account));
+    CN_TRY(mem_slab_get(test->b.s.base.runtime, account, &slab));
+    struct txn_rebuild *build = slab.ptr;
+    memset(build, 0, sizeof *build);
+    build->account = account;
+    build->release = rebuild_release;
+    CN_TRY(txn_begin(test->mgr, 0, nullptr, 1, out));
+    txn_rebuild_set(*out, build);
+    CN_TRY(txn_rebuild_fence(*out, true));
+    views_publish(test);
+    bt_tree_init(&test->mgr->delta, &(const struct fmt_tree_ref){.leaf_kind = FMT_PAGE_LEAF_SLOTTED}, BT_TREE_ID_DELTA,
+                 0);
+    return CN_OK;
+}
+
+static void rebuild_body(void *arg, uint32_t, int *failed)
+{
+    struct txn_test *test = arg;
+    struct txn_mgr *mgr = test->mgr;
+    struct txn *txn = nullptr, *reader = nullptr;
+    struct sch_wait_desc wait = {0};
+    CN_CHECK(txn_begin(mgr, 0, nullptr, 1, &txn) == CN_OK && txn_test_write(test, txn, 1, 7) == CN_OK &&
+             txn_test_commit(test, txn) == CN_OK);
+    CN_CHECK(rebuild_install(test, &txn) == CN_OK);
+    CN_CHECK(txn_begin_task(mgr, TXN_READ_ONLY, 0, nullptr, &wait, &reader) == CN_WAIT);
+    // The installation failed: readers and writers that start later see the rows before it.
+    txn_rollback(txn);
+    CN_CHECK(txn_begin(mgr, TXN_READ_ONLY, nullptr, 1, &reader) == CN_OK && txn_test_read(test, reader, 1) == 7);
+    txn_rollback(reader);
+    CN_CHECK(txn_begin(mgr, 0, nullptr, 1, &txn) == CN_OK && txn_test_read(test, txn, 1) == 7);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_txn_rebuild_install_fails)
+{
+    struct txn_test *test = &begin_test;
+    CN_CHECK(txn_test_start(test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test->b.s.base, 1, rebuild_body, test));
+    txn_test_stop(test);
+}
+
 static void ids_body(void *arg, uint32_t, int *failed)
 {
     struct txn_test *test = arg;
     struct txn_mgr *mgr = test->mgr;
     struct txn *txn = nullptr, *reader = nullptr;
     uint32_t stmt_no;
-    // Statements 2^32 - 3 and 2^32 - 2 write and read their own versions; the next statement is refused.
+    // Statements 2^32 - 3 and 2^32 - 2 write and read their own versions, and the next statement is refused.
     CN_CHECK(txn_begin(mgr, 0, nullptr, 1, &txn) == CN_OK);
     txn->stmt = UINT32_MAX - 3;
     CN_CHECK(txn_test_write(test, txn, 1, 7) == CN_OK && txn_stmt(txn) == UINT32_MAX - 2 &&
@@ -150,8 +202,8 @@ static void ids_body(void *arg, uint32_t, int *failed)
     CN_CHECK(txn_stmt_begin(txn, false, &stmt_no) == CN_ERR_TXN_ABORTED &&
              txn_commit_prepare(txn) == CN_ERR_TXN_ABORTED);
     txn_rollback(txn);
-    // The last four ids commit; the next writer is refused at its first write while readers continue.
-    txn_counter_raise(mgr, FMT_SEQ_TXN, TXN_ID_MAX_NEXT - 4);
+    // The last four ids commit, and the next writer is refused at its first write while readers continue.
+    atomic_store(&mgr->next_txn_id, TXN_ID_MAX_NEXT - 4);
     for (uint64_t i = 0; i < 4; i++) {
         CN_CHECK(txn_begin(mgr, 0, nullptr, 1, &txn) == CN_OK && txn_test_write(test, txn, 2 + i, (uint8_t)i) == CN_OK);
         CN_CHECK(txn_id(txn) == TXN_ID_MAX_NEXT - 4 + i && txn_test_commit(test, txn) == CN_OK);
@@ -185,7 +237,7 @@ struct begin_job {
     struct txn *txn;
 };
 
-/* A task's BEGIN: a writer, or a reader on view when one is set. */
+/* The BEGIN of a task: a writer, or a reader on view when one is set. */
 static enum sch_turn_result begin_turn(void *state, struct sch_wait_desc *wait, cn_status *status)
 {
     struct begin_job *job = state;
@@ -242,7 +294,8 @@ CN_TEST(u_txn_begin_task)
     CN_CHECK(mem_account_open(test->b.s.base.runtime, TXN_RW_SLABS, TXN_RW_SLABS, &account) == CN_OK);
     struct sch_wait_desc wait = {0};
     struct txn *txn = nullptr, *reader = nullptr;
-    // A gate arms the wait on the manager's word, a gate's status refuses, a cancel ends the wait; readers pass.
+    // A gate arms the wait on the word of the manager, the status of a gate refuses, a cancel ends the wait, and
+    // readers pass.
     txn_begin_gate_set(mgr, TXN_GATE_CKPT, true, CN_OK);
     CN_CHECK(txn_begin_task(mgr, 0, account, nullptr, &wait, &txn) == CN_WAIT && txn == nullptr);
     CN_CHECK(wait.word == &mgr->wake_word && wait.value == atomic_load_explicit(&mgr->wake_word, memory_order_relaxed));
@@ -257,7 +310,7 @@ CN_TEST(u_txn_begin_task)
     begin_job_run(test, &writer, nullptr, gate_clear, nullptr);
     CN_CHECK(writer.first == CN_WAIT && writer.status == CN_OK && writer.txn != nullptr);
     txn_rollback(writer.txn);
-    // With the table full, a view's BEGIN waits for a free head and reads at the view's csn.
+    // With the table full, the BEGIN of a view waits for a free head and reads at the csn of the view.
     static struct txn *readers[4096];
     // The reader holds the last head.
     uint32_t n = mgr->heads_max - 1, last = n - 1;

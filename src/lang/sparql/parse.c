@@ -1,5 +1,5 @@
-/* The LL(1) parse: a table-driven loop over an arena stack of grammar symbols that builds one syntax node per named
- * production and one leaf per token. No recursion; the stack grows with nesting, on arena pages. */
+/* The LL(1) parse: a table-driven loop over a stack of grammar symbols in the arena. It builds one syntax node per
+ * named production and one leaf per token. There is no recursion; the stack grows with the nesting, on arena pages. */
 #include "sparql_internal.h"
 
 #include <stdio.h>
@@ -44,7 +44,7 @@ static cn_status child_add(struct sparql_parse *parse, plan_ref parent, plan_ref
     return status;
 }
 
-/* Ends a node at the last token matched; an empty production ends where it starts. */
+/* Ends a node at the last matched token. An empty production ends where it starts. */
 static cn_status node_close(struct sparql_parse *parse, plan_ref node)
 {
     struct lang_ast *ast = nullptr;
@@ -71,7 +71,7 @@ static const struct sparql_entry *predict(uint16_t symbol, uint16_t terminal)
 
 enum : uint32_t { EXPECTED_MAX = 5 };
 
-/* "unexpected X; expected A, B": the expected kinds are the first five in token order. */
+/* "unexpected X; expected A, B": the expected kinds listed are the first five in token order. */
 static cn_status syntax_error(struct sparql_parse *parse, uint16_t symbol)
 {
     char message[256];

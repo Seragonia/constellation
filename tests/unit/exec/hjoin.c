@@ -70,8 +70,8 @@ static plan_ref join_key(uint32_t k)
     return exec_test_str(&fixture, strings[k - 9]);
 }
 
-/* JOIN_ROWS rows of (key, key2, id): the keys from join_key, or integers 0 to 3 only; id is the row number. The same
- * rows on every call. */
+/* JOIN_ROWS rows of (key, key2, id), with the keys from join_key, or only integers 0 to 3. id is the row number. The
+ * rows are the same on every call. */
 static plan_ref join_input(uint64_t seed, bool ints_only)
 {
     static plan_ref cells[JOIN_ROWS * 3];
@@ -110,7 +110,7 @@ static plan_ref sort_key_of(plan_ref expr)
     return exec_test_object(&fixture, &key, sizeof key);
 }
 
-/* A Sort of child, n_cols wide, on keys over its own columns: the sort-based Join's input. */
+/* A Sort of child, n_cols wide, on keys over its own columns: the input of the sort-based Join. */
 static plan_ref sorted_on(plan_ref child, uint32_t n_cols, uint32_t n_keys, const plan_ref *keys)
 {
     plan_ref sort_keys[COLS_MAX];
@@ -122,11 +122,11 @@ static plan_ref sorted_on(plan_ref child, uint32_t n_cols, uint32_t n_keys, cons
 static const uint32_t one_int[] = {INT_TAGS};
 
 /* A Result over a join of op (PLAN_OP_HASH_JOIN, or PLAN_OP_JOIN with a Sort on each side). The keys of the Join are
- * over the pair's columns (the right ones from n_left on); right_own are the same keys over the right input's own
+ * over the pair's columns (the right ones from n_left on). right_own are the same keys over the right input's own
  * columns, for its Sort. With count, the HashJoin counts its pairs (params.count) and the Result passes that column. */
-static plan_ref join_typed(uint8_t kind, bool count, uint16_t op, plan_ref left, plan_ref right, uint32_t n_left,
-                           uint32_t n_right, uint32_t n_keys, const plan_ref *left_keys, const plan_ref *right_keys,
-                           const plan_ref *right_own, plan_ref predicate, uint8_t rule)
+static plan_ref join_variant(bool count, uint16_t op, plan_ref left, plan_ref right, uint32_t n_left, uint32_t n_right,
+                             uint32_t n_keys, const plan_ref *left_keys, const plan_ref *right_keys,
+                             const plan_ref *right_own, plan_ref predicate)
 {
     if (op == PLAN_OP_JOIN) {
         left = sorted_on(left, n_left, n_keys, left_keys);
@@ -135,14 +135,14 @@ static plan_ref join_typed(uint8_t kind, bool count, uint16_t op, plan_ref left,
     struct plan_join params = {.left_keys = exec_test_list(&fixture, n_keys, left_keys),
                                .right_keys = exec_test_list(&fixture, n_keys, right_keys),
                                .predicate = predicate,
-                               .missing_rule = rule,
+                               .missing_rule = PLAN_NULL_NEVER_EQUAL,
                                .count = count ? 1 : 0};
-    const uint32_t n_out = kind == PLAN_JOIN_SEMI || kind == PLAN_JOIN_ANTI ? n_left : n_left + n_right;
+    const uint32_t n_out = n_left + n_right;
     plan_ref node = exec_test_node(&fixture, op, left, &params, sizeof params, count ? n_out + 1 : n_out, any_tags());
     struct plan_node *pinned = nullptr;
     CN_ASSERT(plan_node_child_add(&fixture.arena, node, right) == CN_OK);
     CN_ASSERT(plan_node_pin(&fixture.arena, node, &pinned) == CN_OK);
-    pinned->join_kind = kind;
+    pinned->join_kind = PLAN_JOIN_INNER;
     plan_node_unpin(&fixture.arena, node);
     if (!count) return exec_test_result(&fixture, node, n_out, any_tags());
     struct plan_result result = {0};
@@ -150,23 +150,14 @@ static plan_ref join_typed(uint8_t kind, bool count, uint16_t op, plan_ref left,
     return exec_test_node(&fixture, PLAN_OP_RESULT, node, &result, sizeof result, 1, one_int);
 }
 
-static plan_ref join_variant(bool count, uint16_t op, plan_ref left, plan_ref right, uint32_t n_left, uint32_t n_right,
-                             uint32_t n_keys, const plan_ref *left_keys, const plan_ref *right_keys,
-                             const plan_ref *right_own, plan_ref predicate, uint8_t rule)
-{
-    return join_typed(PLAN_JOIN_INNER, count, op, left, right, n_left, n_right, n_keys, left_keys, right_keys, right_own,
-                      predicate, rule);
-}
-
 static plan_ref join_of(uint16_t op, plan_ref left, plan_ref right, uint32_t n_left, uint32_t n_right, uint32_t n_keys,
                         const plan_ref *left_keys, const plan_ref *right_keys, const plan_ref *right_own,
-                        plan_ref predicate, uint8_t rule)
+                        plan_ref predicate)
 {
-    return join_variant(false, op, left, right, n_left, n_right, n_keys, left_keys, right_keys, right_own, predicate,
-                        rule);
+    return join_variant(false, op, left, right, n_left, n_right, n_keys, left_keys, right_keys, right_own, predicate);
 }
 
-/* The pair's left id (column 2) less than its right id (column 5), or no predicate. */
+/* The pair's left id (column 2) is less than its right id (column 5), or no predicate. */
 static plan_ref residual(bool on)
 {
     if (!on) return 0;
@@ -185,7 +176,7 @@ static plan_ref plus_zero(uint32_t col)
                           exec_test_int(&fixture, 0));
 }
 
-/* A row's text up to and including its ';'. */
+/* A row's text, up to and including the ';'. */
 static size_t row_len(const char *row)
 {
     return (size_t)(strchr(row, ';') - row) + 1;
@@ -202,7 +193,7 @@ static int row_order(const void *a, const void *b)
     return nx < ny ? -1 : (nx > ny);
 }
 
-/* The rows of text, each a pointer to its first byte; ROWS_MAX + 1 when they do not fit. */
+/* The rows of text, each a pointer to its first byte. ROWS_MAX + 1 when they do not fit. */
 static size_t rows_split(const char *text, const char **rows)
 {
     size_t n = 0;
@@ -215,7 +206,7 @@ static size_t rows_split(const char *text, const char **rows)
     return n;
 }
 
-/* Whether two texts hold the same rows, in any order, each as many times as the other. */
+/* Whether two texts contain the same rows (in any order), each as many times as the other. */
 static bool bag_equal(const char *want_text, const char *got_text)
 {
     static const char *want_rows[ROWS_MAX];
@@ -240,14 +231,12 @@ static bool same_rows(const char *want_text, const char *got_text)
 struct equal_case {
     uint32_t n_keys;
     bool residual;
-    uint8_t rule;
 };
 
 static const struct equal_case equal_cases[] = {
-    {1, false, PLAN_NULL_NEVER_EQUAL},
-    {2, false, PLAN_NULL_NEVER_EQUAL},
-    {1, true, PLAN_NULL_NEVER_EQUAL},
-    {1, false, PLAN_SQL_NOT_DISTINCT},
+    {1, false},
+    {2, false},
+    {1, true},
 };
 
 static void equal_body(void *, uint32_t, int *failed)
@@ -260,9 +249,9 @@ static void equal_body(void *, uint32_t, int *failed)
         const plan_ref rk[] = {exec_test_col(&fixture, 3), exec_test_col(&fixture, 4)};
         const plan_ref own[] = {exec_test_col(&fixture, 0), exec_test_col(&fixture, 1)};
         const plan_ref sorted = join_of(PLAN_OP_JOIN, join_input(LEFT_SEED, false), join_input(RIGHT_SEED, false), 3, 3,
-                                        k->n_keys, lk, rk, own, residual(k->residual), k->rule);
+                                        k->n_keys, lk, rk, own, residual(k->residual));
         const plan_ref hashed = join_of(PLAN_OP_HASH_JOIN, join_input(LEFT_SEED, false), join_input(RIGHT_SEED, false),
-                                        3, 3, k->n_keys, lk, rk, own, residual(k->residual), k->rule);
+                                        3, 3, k->n_keys, lk, rk, own, residual(k->residual));
         CN_CHECK(exec_test_rows(&fixture, sorted, GRANT, want, sizeof want, &batches) == CN_OK);
         CN_CHECK(exec_test_rows(&fixture, hashed, GRANT, got, sizeof got, &batches) == CN_OK);
         CN_CHECK(want[0] != '\0' && same_rows(want, got));
@@ -277,10 +266,10 @@ static void expr_body(void *, uint32_t, int *failed)
     const plan_ref lk[] = {exec_test_col(&fixture, 0)};
     const plan_ref rk[] = {plus_zero(3)};
     const plan_ref own[] = {plus_zero(0)};
-    const plan_ref sorted = join_of(PLAN_OP_JOIN, join_input(LEFT_SEED, true), join_input(RIGHT_SEED, true), 3, 3, 1,
-                                    lk, rk, own, 0, PLAN_NULL_NEVER_EQUAL);
-    const plan_ref hashed = join_of(PLAN_OP_HASH_JOIN, join_input(LEFT_SEED, true), join_input(RIGHT_SEED, true), 3, 3,
-                                    1, lk, rk, own, 0, PLAN_NULL_NEVER_EQUAL);
+    const plan_ref sorted =
+        join_of(PLAN_OP_JOIN, join_input(LEFT_SEED, true), join_input(RIGHT_SEED, true), 3, 3, 1, lk, rk, own, 0);
+    const plan_ref hashed =
+        join_of(PLAN_OP_HASH_JOIN, join_input(LEFT_SEED, true), join_input(RIGHT_SEED, true), 3, 3, 1, lk, rk, own, 0);
     CN_CHECK(exec_test_rows(&fixture, sorted, GRANT, want, sizeof want, &batches) == CN_OK);
     CN_CHECK(exec_test_rows(&fixture, hashed, GRANT, got, sizeof got, &batches) == CN_OK);
     CN_CHECK(want[0] != '\0' && same_rows(want, got));
@@ -295,111 +284,23 @@ static void spill_body(void *, uint32_t, int *failed)
     const plan_ref rk[] = {exec_test_col(&fixture, 2)};
     const plan_ref own[] = {exec_test_col(&fixture, 0)};
     const plan_ref sorted = join_of(PLAN_OP_JOIN, big_side(BIG_LEFT, BIG_KEYS, 0), big_side(BIG_RIGHT, BIG_KEYS, 0), 2,
-                                    2, 1, lk, rk, own, 0, PLAN_NULL_NEVER_EQUAL);
+                                    2, 1, lk, rk, own, 0);
     CN_CHECK(exec_test_rows(&fixture, sorted, GRANT, want, sizeof want, &batches) == CN_OK);
     exec_hg_test_fixed = true;
     uint64_t before = exec_hg_test_spilled;
     const plan_ref small = join_of(PLAN_OP_HASH_JOIN, big_side(BIG_LEFT, BIG_KEYS, 0), big_side(BIG_RIGHT, BIG_KEYS, 0),
-                                   2, 2, 1, lk, rk, own, 0, PLAN_NULL_NEVER_EQUAL);
+                                   2, 2, 1, lk, rk, own, 0);
     const cn_status small_status = exec_test_rows(&fixture, small, GRANT_SMALL, got, sizeof got, &batches);
     const bool grew = exec_hg_test_spilled > before;
     before = exec_hg_test_spilled;
     const plan_ref large = join_of(PLAN_OP_HASH_JOIN, big_side(BIG_LEFT, BIG_KEYS, 0), big_side(BIG_RIGHT, BIG_KEYS, 0),
-                                   2, 2, 1, lk, rk, own, 0, PLAN_NULL_NEVER_EQUAL);
+                                   2, 2, 1, lk, rk, own, 0);
     const cn_status large_status = exec_test_rows(&fixture, large, GRANT_LARGE, again, sizeof again, &batches);
     const bool stayed = exec_hg_test_spilled == before;
     exec_hg_test_fixed = false;
     CN_CHECK(small_status == CN_OK && grew);
     CN_CHECK(large_status == CN_OK && stayed);
     CN_CHECK(same_rows(want, got) && same_rows(want, again));
-    CN_CHECK(exec_test_close(&fixture));
-}
-
-static const uint8_t outer_kinds[] = {PLAN_JOIN_LEFT, PLAN_JOIN_SEMI, PLAN_JOIN_ANTI};
-
-/* Left, semi and anti HashJoins give the sort-based Join's rows over keys of every kind, both null rules and a
- * residual predicate, at a grant where the table fits. */
-static void kinds_body(void *, uint32_t, int *failed)
-{
-    uint32_t batches = 0;
-    size_t filled = 0;
-    CN_CHECK(exec_test_open(&fixture) == CN_OK);
-    for (size_t k = 0; k < sizeof outer_kinds; k++) {
-        for (size_t c = 0; c < sizeof equal_cases / sizeof equal_cases[0]; c++) {
-            const struct equal_case *e = &equal_cases[c];
-            const plan_ref lk[] = {exec_test_col(&fixture, 0), exec_test_col(&fixture, 1)};
-            const plan_ref rk[] = {exec_test_col(&fixture, 3), exec_test_col(&fixture, 4)};
-            const plan_ref own[] = {exec_test_col(&fixture, 0), exec_test_col(&fixture, 1)};
-            plan_ref joins[2];
-            for (uint32_t h = 0; h < 2; h++)
-                joins[h] = join_typed(outer_kinds[k], false, h == 0 ? PLAN_OP_JOIN : PLAN_OP_HASH_JOIN,
-                                      join_input(LEFT_SEED, false), join_input(RIGHT_SEED, false), 3, 3, e->n_keys,
-                                      lk, rk, own, residual(e->residual), e->rule);
-            CN_CHECK(exec_test_rows(&fixture, joins[0], GRANT, want,
-                                    sizeof want, &batches) == CN_OK);
-            CN_CHECK(exec_test_rows(&fixture, joins[1], GRANT, got,
-                                    sizeof got, &batches) == CN_OK);
-            CN_CHECK(same_rows(want, got));
-            filled += want[0] != '\0';
-        }
-    }
-    // Only anti under the not-distinct rule, where every left key meets a right one, is empty.
-    CN_CHECK(filled == sizeof outer_kinds * (sizeof equal_cases / sizeof equal_cases[0]) - 1);
-    CN_CHECK(exec_test_close(&fixture));
-}
-
-/* The outer kinds when the table spills: left rows of 40 keys against one key of ONE_RIGHT rows, so the right rows go
- * through passes and most left rows meet partitions without a right row. The predicates keep pairs in the first pass
- * only, in the last only, in none, or everywhere. */
-static void kinds_spill_body(void *, uint32_t, int *failed)
-{
-    uint32_t batches = 0;
-    size_t filled = 0;
-    CN_CHECK(exec_test_open(&fixture) == CN_OK);
-    const plan_ref lk[] = {exec_test_col(&fixture, 0)};
-    const plan_ref rk[] = {exec_test_col(&fixture, 2)};
-    const plan_ref own[] = {exec_test_col(&fixture, 0)};
-    const plan_ref preds[] = {less(exec_test_col(&fixture, 3), exec_test_int(&fixture, 3)),
-                              less(exec_test_int(&fixture, ONE_RIGHT - 3), exec_test_col(&fixture, 3)),
-                              less(exec_test_col(&fixture, 3), exec_test_int(&fixture, 0)), 0};
-    for (size_t k = 0; k < sizeof outer_kinds; k++) {
-        for (size_t p = 0; p < sizeof preds / sizeof preds[0]; p++) {
-            plan_ref joins[2];
-            for (uint32_t h = 0; h < 2; h++)
-                joins[h] = join_typed(outer_kinds[k], false, h == 0 ? PLAN_OP_JOIN : PLAN_OP_HASH_JOIN,
-                                      big_side(40, 40, 0), big_side(ONE_RIGHT, 1, 7), 2, 2, 1, lk, rk, own, preds[p],
-                                      PLAN_NULL_NEVER_EQUAL);
-            CN_CHECK(exec_test_rows(&fixture, joins[0], GRANT, want,
-                                    sizeof want, &batches) == CN_OK);
-            exec_hg_test_fixed = true;
-            const uint64_t before = exec_hg_test_spilled;
-            const cn_status status = exec_test_rows(&fixture, joins[1],
-                                                    GRANT_SMALL, got, sizeof got, &batches);
-            const bool spilled = exec_hg_test_spilled > before;
-            exec_hg_test_fixed = false;
-            CN_CHECK(status == CN_OK && spilled);
-            CN_CHECK(same_rows(want, got));
-            filled += want[0] != '\0';
-        }
-        // Keys 0 to 2,999 against keys 1,500 to 5,499: half the left rows have no match in any partition.
-        plan_ref joins[2];
-        for (uint32_t h = 0; h < 2; h++)
-            joins[h] = join_typed(outer_kinds[k], false, h == 0 ? PLAN_OP_JOIN : PLAN_OP_HASH_JOIN,
-                                  big_side(BIG_LEFT, BIG_KEYS, 0), big_side(BIG_RIGHT, BIG_KEYS, BIG_LEFT / 2), 2, 2, 1,
-                                  lk, rk, own, 0, PLAN_NULL_NEVER_EQUAL);
-        CN_CHECK(exec_test_rows(&fixture, joins[0], GRANT, want,
-                                sizeof want, &batches) == CN_OK);
-        exec_hg_test_fixed = true;
-        const uint64_t before = exec_hg_test_spilled;
-        const cn_status status = exec_test_rows(&fixture, joins[1],
-                                                GRANT_SMALL, got, sizeof got, &batches);
-        const bool spilled = exec_hg_test_spilled > before;
-        exec_hg_test_fixed = false;
-        CN_CHECK(status == CN_OK && spilled);
-        CN_CHECK(want[0] != '\0' && same_rows(want, got));
-    }
-    // Only semi under the predicate that never holds is empty.
-    CN_CHECK(filled == sizeof outer_kinds * (sizeof preds / sizeof preds[0]) - 1);
     CN_CHECK(exec_test_close(&fixture));
 }
 
@@ -420,15 +321,13 @@ static void one_key_body(void *, uint32_t, int *failed)
     const plan_ref lk[] = {exec_test_col(&fixture, 0)};
     const plan_ref rk[] = {exec_test_col(&fixture, 2)};
     const plan_ref own[] = {exec_test_col(&fixture, 0)};
-    const plan_ref sorted =
-        join_of(PLAN_OP_JOIN, one_key_left(), big_side(ONE_RIGHT, 1, 7), 2, 2, 1, lk, rk, own,
-                less(exec_test_col(&fixture, 3), exec_test_int(&fixture, 3)), PLAN_NULL_NEVER_EQUAL);
+    const plan_ref sorted = join_of(PLAN_OP_JOIN, one_key_left(), big_side(ONE_RIGHT, 1, 7), 2, 2, 1, lk, rk, own,
+                                    less(exec_test_col(&fixture, 3), exec_test_int(&fixture, 3)));
     CN_CHECK(exec_test_rows(&fixture, sorted, GRANT, want, sizeof want, &batches) == CN_OK);
     exec_hg_test_fixed = true;
     const uint64_t before = exec_hg_test_spilled;
-    const plan_ref hashed =
-        join_of(PLAN_OP_HASH_JOIN, one_key_left(), big_side(ONE_RIGHT, 1, 7), 2, 2, 1, lk, rk, own,
-                less(exec_test_col(&fixture, 3), exec_test_int(&fixture, 3)), PLAN_NULL_NEVER_EQUAL);
+    const plan_ref hashed = join_of(PLAN_OP_HASH_JOIN, one_key_left(), big_side(ONE_RIGHT, 1, 7), 2, 2, 1, lk, rk, own,
+                                    less(exec_test_col(&fixture, 3), exec_test_int(&fixture, 3)));
     const cn_status status = exec_test_rows(&fixture, hashed, GRANT_SMALL, got, sizeof got, &batches);
     const bool grew = exec_hg_test_spilled > before;
     exec_hg_test_fixed = false;
@@ -442,8 +341,8 @@ static plan_ref null_cell(void)
     return exec_test_const(&fixture, &(val_ref){.tag = FMT_TAG_NULL});
 }
 
-/* JOIN_ROWS rows of (key, value, id) over integer columns only, keys 0 to 3 and values -2 to 2, a null in about one
- * row of five in each; id is the row number. The same rows on every call. */
+/* JOIN_ROWS rows of (key, value, id) over integer columns only, with keys 0 to 3 and values -2 to 2, and a null in
+ * about one row of five in each. id is the row number. The rows are the same on every call. */
 static plan_ref int_input(uint64_t seed)
 {
     static const uint32_t tags[] = {INT_TAGS, INT_TAGS, INT_TAGS};
@@ -458,8 +357,8 @@ static plan_ref int_input(uint64_t seed)
     return exec_test_values(&fixture, JOIN_ROWS, 3, cells, tags);
 }
 
-/* An equi-join on key, with the predicate left value < right value over integer columns (tested from the vectors),
- * and the same predicate with an arithmetic operand (not vector-shaped); each HashJoin equals the sort-based Join. */
+/* An equi-join on key, with the predicate left value < right value over integer columns (tested from the vectors), and
+ * the same predicate with an arithmetic operand (not vector-shaped). Each HashJoin equals the sort-based Join. */
 static void int_predicate_body(void *, uint32_t, int *failed)
 {
     uint32_t batches = 0;
@@ -470,10 +369,10 @@ static void int_predicate_body(void *, uint32_t, int *failed)
     const plan_ref preds[] = {less(exec_test_col(&fixture, 1), exec_test_col(&fixture, 4)),
                               less(plus_zero(1), exec_test_col(&fixture, 4))};
     for (uint32_t p = 0; p < sizeof preds / sizeof preds[0]; p++) {
-        const plan_ref sorted = join_of(PLAN_OP_JOIN, int_input(LEFT_SEED), int_input(RIGHT_SEED), 3, 3, 1, lk, rk, own,
-                                        preds[p], PLAN_NULL_NEVER_EQUAL);
-        const plan_ref hashed = join_of(PLAN_OP_HASH_JOIN, int_input(LEFT_SEED), int_input(RIGHT_SEED), 3, 3, 1, lk, rk,
-                                        own, preds[p], PLAN_NULL_NEVER_EQUAL);
+        const plan_ref sorted =
+            join_of(PLAN_OP_JOIN, int_input(LEFT_SEED), int_input(RIGHT_SEED), 3, 3, 1, lk, rk, own, preds[p]);
+        const plan_ref hashed =
+            join_of(PLAN_OP_HASH_JOIN, int_input(LEFT_SEED), int_input(RIGHT_SEED), 3, 3, 1, lk, rk, own, preds[p]);
         CN_CHECK(exec_test_rows(&fixture, sorted, GRANT, want, sizeof want, &batches) == CN_OK);
         CN_CHECK(exec_test_rows(&fixture, hashed, GRANT, got, sizeof got, &batches) == CN_OK);
         CN_CHECK(want[0] != '\0' && same_rows(want, got));
@@ -481,9 +380,9 @@ static void int_predicate_body(void *, uint32_t, int *failed)
     CN_CHECK(exec_test_close(&fixture));
 }
 
-/* A key of about 100 KB on both sides: the same 990-byte string 101 times, then a small tag, so rows differ only
- * past the key window. Cells above 1,000 bytes are large values, which val_key does not key yet; repeating a column
- * makes the long key from short values. */
+/* A key of about 100 KB on both sides: the same 990-byte string 101 times, then a small tag, so rows differ only past
+ * the key window. Cells above 1,000 bytes are large values, which val_key does not key yet. Repeating a column makes
+ * the long key from short values. */
 static plan_ref long_side(uint32_t n, const uint32_t *ids, const uint32_t *tag)
 {
     static char text[LONG_TEXT + 1];
@@ -513,7 +412,7 @@ static void long_key_body(void *, uint32_t, int *failed)
     const plan_ref joined =
         join_of(PLAN_OP_HASH_JOIN, long_side(3, (const uint32_t[]){1, 2, 3}, (const uint32_t[]){1, 2, 2}),
                 long_side(3, (const uint32_t[]){12, 10, 11}, (const uint32_t[]){1, 2, 3}), 3, 3, LONG_REPEAT + 1, lk,
-                rk, nullptr, 0, PLAN_NULL_NEVER_EQUAL);
+                rk, nullptr, 0);
     const plan_ref items[] = {exec_test_col(&fixture, 0), exec_test_col(&fixture, 3)};
     struct plan_project project = {.items = exec_test_list(&fixture, 2, items)};
     const uint32_t id_tags[] = {INT_TAGS, INT_TAGS};
@@ -524,14 +423,17 @@ static void long_key_body(void *, uint32_t, int *failed)
     CN_CHECK(exec_test_close(&fixture));
 }
 
-/* The multi table: build records of key i mod keys and body i, then probes of keys 0 to probes - 1, each probe's
- * matches enumerated with exec_hg_match. Each build record must come out exactly once. */
+static uint64_t multi_top; /* bits set in every hash: all of them put every record at the end of the table */
+
+/* The multi table: build records of key i mod keys and body i, then probes of keys 0 to probes - 1, with the matches of
+ * each probe enumerated by exec_hg_match. Each build record must come out exactly once. */
 static cn_status multi_feed(struct exec_hg *hg, uint64_t build, uint64_t keys, bool *spilled)
 {
     for (uint64_t i = 0; i < build; i++) {
         const uint64_t key = i % keys;
         struct exec_hg_rec *rec = nullptr;
-        CN_TRY(exec_hg_insert(hg, exec_hg_hash((const uint8_t *)&key, 8), (const uint8_t *)&key, 8, 8, &rec));
+        const uint64_t hash = exec_hg_hash((const uint8_t *)&key, 8) | multi_top;
+        CN_TRY(exec_hg_insert(hg, hash, (const uint8_t *)&key, 8, 8, &rec));
         memcpy(exec_hg_body(rec), &i, sizeof i);
     }
     return exec_hg_built(hg, spilled);
@@ -540,7 +442,7 @@ static cn_status multi_feed(struct exec_hg *hg, uint64_t build, uint64_t keys, b
 static cn_status multi_defer(struct exec_hg *hg, uint64_t probes)
 {
     for (uint64_t p = 0; p < probes; p++)
-        CN_TRY(exec_hg_defer(hg, exec_hg_hash((const uint8_t *)&p, 8), (const uint8_t *)&p, 8));
+        CN_TRY(exec_hg_defer(hg, exec_hg_hash((const uint8_t *)&p, 8) | multi_top, (const uint8_t *)&p, 8));
     return exec_hg_finish(hg);
 }
 
@@ -567,8 +469,7 @@ static cn_status multi_match(struct exec_hg *hg, uint64_t build, uint64_t keys, 
             multi_seen[i] = 1;
             (*matched)++;
         }
-        bool last = false;
-        CN_TRY(exec_hg_probe_done(hg, probe, 0, &last));
+        CN_TRY(exec_hg_probe_done(hg, probe));
         status = exec_hg_next_probe(hg, &probe);
     }
     return status == CN_EOF ? CN_OK : status;
@@ -601,6 +502,13 @@ static void multi_body(void *, uint32_t, int *failed)
     status = multi_pass(SMALL_BUILD, SMALL_KEYS, SMALL_KEYS, &spilled, &matched);
     exec_hg_test_mask = UINT64_MAX;
     CN_CHECK(status == CN_OK && spilled && matched == SMALL_BUILD);
+    multi_top = UINT64_MAX;
+    spilled = false;
+    matched = 0;
+    memset(multi_seen, 0, sizeof multi_seen);
+    status = multi_pass(1000, SMALL_KEYS, SMALL_KEYS, &spilled, &matched);
+    multi_top = 0;
+    CN_CHECK(status == CN_OK && spilled && matched == 1000);
     CN_CHECK(exec_test_close(&fixture));
 }
 
@@ -632,8 +540,8 @@ enum : uint32_t {
 static const uint32_t three_ints[] = {INT_TAGS, INT_TAGS, INT_TAGS};
 static plan_ref case_cells[COUNT_ROWS * 3];
 
-/* n rows of (key, x, id): key is the row number mod key_mod, null in every 11th row; x is 0 to 19, null at 19; id is
- * the row number, null in every 13th row. The same rows on every call for one seed. */
+/* n rows of (key, x, id). key is the row number mod key_mod, null in every 11th row. x is 0 to 19, null at 19. id is
+ * the row number, null in every 13th row. The rows are the same on every call for one seed. */
 static plan_ref count_int_side(uint32_t n, uint64_t seed, uint32_t key_mod)
 {
     uint64_t state = seed;
@@ -646,7 +554,8 @@ static plan_ref count_int_side(uint32_t n, uint64_t seed, uint32_t key_mod)
     return exec_test_values(&fixture, n, 3, case_cells, three_ints);
 }
 
-/* n rows of (float key, list key, id): the float is 1.0, NaN, 0.0, -0.0 or 2.5 by row, the list range(0, row mod 3). */
+/* n rows of (float key, list key, id): by row, the float is 1.0, NaN, 0.0, -0.0 or 2.5, and the list is range(0, row
+ * mod 3). */
 static plan_ref count_loose_side(uint32_t n)
 {
     static const double floats[] = {1.0, NAN, 0.0, -0.0, 2.5};
@@ -661,7 +570,7 @@ static plan_ref count_loose_side(uint32_t n)
     return exec_test_values(&fixture, n, 3, case_cells, tags);
 }
 
-/* n rows of (id, text, tag): the text is "a", "bb", "ccc" or 990 bytes of 'a' by row, so a key of 101 copies of it is
+/* n rows of (id, text, tag): by row, the text is "a", "bb", "ccc" or 990 bytes of 'a', so a key of 101 copies of it is
  * 33 KB or more for the long one. */
 static plan_ref count_text_side(uint32_t n)
 {
@@ -690,7 +599,7 @@ static plan_ref plus_one(uint32_t col)
                           exec_test_int(&fixture, 1));
 }
 
-/* The plain or the counted HashJoin of one case over its inputs: keys column 0 of the left against column 3 of the
+/* The plain or the counted HashJoin of one case over its inputs: column 0 of the left as key against column 3 of the
  * right unless the case says otherwise, and the case's predicate. */
 static plan_ref count_join(enum count_case c, bool count)
 {
@@ -718,8 +627,8 @@ static plan_ref count_join(enum count_case c, bool count)
             case_cells[3 * r + 2] = exec_test_int(&fixture, r / 10);
         }
         right = exec_test_values(&fixture, COUNT_MEDIUM, 3, case_cells, three_ints);
-        predicate = cmp(c == CASE_PREFIX ? PLAN_CMP_GE : PLAN_CMP_LT, exec_test_col(&fixture, 1),
-                        exec_test_col(&fixture, 5));
+        predicate =
+            cmp(c == CASE_PREFIX ? PLAN_CMP_GE : PLAN_CMP_LT, exec_test_col(&fixture, 1), exec_test_col(&fixture, 5));
         break;
     case CASE_CONST_PRED:
         left = count_int_side(COUNT_SMALL, LEFT_SEED, COUNT_KEYS);
@@ -776,11 +685,10 @@ static plan_ref count_join(enum count_case c, bool count)
         break;
     case CASE_COUNT: break;
     }
-    return join_variant(count, PLAN_OP_HASH_JOIN, left, right, n_left, n_right, n_keys, lk, rk, nullptr, predicate,
-                        PLAN_NULL_NEVER_EQUAL);
+    return join_variant(count, PLAN_OP_HASH_JOIN, left, right, n_left, n_right, n_keys, lk, rk, nullptr, predicate);
 }
 
-/* The rows of a result's text: one ';' each. */
+/* The number of rows in a result's text: one ';' each. */
 static uint64_t row_count(const char *text)
 {
     uint64_t n = 0;
@@ -789,7 +697,7 @@ static uint64_t row_count(const char *text)
     return n;
 }
 
-/* The sum of a count result's integers: one integer per row, each followed by ';'. */
+/* The sum of a count result's ints: one integer per row, followed by ';'. */
 static int64_t int_sum(const char *text)
 {
     int64_t sum = 0;
@@ -889,24 +797,7 @@ CN_TEST(u_exec_hjoin_long_key)
     CN_CHECK(ok);
 }
 
-CN_TEST(u_exec_hjoin_kinds)
-{
-    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
-    bool ok = exec_test_run(&fixture, kinds_body);
-    exec_test_stop(&fixture);
-    CN_CHECK(ok);
-}
-
-CN_TEST(u_exec_hjoin_kinds_spill)
-{
-    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
-    bool ok = exec_test_run(&fixture, kinds_spill_body);
-    exec_test_stop(&fixture);
-    exec_hg_test_fixed = false;
-    CN_CHECK(ok);
-}
-
-/* The counted HashJoin over each case's inputs counts as many pairs as the plain HashJoin returns rows. */
+/* The counted HashJoin over the inputs of each case counts as many pairs as the plain HashJoin returns rows. */
 CN_TEST(u_exec_hjoin_count)
 {
     CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);

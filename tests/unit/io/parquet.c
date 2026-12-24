@@ -1,8 +1,10 @@
-/* The Parquet reader: every accepted type through each codec, page version and encoding, against the values pyarrow
- * reads; parked and unparked between batches; the slab peak of a zstd file; VARIANT columns decoded and raw; refused
- * features and broken files. */
+/* Parquet reader: the accepted types at each codec, page version, and encoding, as read by pyarrow,
+ * the peak of slab used in a zstd file, the VARIANT columns decoded and raw, features refused, and the
+ * broken files. */
 #include "io_read.h"
 #include "io_test.h"
+#include "io_thrift.h"
+#include "os.h"
 #include "wide_check.h"
 
 enum : uint32_t { FILE_MAX = 1u << 20, LINE_MAX = 4096, SOURCE_ORDINAL = 3 };
@@ -16,6 +18,7 @@ struct memory_source {
     const struct io_test *test;
     uint32_t base;
     uint32_t peak;
+    uint64_t read_bytes;
 };
 
 static cn_status memory_read_at(void *ctx, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
@@ -28,10 +31,10 @@ static cn_status memory_read_at(void *ctx, uint64_t off, uint8_t *dst, uint32_t 
     uint32_t give = cap < 5000 ? cap : 5000;
     *n = src->len - off < give ? (uint32_t)(src->len - off) : give;
     memcpy(dst, src->bytes + off, *n);
+    src->read_bytes += *n;
     return CN_OK;
 }
 
-// cppcheck-suppress constParameterCallback ; io_source fixes the signature
 static cn_status memory_size(void *ctx, uint64_t *bytes)
 {
     *bytes = ((const struct memory_source *)ctx)->len;
@@ -67,8 +70,8 @@ static void put_hex(char *line, size_t *len, const uint8_t *bytes, uint64_t n)
     }
 }
 
-/* A large value's FNV-1a hash and length: a string's or bytes' content, else the encoding after the tag. 0 hash on a
- * read error. */
+/* The FNV-1a hash and the length of a large value, over the content of a string or bytes, and over the encoding after
+ * the tag for any other value. The hash is 0 on a read error. */
 static uint64_t lob_hash(struct fixture *fix, const val_ref *value, uint64_t *len)
 {
     lob_loc loc;
@@ -163,7 +166,7 @@ static void render(struct fixture *fix, const val_ref *value, char *line, size_t
     put(line, len, text);
 }
 
-/* name read whole, parked and unparked before every batch, each row against pq.expect. */
+/* name's whole read compared to pq.expect for each row. */
 static bool read_parquet(struct fixture *fix, const char *name, uint32_t *peak)
 {
     uint32_t expect_len = io_test_file("pq.expect", g_expect, FILE_MAX);
@@ -178,12 +181,9 @@ static bool read_parquet(struct fixture *fix, const char *name, uint32_t *peak)
     uint64_t where = 0;
     uint64_t rows = 0;
     bool same = true;
-    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_PARQUET, &options, &src, nullptr);
+    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_PARQUET, &options, &src);
     while (status == CN_OK && same) {
-        status = io_reader_park(&reader);
-        if (status == CN_OK && tmp_test_slabs(&fix->test->base) != memory.base) status = CN_ERR_INTERNAL;
-        if (status == CN_OK) status = io_reader_unpark(&reader);
-        if (status == CN_OK) status = io_reader_next(&reader, fix->batch.ptr);
+        status = io_reader_next(&reader, fix->batch.ptr);
         if (status != CN_OK) break;
         struct exec_batch *batch = fix->batch.ptr;
         for (uint32_t row = 0; row < batch->rows && same; row++, rows++) {
@@ -229,7 +229,7 @@ static bool read_uuid(struct fixture *fix)
     struct io_reader reader;
     uint32_t rows = 0;
     bool same = true;
-    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_PARQUET, &options, &src, nullptr);
+    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_PARQUET, &options, &src);
     while (status == CN_OK && (status = io_reader_next(&reader, fix->batch.ptr)) == CN_OK) {
         const struct exec_batch *batch = fix->batch.ptr;
         for (uint32_t row = 0; row < batch->rows; row++, rows++) {
@@ -245,7 +245,7 @@ static bool read_uuid(struct fixture *fix)
     return same && status == CN_EOF && rows == 2;
 }
 
-/* name's one column, rendered as render does, line for line against the file expect. */
+/* The one column of name, rendered as render does, line for line against the file expect. */
 static bool read_lines(struct fixture *fix, const char *name, const char *expect)
 {
     uint32_t expect_len = io_test_file(expect, g_expect, FILE_MAX);
@@ -258,7 +258,7 @@ static bool read_lines(struct fixture *fix, const char *name, const char *expect
     static char line[LINE_MAX];
     uint64_t where = 0;
     bool same = true;
-    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_PARQUET, &options, &src, nullptr);
+    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_PARQUET, &options, &src);
     while (status == CN_OK && (status = io_reader_next(&reader, fix->batch.ptr)) == CN_OK) {
         const struct exec_batch *batch = fix->batch.ptr;
         for (uint32_t row = 0; row < batch->rows; row++) {
@@ -304,13 +304,13 @@ static void read_body(void *arg, uint32_t, int *failed)
     for (uint32_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
         uint32_t peak = 0;
         CN_CHECK(read_parquet(&fix, files[i], &peak));
-        // With the batch the caller holds, the reader stays within 6 slabs.
+        // With the batch that the caller holds, the reader stays within 6 slabs.
         if (peak + 1 > 6) printf("  %s: %u slabs above the batch\n", files[i], peak);
         CN_CHECK(peak + 1 <= 6);
     }
     CN_CHECK(read_uuid(&fix));
-    // GEOMETRY and a logical type newer than the reader read as their bytes; INT96 keeps its nanoseconds before 1677;
-    // TIMESTAMP(MILLIS) at both ends of int64.
+    // GEOMETRY and a logical type newer than the reader are read as their bytes. INT96 keeps its nanoseconds before
+    // 1677. TIMESTAMP(MILLIS) is read at both ends of int64.
     CN_CHECK(read_lines(&fix, "pq_geometry.parquet", "pq_geometry.expect"));
     CN_CHECK(read_lines(&fix, "pq_logical_new.parquet", "pq_logical_new.expect"));
     CN_CHECK(read_lines(&fix, "pq_int96.parquet", "pq_int96.expect"));
@@ -327,7 +327,7 @@ CN_TEST(u_io_parquet_read)
     io_test_stop(&test);
 }
 
-/* name's one INT32 column equals the values the generator wrote. */
+/* Whether the one INT32 column of name equals the values that the generator wrote. */
 static bool read_lz4(struct fixture *fix, const char *name)
 {
     static const int64_t want[] = {513, 2048, 3, 4, 5, 6, 7, 8, 9, 10};
@@ -339,7 +339,7 @@ static bool read_lz4(struct fixture *fix, const char *name)
     struct io_reader reader;
     uint32_t rows = 0;
     bool same = true;
-    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_PARQUET, &options, &src, nullptr);
+    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_PARQUET, &options, &src);
     while (status == CN_OK && (status = io_reader_next(&reader, fix->batch.ptr)) == CN_OK) {
         const struct exec_batch *batch = fix->batch.ptr;
         for (uint32_t row = 0; row < batch->rows; row++, rows++) {
@@ -374,7 +374,7 @@ CN_TEST(u_io_parquet_lz4_frames)
     io_test_stop(&test);
 }
 
-/* bytes read to the end; the status that stopped it, the message checked to hold part. */
+/* Reads bytes to the end and checks that want is the status that stopped it and that the message holds part. */
 static bool refused(struct fixture *fix, const struct io_schema *declared, const uint8_t *bytes, uint64_t len,
                     bool seekable, cn_status want, const char *part)
 {
@@ -385,7 +385,7 @@ static bool refused(struct fixture *fix, const struct io_schema *declared, const
                             .ordinal = SOURCE_ORDINAL};
     struct io_options options = {.schema = declared};
     struct io_reader reader;
-    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_PARQUET, &options, &src, nullptr);
+    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_PARQUET, &options, &src);
     while (status == CN_OK) {
         status = io_reader_next(&reader, fix->batch.ptr);
         if (status == CN_OK) exec_batch_unref(fix->ctx.lobs, fix->batch.ptr);
@@ -416,7 +416,7 @@ static void refuse_body(void *arg, uint32_t, int *failed)
     g_file[0] ^= 1;
     CN_CHECK(refused(&fix, nullptr, g_file, len, true, CN_ERR_IMPORT_CORRUPT, "not a Parquet file"));
     g_file[0] ^= 1;
-    // A cut file has no footer magic; a damaged page body fails its checksum.
+    // A cut file has no footer magic, and a damaged page body fails its checksum.
     CN_CHECK(refused(&fix, nullptr, g_file, len - 1, true, CN_ERR_IMPORT_CORRUPT, "not a Parquet file"));
     g_file[len / 3 % FILE_MAX] ^= 0x55;
     CN_CHECK(refused(&fix, nullptr, g_file, len, true, CN_ERR_IMPORT_CORRUPT, "byte"));
@@ -458,7 +458,8 @@ static cn_status hex_write(struct val_sink *sink, const uint8_t *bytes, uint32_t
     return CN_OK;
 }
 
-/* A VARIANT cell as gen_variant.py renders it: its encoding in hex, or a large value's inner tag, length and hash. */
+/* A VARIANT cell as gen_variant.py renders it: its encoding in hex or, for a large value, its inner tag, length and
+ * hash. */
 static void render_variant(struct fixture *fix, const val_ref *value, char *line, size_t *len)
 {
     char text[64];
@@ -481,7 +482,6 @@ static void render_variant(struct fixture *fix, const val_ref *value, char *line
     put(line, len, text);
 }
 
-// cppcheck-suppress constParameterCallback ; io_schema fixes the signature
 static cn_status raw_column(void *ctx, uint64_t index, struct io_column *out)
 {
     (void)ctx;
@@ -489,7 +489,6 @@ static cn_status raw_column(void *ctx, uint64_t index, struct io_column *out)
     return CN_OK;
 }
 
-// cppcheck-suppress constParameterCallback ; io_schema fixes the signature
 static cn_status bytes_column(void *ctx, uint64_t index, struct io_column *out)
 {
     (void)ctx;
@@ -501,7 +500,7 @@ static cn_status bytes_column(void *ctx, uint64_t index, struct io_column *out)
 /* Every column declared as bytes. */
 static const struct io_schema g_all_bytes = {.n_columns = 64, .column = bytes_column};
 
-/* name's VARIANT column v row by row against expect; with raw it is declared as bytes. */
+/* The VARIANT column v of name, row by row against expect. With raw it is declared as bytes. */
 static bool read_variant(struct fixture *fix, const char *name, const char *expect, bool raw)
 {
     uint32_t expect_len = io_test_file(expect, g_expect, FILE_MAX);
@@ -516,7 +515,7 @@ static bool read_variant(struct fixture *fix, const char *name, const char *expe
     uint64_t where = 0;
     uint64_t rows = 0;
     bool same = true;
-    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_PARQUET, &options, &src, nullptr);
+    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_PARQUET, &options, &src);
     while (status == CN_OK && same && (status = io_reader_next(&reader, fix->batch.ptr)) == CN_OK) {
         const struct exec_batch *batch = fix->batch.ptr;
         for (uint32_t row = 0; row < batch->rows && same; row++, rows++) {
@@ -582,10 +581,10 @@ CN_TEST(u_io_parquet_variant)
     io_test_stop(&test);
 }
 
-/* name's columns after the sequence, rendered as render_variant does and joined by |, against expect; parked and
- * unparked before every batch; with declared, as it declares them. *seconds is the time the reads took. */
+/* name's columns after the sequence, rendered as render_variant does and joined by |, against expect; with
+ * declared, as it declares them. *read_bytes counts the bytes read from the source. */
 static bool read_nested(struct fixture *fix, const char *name, const char *expect, const struct io_schema *declared,
-                        uint64_t *rows, double *seconds)
+                        uint64_t *rows, uint64_t *read_bytes)
 {
     uint32_t expect_len = expect == nullptr ? 0 : io_test_file(expect, g_expect, FILE_MAX);
     uint32_t len = io_test_file(name, g_file, FILE_MAX);
@@ -597,17 +596,10 @@ static bool read_nested(struct fixture *fix, const char *name, const char *expec
     static char line[LINE_MAX];
     uint64_t where = 0;
     bool same = true;
-    LARGE_INTEGER freq;
-    LARGE_INTEGER begin;
-    LARGE_INTEGER end;
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&begin);
     *rows = 0;
-    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_PARQUET, &options, &src, nullptr);
+    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_PARQUET, &options, &src);
     while (status == CN_OK && same) {
-        status = io_reader_park(&reader);
-        if (status == CN_OK) status = io_reader_unpark(&reader);
-        if (status == CN_OK) status = io_reader_next(&reader, fix->batch.ptr);
+        status = io_reader_next(&reader, fix->batch.ptr);
         if (status != CN_OK) break;
         const struct exec_batch *batch = fix->batch.ptr;
         for (uint32_t row = 0; row < batch->rows && same && expect != nullptr; row++) {
@@ -635,8 +627,7 @@ static bool read_nested(struct fixture *fix, const char *name, const char *expec
         exec_batch_unref(fix->ctx.lobs, fix->batch.ptr);
     }
     io_reader_close(&reader);
-    QueryPerformanceCounter(&end);
-    *seconds = (double)(end.QuadPart - begin.QuadPart) / (double)freq.QuadPart;
+    *read_bytes = memory.read_bytes;
     if (status != CN_EOF) printf("  %s: status %d %s\n", name, status, fix->test->base.error.message);
     return same && status == CN_EOF && where == expect_len;
 }
@@ -646,7 +637,7 @@ static void nested_body(void *arg, uint32_t, int *failed)
     struct io_test *test = arg;
     struct fixture fix;
     fixture_open(&fix, test);
-    // Read raw, a shredded file gives binaries that, unshredded in its plain file, read as the shredded file does.
+    // Read raw, a shredded file gives binaries which, unshredded in its plain file, read as the shredded file does.
     static const struct {
         const char *name;
         const char *expect;
@@ -666,10 +657,9 @@ static void nested_body(void *arg, uint32_t, int *failed)
         {"pq_variant_typed_plain.parquet", "pq_variant_typed.expect", false},
     };
     for (uint32_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
-        uint64_t rows = 0;
-        double seconds = 0;
+        uint64_t rows = 0, read_bytes = 0;
         CN_CHECK(
-            read_nested(&fix, good[i].name, good[i].expect, good[i].raw ? &g_all_bytes : nullptr, &rows, &seconds));
+            read_nested(&fix, good[i].name, good[i].expect, good[i].raw ? &g_all_bytes : nullptr, &rows, &read_bytes));
     }
     static const char *const bad[][2] = {
         {"pq_nested_bad_field.parquet", "struct repeats a field name"},
@@ -703,34 +693,26 @@ CN_TEST(u_io_parquet_nested)
 
 /* The reader's window, the cells stream, the sorter's 4 slabs, the nested stream and a cache slab, whatever the leaves.
  */
-enum : uint32_t { NESTED_SMALL_SLABS = 9, TIMED_READS = 3 };
+enum : uint32_t { NESTED_SMALL_SLABS = 9, NESTED_READ_FACTOR = 4 };
 
 static void wide_body(void *arg, uint32_t, int *failed)
 {
     struct io_test *test = arg;
     struct fixture fix;
     fixture_open(&fix, test);
-    uint64_t rows = 0;
-    double nested = 0;
-    double flat = 0;
-    for (uint32_t i = 0; i < TIMED_READS; i++) {
-        double seconds = 0;
-        CN_CHECK(read_nested(&fix, "pq_nested_wide.parquet", "pq_nested_wide.expect", nullptr, &rows, &seconds));
-        CN_CHECK(rows == 48);
-        nested += seconds;
-        CN_CHECK(read_nested(&fix, "pq_flat_equal.parquet", nullptr, nullptr, &rows, &seconds));
-        flat += seconds;
-    }
-    printf("  1,000 leaves nested %.3f s, 1 leaf flat of equal bytes %.3f s\n", nested / (double)TIMED_READS,
-           flat / (double)TIMED_READS);
-    // Sorting and assembling cost a bounded factor per value, never a random read per value.
-    CN_CHECK(nested <= 40 * flat);
+    uint64_t rows = 0, nested = 0, flat = 0;
+    CN_CHECK(read_nested(&fix, "pq_nested_wide.parquet", "pq_nested_wide.expect", nullptr, &rows, &nested));
+    CN_CHECK(rows == 48);
+    CN_CHECK(read_nested(&fix, "pq_flat_equal.parquet", nullptr, nullptr, &rows, &flat));
+    printf("  1,000 leaves nested %llu bytes read, 1 leaf flat of equal bytes %llu\n", (unsigned long long)nested,
+           (unsigned long long)flat);
+    // Sorting and assembling read the file about three times, never once per value.
+    CN_CHECK(nested <= NESTED_READ_FACTOR * flat);
     // The same file read under a small grant: memory does not grow with the leaves.
     mem_account small = 0;
     CN_ASSERT(mem_account_open(test->base.ctx.runtime, NESTED_SMALL_SLABS, NESTED_SMALL_SLABS, &small) == CN_OK);
     fix.ctx.run.account = small;
-    double seconds = 0;
-    CN_CHECK(read_nested(&fix, "pq_nested_wide.parquet", "pq_nested_wide.expect", nullptr, &rows, &seconds));
+    CN_CHECK(read_nested(&fix, "pq_nested_wide.parquet", "pq_nested_wide.expect", nullptr, &rows, &nested));
     CN_CHECK(rows == 48);
     fix.ctx.run.account = test->base.ctx.account;
     mem_account_close(test->base.ctx.runtime, small);
@@ -759,7 +741,7 @@ static const struct flat_case flat_cases[] = {
     {"pq_flat_10k.parquet", {10000, true}},
 };
 
-/* 5 slabs: window, codec, dictionary and cells; the batch is the caller's sixth. */
+/* 5 slabs: the window, the codec, the dictionary and the cells. The batch is the caller's sixth. */
 enum : uint32_t { FLAT_MIN_SLABS = 5, FLAT_ROWS = 10 };
 
 static bool read_flat(struct fixture *fix, struct flat_case flat)
@@ -773,19 +755,18 @@ static bool read_flat(struct fixture *fix, struct flat_case flat)
     if (mem_account_open(fix->test->base.ctx.runtime, FLAT_MIN_SLABS, FLAT_MIN_SLABS, &small) != CN_OK) return false;
     fix->ctx.run.account = small;
     struct io_reader reader;
-    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_PARQUET, &options, &src, nullptr);
+    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_PARQUET, &options, &src);
     uint64_t seen = 0;
     bool same = true;
     while (same && status == CN_OK) {
-        status = io_reader_park(&reader);
-        if (status == CN_OK) status = io_reader_unpark(&reader);
-        if (status == CN_OK) status = io_reader_next(&reader, fix->batch.ptr);
+        status = io_reader_next(&reader, fix->batch.ptr);
         if (status != CN_OK) break;
         same = wide_batch_is(&fix->ctx, fix->batch.ptr, &seen, 1, flat.shape);
         exec_batch_unref(fix->ctx.lobs, fix->batch.ptr);
     }
     struct io_schema schema;
-    bool counted = status == CN_EOF && io_reader_schema(&reader, &schema) == CN_OK && schema.n_columns == flat.shape.cols;
+    bool counted =
+        status == CN_EOF && io_reader_schema(&reader, &schema) == CN_OK && schema.n_columns == flat.shape.cols;
     bool no_sorter = ((const struct io_reader_state *)reader.state)->u.parquet.sorts_opened == 0;
     io_reader_close(&reader);
     fix->ctx.run.account = fix->test->base.ctx.account;
@@ -802,7 +783,7 @@ static bool sorter_counted(struct fixture *fix)
     struct io_source src = {.read_at = memory_read_at, .size = memory_size, .ctx = &memory, .ordinal = SOURCE_ORDINAL};
     struct io_options options = {0};
     struct io_reader reader;
-    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_PARQUET, &options, &src, nullptr);
+    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_PARQUET, &options, &src);
     while (status == CN_OK) {
         status = io_reader_next(&reader, fix->batch.ptr);
         if (status == CN_OK) exec_batch_unref(fix->ctx.lobs, fix->batch.ptr);
@@ -812,6 +793,43 @@ static bool sorter_counted(struct fixture *fix)
     return status == CN_EOF && sorted;
 }
 
+enum : uint32_t { CALL_SUBMIT = 3 }; /* OS_CALL_SUBMIT */
+
+/* A dictionary looked up out of order is read from temp a slab at a time, not once per value: 40,000 values, the sum
+ * of both halves, with far fewer temp reads than values. */
+static bool dict_shuffled(struct fixture *fix)
+{
+    uint32_t len = io_test_file("pq_dict_shuffled.parquet", g_file, FILE_MAX);
+    if (len == UINT32_MAX) return false;
+    struct memory_source memory = {.bytes = g_file, .len = len, .test = fix->test};
+    struct io_source src = {.read_at = memory_read_at, .size = memory_size, .ctx = &memory, .ordinal = SOURCE_ORDINAL};
+    struct io_options options = {0};
+    struct os_counters before, after;
+    os_counters_read(&before);
+    struct io_reader reader;
+    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_PARQUET, &options, &src);
+    uint64_t rows = 0;
+    int64_t sum = 0;
+    while (status == CN_OK) {
+        status = io_reader_next(&reader, fix->batch.ptr);
+        if (status != CN_OK) break;
+        const struct exec_batch *batch = fix->batch.ptr;
+        for (uint32_t row = 0; row < batch->rows; row++, rows++) {
+            val_ref value;
+            exec_cell_get(batch, 1, row, &value);
+            sum += value.tag == FMT_TAG_INTEGER ? value.u.i : 0;
+        }
+        exec_batch_unref(fix->ctx.lobs, fix->batch.ptr);
+    }
+    io_reader_close(&reader);
+    os_counters_read(&after);
+    const uint64_t submits = after.calls[CALL_SUBMIT] - before.calls[CALL_SUBMIT];
+    if (status != CN_EOF || rows != 40000 || sum != 2 * 7919ll * (19999ll * 20000 / 2) || submits >= 6000)
+        printf("  dictionary: status %d, %llu rows, sum %lld, %llu submits\n", status, (unsigned long long)rows,
+               (long long)sum, (unsigned long long)submits);
+    return status == CN_EOF && rows == 40000 && sum == 2 * 7919ll * (19999ll * 20000 / 2) && submits < 6000;
+}
+
 static void flat_body(void *arg, uint32_t, int *failed)
 {
     struct io_test *test = arg;
@@ -819,6 +837,7 @@ static void flat_body(void *arg, uint32_t, int *failed)
     fixture_open(&fix, test);
     for (uint32_t i = 0; i < sizeof(flat_cases) / sizeof(flat_cases[0]); i++) CN_CHECK(read_flat(&fix, flat_cases[i]));
     CN_CHECK(sorter_counted(&fix));
+    CN_CHECK(dict_shuffled(&fix));
     fixture_close(&fix);
     CN_CHECK(tmp_test_balanced(&test->base, 0));
 }
@@ -828,5 +847,232 @@ CN_TEST(u_io_parquet_flat_zip)
     static struct io_test test;
     CN_CHECK(io_test_start(&test, 0) == CN_OK);
     CN_CHECK(buf_test_run(&test.base.base, 1, flat_body, &test));
+    io_test_stop(&test);
+}
+
+/* A column of one page that a test writes byte for byte, and the file of one row group around its columns. */
+struct hand_leaf {
+    int32_t physical, encoding, codec;
+    bool v2, required;
+    int32_t def_len; /* v2: the bytes of body before the values */
+    int32_t extra;   /* bytes of body that the uncompressed size does not count */
+    cn_slice body;
+};
+
+static uint32_t g_hand_len;
+
+static cn_status hand_write(void *, const uint8_t *src, uint32_t n)
+{
+    CN_ASSERT(n <= FILE_MAX - g_hand_len);
+    memcpy(g_file + g_hand_len, src, n);
+    g_hand_len += n;
+    return CN_OK;
+}
+
+static void hand_i32(struct io_thrift_writer *w, int16_t id, int32_t value)
+{
+    CN_ASSERT(io_thrift_write_field(w, id, IO_THRIFT_I32) == CN_OK && io_thrift_write_i32(w, value) == CN_OK);
+}
+
+static void hand_i64(struct io_thrift_writer *w, int16_t id, int64_t value)
+{
+    CN_ASSERT(io_thrift_write_field(w, id, IO_THRIFT_I64) == CN_OK && io_thrift_write_i64(w, value) == CN_OK);
+}
+
+static void hand_name(struct io_thrift_writer *w, int16_t id, const char *name)
+{
+    CN_ASSERT(io_thrift_write_field(w, id, IO_THRIFT_BINARY) == CN_OK);
+    CN_ASSERT(io_thrift_write_binary(w, (cn_slice){(const uint8_t *)name, strlen(name)}) == CN_OK);
+}
+
+/* The struct of field id, or the next of a list when id is 0. */
+static void hand_open(struct io_thrift_writer *w, int16_t id)
+{
+    CN_ASSERT(id == 0 || io_thrift_write_field(w, id, IO_THRIFT_STRUCT) == CN_OK);
+    CN_ASSERT(io_thrift_write_struct_begin(w) == CN_OK);
+}
+
+static void hand_close(struct io_thrift_writer *w)
+{
+    CN_ASSERT(io_thrift_write_struct_end(w) == CN_OK);
+}
+
+static void hand_list(struct io_thrift_writer *w, int16_t id, uint32_t count)
+{
+    CN_ASSERT(io_thrift_write_field(w, id, IO_THRIFT_LIST) == CN_OK);
+    CN_ASSERT(io_thrift_write_list(w, IO_THRIFT_STRUCT, count) == CN_OK);
+}
+
+/* Into g_file; with variant, the leaves are the metadata and the value of one VARIANT column. No rows, no pages: the
+ * chunks then have the zero offsets and sizes that pyarrow writes for an empty table. */
+static uint32_t hand_file(const struct hand_leaf *leaves, uint32_t n, int32_t rows, bool variant)
+{
+    struct io_sink sink = {.write = hand_write};
+    struct io_thrift_writer w;
+    int64_t at[2] = {0}, size[2] = {0};
+    CN_ASSERT(n <= 2);
+    g_hand_len = 0;
+    (void)hand_write(nullptr, (const uint8_t *)"PAR1", 4);
+    for (uint32_t i = 0; i < n && rows > 0; i++) {
+        const struct hand_leaf *leaf = &leaves[i];
+        at[i] = g_hand_len;
+        io_thrift_writer_init(&w, &sink);
+        hand_open(&w, 0);
+        hand_i32(&w, 1, leaf->v2 ? 3 : 0);
+        hand_i32(&w, 2, (int32_t)leaf->body.len - leaf->extra);
+        hand_i32(&w, 3, (int32_t)leaf->body.len);
+        hand_open(&w, leaf->v2 ? 8 : 5);
+        hand_i32(&w, 1, rows);
+        hand_i32(&w, leaf->v2 ? 4 : 2, leaf->encoding);
+        hand_i32(&w, leaf->v2 ? 5 : 3, leaf->v2 ? leaf->def_len : 3);
+        hand_i32(&w, leaf->v2 ? 6 : 4, leaf->v2 ? 0 : 3);
+        hand_close(&w);
+        hand_close(&w);
+        CN_ASSERT(io_thrift_write_flush(&w) == CN_OK);
+        (void)hand_write(nullptr, leaf->body.ptr, (uint32_t)leaf->body.len);
+        size[i] = g_hand_len - at[i];
+    }
+    const uint32_t footer = g_hand_len;
+    io_thrift_writer_init(&w, &sink);
+    hand_open(&w, 0);
+    hand_i32(&w, 1, 2);
+    hand_list(&w, 2, 1 + n + variant);
+    hand_open(&w, 0);
+    hand_name(&w, 4, "root");
+    hand_i32(&w, 5, variant ? 1 : (int32_t)n);
+    hand_close(&w);
+    if (variant) {
+        hand_open(&w, 0);
+        hand_i32(&w, 3, 0);
+        hand_name(&w, 4, "v");
+        hand_i32(&w, 5, 2);
+        hand_open(&w, 10);
+        hand_open(&w, 16);
+        hand_close(&w);
+        hand_close(&w);
+        hand_close(&w);
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        hand_open(&w, 0);
+        hand_i32(&w, 1, leaves[i].physical);
+        hand_i32(&w, 3, leaves[i].required ? 0 : 1);
+        hand_name(&w, 4, variant ? (i == 0 ? "metadata" : "value") : (i == 0 ? "a" : "b"));
+        hand_close(&w);
+    }
+    hand_i64(&w, 3, rows);
+    hand_list(&w, 4, 1);
+    hand_open(&w, 0);
+    hand_list(&w, 1, n);
+    for (uint32_t i = 0; i < n; i++) {
+        hand_open(&w, 0);
+        hand_open(&w, 3);
+        hand_i32(&w, 1, leaves[i].physical);
+        hand_i32(&w, 4, leaves[i].codec);
+        hand_i64(&w, 5, rows);
+        hand_i64(&w, 7, size[i]);
+        hand_i64(&w, 9, at[i]);
+        hand_close(&w);
+        hand_close(&w);
+    }
+    hand_i64(&w, 3, rows);
+    hand_close(&w);
+    hand_close(&w);
+    CN_ASSERT(io_thrift_write_flush(&w) == CN_OK);
+    uint8_t tail[8] = {[4] = 'P', 'A', 'R', '1'};
+    for (uint32_t i = 0; i < 4; i++) tail[i] = (uint8_t)((g_hand_len - footer) >> (8 * i));
+    (void)hand_write(nullptr, tail, 8);
+    return g_hand_len;
+}
+
+/* Column 1 of the file in g_file, rendered, one value after the other. */
+static bool hand_reads(struct fixture *fix, uint32_t len, const char *want)
+{
+    struct memory_source memory = {.bytes = g_file, .len = len, .test = fix->test};
+    struct io_source src = {.read_at = memory_read_at, .size = memory_size, .ctx = &memory, .ordinal = SOURCE_ORDINAL};
+    struct io_options options = {0};
+    struct io_reader reader;
+    static char line[LINE_MAX];
+    size_t n = 0;
+    line[0] = '\0';
+    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_PARQUET, &options, &src);
+    while (status == CN_OK && (status = io_reader_next(&reader, fix->batch.ptr)) == CN_OK) {
+        const struct exec_batch *batch = fix->batch.ptr;
+        for (uint32_t row = 0; row < batch->rows; row++) {
+            val_ref value;
+            exec_cell_get(batch, 1, row, &value);
+            render(fix, &value, line, &n);
+        }
+        exec_batch_unref(fix->ctx.lobs, fix->batch.ptr);
+    }
+    io_reader_close(&reader);
+    bool same = status == CN_EOF && strcmp(line, want) == 0;
+    if (!same) printf("  want \"%s\", got \"%s\", %d %s\n", want, line, status, fix->test->base.error.message);
+    return same;
+}
+
+static void pages_body(void *arg, uint32_t, int *failed)
+{
+    enum : int32_t { BOOLEAN = 0, INT64 = 2, BYTE_ARRAY = 6 };
+    struct io_test *test = arg;
+    static struct fixture fix;
+    fixture_open(&fix, test);
+    // Three nulls and not one byte of values, in each encoding whose values start with a header, and compressed: to
+    // nothing, or to the zeros that Snappy, LZ4 and its Hadoop framing give for nothing.
+    static const uint8_t nulls[6] = {6, 0};
+    static const struct {
+        int32_t physical, encoding, codec, extra;
+    } empty[] = {{INT64, 8, 0, 0},      {INT64, 5, 0, 0},      {BOOLEAN, 3, 0, 0},    {BYTE_ARRAY, 6, 0, 0},
+                 {BYTE_ARRAY, 7, 0, 0}, {BYTE_ARRAY, 0, 1, 0}, {BYTE_ARRAY, 0, 2, 0}, {BYTE_ARRAY, 0, 6, 0},
+                 {BYTE_ARRAY, 0, 1, 1}, {BYTE_ARRAY, 0, 7, 1}, {BYTE_ARRAY, 0, 5, 4}};
+    for (uint32_t i = 0; i < sizeof empty / sizeof empty[0]; i++) {
+        const struct hand_leaf leaf = {.physical = empty[i].physical,
+                                       .encoding = empty[i].encoding,
+                                       .codec = empty[i].codec,
+                                       .v2 = true,
+                                       .def_len = 2,
+                                       .extra = empty[i].extra,
+                                       .body = {nulls, 2 + (uint32_t)empty[i].extra}};
+        CN_CHECK(hand_reads(&fix, hand_file(&leaf, 1, 3, false), "---"));
+    }
+    // Levels that promise a value which the page does not have.
+    static const uint8_t missing[] = {2, 1};
+    const struct hand_leaf no_value = {
+        .physical = INT64, .encoding = 5, .v2 = true, .def_len = 2, .body = {missing, sizeof missing}};
+    uint32_t len = hand_file(&no_value, 1, 1, false);
+    CN_CHECK(refused(&fix, nullptr, g_file, len, true, CN_ERR_IMPORT_CORRUPT, "too few values"));
+
+    // A table without rows.
+    const struct hand_leaf none[] = {{.physical = INT64}, {.physical = BYTE_ARRAY, .codec = 6}};
+    CN_CHECK(hand_reads(&fix, hand_file(none, 2, 0, false), ""));
+
+    // Lengths in one block of 2^62 values of width 0, and as many of them.
+    static const uint8_t endless[] = {2,    1,    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x40, 4, 0x80, 0x80,
+                                      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x40, 0,    0,    0,    0,    0, 0};
+    const struct hand_leaf lengths = {
+        .physical = BYTE_ARRAY, .encoding = 6, .v2 = true, .def_len = 2, .body = {endless, sizeof endless}};
+    len = hand_file(&lengths, 1, 1, false);
+    CN_CHECK(refused(&fix, nullptr, g_file, len, true, CN_ERR_IMPORT_CORRUPT, "header out of range"));
+
+    // A VARIANT timestamp of the smallest int64 of nanoseconds.
+    static const uint8_t metadata[] = {3, 0, 0, 0, 1, 0, 0};
+    static const uint8_t value[] = {9, 0, 0, 0, 19 << 2, 0, 0, 0, 0, 0, 0, 0, 0x80};
+    const struct hand_leaf variant[] = {{.physical = BYTE_ARRAY, .required = true, .body = {metadata, sizeof metadata}},
+                                        {.physical = BYTE_ARRAY, .required = true, .body = {value, sizeof value}}};
+    len = hand_file(variant, 2, 1, true);
+    CN_CHECK(hand_reads(&fix, len, "L-9223372037.145224192"));
+
+    // Decoding a row group looks at the cancel flag at each page.
+    atomic_store(&test->cancel, 1);
+    CN_CHECK(refused(&fix, nullptr, g_file, len, true, CN_ERR_CANCELLED, "cancelled"));
+    atomic_store(&test->cancel, 0);
+    fixture_close(&fix);
+    CN_CHECK(tmp_test_balanced(&test->base, 0));
+}
+
+CN_TEST(u_io_parquet_pages)
+{
+    static struct io_test test;
+    CN_CHECK(io_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, pages_body, &test));
     io_test_stop(&test);
 }

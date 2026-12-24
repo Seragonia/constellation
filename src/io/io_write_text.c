@@ -1,10 +1,11 @@
-/* CSV and TSV rows; the RDF formats: N-Triples, N-Quads, Turtle and TriG statements, RDF/XML descriptions and
- * expanded JSON-LD node objects; and whole graphs as GraphML or CSV pairs. A CSV string is always quoted, so an empty string and null differ; the import reads
- * the file back exactly when it is given the column types. An RDF value that is not a term is written as the typed
- * literal the import turns back into it. */
+/* CSV and TSV rows; the RDF formats: N-Triples, N-Quads, Turtle and TriG statements, RDF/XML descriptions and expanded
+ * JSON-LD node objects; and whole graphs as GraphML or CSV pairs. A CSV string is always quoted, so an empty string and
+ * null differ; the import reads the file back exactly when it is given the column types. An RDF value that is not a
+ * term is written as the typed literal that the import turns back into it. */
 #include <stdio.h>
 #include <string.h>
 
+#include "io_read.h"
 #include "io_write.h"
 #include "store.h"
 #include "tmp.h"
@@ -13,7 +14,17 @@
 
 #define RDF_NS "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
 
-enum text_mode : uint8_t { TEXT_RAW, TEXT_CSV_QUOTED, TEXT_TSV, TEXT_CSV_MATCH, TEXT_NT_STRING, TEXT_NT_IRI, TEXT_XML, TEXT_JSON, TEXT_HEX };
+enum text_mode : uint8_t {
+    TEXT_RAW,
+    TEXT_CSV_QUOTED,
+    TEXT_TSV,
+    TEXT_CSV_MATCH,
+    TEXT_NT_STRING,
+    TEXT_NT_IRI,
+    TEXT_XML,
+    TEXT_JSON,
+    TEXT_HEX
+};
 
 struct text_sink {
     struct val_sink base;
@@ -37,15 +48,19 @@ static cn_status put_byte(struct io_write_state *w, uint8_t byte)
 
 static cn_status nt_escape(struct io_write_state *w, uint8_t byte)
 {
-    const char *esc = byte == '"' ? "\\\"" : byte == '\\' ? "\\\\" : byte == '\n' ? "\\n" : byte == '\r' ? "\\r" : nullptr;
+    const char *esc = byte == '"'    ? "\\\""
+                      : byte == '\\' ? "\\\\"
+                      : byte == '\n' ? "\\n"
+                      : byte == '\r' ? "\\r"
+                                     : nullptr;
     return esc != nullptr ? put_cstr(w, esc) : put_byte(w, byte);
 }
 
 static cn_status xml_byte(struct text_sink *sink, uint8_t byte)
 {
     static const char *const refs[] = {['&'] = "&amp;", ['<'] = "&lt;", ['>'] = "&gt;", ['"'] = "&quot;",
-                                       [9] = "&#9;", [10] = "&#10;", [13] = "&#13;"};
-    // XML 1.0 has no other control character, nor U+FFFE and U+FFFF (EF BF BE, EF BF BF).
+                                       [9] = "&#9;",    [10] = "&#10;", [13] = "&#13;"};
+    // XML 1.0 has no other control character, and neither U+FFFE nor U+FFFF (EF BF BE, EF BF BF).
     sink->bad |= (byte < 0x20 && refs[byte] == nullptr) ||
                  ((byte == 0xBE || byte == 0xBF) && sink->prev[0] == 0xEF && sink->prev[1] == 0xBF);
     sink->prev[0] = sink->prev[1];
@@ -93,10 +108,10 @@ static cn_status text_write(struct val_sink *base, const uint8_t *bytes, uint32_
             CN_TRY(io_csv_match(&w->null_text, sink->n - n, (cn_slice){bytes, n}, &same));
             sink->different = !same;
         }
-        if (sink->mode == TEXT_CSV_MATCH) return CN_OK;
         for (uint32_t i = 0; i < n; i++)
-            sink->bad |= bytes[i] == w->dialect.delimiter || bytes[i] == '\n' || bytes[i] == '\r';
-        return io_write_put(w, bytes, n);
+            sink->bad |= bytes[i] == w->dialect.delimiter || bytes[i] == '\n' || bytes[i] == '\r' ||
+                         (w->dialect.quote != 0 && bytes[i] == w->dialect.quote);
+        return sink->mode == TEXT_CSV_MATCH ? CN_OK : io_write_put(w, bytes, n);
     case TEXT_CSV_QUOTED:
         for (uint32_t i = 0; i < n; i++) {
             if (bytes[i] == w->dialect.quote || bytes[i] == w->dialect.escape) CN_TRY(put_byte(w, w->dialect.escape));
@@ -113,7 +128,7 @@ static cn_status text_write(struct val_sink *base, const uint8_t *bytes, uint32_
     }
 }
 
-/* The bytes of a string, an IRI or their large form, through sink. */
+/* Gives the bytes of a string, an IRI or their large form to sink. */
 static cn_status text_bytes(struct io_write_state *w, const val_ref *v, struct text_sink *sink)
 {
     if (v->tag != FMT_TAG_LOB_REF) return text_write(&sink->base, v->u.s.ptr, (uint32_t)v->u.s.len);
@@ -143,22 +158,47 @@ static cn_status raw_text(struct io_write_state *w, const val_ref *v)
     return val_text(v, VAL_TEXT_PLAIN, &sink.base);
 }
 
+/* The text of a number, a boolean or a temporal value, which fits in text. */
+struct capture {
+    struct val_sink base;
+    uint8_t text[96];
+    uint32_t len;
+};
+
+static cn_status capture_write(struct val_sink *base, const uint8_t *bytes, uint32_t n)
+{
+    struct capture *c = (struct capture *)(void *)base;
+    if (n > sizeof c->text - c->len) return CN_ERR_INTERNAL;
+    memcpy(c->text + c->len, bytes, n);
+    c->len += n;
+    return CN_OK;
+}
+
 /* CSV */
+
+/* A field written through sink between field_open and field_close: quoted when the dialect has a quote, else
+ * unquoted, and then refused when the import would not read it back. */
+static cn_status field_open(struct io_write_state *w, struct text_sink *sink)
+{
+    *sink = (struct text_sink){.base.write = text_write, .w = w, .mode = w->dialect.quote ? TEXT_CSV_QUOTED : TEXT_TSV};
+    return w->dialect.quote ? put_byte(w, w->dialect.quote) : CN_OK;
+}
+
+static cn_status field_close(struct io_write_state *w, const struct text_sink *sink)
+{
+    if (w->dialect.quote) return put_byte(w, w->dialect.quote);
+    if (sink->bad) return io_write_lossy(w, "holds the delimiter or a line break, which an unquoted field cannot hold");
+    if (sink->n == 0 || (sink->n == w->null_text.len && !sink->different))
+        return io_write_lossy(w, "holds a value that reads back as null");
+    return CN_OK;
+}
 
 static cn_status csv_string(struct io_write_state *w, const val_ref *v)
 {
-    if (w->dialect.quote == 0) {
-        struct text_sink sink = {.base.write = text_write, .w = w, .mode = TEXT_TSV};
-        CN_TRY(text_bytes(w, v, &sink));
-        bool null_like = sink.n == 0 || (sink.n == w->null_text.len && !sink.different);
-        if (sink.bad) return io_write_lossy(w, "holds a tab or a line break, which an unquoted field cannot hold");
-        if (null_like) return io_write_lossy(w, "holds a string that reads back as null");
-        return CN_OK;
-    }
-    struct text_sink sink = {.base.write = text_write, .w = w, .mode = TEXT_CSV_QUOTED};
-    CN_TRY(put_byte(w, w->dialect.quote));
+    struct text_sink sink;
+    CN_TRY(field_open(w, &sink));
     CN_TRY(text_bytes(w, v, &sink));
-    return put_byte(w, w->dialect.quote);
+    return field_close(w, &sink);
 }
 
 static cn_status csv_null(struct io_write_state *w, bool validate)
@@ -198,14 +238,16 @@ static cn_status csv_value(struct io_write_state *w, const val_ref *v)
     case FMT_TAG_LOCAL_DATETIME:
     case FMT_TAG_DATETIME:
     case FMT_TAG_DURATION: {
-        if (!w->null_text.len) return raw_text(w, v);
+        // Bare unless its text holds the delimiter, a quote or a line break, or reads back as null.
+        struct capture text = {.base.write = capture_write};
+        CN_TRY(val_text(v, VAL_TEXT_PLAIN, &text.base));
         struct text_sink check = {.base.write = text_write, .w = w, .mode = TEXT_CSV_MATCH};
-        CN_TRY(val_text(v, VAL_TEXT_PLAIN, &check.base));
-        if (check.different || check.n != w->null_text.len) return raw_text(w, v);
-        if (!w->dialect.quote) return io_write_lossy(w, "holds a value that reads back as null");
-        CN_TRY(put_byte(w, w->dialect.quote));
-        CN_TRY(csv_null(w, false));
-        return put_byte(w, w->dialect.quote);
+        CN_TRY(text_write(&check.base, text.text, text.len));
+        if (!check.bad && (check.different || check.n != w->null_text.len)) return io_write_put(w, text.text, text.len);
+        struct text_sink sink;
+        CN_TRY(field_open(w, &sink));
+        CN_TRY(text_write(&sink.base, text.text, text.len));
+        return field_close(w, &sink);
     }
     case FMT_TAG_STRING: return csv_string(w, v);
     case FMT_TAG_LOB_REF:
@@ -230,25 +272,19 @@ static cn_status csv_header(struct io_write_state *w)
 }
 
 /* RDF terms. A term is read into its parts once, then each format writes them: an IRI, a blank node label, or a
- * literal's lexical form with its language or datatype. Every part is a source read in pieces, so a term of any
- * length is written. */
+ * literal's lexical form with its language or datatype. Every part is a source read in pieces, so a term of any length
+ * can be written. */
 
 enum rdf_kind : uint8_t { RDF_IRI = 1, RDF_BLANK, RDF_STRING, RDF_LITERAL, RDF_NATIVE };
 
-/* A large RDF literal's encoding, read where it lies. */
+/* The encoding of a large RDF literal, read where it lies. */
 struct lob_src {
     struct buf_pool *pool;
     lob_loc loc;
 };
 
-struct capture {
-    struct val_sink base;
-    uint8_t text[96];
-    uint32_t len;
-};
-
 struct rdf_term {
-    struct base_src text;  /* the IRI, the label, the string or the lexical form, in [from, to) */
+    struct base_src text; /* the IRI, the label, the string or the lexical form, in [from, to) */
     uint64_t from, to;
     uint64_t lang_at, lang_to; /* RDF_LITERAL: its language tag in text, empty when it has none */
     val_ref value;             /* RDF_NATIVE: the value; a decimal's text is written from it */
@@ -260,15 +296,6 @@ struct rdf_term {
     uint8_t dt_buf[FMT_INLINE_VALUE_MAX + 1];
     uint8_t kind;
 };
-
-static cn_status capture_write(struct val_sink *base, const uint8_t *bytes, uint32_t n)
-{
-    struct capture *c = (struct capture *)(void *)base;
-    if (n > sizeof c->text - c->len) return CN_ERR_INTERNAL;
-    memcpy(c->text + c->len, bytes, n);
-    c->len += n;
-    return CN_OK;
-}
 
 static cn_status lob_src_read(const struct base_src *src, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
 {
@@ -293,7 +320,7 @@ static cn_status src_put(const struct base_src *src, uint64_t from, uint64_t to,
     return CN_OK;
 }
 
-/* Bytes [from, to) of src in a mode; false in *bad when a byte has no place there. */
+/* Writes bytes [from, to) of src in a mode; *bad is set when a byte has no place there. */
 static cn_status src_text(struct io_write_state *w, const struct base_src *src, uint64_t from, uint64_t to,
                           uint8_t mode, bool *bad)
 {
@@ -314,7 +341,7 @@ static cn_status src_read(const struct base_src *src, uint64_t off, uint8_t *dst
     return CN_OK;
 }
 
-/* A literal: its lexical form, datatype id, language tag and direction, in place in its encoding. */
+/* A literal: its lexical form, datatype id, language tag and direction, read in place in its encoding. */
 static cn_status literal_read(struct io_write_state *w, const val_ref *v, struct rdf_term *t)
 {
     if (v->tag == FMT_TAG_LOB_REF) {
@@ -348,13 +375,14 @@ static cn_status literal_read(struct io_write_state *w, const val_ref *v, struct
     return store_term_value(w->ctx->txn, 0, datatype, t->dt_buf, &t->datatype);
 }
 
-/* A duration's text with every part signed: all parts negative give one leading sign, mixed signs no XSD form. */
+/* Rewrites a duration's text in which every part is signed: when all parts are negative it takes one leading sign, and
+ * mixed signs have no XSD form. */
 static bool duration_xsd(struct capture *c)
 {
     uint32_t numbers = 0, negative = 0, out = 0;
     for (uint32_t i = 0; i < c->len; i++) {
-        bool starts = (c->text[i] >= '0' && c->text[i] <= '9') && (i == 0 || c->text[i - 1] < '0' || c->text[i - 1] > '9') &&
-                      (i == 0 || c->text[i - 1] != '.');
+        bool starts = (c->text[i] >= '0' && c->text[i] <= '9') &&
+                      (i == 0 || c->text[i - 1] < '0' || c->text[i - 1] > '9') && (i == 0 || c->text[i - 1] != '.');
         if (starts) numbers++, negative += i > 0 && c->text[i - 1] == '-';
     }
     if (negative == 0) return true;
@@ -367,7 +395,7 @@ static bool duration_xsd(struct capture *c)
     return true;
 }
 
-/* A native value as the typed literal the import reads back as that value. */
+/* A native value, as the typed literal that the import reads back as that value. */
 static cn_status native_read(struct io_write_state *w, const val_ref *v, struct rdf_term *t)
 {
     t->value = *v;
@@ -435,7 +463,7 @@ static cn_status term_read(struct io_write_state *w, const val_ref *v, uint32_t 
                                           : "holds a subject that is not an IRI or a blank node");
 }
 
-/* The lexical form in a mode: a decimal's from its value, any other from its source. */
+/* The lexical form in a mode: that of a decimal comes from its value, and any other from its source. */
 static cn_status lexical_put(struct io_write_state *w, const struct rdf_term *t, uint8_t mode)
 {
     if (t->kind == RDF_NATIVE && t->value.tag == FMT_TAG_DECIMAL) {
@@ -496,7 +524,7 @@ static cn_status nt_write(struct io_write_state *w, struct rdf_term *t)
 
 typedef cn_status term_fn(struct io_write_state *w, struct rdf_term *t, void *arg);
 
-/* Reads the term of column col of the row and gives it to write; one term at a time, as a term is large. */
+/* Reads the term in column col of the row and gives it to write; only one term at a time, because a term is large. */
 static cn_status term_put(struct io_write_state *w, const struct exec_batch *batch, uint32_t row, uint32_t col,
                           term_fn *write, void *arg)
 {
@@ -509,7 +537,7 @@ static cn_status term_put(struct io_write_state *w, const struct exec_batch *bat
     return write(w, &t, arg);
 }
 
-/* Whether the row's statement is in a named graph; a triple format holds none. */
+/* Whether the row's statement is in a named graph, which a triple format cannot hold. */
 static cn_status row_named(struct io_write_state *w, const struct exec_batch *batch, uint32_t row, bool *named)
 {
     uint8_t buf[FMT_INLINE_VALUE_MAX];
@@ -531,7 +559,7 @@ static cn_status nt_term(struct io_write_state *w, struct rdf_term *t, void *arg
     return nt_write(w, t);
 }
 
-/* A statement; TriG puts one in a named graph in a block of its own. */
+/* Writes a statement; TriG puts one that is in a named graph in a block of its own. */
 static cn_status nt_row(struct io_write_state *w, const struct exec_batch *batch, uint32_t row)
 {
     bool named = false;
@@ -546,25 +574,11 @@ static cn_status nt_row(struct io_write_state *w, const struct exec_batch *batch
     return put_cstr(w, block ? " . }\n" : " .\n");
 }
 
-/* RDF/XML: an rdf:Description per statement, its predicate an element named by the IRI's namespace and local name. */
+/* RDF/XML: one rdf:Description per statement; its predicate is an element named by the IRI's namespace and local
+ * name. */
 
-static bool name_start(uint32_t c)
-{
-    return (c >= 'A' && c <= 'Z') || c == '_' || (c >= 'a' && c <= 'z') || (c >= 0xC0 && c <= 0xD6) ||
-           (c >= 0xD8 && c <= 0xF6) || (c >= 0xF8 && c <= 0x2FF) || (c >= 0x370 && c <= 0x37D) ||
-           (c >= 0x37F && c <= 0x1FFF) || (c >= 0x200C && c <= 0x200D) || (c >= 0x2070 && c <= 0x218F) ||
-           (c >= 0x2C00 && c <= 0x2FEF) || (c >= 0x3001 && c <= 0xD7FF) || (c >= 0xF900 && c <= 0xFDCF) ||
-           (c >= 0xFDF0 && c <= 0xFFFD) || (c >= 0x10000 && c <= 0xEFFFF);
-}
-
-static bool name_char(uint32_t c)
-{
-    return name_start(c) || c == '-' || c == '.' || (c >= '0' && c <= '9') || c == 0xB7 ||
-           (c >= 0x300 && c <= 0x36F) || (c >= 0x203F && c <= 0x2040);
-}
-
-/* Finds where an IRI's local name starts: the first name start character after the last character that is not a
- * name character (XML 1.0 NCName), decoded across pieces. */
+/* Finds where an IRI's local name starts: the first name start character after the last character that is not a name
+ * character (XML 1.0 NCName), decoded across pieces. */
 struct name_scan {
     struct val_sink base;
     uint64_t pos;
@@ -585,9 +599,9 @@ static cn_status name_scan_write(struct val_sink *base, const uint8_t *bytes, ui
         (void)base_utf8_next(s->seq, s->have, &c);
         const uint64_t at = s->pos + 1 - s->have;
         s->have = 0;
-        if (!name_char(c))
+        if (!io_pn_chars(c) && c != '.')
             s->local = UINT64_MAX;
-        else if (s->local == UINT64_MAX && name_start(c))
+        else if (s->local == UINT64_MAX && io_pn_u(c))
             s->local = at;
     }
     return CN_OK;
@@ -605,7 +619,8 @@ static cn_status xml_attr(struct io_write_state *w, const char *name, const stru
     return put_byte(w, '"');
 }
 
-/* A subject or object node: rdf:about or rdf:resource for an IRI, rdf:nodeID for a blank node (its label past _:). */
+/* A subject or object node: rdf:about or rdf:resource for an IRI, rdf:nodeID for a blank node (its label without the
+ * _:). */
 static cn_status xml_node(struct io_write_state *w, const struct rdf_term *t, const char *iri_attr)
 {
     if (t->kind == RDF_BLANK) return xml_attr(w, "rdf:nodeID", &t->text, 2, t->to);
@@ -619,20 +634,39 @@ static cn_status xml_subject(struct io_write_state *w, struct rdf_term *t, void 
     return put_byte(w, '>');
 }
 
-/* The predicate's element: its start with the namespace declared when open, else its end. */
+/* Whether the predicate, whose local name starts at local, is one of the rdf: names that RDF/XML keeps for its syntax.
+ * rdf:li would read back as rdf:_1. */
+static cn_status xml_reserved(const struct rdf_term *t, uint64_t local, bool *reserved)
+{
+    static const char *const names[] = {"RDF",       "ID",          "about", "nodeID", "resource",  "datatype",
+                                        "parseType", "Description", "li",    "bagID",  "aboutEach", "aboutEachPrefix"};
+    uint8_t iri[sizeof RDF_NS + 16];
+    *reserved = false;
+    if (local != sizeof RDF_NS - 1 || t->to > sizeof iri) return CN_OK;
+    CN_TRY(src_read(&t->text, 0, iri, (uint32_t)t->to));
+    if (memcmp(iri, RDF_NS, sizeof RDF_NS - 1) != 0) return CN_OK;
+    for (uint32_t i = 0; i < sizeof names / sizeof names[0]; i++)
+        *reserved |= strlen(names[i]) == t->to - local && memcmp(iri + local, names[i], t->to - local) == 0;
+    return CN_OK;
+}
+
+/* The predicate's element: its start tag, with the namespace declared, when open is set, otherwise its end tag. */
 static cn_status xml_predicate(struct io_write_state *w, struct rdf_term *t, void *open)
 {
     struct name_scan scan = {.base.write = name_scan_write, .local = UINT64_MAX};
     CN_TRY(src_put(&t->text, 0, t->to, &scan.base));
     if (scan.local == UINT64_MAX || scan.local == 0)
         return io_write_lossy(w, "holds a predicate whose IRI does not end in an XML name");
+    bool reserved = false;
+    CN_TRY(xml_reserved(t, scan.local, &reserved));
+    if (reserved) return io_write_lossy(w, "holds a predicate that RDF/XML keeps for its own syntax");
     CN_TRY(put_cstr(w, open != nullptr ? "<p:" : "</p:"));
     CN_TRY(src_text(w, &t->text, scan.local, t->to, TEXT_RAW, nullptr));
     if (open == nullptr) return put_byte(w, '>');
     return xml_attr(w, "xmlns:p", &t->text, 0, scan.local);
 }
 
-/* The object, ending the predicate's start tag; *empty when that tag closes itself. */
+/* Writes the object, which ends the predicate's start tag; *empty is set when that tag closes itself. */
 static cn_status xml_object(struct io_write_state *w, struct rdf_term *o, void *empty)
 {
     *(bool *)empty = o->kind == RDF_IRI || o->kind == RDF_BLANK;
@@ -676,7 +710,7 @@ cn_status io_write_json_string(struct io_write_state *w, const val_ref *v)
     return put_byte(w, '"');
 }
 
-/* JSON-LD: an array of expanded node objects, one per statement, in a graph object when its graph is named. */
+/* JSON-LD: an array of expanded node objects, one per statement, inside a graph object when its graph is named. */
 
 static cn_status json_string(struct io_write_state *w, const struct base_src *src, uint64_t from, uint64_t to)
 {
@@ -685,7 +719,7 @@ static cn_status json_string(struct io_write_state *w, const struct base_src *sr
     return put_byte(w, '"');
 }
 
-/* A node object's start with its @id: an IRI, or a blank node's _:b label. */
+/* The start of a node object with its @id: an IRI, or a blank node's _:b label. */
 static cn_status json_id(struct io_write_state *w, struct rdf_term *t, void *)
 {
     CN_TRY(put_cstr(w, "{\"@id\":"));
@@ -774,7 +808,7 @@ struct io_graph_write {
 };
 static_assert(sizeof(struct io_graph_write) <= MEM_SLAB_BYTES);
 
-/* Column names the export writes itself, which no property may take. */
+/* Column names that the export writes itself, so no property may take them. */
 static const char *const graph_reserved[] = {":ID", ":LABEL", ":START_ID", ":END_ID", ":TYPE"};
 
 static cn_status graph_key_error(struct io_write_state *w, const uint8_t *name, uint32_t len, const char *why)
@@ -784,7 +818,7 @@ static cn_status graph_key_error(struct io_write_state *w, const uint8_t *name, 
     return base_error_set(w->ctx->run.error, CN_ERR_EXPORT_LOSSY, 0, message);
 }
 
-/* A string cell's bytes, of up to GRAPH_NAME_MAX. */
+/* A string cell's bytes, up to GRAPH_NAME_MAX. */
 static cn_status graph_name_take(struct io_write_state *w, const val_ref *v, uint8_t *dst, uint32_t *len)
 {
     if (inner_tag(v) != FMT_TAG_STRING) return CN_ERR_INTERNAL;
@@ -799,7 +833,8 @@ static cn_status graph_name_take(struct io_write_state *w, const val_ref *v, uin
     for (uint32_t off = 0;;) {
         uint32_t got = 0;
         const bool full = off == GRAPH_NAME_MAX;
-        const cn_status status = val_reader_read(&reader, full ? &extra : dst + off, full ? 1 : GRAPH_NAME_MAX - off, &got);
+        const cn_status status =
+            val_reader_read(&reader, full ? &extra : dst + off, full ? 1 : GRAPH_NAME_MAX - off, &got);
         if (status == CN_EOF || (status == CN_OK && got == 0)) {
             *len = off;
             return CN_OK;
@@ -858,8 +893,8 @@ static cn_status graph_key_end(struct io_write_state *w)
     return CN_OK;
 }
 
-/* A key row (0, domain, key, null, null, value): a new key ends the run before it; a value of another type than the
- * run's first fails, as one column holds one type. */
+/* A key row (0, domain, key, null, null, value): a new key ends the run before it. A value whose type differs from that
+ * of the run's first value fails, because one column holds one type. */
 static cn_status graph_key_row(struct io_write_state *w, const struct exec_batch *batch, uint32_t row)
 {
     struct io_graph_write *g = w->graph;
@@ -883,8 +918,9 @@ static cn_status graph_key_row(struct io_write_state *w, const struct exec_batch
         return cls == g->prev_class ? CN_OK
                                     : graph_key_error(w, g->prev, g->prev_len,
                                                       "holds values of two types, which one column cannot hold");
-    const bool fits = w->format == IO_FMT_GRAPHML ? graphml_type(cls) != nullptr
-                                                  : cls == FMT_TAG_STRING || ((io_write_text_tags(IO_FMT_CSV) >> cls) & 1u);
+    const bool fits = w->format == IO_FMT_GRAPHML
+                          ? graphml_type(cls) != nullptr
+                          : cls == FMT_TAG_STRING || ((io_write_text_tags(IO_FMT_CSV) >> cls) & 1u);
     if (!fits || cls == FMT_TAG_UNBOUND)
         return graph_key_error(w, g->prev, g->prev_len,
                                w->format == IO_FMT_GRAPHML ? "holds a value GraphML cannot hold"
@@ -905,7 +941,7 @@ static cn_status names_read(struct io_graph_write *g, uint64_t at, uint8_t *dst,
     return CN_OK;
 }
 
-/* The header name at *at, into name; *at moves past it. */
+/* Reads the header name at *at into name; *at moves past it. */
 static cn_status graph_name_at(struct io_graph_write *g, uint64_t *at, uint32_t *len)
 {
     CN_TRY(names_read(g, *at, (uint8_t *)len, sizeof *len));
@@ -935,8 +971,8 @@ static cn_status graph_csv_header(struct io_write_state *w, const char *const *f
     return put_byte(w, '\n');
 }
 
-/* The rows come in phases: keys, nodes, relationships. Leaving the keys ends the last run and starts the nodes; a
- * CSV pair's relationships go to the second sink under a header of their own. */
+/* The rows come in phases: keys, nodes, relationships. Leaving the keys ends the last run and starts the nodes; the
+ * relationships of a CSV pair go to the second sink under a header of their own. */
 static cn_status graph_phase(struct io_write_state *w, uint8_t phase)
 {
     static const char *const node_columns[] = {":ID", ":LABEL"};
@@ -961,13 +997,14 @@ static cn_status graph_phase(struct io_write_state *w, uint8_t phase)
     return CN_OK;
 }
 
-/* The items' last key or value, a string, through sink: whole when short, else in pieces; ';' in it sets
- * *semicolon. */
+/* Gives the last key or value of the items, a string, to sink: whole when it is short, otherwise in pieces; a ';' in it
+ * sets *semicolon. */
 static cn_status graph_item(struct io_write_state *w, bool key, const val_ref *item, struct text_sink *sink,
                             bool *semicolon)
 {
     if (item->u.s.ptr != nullptr || item->u.s.len == 0) {
-        if (semicolon != nullptr && item->u.s.len > 0) *semicolon |= memchr(item->u.s.ptr, ';', item->u.s.len) != nullptr;
+        if (semicolon != nullptr && item->u.s.len > 0)
+            *semicolon |= memchr(item->u.s.ptr, ';', item->u.s.len) != nullptr;
         return text_write(&sink->base, item->u.s.ptr, (uint32_t)item->u.s.len);
     }
     uint8_t piece[2048];
@@ -982,39 +1019,40 @@ static cn_status graph_item(struct io_write_state *w, bool key, const val_ref *i
     return CN_OK;
 }
 
-/* The node's labels joined by ';' between open and close; nothing when it has none. */
-static cn_status graph_labels(struct io_write_state *w, const val_ref *list, uint8_t mode, const char *open,
-                              const char *close, bool *any)
+/* The node's labels joined by ';': a GraphML data element, or a CSV field, null when it has none. */
+static cn_status graph_labels(struct io_write_state *w, const val_ref *list)
 {
-    struct text_sink sink = {.base.write = text_write, .w = w, .mode = mode};
-    bool semicolon = false;
-    *any = false;
+    const bool xml = w->format == IO_FMT_GRAPHML;
+    struct text_sink sink = {.base.write = text_write, .w = w, .mode = TEXT_XML};
+    bool semicolon = false, any = false;
     CN_TRY(val_items_open(&w->graph->items, list, w->ctx->run.pool));
     for (;;) {
         val_ref key, label;
         const cn_status status = val_items_next(&w->graph->items, &key, &label);
         if (status == CN_EOF) break;
         CN_TRY(status);
-        if (*any) CN_TRY(text_write(&sink.base, (const uint8_t *)";", 1));
-        if (!*any) CN_TRY(put_cstr(w, open));
-        *any = true;
+        if (any) CN_TRY(text_write(&sink.base, (const uint8_t *)";", 1));
+        if (!any) CN_TRY(xml ? put_cstr(w, "<data key=\"labels\">") : field_open(w, &sink));
+        any = true;
         CN_TRY(graph_item(w, false, &label, &sink, &semicolon));
     }
     if (semicolon) return io_write_lossy(w, "holds a label with ';', which separates labels");
+    if (!any) return xml ? CN_OK : csv_null(w, false);
+    if (!xml) return field_close(w, &sink);
     if (sink.bad) return io_write_lossy(w, "holds a label with a character XML cannot hold");
-    return *any ? put_cstr(w, close) : CN_OK;
+    return put_cstr(w, "</data>");
 }
 
-/* A property's value: a GraphML data element's text, or a CSV field. */
+/* Writes a property's value: the text of a GraphML data element, or a CSV field. */
 static cn_status graph_value(struct io_write_state *w, const val_ref *value)
 {
     const bool xml = w->format == IO_FMT_GRAPHML;
     if (value->tag == FMT_TAG_STRING && (xml || value->u.s.ptr == nullptr)) {
-        struct text_sink sink = {.base.write = text_write, .w = w, .mode = xml ? TEXT_XML : TEXT_CSV_QUOTED};
-        if (!xml) CN_TRY(put_byte(w, w->dialect.quote));
+        struct text_sink sink = {.base.write = text_write, .w = w, .mode = TEXT_XML};
+        if (!xml) CN_TRY(field_open(w, &sink));
         CN_TRY(graph_item(w, false, value, &sink, nullptr));
-        if (sink.bad) return io_write_lossy(w, "holds a string with a character XML cannot hold");
-        return xml ? CN_OK : put_byte(w, w->dialect.quote);
+        if (!xml) return field_close(w, &sink);
+        return sink.bad ? io_write_lossy(w, "holds a string with a character XML cannot hold") : CN_OK;
     }
     if (!xml) return csv_value(w, value);
     if (value->tag == FMT_TAG_TRUE || value->tag == FMT_TAG_FALSE)
@@ -1039,7 +1077,7 @@ static cn_status graph_props_xml(struct io_write_state *w, const val_ref *map, b
     }
 }
 
-/* The next property and its key's bytes in key; *have false after the last. */
+/* The next property, with the bytes of its key in key; *have is false after the last. */
 static cn_status graph_entry(struct io_write_state *w, val_ref *key, val_ref *value, uint32_t *key_len, bool *have)
 {
     struct io_graph_write *g = w->graph;
@@ -1062,7 +1100,7 @@ static cn_status graph_entry(struct io_write_state *w, val_ref *key, val_ref *va
     return CN_OK;
 }
 
-/* One field per header name in [from, to): the property of that key, else null. */
+/* Writes one field for each header name in [from, to): the property of that key, or else null. */
 static cn_status graph_props_csv(struct io_write_state *w, const val_ref *map, uint64_t from, uint64_t to)
 {
     struct io_graph_write *g = w->graph;
@@ -1090,20 +1128,21 @@ static cn_status graph_props_csv(struct io_write_state *w, const val_ref *map, u
 static cn_status graph_node(struct io_write_state *w, const struct exec_batch *batch, uint32_t row)
 {
     const bool xml = w->format == IO_FMT_GRAPHML;
-    const char quote[2] = {(char)w->dialect.quote, 0};
     uint8_t buf[FMT_INLINE_VALUE_MAX];
     val_ref v;
-    bool any = false;
     w->col = 1;
     CN_TRY(exec_cell_read(w->ctx, batch, 1, row, buf, &v));
-    CN_TRY(put_cstr(w, xml ? "<node id=\"n" : ""));
-    CN_TRY(raw_text(w, &v));
-    CN_TRY(xml ? put_cstr(w, "\">") : put_byte(w, w->dialect.delimiter));
+    if (xml) {
+        CN_TRY(put_cstr(w, "<node id=\"n"));
+        CN_TRY(raw_text(w, &v));
+        CN_TRY(put_cstr(w, "\">"));
+    } else {
+        CN_TRY(csv_value(w, &v));
+        CN_TRY(put_byte(w, w->dialect.delimiter));
+    }
     w->col = 2;
     CN_TRY(exec_cell_read(w->ctx, batch, 2, row, buf, &v));
-    if (xml) CN_TRY(graph_labels(w, &v, TEXT_XML, "<data key=\"labels\">", "</data>", &any));
-    if (!xml) CN_TRY(graph_labels(w, &v, TEXT_CSV_QUOTED, quote, quote, &any));
-    if (!xml && !any) CN_TRY(csv_null(w, false));
+    CN_TRY(graph_labels(w, &v));
     w->col = 5;
     CN_TRY(exec_cell_read(w->ctx, batch, 5, row, buf, &v));
     if (xml) {
@@ -1127,7 +1166,7 @@ static cn_status graph_rel(struct io_write_state *w, const struct exec_batch *ba
         w->col = xml_cols[i];
         CN_TRY(exec_cell_read(w->ctx, batch, xml_cols[i], row, buf, &v));
         if (xml) CN_TRY(put_cstr(w, xml_parts[i]));
-        CN_TRY(raw_text(w, &v));
+        CN_TRY(xml ? raw_text(w, &v) : csv_value(w, &v));
         if (!xml) CN_TRY(put_byte(w, w->dialect.delimiter));
     }
     w->col = 2;
@@ -1207,8 +1246,7 @@ uint32_t io_write_text_tags(uint8_t format)
 
 cn_status io_write_text_open(struct io_write_state *w)
 {
-    if (w->format == IO_FMT_CSV || w->format == IO_FMT_TSV || w->format == IO_FMT_CSV_PAIR)
-        CN_TRY(csv_null(w, true));
+    if (w->format == IO_FMT_CSV || w->format == IO_FMT_TSV || w->format == IO_FMT_CSV_PAIR) CN_TRY(csv_null(w, true));
     switch (w->format) {
     case IO_FMT_CSV:
     case IO_FMT_TSV: return w->header ? csv_header(w) : CN_OK;

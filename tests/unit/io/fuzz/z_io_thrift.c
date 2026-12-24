@@ -1,4 +1,4 @@
-/* libFuzzer: the Thrift compact reader skips any input as one struct, refilling a small buffer, and fails only with
+/* libFuzzer: the Thrift compact reader skips any input as one struct, refilling a small buffer. It fails only with
  * CN_ERR_IMPORT_CORRUPT at an offset inside the input. */
 #include "io_thrift.h"
 
@@ -12,7 +12,6 @@ struct fuzz_bytes {
     size_t size;
 };
 
-// cppcheck-suppress constParameterCallback ; io_thrift_fetch fixes the signature
 static cn_status fuzz_fetch(void *ctx, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
 {
     const struct fuzz_bytes *input = ctx;

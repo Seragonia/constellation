@@ -1,5 +1,6 @@
 #include "cn_test.h"
 #include "exec_test.h"
+#include "refused.h"
 
 #include <math.h>
 
@@ -76,7 +77,6 @@ static const struct exec_agg_vtab big_vt = {
 
 static uint32_t agg_register(const char *name, const struct exec_agg_vtab *vtab, uint16_t argc)
 {
-    // NOLINTNEXTLINE(performance-no-int-to-ptr): the test registers into its own table
     struct exec_funcs *funcs = (struct exec_funcs *)(uintptr_t)fixture.ctx.funcs;
     struct func_entry entry = {.name = name,
                                .impl = vtab,
@@ -92,10 +92,9 @@ static uint32_t agg_register(const char *name, const struct exec_agg_vtab *vtab,
     return exec_func_id(funcs, found);
 }
 
-static plan_ref item(uint32_t func, uint32_t n_args, const plan_ref *args, bool distinct, plan_ref filter)
+static plan_ref item(uint32_t func, uint32_t n_args, const plan_ref *args, bool distinct)
 {
-    struct plan_agg_item spec = {
-        .func = func, .distinct = distinct, .args = exec_test_list(&fixture, n_args, args), .filter = filter};
+    struct plan_agg_item spec = {.func = func, .distinct = distinct, .args = exec_test_list(&fixture, n_args, args)};
     return exec_test_object(&fixture, &spec, sizeof spec);
 }
 
@@ -113,15 +112,14 @@ static plan_ref input(uint32_t groups)
     return exec_test_values(&fixture, groups * PER_GROUP, 2, cells, tags);
 }
 
-/* g, count(*), sum(x), sum(DISTINCT x), count(x) WHERE x > 5, dot(x, x), grouped by g unless keyless. */
+/* g, count(*), sum(x), sum(DISTINCT x), count(x), dot(x, x), grouped by g unless keyless. */
 static plan_ref plan(uint32_t groups, bool keyless, const uint32_t *ids)
 {
     plan_ref x_col = exec_test_col(&fixture, 1);
-    plan_ref big = exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_GT, 0, 0, 2, x_col, exec_test_int(&fixture, 5));
     const plan_ref squares[] = {x_col, x_col};
-    const plan_ref items[] = {item(ids[0], 0, nullptr, false, 0), item(ids[1], 1, &x_col, false, 0),
-                              item(ids[1], 1, &x_col, true, 0), item(ids[3], 1, &x_col, false, big),
-                              item(ids[2], 2, squares, false, 0)};
+    const plan_ref items[] = {item(ids[0], 0, nullptr, false), item(ids[1], 1, &x_col, false),
+                              item(ids[1], 1, &x_col, true), item(ids[3], 1, &x_col, false),
+                              item(ids[2], 2, squares, false)};
     plan_ref key = exec_test_col(&fixture, 0);
     struct plan_aggregate params = {.keys = keyless ? 0 : exec_test_list(&fixture, 1, &key),
                                     .functions = exec_test_list(&fixture, 5, items)};
@@ -138,11 +136,11 @@ static void expected(char *out, size_t cap, uint32_t groups)
     size_t len = 0;
     out[0] = 0;
     for (uint32_t group = 0; group < groups; group++)
-        len += (size_t)snprintf(out + len, cap - len, "g%04u,3,15,11,1,81;", group);
+        len += (size_t)snprintf(out + len, cap - len, "g%04u,3,15,11,3,81;", group);
 }
 
-/* Runs root, parking the statement after every result batch, or after every turn; the number of parks that gave back
- * slabs. */
+/* Runs root, parking the statement after every result batch, or after every turn. *parks counts the parks that gave
+ * back slabs. */
 static cn_status rows_parked(plan_ref root, uint32_t grant, char *got, size_t cap, uint32_t *parks, bool every_turn)
 {
     struct exec_stmt stmt;
@@ -169,13 +167,13 @@ static cn_status rows_parked(plan_ref root, uint32_t grant, char *got, size_t ca
     return status == CN_EOF ? CN_OK : status;
 }
 
-/* BIG_ITEMS aggregates of 4,096-byte states, more than one slab holds, over two groups' rows without a key. */
+/* BIG_ITEMS aggregates of 4,096-byte states, more than one slab holds, over the rows of two groups without a key. */
 static plan_ref plan_big(uint32_t big)
 {
     plan_ref items[BIG_ITEMS] = {0};
     uint32_t tags[BIG_ITEMS] = {0};
     for (uint32_t i = 0; i < BIG_ITEMS; i++) {
-        items[i] = item(big, 0, nullptr, false, 0);
+        items[i] = item(big, 0, nullptr, false);
         tags[i] = 1u << FMT_TAG_INTEGER;
     }
     struct plan_aggregate params = {.functions = exec_test_list(&fixture, BIG_ITEMS, items)};
@@ -271,31 +269,12 @@ static plan_ref plan_col(uint32_t groups, uint32_t col, uint32_t bad)
     }
     plan_ref x_col = exec_test_col(&fixture, 1);
     plan_ref key = exec_test_col(&fixture, 0);
-    const plan_ref items[] = {item(col, 1, &x_col, false, 0)};
+    const plan_ref items[] = {item(col, 1, &x_col, false)};
     struct plan_aggregate params = {.keys = exec_test_list(&fixture, 1, &key),
                                     .functions = exec_test_list(&fixture, 1, items)};
     plan_ref input_node = exec_test_values(&fixture, groups * PER_GROUP, 2, cells, tags);
     plan_ref node = exec_test_node(&fixture, PLAN_OP_AGGREGATE, input_node, &params, sizeof params, 2, tags);
     return exec_test_result(&fixture, node, 2, tags);
-}
-
-/* Over no row and without a key, each plan_empty_result value, then the function's own empty value or null. */
-static plan_ref plan_empty(uint32_t sum, uint32_t cnt)
-{
-    static const uint8_t rules[] = {PLAN_EMPTY_INT_ZERO, PLAN_EMPTY_LIST,     PLAN_EMPTY_STRING,
-                                    PLAN_EMPTY_UNBOUND,  PLAN_EMPTY_FUNCTION, PLAN_EMPTY_FUNCTION};
-    plan_ref items[6] = {0};
-    uint32_t tags[6] = {0};
-    plan_ref x_col = exec_test_col(&fixture, 1);
-    for (uint32_t i = 0; i < 6; i++) {
-        struct plan_agg_item spec = {
-            .func = i == 4 ? cnt : sum, .empty_result = rules[i], .args = exec_test_list(&fixture, 1, &x_col)};
-        items[i] = exec_test_object(&fixture, &spec, sizeof spec);
-        tags[i] = PLAN_TYPE_ANY_TAGS;
-    }
-    struct plan_aggregate params = {.functions = exec_test_list(&fixture, 6, items)};
-    plan_ref node = exec_test_node(&fixture, PLAN_OP_AGGREGATE, input(0), &params, sizeof params, 6, tags);
-    return exec_test_result(&fixture, node, 6, tags);
 }
 
 static void aggregate_body(void *, uint32_t, int *failed)
@@ -318,24 +297,22 @@ static void aggregate_body(void *, uint32_t, int *failed)
     CN_CHECK(exec_test_rows(&fixture, root, 16, got, sizeof got, &batches) == CN_OK && strcmp(got, want) == 0);
     CN_CHECK(rows_parked(root, 16, got, sizeof got, &parks, false) == CN_OK && strcmp(got, want) == 0 && parks > 0);
 
-    /* Without a key: one row over all input, and the empty-aggregate row over none; grouped, no row over none. */
+    /* Without a key: one row over all input, and the empty-aggregate row over none. Grouped: no row over none. */
     CN_CHECK(exec_test_rows(&fixture, plan(1, true, ids), 40, got, sizeof got, &batches) == CN_OK);
-    CN_CHECK(strcmp(got, "3,15,11,1,81;") == 0);
+    CN_CHECK(strcmp(got, "3,15,11,3,81;") == 0);
     CN_CHECK(exec_test_rows(&fixture, plan(0, true, ids), 40, got, sizeof got, &batches) == CN_OK);
     CN_CHECK(strcmp(got, "0,-,-,0,-;") == 0);
     CN_CHECK(exec_test_rows(&fixture, plan(0, false, ids), 40, got, sizeof got, &batches) == CN_OK);
     CN_CHECK(strcmp(got, "") == 0);
 
-    /* States past one slab go through the paged array, also parked. */
+    /* States past one slab go through the paged array, also when parked. */
     char big_want[BIG_ITEMS * 2 + 1] = {0};
     for (uint32_t i = 0; i < BIG_ITEMS; i++) memcpy(big_want + (size_t)2 * i, i + 1 == BIG_ITEMS ? "6;" : "6,", 2);
     CN_CHECK(exec_test_rows(&fixture, plan_big(big), 40, got, sizeof got, &batches) == CN_OK);
     CN_CHECK(strcmp(got, big_want) == 0);
     CN_CHECK(rows_parked(plan_big(big), 16, got, sizeof got, &parks, false) == CN_OK && strcmp(got, big_want) == 0);
-    CN_CHECK(exec_test_rows(&fixture, plan_empty(ids[1], ids[3]), 40, got, sizeof got, &batches) == CN_OK);
-    CN_CHECK(strcmp(got, "0,[],,?28,0,-;") == 0);
 
-    /* A state owning a slab: parked through its own hooks, released after each group and when a step fails. */
+    /* A state that owns a slab: parked through its own hooks, released after each group and when a step fails. */
     uint32_t col = agg_register("col", &col_vt, 1);
     CN_CHECK(col != UINT32_MAX);
     static char col_want[32 * 300];
@@ -359,8 +336,8 @@ CN_TEST(u_exec_aggregate_ops)
     CN_CHECK(ok);
 }
 
-/* AggFanout, a combining Sort and Aggregate over it. wide counts like cnt with a 2,048-byte state, so two of them pass
- * the combining bound and the second is collected; lst keeps the last value it took and has no merge. */
+/* AggFanout, with a combining Sort and an Aggregate over it. wide counts like cnt with a 2,048-byte state, so two of
+ * them pass the combining bound and the second is collected. lst keeps the last value it took and has no merge. */
 enum : uint32_t {
     FAN_GROUPS = 300,
     LONG_GROUPS = 40,
@@ -368,7 +345,8 @@ enum : uint32_t {
     WIDE_KEYS = 600,
     WIDE_STATE = 2048,
     NAME_LEN = 990,
-    FAN_ITEMS = 9
+    FAN_ITEMS = 9,
+    FAN_PAGED = 40 /* the wide ones past FAN_ITEMS take the states past a slab */
 };
 
 static cn_status cnt_merge(struct exec_ctx *, uint8_t *state, const uint8_t *other)
@@ -435,7 +413,7 @@ static const struct exec_agg_vtab wide_vt = {.state_bytes = WIDE_STATE,
 static const struct exec_agg_vtab lst_vt = {
     .state_bytes = 16, .init = sum_init, .step = lst_step, .finalize = sum_finalize};
 
-/* Rows (name, x) with the groups interleaved: x 4, 4, 7 per group; a long name pads gNNNN to 990 bytes. */
+/* Rows (name, x) with the groups interleaved: x 4, 4, 7 per group. A long name pads gNNNN to 990 bytes. */
 static plan_ref fan_input(uint32_t groups, bool long_names)
 {
     static const uint32_t tags[] = {1u << FMT_TAG_STRING, 1u << FMT_TAG_INTEGER};
@@ -453,22 +431,21 @@ static plan_ref fan_input(uint32_t groups, bool long_names)
     return exec_test_values(&fixture, groups * PER_GROUP, 2, cells, tags);
 }
 
-static plan_ref sort_key_of(plan_ref expr, bool descending)
+static plan_ref sort_key_of(plan_ref expr)
 {
-    struct plan_sort_key key = {.expr = expr, .descending = descending};
+    struct plan_sort_key key = {.expr = expr};
     return exec_test_object(&fixture, &key, sizeof key);
 }
 
 /* AggFanout, Sort with combine on every column but STATE, and Aggregate, over n_keys copies of the name. */
 static plan_ref fan_plan(plan_ref input_node, uint32_t n_keys, uint32_t n_items, const plan_ref *items)
 {
-    static uint32_t tags[WIDE_KEYS + PLAN_FANOUT_COLUMNS + FAN_ITEMS];
+    static uint32_t tags[WIDE_KEYS + PLAN_FANOUT_COLUMNS + FAN_PAGED];
     static plan_ref keys[WIDE_KEYS];
     static plan_ref sort_keys[WIDE_KEYS + PLAN_FANOUT_STATE];
-    for (uint32_t i = 0; i < WIDE_KEYS + PLAN_FANOUT_COLUMNS + FAN_ITEMS; i++) tags[i] = PLAN_TYPE_ANY_TAGS;
+    for (uint32_t i = 0; i < WIDE_KEYS + PLAN_FANOUT_COLUMNS + FAN_PAGED; i++) tags[i] = PLAN_TYPE_ANY_TAGS;
     for (uint32_t i = 0; i < n_keys; i++) keys[i] = exec_test_col(&fixture, 0);
-    for (uint32_t i = 0; i < n_keys + PLAN_FANOUT_STATE; i++)
-        sort_keys[i] = sort_key_of(exec_test_col(&fixture, i), false);
+    for (uint32_t i = 0; i < n_keys + PLAN_FANOUT_STATE; i++) sort_keys[i] = sort_key_of(exec_test_col(&fixture, i));
     struct plan_aggregate params = {.keys = exec_test_list(&fixture, n_keys, keys),
                                     .functions = exec_test_list(&fixture, n_items, items)};
     uint32_t n_fan = n_keys + PLAN_FANOUT_COLUMNS;
@@ -484,27 +461,20 @@ static plan_ref fan_plan(plan_ref input_node, uint32_t n_keys, uint32_t n_items,
     return exec_test_result(&fixture, node, n_keys + n_items, tags);
 }
 
-/* cnt0, sum(x), sum(DISTINCT x), cnt1(x) WHERE x > 5, dot(x, x), dot(DISTINCT x, x), lst(x ORDER BY x DESC), wide,
- * wide; with name_first, lst orders by the name first, so its order key passes the inline bound with long names. */
-static plan_ref fan_items(const uint32_t *ids, plan_ref *items, bool name_first)
+/* cnt0, sum(x), sum(DISTINCT x), cnt1(x), dot(x,x), dot(DISTINCT x,x), lst(x), wide, wide. */
+static void fan_items(const uint32_t *ids, plan_ref *items)
 {
     plan_ref x_col = exec_test_col(&fixture, 1);
-    plan_ref big = exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_GT, 0, 0, 2, x_col, exec_test_int(&fixture, 5));
     const plan_ref squares[] = {x_col, x_col};
-    const plan_ref order[] = {sort_key_of(exec_test_col(&fixture, 0), false), sort_key_of(x_col, true)};
-    struct plan_agg_item last = {.func = ids[4],
-                                 .args = exec_test_list(&fixture, 1, &x_col),
-                                 .order_by = exec_test_list(&fixture, name_first ? 2 : 1, order + !name_first)};
-    items[0] = item(ids[0], 0, nullptr, false, 0);
-    items[1] = item(ids[1], 1, &x_col, false, 0);
-    items[2] = item(ids[1], 1, &x_col, true, 0);
-    items[3] = item(ids[3], 1, &x_col, false, big);
-    items[4] = item(ids[2], 2, squares, false, 0);
-    items[5] = item(ids[2], 2, squares, true, 0);
-    items[6] = exec_test_object(&fixture, &last, sizeof last);
-    items[7] = item(ids[5], 0, nullptr, false, 0);
-    items[8] = item(ids[5], 0, nullptr, false, 0);
-    return 0;
+    items[0] = item(ids[0], 0, nullptr, false);
+    items[1] = item(ids[1], 1, &x_col, false);
+    items[2] = item(ids[1], 1, &x_col, true);
+    items[3] = item(ids[3], 1, &x_col, false);
+    items[4] = item(ids[2], 2, squares, false);
+    items[5] = item(ids[2], 2, squares, true);
+    items[6] = item(ids[4], 1, &x_col, false);
+    items[7] = item(ids[5], 0, nullptr, false);
+    items[8] = item(ids[5], 0, nullptr, false);
 }
 
 static void fan_expected(char *out, size_t cap, uint32_t groups, uint32_t n_keys, bool long_names)
@@ -517,7 +487,7 @@ static void fan_expected(char *out, size_t cap, uint32_t groups, uint32_t n_keys
             for (uint32_t pad = long_names ? 5 : NAME_LEN; pad < NAME_LEN; pad++) out[len++] = 'x';
             out[len++] = ',';
         }
-        len += (size_t)snprintf(out + len, cap - len, "3,15,11,1,81,65,4,3,3;");
+        len += (size_t)snprintf(out + len, cap - len, "3,15,11,3,81,65,7,3,3;");
     }
 }
 
@@ -528,31 +498,29 @@ static void fanout_body(void *, uint32_t, int *failed)
     uint32_t batches = 0;
     uint32_t parks = 0;
     plan_ref items[FAN_ITEMS] = {0};
-    plan_ref long_items[FAN_ITEMS] = {0};
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
     const uint32_t ids[] = {agg_register("cnt0", &cntm_vt, 0), agg_register("tsum", &summ_vt, 1),
                             agg_register("dot", &summ_vt, 2),  agg_register("cnt1", &cntm_vt, 1),
                             agg_register("lst", &lst_vt, 1),   agg_register("wide", &wide_vt, 0)};
     for (uint32_t i = 0; i < 6; i++) CN_CHECK(ids[i] != UINT32_MAX);
-    (void)fan_items(ids, items, false);
-    (void)fan_items(ids, long_items, true);
+    fan_items(ids, items);
     uint32_t slabs = tmp_test_slabs(&fixture.base);
 
-    /* Interleaved groups sorted and combined: fixed states past the inline bound go as large values. */
+    /* Interleaved groups are sorted and combined. Fixed states past the inline bound go as large values. */
     plan_ref root = fan_plan(fan_input(FAN_GROUPS, false), 1, FAN_ITEMS, items);
     fan_expected(want, sizeof want, FAN_GROUPS, 1, false);
     CN_CHECK(exec_test_rows(&fixture, root, 40, got, sizeof got, &batches) == CN_OK && strcmp(got, want) == 0);
     CN_CHECK(rows_parked(root, 16, got, sizeof got, &parks, false) == CN_OK && strcmp(got, want) == 0 && parks > 0);
 
-    /* Four 990-byte keys make records too long to combine in place: they go through the side stream, kept across parks
-     * after every turn, the sorter's merges among them; lst's order key is a large value. */
-    root = fan_plan(fan_input(LONG_GROUPS, true), 4, FAN_ITEMS, long_items);
+    /* Four 990-byte keys make the records too long to combine in place, so they have to go through the side stream
+     * (kept across parks after every turn) and the sorter's merges among them. */
+    root = fan_plan(fan_input(LONG_GROUPS, true), 4, FAN_ITEMS, items);
     fan_expected(want, sizeof want, LONG_GROUPS, 4, true);
     CN_CHECK(exec_test_rows(&fixture, root, 40, got, sizeof got, &batches) == CN_OK && strcmp(got, want) == 0);
     CN_CHECK(rows_parked(root, 16, got, sizeof got, &parks, false) == CN_OK && strcmp(got, want) == 0 && parks > 0);
     CN_CHECK(rows_parked(root, 16, got, sizeof got, &parks, true) == CN_OK && strcmp(got, want) == 0 && parks > 0);
 
-    /* 600 keys: the fanout rows are wide, their keys and state past column 511 in the overflow body. */
+    /* 600 keys: the fanout rows are wide, with their keys and state past column 511 in the overflow body. */
     root = fan_plan(fan_input(WIDE_GROUPS, false), WIDE_KEYS, FAN_ITEMS, items);
     fan_expected(want, sizeof want, WIDE_GROUPS, WIDE_KEYS, false);
     CN_CHECK(exec_test_rows(&fixture, root, 40, got, sizeof got, &batches) == CN_OK && strcmp(got, want) == 0);
@@ -561,19 +529,17 @@ static void fanout_body(void *, uint32_t, int *failed)
     /* Without a key: one row over all input, and the empty-aggregate row over none. */
     root = fan_plan(fan_input(1, false), 0, FAN_ITEMS, items);
     CN_CHECK(exec_test_rows(&fixture, root, 40, got, sizeof got, &batches) == CN_OK);
-    CN_CHECK(strcmp(got, "3,15,11,1,81,65,4,3,3;") == 0);
+    CN_CHECK(strcmp(got, "3,15,11,3,81,65,7,3,3;") == 0);
     root = fan_plan(fan_input(0, false), 0, FAN_ITEMS, items);
     CN_CHECK(exec_test_rows(&fixture, root, 40, got, sizeof got, &batches) == CN_OK);
     CN_CHECK(strcmp(got, "0,-,-,0,-,-,-,0,0;") == 0);
 
-    /* Only a collecting item whose filter drops every row: each group still has its row, from the empty states. */
+    /* only a collecting item */
     plan_ref x_col = exec_test_col(&fixture, 1);
-    plan_ref none =
-        exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_GT, 0, 0, 2, x_col, exec_test_int(&fixture, 100));
-    plan_ref filtered = item(ids[3], 1, &x_col, true, none);
-    CN_CHECK(exec_test_rows(&fixture, fan_plan(fan_input(3, false), 1, 1, &filtered), 40, got, sizeof got, &batches) ==
+    plan_ref only = item(ids[3], 1, &x_col, true);
+    CN_CHECK(exec_test_rows(&fixture, fan_plan(fan_input(3, false), 1, 1, &only), 40, got, sizeof got, &batches) ==
              CN_OK);
-    CN_CHECK(strcmp(got, "g0000,0;g0001,0;g0002,0;") == 0);
+    CN_CHECK(strcmp(got, "g0000,2;g0001,2;g0002,2;") == 0);
     CN_CHECK(tmp_test_slabs(&fixture.base) == slabs);
     CN_CHECK(exec_test_close(&fixture));
 }
@@ -616,7 +582,7 @@ static plan_ref col_arg(bool column)
     return exec_test_expr(&fixture, PLAN_EXPR_INDEX, 0, 0, 0, 2, list, exec_test_int(&fixture, 0));
 }
 
-/* One row of count, min, max and collect over the cells, plus sum and avg when numeric. */
+/* One row count(*) for min and max and collect, and sum and avg when numeric, over the cells in the input set; */
 static plan_ref col_plan(const plan_ref *cells, uint32_t n, bool column, bool numeric)
 {
     static const char *const numeric_names[COL_ITEMS] = {"count", "sum", "avg", "min", "max", "collect"};
@@ -627,7 +593,7 @@ static plan_ref col_plan(const plan_ref *cells, uint32_t n, bool column, bool nu
     plan_ref items[COL_ITEMS] = {0};
     uint32_t tags[COL_ITEMS] = {0};
     for (uint32_t i = 0; i < n_items; i++) {
-        items[i] = item(builtin(names[i], 1), 1, &arg, false, 0);
+        items[i] = item(builtin(names[i], 1), 1, &arg, false);
         tags[i] = UINT32_MAX;
     }
     static const uint32_t in_tags[] = {UINT32_MAX};
@@ -683,8 +649,9 @@ static void identity_body(void *, uint32_t, int *failed)
                         exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_ADD, 0, 0, 2, two, random)};
     plan_ref root = col_plan(cells, 4, true, true);
     plan_ref zero = exec_test_int(&fixture, 0);
-    plan_ref bad[] = {exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_DIV, 0, 0, 2, cells[0], zero),
-                      exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_SUB, 0, 0, 2, exec_test_str(&fixture, "x"), zero)};
+    plan_ref bad[] = {
+        exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_DIV, 0, 0, 2, cells[0], zero),
+        exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_SUB, 0, 0, 2, exec_test_str(&fixture, "x"), zero)};
     const uint32_t tags[] = {UINT32_MAX};
     plan_ref error = exec_test_result(&fixture, exec_test_values(&fixture, 2, 1, bad, tags), 1, tags);
     const uint64_t starts[] = {0, (1ull << 32) - 2, (1ull << 63) - 2};
@@ -740,16 +707,15 @@ CN_TEST(u_exec_agg_column_args)
     CN_CHECK(ok);
 }
 
-/* Keyless count(*), count(x), sum(x), avg(x), min(x) and max(x) over input, whose column 1 is x and column 0 a flag;
+/* Keyless count(*), count(x), sum(x), avg(x), min(x) and max(x) over input, whose column 1 is x and column 0 a flag.
  * filtered keeps the rows whose flag is 1, so the batches carry a selection vector. */
 static plan_ref fixed_plan(plan_ref input, const uint32_t *in_tags, bool filtered)
 {
     plan_ref flag = exec_test_col(&fixture, 0);
     plan_ref x_col = exec_test_col(&fixture, 1);
-    const plan_ref items[] = {
-        item(builtin("count", 0), 0, nullptr, false, 0), item(builtin("count", 1), 1, &x_col, false, 0),
-        item(builtin("sum", 1), 1, &x_col, false, 0),    item(builtin("avg", 1), 1, &x_col, false, 0),
-        item(builtin("min", 1), 1, &x_col, false, 0),    item(builtin("max", 1), 1, &x_col, false, 0)};
+    const plan_ref items[] = {item(builtin("count", 0), 0, nullptr, false), item(builtin("count", 1), 1, &x_col, false),
+                              item(builtin("sum", 1), 1, &x_col, false),    item(builtin("avg", 1), 1, &x_col, false),
+                              item(builtin("min", 1), 1, &x_col, false),    item(builtin("max", 1), 1, &x_col, false)};
     if (filtered) {
         plan_ref keep =
             exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_GT, 0, 0, 2, flag, exec_test_int(&fixture, 0));
@@ -800,7 +766,7 @@ static void fixed_equal_body(void *, uint32_t, int *failed)
     plan_ref items[5];
     uint32_t tags[5];
     for (uint32_t i = 0; i < 5; i++) {
-        items[i] = item(builtin(names[i], 1), 1, &col, false, 0);
+        items[i] = item(builtin(names[i], 1), 1, &col, false);
         tags[i] = PLAN_TYPE_ANY_TAGS;
     }
     struct plan_aggregate params = {.functions = exec_test_list(&fixture, 5, items)};
@@ -808,8 +774,8 @@ static void fixed_equal_body(void *, uint32_t, int *failed)
         uint32_t tag = i ? 1u << FMT_TAG_FLOAT : PLAN_TYPE_ANY_TAGS;
         plan_ref input = exec_test_values(&fixture, FIX_ROWS, 1, cells, &tag);
         plan_ref agg = exec_test_node(&fixture, PLAN_OP_AGGREGATE, input, &params, sizeof params, 5, tags);
-        CN_CHECK(exec_test_rows(&fixture, exec_test_result(&fixture, agg, 5, tags), 40, i ? fixed : cell,
-                                COL_TEXT, &batches) == CN_OK);
+        CN_CHECK(exec_test_rows(&fixture, exec_test_result(&fixture, agg, 5, tags), 40, i ? fixed : cell, COL_TEXT,
+                                &batches) == CN_OK);
     }
     CN_CHECK(cell[0] && strcmp(fixed, cell) == 0);
     for (uint32_t set = 0; set < FIX_SETS; set++) {
@@ -843,7 +809,8 @@ CN_TEST(u_exec_agg_fixed_equal)
     CN_CHECK(ok);
 }
 
-/* wait_once steps: CN_WAIT at its first call with the row unchanged, then the row is added to the sum. */
+/* A step of wait_once gives CN_WAIT at its first call with the row unchanged. After that, the row is added to the
+ * sum. */
 static uint32_t wait_calls;
 
 static void wait_init(struct exec_ctx *, uint8_t *state)
@@ -867,7 +834,7 @@ static cn_status wait_finalize(struct exec_ctx *, const uint8_t *state, val_ref 
 static const struct exec_agg_vtab wait_vt = {
     .state_bytes = 8, .init = wait_init, .step = wait_step, .finalize = wait_finalize, .empty = cnt_empty};
 
-/* count(*), which steps the batch as a whole, and wait_once(x) in one keyless aggregate: the push returns CN_WAIT in
+/* count(*), which steps the batch as a whole, and wait_once(x) in one keyless aggregate. The push returns CN_WAIT in
  * the middle of the batch, and the resume must not step count(*) again. */
 static void fixed_resume_body(void *, uint32_t, int *failed)
 {
@@ -881,7 +848,7 @@ static void fixed_resume_body(void *, uint32_t, int *failed)
     const uint32_t in_tags[] = {1u << FMT_TAG_INTEGER};
     plan_ref input = exec_test_values(&fixture, 3, 1, cells, in_tags);
     plan_ref x_col = exec_test_col(&fixture, 0);
-    const plan_ref items[] = {item(builtin("count", 0), 0, nullptr, false, 0), item(wait, 1, &x_col, false, 0)};
+    const plan_ref items[] = {item(builtin("count", 0), 0, nullptr, false), item(wait, 1, &x_col, false)};
     struct plan_aggregate params = {.functions = exec_test_list(&fixture, 2, items)};
     const uint32_t tags[] = {UINT32_MAX, UINT32_MAX};
     plan_ref node = exec_test_node(&fixture, PLAN_OP_AGGREGATE, input, &params, sizeof params, 2, tags);
@@ -901,7 +868,7 @@ CN_TEST(u_exec_agg_fixed_resume)
 }
 
 /* The step_fixed of each function against its step over the same rows, from one init: the bytes of both states are
- * compared. took is what step_fixed must answer; when it declines, its state must still be the initial one. */
+ * compared. took is what step_fixed must answer. When it declines, its state must still be the initial one. */
 enum : uint32_t { STATE_CAP = 4096 };
 static uint8_t state_row[STATE_CAP], state_fixed[STATE_CAP], state_init[STATE_CAP];
 
@@ -1052,6 +1019,74 @@ CN_TEST(u_exec_agg_reduce_dense)
 {
     CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
     bool ok = exec_test_run(&fixture, reduce_dense_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
+/* g, then n times collect(x), over two groups of rows values, at most 200. */
+static plan_ref plan_lists(uint32_t n, uint32_t rows)
+{
+    static plan_ref cells[800], items[FAN_PAGED * 2];
+    static uint32_t tags[FAN_PAGED * 2 + 1];
+    for (uint32_t i = 0; i < 2 * rows; i++) {
+        cells[2 * i] = exec_test_int(&fixture, i / rows);
+        cells[2 * i + 1] = exec_test_int(&fixture, i);
+    }
+    plan_ref key = exec_test_col(&fixture, 0), x_col = exec_test_col(&fixture, 1);
+    for (uint32_t i = 0; i < n; i++) items[i] = item(builtin("collect", 1), 1, &x_col, false);
+    for (uint32_t i = 0; i <= n; i++) tags[i] = PLAN_TYPE_ANY_TAGS;
+    struct plan_aggregate params = {.keys = exec_test_list(&fixture, 1, &key),
+                                    .functions = exec_test_list(&fixture, n, items)};
+    plan_ref node = exec_test_node(&fixture, PLAN_OP_AGGREGATE, exec_test_values(&fixture, 2 * rows, 2, cells, tags),
+                                   &params, sizeof params, n + 1, tags);
+    return exec_test_result(&fixture, node, n + 1, tags);
+}
+
+/* A page refused at any call, also where a parked state is read back: the same rows, or the statement ends. */
+static void refused_body(void *, uint32_t, int *failed)
+{
+    static char want[64 * GROUPS], got[64 * GROUPS];
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    const uint32_t ids[] = {agg_register("cnt0", &cntm_vt, 0), agg_register("tsum", &summ_vt, 1),
+                            agg_register("dot", &summ_vt, 2),  agg_register("cnt1", &cntm_vt, 1),
+                            agg_register("lst", &lst_vt, 1),   agg_register("wide", &wide_vt, 0)};
+    plan_ref items[FAN_PAGED] = {0};
+    fan_items(ids, items);
+    for (uint32_t i = FAN_ITEMS; i < FAN_PAGED; i++) items[i] = items[FAN_ITEMS - 1];
+    const struct {
+        plan_ref root;
+        enum exec_refusing source;
+        uint32_t grant;
+        bool ends; /* some refusals end the statement after it was opened */
+        bool parked;
+    } cases[] = {
+        {plan(GROUPS, false, ids), REFUSE_AGG, 16, false, true},
+        {plan_big(agg_register("big", &big_vt, 0)), REFUSE_AGG, 16, true, true},
+        {plan_col(GROUPS, agg_register("col", &col_vt, 1), UINT32_MAX), REFUSE_AGG, 16, true, true},
+        {fan_plan(fan_input(3, false), 1, FAN_PAGED, items), REFUSE_AGG, 40, true, false},
+        {plan_lists(3, 200), REFUSE_OUT, 40, true, false}, /* past an inline value */
+        {plan_lists(FAN_PAGED * 2, 60), REFUSE_AGG, 40, true, false},
+    };
+    for (uint32_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        uint32_t parks = 0, same = 0, ended = 0;
+        CN_CHECK(rows_parked(cases[i].root, cases[i].grant, want, sizeof want, &parks, cases[i].parked) == CN_OK);
+        CN_CHECK((parks > 0 || !cases[i].parked) && want[0] != 0 && strchr(want, '?') == nullptr);
+        for (uint32_t at = 0; exec_refuse_next(cases[i].source, &at, 4);) {
+            cn_status status = rows_parked(cases[i].root, cases[i].grant, got, sizeof got, &parks, cases[i].parked);
+            CN_CHECK(status == CN_OK || status == CN_ERR_NO_FRAME || status == CN_ERR_MEMORY_LIMIT);
+            CN_CHECK(status != CN_OK || strcmp(got, want) == 0);
+            same += status == CN_OK;
+            ended += status == CN_ERR_MEMORY_LIMIT;
+        }
+        CN_CHECK(same > 0 && (ended > 0) == cases[i].ends);
+    }
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_exec_agg_refused)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, refused_body);
     exec_test_stop(&fixture);
     CN_CHECK(ok);
 }

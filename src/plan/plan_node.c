@@ -1,4 +1,4 @@
-/* Plan nodes and effects, Eager placement, validation and the EXPLAIN rows. */
+/* Plan nodes and effects, Eager placement, validation, and the EXPLAIN rows. */
 #include "plan_internal.h"
 
 #include "pc.h"
@@ -23,8 +23,6 @@ static const char *const plan_op_names[PLAN_OP_COUNT] = {
     [PLAN_OP_JOIN] = "Join",
     [PLAN_OP_APPLY] = "Apply",
     [PLAN_OP_UNION] = "Union",
-    [PLAN_OP_INTERSECT] = "Intersect",
-    [PLAN_OP_EXCEPT] = "Except",
     [PLAN_OP_MINUS] = "Minus",
     [PLAN_OP_AGGREGATE] = "Aggregate",
     [PLAN_OP_EAGER] = "Eager",
@@ -50,7 +48,6 @@ static const char *const plan_op_names[PLAN_OP_COUNT] = {
     [PLAN_OP_PROFILE] = "Profile",
     [PLAN_OP_EXPAND_INTO] = "ExpandInto",
     [PLAN_OP_MULTIWAY_EXPAND] = "MultiwayExpand",
-    [PLAN_OP_SPOOL] = "Spool",
     [PLAN_OP_ANALYZE] = "Analyze",
     [PLAN_OP_ALGORITHM] = "Algorithm",
     [PLAN_OP_AGG_FANOUT] = "AggFanout",
@@ -71,7 +68,7 @@ static const char *const plan_eager_texts[] = {
     "a later union branch reads what this branch writes",
 };
 
-/* Children allowed per operator: [min, max]; UINT32_MAX is no upper bound. */
+/* The number of children allowed per operator: [min, max]. UINT32_MAX means no upper bound. */
 static void plan_arity(uint16_t oper, uint32_t *min, uint32_t *max)
 {
     *min = 1;
@@ -91,8 +88,6 @@ static void plan_arity(uint16_t oper, uint32_t *min, uint32_t *max)
     case PLAN_OP_JOIN:
     case PLAN_OP_HASH_JOIN:
     case PLAN_OP_APPLY:
-    case PLAN_OP_INTERSECT:
-    case PLAN_OP_EXCEPT:
     case PLAN_OP_MINUS:
         *min = 2;
         *max = 2;
@@ -160,7 +155,7 @@ cn_status plan_node_child_add(struct plan_arena *arena, plan_ref parent, plan_re
     CN_TRY(plan_list_append(arena, &node.children, child));
     CN_ASSERT(node.child_count < UINT32_MAX);
     node.child_count++;
-    // Only the two fields this call owns are written back.
+    // Only the two fields that this call owns are written back.
     struct plan_node *pinned = nullptr;
     CN_TRY(plan_node_pin(arena, parent, &pinned));
     pinned->children = node.children;
@@ -226,15 +221,15 @@ cn_status plan_effect_at(struct plan_arena *arena, const struct plan_effects *se
     return CN_OK;
 }
 
-bool plan_effects_meet(const struct plan_effect *lhs, const struct plan_effect *rhs)
+static bool plan_effects_meet(const struct plan_effect *lhs, const struct plan_effect *rhs)
 {
     if (lhs->kind == PLAN_EFFECT_ANY || rhs->kind == PLAN_EFFECT_ANY) return true;
     return lhs->kind == rhs->kind && (lhs->id == rhs->id || lhs->id == PLAN_ID_ANY || rhs->id == PLAN_ID_ANY);
 }
 
 /* Whether node reader's read set meets node writer's write set. */
-cn_status plan_conflict(struct plan_arena *arena, const struct plan_node *reader, const struct plan_node *writer,
-                        bool *out)
+static cn_status plan_conflict(struct plan_arena *arena, const struct plan_node *reader, const struct plan_node *writer,
+                               bool *out)
 {
     *out = false;
     uint64_t reads = 0, writes = 0;
@@ -252,8 +247,8 @@ cn_status plan_conflict(struct plan_arena *arena, const struct plan_node *reader
     return CN_OK;
 }
 
-/* The tree in preorder: each record names its node, its parent's position plus one, its place among the parent's
- * children and the size of its subtree. */
+/* The tree in preorder: each record names its node, the position of its parent plus one, its place among the children
+ * of the parent, and the size of its subtree. */
 struct plan_walk_rec {
     plan_ref ref;
     uint64_t parent_plus1;
@@ -294,7 +289,7 @@ static cn_status plan_walk_build(struct plan_arena *arena, plan_ref root, struct
         struct plan_walk_rec rec = {frame.ref, frame.parent_plus1, 1, frame.child_pos, frame.depth};
         if (status == CN_OK) status = pc_array_set(&walk->recs, walk->count, &rec);
         uint64_t self = ++walk->count;
-        // Children pushed last first, so they come off the stack in order.
+        // Children are pushed last first, so they come off the stack in order.
         for (uint64_t i = node.child_count; i > 0 && status == CN_OK; i--) {
             struct plan_walk_frame child = {
                 .parent_plus1 = self, .child_pos = (uint32_t)(i - 1), .depth = frame.depth + 1};
@@ -371,7 +366,7 @@ static cn_status plan_eager_sites(struct plan_arena *arena, struct plan_walk *wa
     CN_TRY(plan_effect_count(arena, &writer.writes, &writes));
     if (writes == 0) return CN_OK;
 
-    // Rule 2: the write's own expressions read what it writes; rule 3: a read below it in its pipeline.
+    // Rule 2: the write's own expressions read what it writes. Rule 3: a read below it in its pipeline.
     bool hit = false;
     if (writer.child_count > 0) {
         bool reads_through = writer.op == PLAN_OP_MERGE || writer.row_order == PLAN_ROW_ORDER_SEQUENCE;
@@ -387,24 +382,30 @@ static cn_status plan_eager_sites(struct plan_arena *arena, struct plan_walk *wa
         }
     }
 
-    // Rules 1, 3 for Apply, 4 and 5: walk up until a barrier separates the write from what runs after it.
+    // Rules 1, 3 for Apply, and 4, 5: walk up, past every barrier that separates the write from what is running after
+    // it.
     struct plan_walk_rec child = rec;
-    bool above_done = false, blocked = false;
+    bool above_done = false, blocked = false, cut = false;
     while (child.parent_plus1 != 0) {
         uint64_t parent_at = child.parent_plus1 - 1;
         struct plan_walk_rec parent_rec;
         CN_TRY(plan_walk_get(walk, parent_at, &parent_rec));
         struct plan_node parent;
         CN_TRY(plan_node_read(arena, parent_rec.ref, &parent));
-        if (parent.op == PLAN_OP_EAGER || parent.op == PLAN_OP_BARRIER) break;
-        // A blocking operator consumes all input but does not publish buffered index changes.
+        if (parent.op == PLAN_OP_EAGER || parent.op == PLAN_OP_BARRIER) cut = true;
+        // A blocking operator consumes all its input but does not publish buffered index changes.
         if (plan_is_barrier(parent.op)) blocked = true;
-        if (blocked && parent.op != PLAN_OP_PROCEDURE_CALL) {
+        // Neither reaches past the sub-plan or branch it is in: the next outer row, round or branch writes again.
+        const bool again = parent.op == PLAN_OP_UNION ||
+                           ((parent.op == PLAN_OP_APPLY || parent.op == PLAN_OP_REPEAT) && child.child_pos == 1);
+        const bool held = cut || (blocked && parent.op != PLAN_OP_PROCEDURE_CALL);
+        if (again) above_done = blocked = cut = false;
+        if (held && (!again || parent.op == PLAN_OP_UNION)) {
             child = parent_rec;
             continue;
         }
         if (parent.op == PLAN_OP_APPLY) {
-            // The other side runs interleaved with this one: an Eager on the outer input separates them.
+            // The other side runs interleaved with this one. An Eager on the outer input separates them.
             uint64_t other = 0;
             CN_TRY(plan_child_position(walk, parent_at, child.child_pos == 0 ? 1 : 0, &other));
             struct plan_walk_rec other_rec;
@@ -414,7 +415,7 @@ static cn_status plan_eager_sites(struct plan_arena *arena, struct plan_walk *wa
                 uint64_t reason = child.child_pos == 0 ? PLAN_EAGER_LATER_READ : PLAN_EAGER_HALLOWEEN;
                 struct plan_eager_site site = {parent_rec.ref, 0, reason};
                 CN_TRY(pc_stack_push(sites, &site));
-                if (child.child_pos == 0) break;
+                if (child.child_pos == 0) cut = true;
             }
         } else if (parent.op == PLAN_OP_UNION) {
             uint64_t next = 0;
@@ -493,8 +494,9 @@ cn_status plan_place_eager(struct plan_arena *arena, plan_ref root)
     return status;
 }
 
-/* Whether node may have no output columns: an operator that can add none (an Argument with no caller, an empty Values,
- * Project, Aggregate, Union or Result, a Catalog, a procedure without outputs), or any operator over an empty row. */
+/* Whether node may have no output columns. This is an operator that can add none (an Argument with no caller, an empty
+ * Values, Project, Aggregate, Union or Result, a Catalog, or a procedure without outputs), or any operator over an
+ * empty row. */
 static cn_status plan_may_be_empty(struct plan_arena *arena, const struct plan_node *node, bool *out)
 {
     *out = node->op == PLAN_OP_ARGUMENT || node->op == PLAN_OP_VALUES || node->op == PLAN_OP_PROJECT ||
@@ -543,7 +545,7 @@ cn_status plan_validate(struct plan_arena *arena, plan_ref root, struct base_err
         writes_any = writes_any || writes != 0;
     }
     pc_array_close(&walk.recs);
-    // A plan built by hand for a test may carry no columns at all; one that has them has them on every node.
+    // A plan built by hand for a test may have no columns at all; one that has columns has them on every node.
     if (status == CN_OK && columns_any && bare_op != 0)
         status = base_error_set(err, CN_ERR_INTERNAL, bare_op, "plan operator with no output columns");
     if (status != CN_OK) return status;
@@ -587,13 +589,11 @@ cn_status plan_explain(struct plan_arena *arena, plan_ref root, plan_ref stage_l
                                        .null_target = node.null_target,
                                        .join_kind = node.join_kind,
                                        .node = rec.ref};
-        uint64_t reads = 0, writes = 0;
-        if (status == CN_OK) status = plan_effect_count(arena, &node.reads, &reads);
-        if (status == CN_OK) status = plan_effect_count(arena, &node.writes, &writes);
-        row.reads = reads > UINT32_MAX ? UINT32_MAX : (uint32_t)reads;
+        uint64_t writes = 0;
+        status = plan_effect_count(arena, &node.writes, &writes);
         row.writes = writes > UINT32_MAX ? UINT32_MAX : (uint32_t)writes;
-        // The stages cover the chain from the root, the first nodes of the walk but its Eager and Barrier cuts; a
-        // sub-plan's nodes have none.
+        // The stages cover the chain from the root, which is the first nodes of the walk except its Eager and Barrier
+        // cuts. The nodes of a sub-plan have no stage.
         if (status == CN_OK && staged < n_staged && node.op != PLAN_OP_EAGER && node.op != PLAN_OP_BARRIER) {
             plan_ref stage = 0;
             status = plan_list_get(arena, stage_list, staged++, &stage);

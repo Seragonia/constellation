@@ -1,5 +1,5 @@
-/* os_sim: what a file slot promises around its binding: the first halt wins, a halted batch wakes the collector, a
- * lease fails once the binding ended, and the pool outlives the completions of its own requests. */
+/* os_sim: what a file slot promises around its binding. The first halt wins, a halted batch wakes the collector, a
+ * lease fails once the binding has ended, and the pool outlives the completions of its own requests. */
 #include "buf_test.h"
 #include "os_sim.h"
 
@@ -30,7 +30,7 @@ static void slot_close(struct slot_run *run)
     buf_test_stop(&run->test);
 }
 
-/* Page 1 of epoch 1 dirty, then the epoch advanced, so buf_flush_gen(1) has it to write. */
+/* Page 1 of epoch 1 is dirty, then the epoch advances, so buf_flush_gen(1) has it to write. */
 static void halt_setup_body(void *arg, uint32_t, int *failed)
 {
     struct slot_run *run = arg;
@@ -52,7 +52,8 @@ static void halt_first_body(void *arg, uint32_t, int *failed)
     buf_file_halt(test->pool, run->db.slot, CN_ERR_IO);
     uint64_t writes = os_sim_calls(OS_SIM_CALL_WRITE);
     CN_CHECK(buf_test_new(test, &run->db, 3, 3, &frame) == CN_ERR_DISK_FULL && frame == nullptr);
-    CN_CHECK(buf_clean_step(test->pool, BUF_BATCH) == CN_OK && buf_clean_step(test->pool, 0) == CN_OK);
+    buf_clean_step(test->pool, BUF_BATCH);
+    buf_clean_step(test->pool, 0);
     CN_CHECK(buf_flush_gen(test->pool, run->db.slot, 1) == CN_ERR_DISK_FULL);
     CN_CHECK(os_sim_calls(OS_SIM_CALL_WRITE) == writes && buf_test_stats(test).frames_dirty == 2);
     struct buf_file_stats stats;
@@ -69,7 +70,7 @@ CN_TEST(u_buf_file_halt)
     slot_close(&run);
 }
 
-/* Task 0 flushes; task 1 halts the file once page 1's write is claimed and waits for it as the collector. */
+/* Task 0 flushes. Task 1 halts the file once the write of page 1 is claimed, and waits for it as the collector. */
 static void halt_race_body(void *arg, uint32_t index, int *failed)
 {
     struct slot_run *run = arg;
@@ -94,7 +95,8 @@ static void halt_race_body(void *arg, uint32_t index, int *failed)
     }
 }
 
-/* A batch claimed before the halt fails without a transfer, so no completion comes for the collector waiting on it. */
+/* A batch claimed before the halt fails without a transfer, so no completion comes for the collector that waits on
+ * it. */
 CN_TEST(s_buf_flush_halted_wake)
 {
     static struct slot_run run;
@@ -120,7 +122,7 @@ static void lease_put_body(void *arg, uint32_t, int *failed)
     CN_CHECK(buf_test_put(&run->test, &run->db, 1, 0, (uint8_t)(run->caught + 1)) == CN_OK);
 }
 
-/* Fixes page 1 through the lease until the binding ends; then no frame of the slot is left behind. */
+/* Fixes page 1 through the lease until the binding ends. After that, no frame of the slot is left behind. */
 static void lease_fix_body(void *arg, uint32_t index, int *failed)
 {
     struct lease_run *lease = arg;
@@ -148,7 +150,7 @@ static void lease_check_body(void *arg, uint32_t, int *failed)
     struct slot_run *run = lease->run;
     buf_pool *pool = run->test.pool;
     buf_frame *frame = nullptr;
-    // The slot is bound to another file now: the old lease reads none of its pages and leaves no frame.
+    // The slot is now bound to another file. The old lease reads none of its pages and leaves no frame.
     CN_CHECK(buf_file_lease(pool, run->db.slot) != lease->lease);
     CN_CHECK(buf_fix_leased(pool, run->db.slot, lease->lease, (fmt_pref){1, 0}, FMT_PAGE_LEAF_SLOTTED, 1, BUF_SHARED,
                             &frame) == CN_ERR_HANDLE_CLOSED &&
@@ -161,7 +163,8 @@ static void lease_check_body(void *arg, uint32_t, int *failed)
     buf_unfix(pool, frame, BUF_SHARED);
 }
 
-/* A reference kept past its file's discard, fixed while the discard runs, after it and once the slot is bound again. */
+/* A reference kept past the discard of its file, fixed while the discard runs, after it, and once the slot is bound
+ * again. */
 CN_TEST(u_buf_file_lease)
 {
     static struct slot_run run;
@@ -193,7 +196,8 @@ struct deinit_run {
     uint32_t stored;
 };
 
-/* A collector that ran the handlers of a cleaning write and a read-ahead and stores their done words a moment later. */
+/* A collector that ran the handlers of a cleaning write and a read-ahead, and stores their done words a moment
+ * later. */
 static void deinit_collector(void *arg)
 {
     struct deinit_run *run = arg;
@@ -223,7 +227,7 @@ CN_TEST(s_buf_deinit_waits)
     buf_test_stop(&test);
 }
 
-/* The reserve slabs a database holds and the frames listed for them, as mem and the pool count them. */
+/* The reserve slabs that a database holds and the frames listed for them, as mem and the pool count them. */
 struct attach_count {
     uint32_t commit;
     uint32_t ckpt;
@@ -276,7 +280,7 @@ CN_TEST(f_buf_attach_fail)
     }
 }
 
-/* Two databases share the pool: each file's dirty and written counts are its own. */
+/* Two databases share the pool, and each file's dirty and written counts are its own. */
 static void file_stats_body(void *arg, uint32_t, int *failed)
 {
     struct slot_run *run = arg;
@@ -292,11 +296,12 @@ static void file_stats_body(void *arg, uint32_t, int *failed)
     buf_file_stats(test->pool, run->db.slot, &own);
     buf_file_stats(test->pool, other.slot, &others);
     CN_CHECK(own.dirty == 2 && others.dirty == 1 && own.halted == CN_OK && others.halted == CN_OK);
-    CN_CHECK(buf_clean_step(test->pool, BUF_BATCH) == CN_OK && buf_clean_step(test->pool, 0) == CN_OK);
+    buf_clean_step(test->pool, BUF_BATCH);
+    buf_clean_step(test->pool, 0);
     buf_file_stats(test->pool, run->db.slot, &own);
     buf_file_stats(test->pool, other.slot, &others);
     CN_CHECK(own.dirty == 0 && own.written == 2 && others.dirty == 0 && others.written == 1);
-    // A dirty page dropped with its file leaves no count behind for the slot's next file.
+    // A dirty page dropped with its file leaves no count behind for the next file of the slot.
     CN_CHECK(buf_test_new(test, &other, 4, 4, &frame) == CN_OK);
     buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
     uint8_t slot = other.slot;

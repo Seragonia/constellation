@@ -4,7 +4,7 @@
 
 #include "fmt.h"
 
-/* Codecs work on a copy of the cursor and commit it only when the whole structure was read or written. */
+/* Codecs work on a copy of the cursor and commit it only when the whole structure has been read or written. */
 static inline bool fmt_rd_commit(base_cursor *input, base_cursor cur, bool passed, void *out, size_t size)
 {
     if (!passed) {
@@ -56,10 +56,11 @@ static inline bool fmt_wr_commit(base_wcursor *out, base_wcursor cur, bool passe
     return true;
 }
 
-/* body is a whole value encoding after its tag: a valid head, then exactly the bytes it implies where fmt can tell. */
+/* body is a whole value encoding after its tag: a valid head, followed by exactly the bytes it implies, where fmt can
+ * tell. */
 bool fmt_value_body_valid(uint8_t tag, cn_slice body);
 
-/* Pages and log blocks share one checksum: CRC32C of every byte after the stored crc. */
+/* Pages and log blocks use the same checksum: the CRC32C of every byte after the stored crc. */
 static inline uint32_t fmt_block_crc(const uint8_t *block, uint32_t size, uint32_t seed)
 {
     return base_crc32c(seed, block + sizeof(uint32_t), size - sizeof(uint32_t));

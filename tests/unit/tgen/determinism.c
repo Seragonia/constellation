@@ -1,4 +1,4 @@
-/* One seed replays the same bytes; SplitMix64 matches its published first output for seed 0. */
+/* One seed replays the same bytes, and SplitMix64 matches its published first output for seed 0. */
 #include "cn_test.h"
 
 #include "tgen.h"

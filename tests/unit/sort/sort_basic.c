@@ -1,12 +1,11 @@
-/* The sorter's results at every grant against the reference order: plain, unique, combine, limit, edges, long keys,
- * many runs, and cancellation. */
+/* The results of the sorter at every grant against the reference order: plain, unique, combine, limit, edges, long
+ * keys, many runs, and cancellation. */
 #include "sort_test.h"
 
 enum : uint32_t { SORT_BASIC_RECS = 2000, SORT_BASIC_GRANTS = 5 };
 static struct sort_rec basic_in[SORT_TEST_RECS_MAX], basic_want[SORT_TEST_RECS_MAX], basic_got[SORT_TEST_RECS_MAX];
 
 /* A combining test payload: a u32 that the combine adds. */
-// cppcheck-suppress constParameterCallback -- the combine callback's type takes acc_len as a non-const pointer.
 // NOLINTNEXTLINE(readability-non-const-parameter): sort_combine_fn takes non-const acc and acc_len
 static cn_status sort_test_sum(void *ctx, uint8_t *acc, uint32_t *acc_len, const uint8_t *next, uint32_t next_len)
 {
@@ -20,7 +19,7 @@ static cn_status sort_test_sum(void *ctx, uint8_t *acc, uint32_t *acc_len, const
     return CN_OK;
 }
 
-/* Fills basic_in with n records of a shape; each record's seq is its index. */
+/* Fills basic_in with n records of a shape. The seq of each record is its index. */
 static void sort_basic_fill(const struct sort_shape *shape, uint32_t n)
 {
     uint64_t rng = shape->seed;
@@ -134,7 +133,7 @@ static void sort_basic_variant_body(void *arg, uint32_t, int *failed)
         CN_CHECK(sort_test_matches(basic_got, got, basic_want, kept));
         CN_CHECK(tmp_test_balanced(&test->base, 0));
 
-        /* limit: the first K records after the sort */
+        /* limit: first K records after sort */
         sort_basic_fill(&shape, n);
         memcpy(basic_want, basic_in, sizeof(struct sort_rec) * n);
         qsort(basic_want, n, sizeof(struct sort_rec), sort_test_model_qsort);
@@ -223,7 +222,7 @@ CN_TEST(u_sort_long_keys)
     sort_test_stop(&test);
 }
 
-/* Streams a deterministic input of 400,000 records (4-byte keys, seq payloads) through 4 slabs: about 120 runs, 7
+/* Streams a deterministic input of 400,000 records (4-byte keys, seq payloads) through 4 slabs: about 120 runs and 7
  * passes. The output is checked for order, count, and the seq sum and xor of the input. */
 static void sort_basic_many_body(void *arg, uint32_t, int *failed)
 {

@@ -44,11 +44,13 @@ EXPORTS
     cn_stmt_param_name
     cn_stmt_close
     cn_stmt_set_u64
+    cn_stmt_set_text
     cn_value_text
     cn_bind_value
     cn_bind_text
     cn_bind_value_begin
     cn_value_writer_scalar
+    cn_value_writer_scalars
     cn_value_writer_bytes
     cn_value_writer_begin
     cn_value_writer_end

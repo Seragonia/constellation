@@ -46,7 +46,7 @@ static struct reserve_state {
         uint64_t id;
         bool published;
     } owners[OWNERS_MAX];
-    /* staged values and spliced leaves wait for an edit the space refused */
+    /* staged values and spliced leaves wait for an edit that the space refused */
     uint64_t lob_owner, splice_owner;
     uint8_t lob_val[32];
     uint32_t lob_len, n_cells;
@@ -66,7 +66,7 @@ static bool reserve_start(uint64_t max_file_bytes)
     os_sim_reset(1);
     struct bt_test *test = &state.t;
     if (bt_test_start(test, 1, 0) != CN_OK) return false;
-    // bt_test_start opens without a limit; the new database has nothing yet, so it opens again with one.
+    // bt_test_start opens without a limit. The new database has nothing yet, so it opens again with one.
     sm_close(test->s.sm);
     if (sm_open(test->s.base.runtime, pool_of(), test->s.base.sch, &test->s.gate, test->s.file.slot, test->s.file.file,
                 &test->s.root, max_file_bytes, &test->s.sm) != CN_OK)
@@ -112,7 +112,8 @@ static cn_status junk_fill(uint32_t n)
     return CN_OK;
 }
 
-/* Frees unlinked pages until pending holds upto entries: even slots of the pool first, then odd, so no two merge. */
+/* Frees unlinked pages until pending holds upto entries: the even slots of the pool first, then the odd ones, so no two
+ * merge. */
 static void junk_free(uint32_t upto)
 {
     struct sm_edit *edit = &state.t.s.edit;
@@ -124,7 +125,7 @@ static void junk_free(uint32_t upto)
     }
 }
 
-/* Reserves as the Edits rule does, ops operations and ops + 2 flushes; a refusal must leave the map as it was. */
+/* Reserves as the Edits rule does, for ops operations and ops + 2 flushes. A refusal must leave the map as it was. */
 static cn_status edit_open(const bt_tree *tree, uint32_t ops, enum sm_class cls)
 {
     struct bt_test *test = &state.t;
@@ -151,7 +152,7 @@ static cn_status edit_open(const bt_tree *tree, uint32_t ops, enum sm_class cls)
     return CN_OK;
 }
 
-/* Between two operations of an edit, as its caller flushes. */
+/* Between two operations of an edit, flushes as its caller does. */
 static cn_status edit_between(void)
 {
     struct sm_edit *edit = &state.t.s.edit;
@@ -179,7 +180,7 @@ static cn_status edit_close(cn_status status)
     return status;
 }
 
-/* Retires a published owner or reclaims an unpublished one; one the space refuses waits for the end. */
+/* Retires a published owner or reclaims an unpublished one. One that the space refuses waits for the end. */
 static void owner_settle(uint64_t owner, bool published)
 {
     struct bt_test *test = &state.t;
@@ -234,7 +235,8 @@ static cn_status op_delete(void)
     return CN_OK;
 }
 
-/* Once inserts are refused, the leftmost leaves of a tree of small large values: the step flushes at 79 pending. */
+/* Once inserts are refused, takes the leftmost leaves of a tree of small large values. The step flushes at 79
+ * pending. */
 static cn_status op_trim(void)
 {
     static struct bt_free_plan plan;
@@ -285,8 +287,8 @@ static cn_status lob_next(void)
     return status;
 }
 
-/* The staged value installed over the old one in main, which goes to sm_free_lob, with its owner published, and the
- * next staged. After two installs the next waits for a refused insert, whose reservation is the same. */
+/* The staged value is installed over the old one in main, which goes to sm_free_lob, with its owner published, and the
+ * next one is staged. After two installs the next one waits for a refused insert, whose reservation is the same. */
 static cn_status op_lob(void)
 {
     static uint8_t kbuf[KEY_BYTES];
@@ -342,7 +344,8 @@ static struct fmt_inner_cell splice_cells[64];
 static uint8_t splice_from[KEY_BYTES], splice_dst[KEY_BYTES];
 static cn_slice splice_range[2];
 
-/* The second and third leaves of the base rebuilt with new values, staged; their old pages are noted to free. */
+/* The second and third leaves of the base are rebuilt with new values and staged. Their old pages are noted to be
+ * freed. */
 static cn_status splice_stage(uint32_t round)
 {
     static uint8_t kbuf[KEY_BYTES], vbuf[200];
@@ -367,8 +370,8 @@ static cn_status splice_stage(uint32_t round)
     return status;
 }
 
-/* The staged leaves spliced in and the old ones freed, reserved as a drain step's four operations, and the next staged.
- * After two splices the next waits for a refused delete, which reserves less. */
+/* The staged leaves are spliced in and the old ones freed, with the reservation of a drain step's four operations, and
+ * the next ones are staged. After two splices the next one waits for a refused delete, which reserves less. */
 static cn_status op_splice(uint32_t round)
 {
     if (state.splice_owner == 0) return splice_stage(round);
@@ -432,7 +435,7 @@ static void setup_body(void *, uint32_t, int *failed)
         CN_CHECK(bt_build_add(&bld, bt_test_key(kbuf, id, 0, 0), bt_test_val(vbuf, id, 0, 200), false) == CN_OK);
     CN_CHECK(bt_build_end(&bld, &state.base) == CN_OK && state.base.ref.height == 2);
     CN_CHECK(bt_test_publish_owner(test, owner) == CN_OK);
-    // Every free page of the file joins the unlinked ones: the room left is one growth, contiguous as staging needs.
+    // Every free page of the file joins the unlinked ones. The room left is one growth, contiguous as staging needs.
     uint64_t over = sm_free_pages(test->s.sm), extra = 2ull * sm_test_extra(&test->s);
     CN_CHECK(over <= extra || junk_fill((uint32_t)(over - extra)) == CN_OK);
     bt_test_publish(test);
@@ -487,7 +490,7 @@ static void after_body(void *, uint32_t, int *failed)
 {
     struct bt_test *test = &state.t;
     static uint8_t kbuf[KEY_BYTES], vbuf[900];
-    // Releases run at the limit, then the owners the space refused settle, and an insert goes in again.
+    // Releases run at the limit, then the owners that the space refused settle, and an insert goes in again.
     for (uint32_t i = 0; i < 3; i++) bt_test_publish(test);
     CN_CHECK(bt_test_release(test) == CN_OK);
     if (state.lob_owner != 0) owner_settle(state.lob_owner, false);
@@ -513,7 +516,8 @@ static uint64_t volume_bytes(void)
     return sized ? db_bytes + temp : 0;
 }
 
-/* max_file_bytes 0: the volume takes one more growth step and MARGIN pages; else the file limit stops growth. */
+/* With max_file_bytes 0 the volume takes one more growth step and MARGIN pages. Otherwise the file limit stops
+ * growth. */
 static void reserve_run(uint64_t max_file_bytes, int *failed)
 {
     struct bt_test *test = &state.t;
@@ -540,8 +544,8 @@ CN_TEST(f_sm_edit_reserve_whole)
     reserve_run((state.setup_pages + ROOM) * FMT_PAGE_SIZE, failed);
 }
 
-/* Drain, trim and purge stage as maintenance: once ordinary writes have every page above the maintenance reserve,
- * an ordinary run is refused while a maintenance run, a build and a large value still stage. */
+/* Drain, trim and purge stage as maintenance. Once ordinary writes have every page above the maintenance reserve, an
+ * ordinary run is refused, while a maintenance run, a build and a large value still stage. */
 static void stage_body(void *, uint32_t, int *failed)
 {
     struct bt_test *test = &state.t;
@@ -576,6 +580,36 @@ static void stage_body(void *, uint32_t, int *failed)
     for (bool done = false; !done;)
         CN_CHECK(bt_meta_retire_step(&test->meta, map, edit, owner, 16, &test->wait, &done) == CN_OK);
     CN_CHECK(not_halted());
+}
+
+/* The file is at its limit with room for the edit but not for the run, in an epoch that has not copied the map yet. */
+static void claim_full_body(void *, uint32_t, int *failed)
+{
+    struct bt_test *test = &state.t;
+    struct sm *map = test->s.sm;
+    CN_CHECK(junk_fill(JUNK_MAX) == CN_ERR_DISK_FULL);
+    const uint64_t owner = bt_test_owner(test), room = 3ull * bt_op_pages(&test->meta.tree, map) + 32;
+    CN_CHECK(map->free_pages > map->maint_reserve + room);
+    while (map->free_pages > map->maint_reserve + room) CN_CHECK(junk_fill(1) == CN_OK);
+    bt_test_publish(test);
+    const uint64_t rows = bt_meta_freed_rows(&test->meta);
+    uint64_t first = 0;
+    CN_CHECK(bt_meta_stage_run(&test->meta, map, &test->s.edit, owner, 0, 64, SM_ORDINARY, &test->wait, &first) ==
+             CN_ERR_DISK_FULL);
+    CN_CHECK(first == 0 && not_halted() && sm_frees_held(map) == 0 && bt_meta_freed_rows(&test->meta) > rows);
+    CN_CHECK(bt_meta_stage_run(&test->meta, map, &test->s.edit, owner, 0, 64, SM_MAINTENANCE, &test->wait, &first) ==
+                 CN_OK &&
+             first != 0);
+}
+
+CN_TEST(u_bt_stage_claim_full)
+{
+    struct bt_test *test = &state.t;
+    memset(&state, 0, sizeof state);
+    CN_CHECK(reserve_start((uint64_t)STAGE_PAGES * FMT_PAGE_SIZE));
+    bool ok = buf_test_run(&test->s.base, 1, claim_full_body, nullptr);
+    bt_test_stop(test);
+    CN_CHECK(ok);
 }
 
 CN_TEST(u_bt_stage_maintenance)

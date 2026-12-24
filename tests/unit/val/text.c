@@ -107,7 +107,7 @@ CN_TEST(u_val_text)
                  memcmp(got, cases[i].plain, plain_len) == 0);
         CN_CHECK(text_is(&value, VAL_TEXT_JSON, cases[i].json));
     }
-    // Every control character is escaped in JSON, and nothing above them.
+    // Every control character is escaped in JSON, and nothing above them is.
     val_ref controls = {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)"\x1F\x20\x7F", 3}};
     CN_CHECK(text_is(&controls, VAL_TEXT_JSON, "\"\\u001f \x7F\""));
     // Scales near the ends: the adjusted exponent passes 64 bits.
@@ -117,11 +117,11 @@ CN_TEST(u_val_text)
     CN_CHECK(text_is(&tiny, VAL_TEXT_PLAIN, "5E-4611686018427387904"));
     CN_CHECK(text_is(&huge, VAL_TEXT_JSON, "-1.23E+4611686018427387906"));
     CN_CHECK(text_is(&top, VAL_TEXT_PLAIN, "1.2E+9223372036854775808"));
-    // A named zone after the offset it has at that instant.
+    // A named zone is written after the offset that it has at that instant.
     val_ref paris = zoned("Europe/Paris", 0, 3600);
     CN_CHECK(text_is(&paris, VAL_TEXT_PLAIN, "1970-01-01T01:00:00+01:00[Europe/Paris]"));
     CN_CHECK(text_is(&paris, VAL_TEXT_JSON, "\"1970-01-01T01:00:00+01:00[Europe/Paris]\""));
-    // Not scalars, a large value, a bad style, a full sink.
+    // Values that are not scalars, a large value, a bad style, and a full sink.
     static const char *const refused[] = {"[1]", "{a: 1}", "N(1,1)", "R(1,1,7,2,0)", "P(N(1,1))"};
     static uint8_t got[8];
     for (uint32_t i = 0; i < sizeof refused / sizeof refused[0]; i++) {
@@ -195,7 +195,7 @@ static cn_status parse_status(uint8_t tag, const char *text)
 
 CN_TEST(u_val_temporal_parse)
 {
-    // Every temporal text val_text prints reads back to its value.
+    // Every temporal text that val_text prints reads back to its value.
     static const char *const values[] = {
         "date(0)",
         "date(-1)",
@@ -231,6 +231,12 @@ CN_TEST(u_val_temporal_parse)
     val_ref summer = zoned("Europe/Paris", 331171200, 7200);
     CN_CHECK(parses_to(FMT_TAG_DATETIME, "1970-01-01T01:00:00+01:00[Europe/Paris]", &paris));
     CN_CHECK(parses_to(FMT_TAG_DATETIME, "1980-06-30T02:00:00+02:00[Europe/Paris]", &summer));
+    // A zone with no offset takes the zone's: the earlier offset in an overlap, the time past a gap.
+    val_ref after_gap = zoned("Europe/Paris", 1711848600, 7200);
+    val_ref overlap = zoned("Europe/Paris", 1729989000, 7200);
+    CN_CHECK(parses_to(FMT_TAG_DATETIME, "1980-06-30T02:00:00[Europe/Paris]", &summer));
+    CN_CHECK(parses_to(FMT_TAG_DATETIME, "2024-03-31T02:30:00[Europe/Paris]", &after_gap));
+    CN_CHECK(parses_to(FMT_TAG_DATETIME, "2024-10-27T02:30:00[Europe/Paris]", &overlap));
     // Other spellings of the same values.
     val_ref noon = lit("lt(45000000000000)");
     val_ref two_hours = lit("dur(0,0,7200,0)");
@@ -239,7 +245,7 @@ CN_TEST(u_val_temporal_parse)
     CN_CHECK(parses_to(FMT_TAG_DURATION, "PT120M", &two_hours) && parses_to(FMT_TAG_DURATION, "PT1.5S", &half));
     val_ref hour = lit("dur(0,0,3600,0)");
     CN_CHECK(parses_to(FMT_TAG_DURATION, "PT1H60M-3600S", &hour));
-    // Texts that are not one of the forms, or out of range.
+    // Texts that are not one of the forms, or are out of range.
     static const struct {
         uint8_t tag;
         const char *text;
@@ -270,6 +276,9 @@ CN_TEST(u_val_temporal_parse)
         {FMT_TAG_DATETIME, "1970-01-01T01:00:00+02:00[Europe/Paris]"},
         {FMT_TAG_DATETIME, "1970-01-01T01:00:00+01:00[Nowhere/City]"},
         {FMT_TAG_DATETIME, "1970-01-01T01:00:00+01:00[Europe/Paris"},
+        {FMT_TAG_DATETIME, "1970-01-01T01:00:00[Nowhere/City]"},
+        {FMT_TAG_DATETIME, "1970-01-01T01:00:00[Europe/Paris"},
+        {FMT_TAG_DATETIME, "1970-01-01T01:00:00[]"},
         {FMT_TAG_DURATION, "P"},
         {FMT_TAG_DURATION, "PT"},
         {FMT_TAG_DURATION, "P1H"},

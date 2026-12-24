@@ -25,10 +25,10 @@ static plan_ref values_of(uint32_t n_rows, uint32_t n_cols, const int64_t *v)
     return exec_test_values(&fixture, n_rows, n_cols, cells, n_cols == 1 ? int1 : int2);
 }
 
-/* Union over branches; maps is nullptr for rows that pass through, else a list per branch of column numbers. */
+/* A Union over branches. maps is nullptr for rows that pass through, else a list of column numbers for each branch. */
 static plan_ref union_of(uint32_t n, const plan_ref *branches, plan_ref maps, const uint32_t *tags, uint32_t n_out)
 {
-    struct plan_set_op params = {.columns = maps, .by_name = PLAN_UNION_BY_POSITION};
+    struct plan_set_op params = {.columns = maps};
     plan_ref node = exec_test_node(&fixture, PLAN_OP_UNION, branches[0], &params, sizeof params, n_out, tags);
     for (uint32_t i = 1; node != 0 && i < n; i++)
         if (plan_node_child_add(&fixture.arena, node, branches[i]) != CN_OK) return 0;
@@ -55,8 +55,8 @@ static plan_ref maps_of(uint32_t n, const plan_ref *maps)
     return list;
 }
 
-/* Runs root, parking the statement after every result batch; the text of its rows, and the parks that gave back
- * slabs. */
+/* Runs root, parking the statement after every result batch. Gives the text of its rows and the number of parks that
+ * gave back slabs. */
 static cn_status run_parked(plan_ref root, uint32_t grant, char *out, size_t cap, uint32_t *parks)
 {
     struct exec_stmt stmt;
@@ -91,7 +91,7 @@ static bool rows_are(plan_ref root, uint32_t grant, const char *want)
     return same;
 }
 
-/* Branches in order, empty ones first, in the middle, last and all of them. */
+/* Branches in order, with empty ones first, in the middle, last, and all of them empty. */
 static void ops(int *failed)
 {
     static const int64_t v12[] = {1, 2}, v345[] = {3, 4, 5}, v6[] = {6}, none[1] = {0};
@@ -108,7 +108,8 @@ static void ops(int *failed)
     CN_CHECK(rows_are(union_root(2, (plan_ref[]){e, e2}, 0, out1, 1), 16, ""));
 }
 
-/* Column maps reorder the first branch and pad the second's first column unbound; without maps the rows pass. */
+/* Column maps reorder the first branch and pad the second's first column with unbound. Without maps the rows pass
+ * through. */
 static void maps(int *failed)
 {
     static const int64_t p[] = {1, 10, 2, 20}, q[] = {3, 30};
@@ -140,8 +141,8 @@ static void big(int *failed)
     CN_CHECK(parks > 0);
 }
 
-/* UNION under an Apply's inner sub-plan, both branches reading the Argument: plain, and with the outer-row id as the
- * first column of the rows. The Apply runs one outer row per chunk, as its plan says for a union. */
+/* UNION under the inner sub-plan of an Apply, where both branches read the Argument: plain, and with the outer-row id
+ * as the first column of the rows. The Apply runs one outer row per chunk, as its plan says for a union. */
 static void first_outer_row(plan_ref node)
 {
     struct plan_node *pinned = nullptr;

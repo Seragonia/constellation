@@ -21,7 +21,7 @@ struct fault_run {
     uint32_t slabs;
 };
 
-/* Objects over several extents, a skip that grows the directory, a long list, a tree with an Eager. */
+/* Objects over several extents, a skip that grows the directory, a long list, and a tree with an Eager. */
 static cn_status fault_scenario(struct plan_test *test)
 {
     struct plan_arena *arena = &test->arena;
@@ -111,7 +111,7 @@ CN_TEST(f_plan_arena_sweep)
                 struct fault_run run = {.klass = cls, .arm = true, .fault = faults[cls][fault_idx], .nth = nth};
                 CN_CHECK(fault_run_once(&run, 0));
                 CN_CHECK(run.after == CN_OK && run.slabs == start_slabs);
-                // Extents a damaged or unreadable directory read names may stay counted as used; nothing else.
+                // Extents that a damaged or unreadable directory read names may stay counted as used. Nothing else may.
                 bool damaged = cls == 0 || cls == 2 || faults[cls][fault_idx] == OS_SIM_LOST ||
                                faults[cls][fault_idx] == OS_SIM_MISDIRECT;
                 CN_CHECK(run.leaked == 0 || damaged);

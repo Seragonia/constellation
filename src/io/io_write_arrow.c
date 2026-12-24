@@ -1,9 +1,10 @@
-/* Arrow IPC, stream and file, over the rows of the Parquet protocol (io_write_parquet.c): one record batch per group. A
- * batch's metadata names its buffers before they come, so the body is spooled in a temp stream; a column's validity,
- * offsets and values wait in their own streams until its last row, when their lengths are known. The schema is written
- * when the first group ends, so a column's type is its declared one, else its first value's in that group, with the
- * decimal scale and time unit of its note. Each flatbuffer is laid out in two passes: the first records where every
- * table and vector falls, the second writes them, so an offset to a later table is known when it is written. */
+/* Arrow IPC, stream and file, over the rows of the Parquet protocol (io_write_parquet.c): one record batch per group.
+ * The metadata of a batch describes its buffers before they come, so the body is spooled in a temp stream; a column's
+ * validity, offsets and values wait in their own streams until its last row, when their lengths are known. The schema
+ * is written when the first group ends, so the type of a column is its declared one, or else that of its first value in
+ * that group, with the decimal scale and time unit of its note. Each flatbuffer is laid out in two passes: the first
+ * records where every table and vector falls, and the second writes them, so an offset to a later table is known when
+ * it is written. */
 #include <string.h>
 
 #include "io_write.h"
@@ -51,8 +52,8 @@ struct arrow_buf {
     int64_t offset, length;
 };
 
-/* A column: its class, its note (io_columnar_note: its decimal scale and its time unit), and its null count and
- * buffers in the batch being written. */
+/* A column: its class, its note (io_columnar_note: its decimal scale and its time unit), and its null count and buffers
+ * in the batch being written. */
 struct arrow_col {
     uint64_t note;
     int64_t nulls;
@@ -87,7 +88,7 @@ struct arrow_top {
 struct io_arrow_write {
     mem_slab slab;
     struct arrow_top top;
-    struct arrow_col cur; /* the column being written */
+    struct arrow_col cur;      /* the column being written */
     struct tmp_stream body;    /* the batch's buffers, in order */
     struct tmp_stream valid;   /* the column's validity bits */
     struct tmp_stream values;  /* its bits, fixed-width values or string and bytes data */
@@ -95,13 +96,13 @@ struct io_arrow_write {
     struct pc_array cols;
     struct pc_array marks;
     struct pc_array blocks;
-    uint64_t out;       /* bytes given to the output */
-    uint64_t body_len;  /* bytes of the batch's buffers, padding included */
+    uint64_t out;      /* bytes given to the output */
+    uint64_t body_len; /* bytes of the batch's buffers, padding included */
     uint64_t group_rows;
     uint64_t groups;
-    uint64_t row;       /* the next row of the column being written */
-    uint64_t present;   /* its values */
-    uint64_t data_len;  /* its data bytes */
+    uint64_t row;      /* the next row of the column being written */
+    uint64_t present;  /* its values */
+    uint64_t data_len; /* its data bytes */
     uint32_t col;
     uint8_t valid_bits, n_valid, data_bits, n_data;
     bool offsets_started;
@@ -111,18 +112,6 @@ struct io_arrow_write {
 static_assert(sizeof(struct io_arrow_write) <= MEM_SLAB_BYTES);
 
 static const uint8_t arrow_zeros[16];
-
-static void put_le(uint8_t *dst, uint64_t value, uint32_t n)
-{
-    for (uint32_t i = 0; i < n; i++) dst[i] = (uint8_t)(value >> (8 * i));
-}
-
-static uint64_t get_le(const uint8_t *src, uint32_t n)
-{
-    uint64_t value = 0;
-    for (uint32_t i = 0; i < n; i++) value |= (uint64_t)src[i] << (8 * i);
-    return value;
-}
 
 static cn_status arrow_put(struct io_write_state *w, const void *bytes, uint64_t n)
 {
@@ -134,7 +123,7 @@ static cn_status arrow_put(struct io_write_state *w, const void *bytes, uint64_t
 static cn_status arrow_put_le(struct io_write_state *w, uint64_t value, uint32_t n)
 {
     uint8_t bytes[8];
-    put_le(bytes, value, n);
+    base_put_le_n(bytes, value, n);
     return arrow_put(w, bytes, n);
 }
 
@@ -150,10 +139,9 @@ static cn_status put_zeros(struct io_write_state *w, uint64_t n)
 
 uint32_t io_write_arrow_tags(void)
 {
-    static const uint8_t tags[] = {FMT_TAG_TRUE,           FMT_TAG_FALSE,     FMT_TAG_INTEGER,
-                                   FMT_TAG_FLOAT,          FMT_TAG_STRING,    FMT_TAG_BYTES,
-                                   FMT_TAG_UUID,           FMT_TAG_DATE,      FMT_TAG_LOCAL_TIME,
-                                   FMT_TAG_LOCAL_DATETIME, FMT_TAG_DATETIME,  FMT_TAG_DECIMAL};
+    static const uint8_t tags[] = {FMT_TAG_TRUE,       FMT_TAG_FALSE,          FMT_TAG_INTEGER,  FMT_TAG_FLOAT,
+                                   FMT_TAG_STRING,     FMT_TAG_BYTES,          FMT_TAG_UUID,     FMT_TAG_DATE,
+                                   FMT_TAG_LOCAL_TIME, FMT_TAG_LOCAL_DATETIME, FMT_TAG_DATETIME, FMT_TAG_DECIMAL};
     uint32_t mask = 0;
     for (uint32_t i = 0; i < sizeof tags; i++) mask |= 1u << tags[i];
     return mask;
@@ -204,7 +192,7 @@ static uint8_t arrow_type_of(uint8_t cls)
     }
 }
 
-/* Bytes of one value of a fixed-width class; 0 for a bit or a variable-length one. */
+/* The bytes of one value of a fixed-width class; 0 for a bit or a variable-length one. */
 static uint32_t fixed_width(uint8_t cls)
 {
     switch (cls) {
@@ -220,13 +208,6 @@ static uint32_t fixed_width(uint8_t cls)
     }
 }
 
-static uint32_t decimal_digits(uint32_t top, uint64_t limbs)
-{
-    uint32_t digits = 1;
-    while (top >= 10) top /= 10, digits++;
-    return (uint32_t)(limbs - 1) * 9 + digits;
-}
-
 static void words_mul(uint32_t words[4], uint64_t factor, uint64_t carry)
 {
     for (uint32_t k = 0; k < 4; k++) {
@@ -236,7 +217,7 @@ static void words_mul(uint32_t words[4], uint64_t factor, uint64_t carry)
     }
 }
 
-/* The unscaled value at the column's noted scale as 16 little-endian two's complement bytes; raising the scale
+/* The unscaled value at the column's noted scale, as 16 little-endian two's complement bytes; raising the scale
  * multiplies by a power of 10, which is exact. */
 static cn_status decimal_encode(struct io_write_state *w, const val_ref *v, int64_t scale, uint8_t out[16])
 {
@@ -244,19 +225,18 @@ static cn_status decimal_encode(struct io_write_state *w, const val_ref *v, int6
     uint64_t count = 0;
     if (base_cursor_remaining(&cur) < 9) return CN_ERR_CORRUPT_TEMP;
     const bool negative = cur.p[0] == 1;
-    const int64_t s = (int64_t)get_le(cur.p + 1, 8);
+    const int64_t s = (int64_t)base_le_n(cur.p + 1, 8);
     cur.p += 9;
     if (!base_rd_leb128(&cur, &count) || base_cursor_remaining(&cur) != count * 4) return CN_ERR_CORRUPT_TEMP;
     if (scale > ARROW_DECIMAL_DIGITS) return io_write_lossy(w, "holds a decimal wider than Arrow's decimal128");
     if (s > scale)
         return base_error_set(w->ctx->run.error, CN_ERR_INTERNAL, 0, "an Arrow decimal above its column's scale");
     if (count > 0 && (s < scale - ARROW_DECIMAL_DIGITS ||
-                      (int64_t)decimal_digits((uint32_t)get_le(cur.p + (count - 1) * 4, 4), count) + (scale - s) >
-                          ARROW_DECIMAL_DIGITS))
+                      (int64_t)io_write_decimal_digits(cur.p, count) + (scale - s) > ARROW_DECIMAL_DIGITS))
         return io_write_lossy(w, "holds a decimal wider than Arrow's decimal128");
-    // Base 10^9 limbs, most significant first, into four 32-bit words: at most 38 digits fit in 128 bits.
+    // Turns base 10^9 limbs, most significant first, into four 32-bit words; at most 38 digits fit in 128 bits.
     uint32_t words[4] = {0};
-    for (uint64_t i = count; i-- > 0;) words_mul(words, 1000000000u, get_le(cur.p + i * 4, 4));
+    for (uint64_t i = count; i-- > 0;) words_mul(words, 1000000000u, base_le_n(cur.p + i * 4, 4));
     for (int64_t left = scale - s; left > 0 && count > 0; left -= 9) {
         static const uint32_t pow10[] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000};
         words_mul(words, pow10[left < 9 ? left : 9], 0);
@@ -269,40 +249,39 @@ static cn_status decimal_encode(struct io_write_state *w, const val_ref *v, int6
             carry = next >> 32;
         }
     }
-    for (uint32_t k = 0; k < 4; k++) put_le(out + 4 * k, words[k], 4);
+    for (uint32_t k = 0; k < 4; k++) base_put_le_n(out + 4 * k, words[k], 4);
     return CN_OK;
 }
 
-/* The bytes of a fixed-width value that is not a decimal or a bit; times count the column's unit. */
+/* The bytes of a fixed-width value that is not a decimal or a bit; times count in the column's unit. */
 static cn_status fixed_encode(struct io_write_state *w, const struct arrow_col *col, const val_ref *v, uint8_t out[8])
 {
     const uint8_t cls = col->cls;
     const bool nanos = in_nanos(col);
     switch (cls) {
-    case AR_INT: put_le(out, (uint64_t)v->u.i, 8); break;
+    case AR_INT: base_put_le_n(out, (uint64_t)v->u.i, 8); break;
     case AR_FLOAT: memcpy(out, &v->u.f, 8); break;
     case AR_DATE: {
-        const int64_t days = (int64_t)get_le(v->u.raw, 8);
+        const int64_t days = (int64_t)base_le_n(v->u.raw, 8);
         if (days < INT32_MIN || days > INT32_MAX) return io_write_lossy(w, "holds a date beyond Arrow's date32 range");
-        put_le(out, (uint64_t)days, 4);
+        base_put_le_n(out, (uint64_t)days, 4);
         break;
     }
     case AR_LOCAL_TIME: {
-        const int64_t at = (int64_t)get_le(v->u.raw, 8);
-        put_le(out, (uint64_t)(nanos ? at : at / 1000), 8);
+        const int64_t at = (int64_t)base_le_n(v->u.raw, 8);
+        base_put_le_n(out, (uint64_t)(nanos ? at : at / 1000), 8);
         break;
     }
     case AR_LOCAL_DATETIME:
     case AR_DATETIME: {
-        if (cls == AR_DATETIME && get_le(v->u.raw + 12, 6) != 0)
+        if (cls == AR_DATETIME && base_le_n(v->u.raw + 12, 6) != 0)
             return io_write_lossy(w, "holds a datetime with a zone or an offset other than 0");
-        const int32_t part = (int32_t)get_le(v->u.raw + 8, 4);
+        const int32_t part = (int32_t)base_le_n(v->u.raw + 8, 4);
         int64_t at = 0;
-        if (ckd_mul(&at, (int64_t)get_le(v->u.raw, 8), nanos ? 1000000000 : 1000000) ||
-            ckd_add(&at, at, nanos ? part : part / 1000))
+        if (!io_ticks((int64_t)base_le_n(v->u.raw, 8), part, nanos ? 1000000000 : 1000000, &at))
             return io_write_lossy(w, nanos ? "holds a datetime beyond Arrow's nanosecond range"
                                            : "holds a datetime beyond Arrow's microsecond range");
-        put_le(out, (uint64_t)at, 8);
+        base_put_le_n(out, (uint64_t)at, 8);
         break;
     }
     default: return CN_ERR_INTERNAL;
@@ -322,7 +301,7 @@ static cn_status integer_at(struct io_write_state *w, const struct exec_batch *b
     return CN_OK;
 }
 
-/* One flatbuffer pass: with emit off only the positions advance, which the second pass writes. */
+/* One flatbuffer pass: with emit off, only the positions advance; the second pass writes the bytes. */
 struct arrow_fb {
     struct io_write_state *w;
     uint64_t pos;
@@ -341,7 +320,7 @@ static cn_status fb_put(struct arrow_fb *f, const void *bytes, uint64_t n)
 static cn_status fb_le(struct arrow_fb *f, uint64_t value, uint32_t n)
 {
     uint8_t bytes[8];
-    put_le(bytes, value, n);
+    base_put_le_n(bytes, value, n);
     return fb_put(f, bytes, n);
 }
 
@@ -360,7 +339,7 @@ static cn_status fb_align(struct arrow_fb *f, uint64_t align)
     return fb_zeros(f, (align - f->pos % align) % align);
 }
 
-/* A string: aligned to 4, its length, its bytes and a NUL; at is its position. */
+/* A string, aligned to 4: its length, its bytes and a NUL; at is its position. */
 static cn_status fb_string(struct arrow_fb *f, const uint8_t *s, uint64_t n, uint64_t *at)
 {
     CN_TRY(fb_align(f, 4));
@@ -370,7 +349,7 @@ static cn_status fb_string(struct arrow_fb *f, const uint8_t *s, uint64_t n, uin
     return fb_le(f, 0, 1);
 }
 
-/* A vector's count, aligned so that its elements start on align; at is the count's position. */
+/* A vector's count, aligned so that its elements start on align; at is the position of the count. */
 static cn_status vec_begin(struct arrow_fb *f, uint64_t align, uint64_t n, uint64_t *at)
 {
     *at = (f->pos + 4 + align - 1) / align * align - 4;
@@ -378,14 +357,14 @@ static cn_status vec_begin(struct arrow_fb *f, uint64_t align, uint64_t n, uint6
     return fb_le(f, n, 4);
 }
 
-/* Where a table with slots fields starts, after its vtable: the vtable is written just before it. */
+/* Where a table with slots fields starts, after its vtable, which is written just before it. */
 static uint64_t table_at(const struct arrow_fb *f, uint32_t slots, uint64_t align)
 {
     const uint64_t end = f->pos + 4 + 2 * (uint64_t)slots;
     return (end + align - 1) / align * align;
 }
 
-/* The vtable, then the table: body holds size bytes whose first four, the soffset, are filled here. */
+/* Writes the vtable, then the table: body holds size bytes, whose first four, the soffset, are filled in here. */
 static cn_status table_write(struct arrow_fb *f, const uint16_t *slots, uint32_t n, uint64_t align, uint8_t *body,
                              uint32_t size)
 {
@@ -395,7 +374,7 @@ static cn_status table_write(struct arrow_fb *f, const uint16_t *slots, uint32_t
     CN_TRY(fb_le(f, size, 2));
     for (uint32_t i = 0; i < n; i++) CN_TRY(fb_le(f, slots[i], 2));
     CN_TRY(fb_zeros(f, at - f->pos));
-    put_le(body, at - vt, 4);
+    base_put_le_n(body, at - vt, 4);
     return fb_put(f, body, size);
 }
 
@@ -421,31 +400,31 @@ static cn_status type_write(struct arrow_fb *f, const struct arrow_col *col, uin
     uint32_t n = 0, size = 4;
     switch (cls) {
     case AR_INT:
-        put_le(body + 4, 64, 4);
+        base_put_le_n(body + 4, 64, 4);
         body[8] = 1;
         n = 2, size = 9;
         break;
-    case AR_FLOAT: put_le(body + 4, 2, 2), n = 1, size = 6; break; /* DOUBLE */
-    case AR_UUID: put_le(body + 4, 16, 4), n = 1, size = 8; break;
-    case AR_DATE: put_le(body + 4, 0, 2), n = 1, size = 6; break; /* DAY */
+    case AR_FLOAT: base_put_le_n(body + 4, 2, 2), n = 1, size = 6; break; /* DOUBLE */
+    case AR_UUID: base_put_le_n(body + 4, 16, 4), n = 1, size = 8; break;
+    case AR_DATE: base_put_le_n(body + 4, 0, 2), n = 1, size = 6; break; /* DAY */
     case AR_LOCAL_TIME:
-        put_le(body + 4, unit, 2);
-        put_le(body + 8, 64, 4);
+        base_put_le_n(body + 4, unit, 2);
+        base_put_le_n(body + 8, 64, 4);
         n = 2, size = 12;
         break;
-    case AR_LOCAL_DATETIME: put_le(body + 4, unit, 2), n = 1, size = 6; break;
-    case AR_DATETIME: put_le(body + 4, unit, 2), n = 2, size = 12; break;
+    case AR_LOCAL_DATETIME: base_put_le_n(body + 4, unit, 2), n = 1, size = 6; break;
+    case AR_DATETIME: base_put_le_n(body + 4, unit, 2), n = 2, size = 12; break;
     case AR_DECIMAL:
-        put_le(body + 4, ARROW_DECIMAL_DIGITS, 4);
-        put_le(body + 8, (uint64_t)scale_of(col), 4);
-        put_le(body + 12, 128, 4);
+        base_put_le_n(body + 4, ARROW_DECIMAL_DIGITS, 4);
+        base_put_le_n(body + 8, (uint64_t)scale_of(col), 4);
+        base_put_le_n(body + 12, 128, 4);
         n = 3, size = 16;
         break;
     default: break; /* Null, Bool, LargeUtf8, LargeBinary: empty tables */
     }
     const uint64_t at = table_at(f, n, 4);
     *out = at;
-    if (cls == AR_DATETIME) put_le(body + 8, ref_to(at + 12, at + 8), 4); /* the zone "UTC" follows the table */
+    if (cls == AR_DATETIME) base_put_le_n(body + 8, ref_to(at + 12, at + 8), 4); /* the zone "UTC" follows the table */
     CN_TRY(table_write(f, slots, n, 4, body, size));
     if (cls == AR_DATETIME) {
         CN_TRY(fb_le(f, 3, 4));
@@ -471,10 +450,10 @@ static cn_status field_write(struct arrow_fb *f, uint32_t i)
     uint8_t body[24] = {0};
     const uint64_t at = table_at(f, n, 4);
     m.field = at;
-    put_le(body + 4, ref_to(old.name, at + 4), 4);
-    put_le(body + 8, ref_to(old.type, at + 8), 4);
-    put_le(body + 12, ref_to(old.kids, at + 12), 4);
-    if (uuid) put_le(body + 16, ref_to(old.meta, at + 16), 4);
+    base_put_le_n(body + 4, ref_to(old.name, at + 4), 4);
+    base_put_le_n(body + 8, ref_to(old.type, at + 8), 4);
+    base_put_le_n(body + 12, ref_to(old.kids, at + 12), 4);
+    if (uuid) base_put_le_n(body + 16, ref_to(old.meta, at + 16), 4);
     body[20] = 1;
     body[21] = arrow_type_of(col.cls);
     CN_TRY(table_write(f, slots, n, 4, body, 22));
@@ -493,8 +472,8 @@ static cn_status field_write(struct arrow_fb *f, uint32_t i)
         uint8_t kv_body[12] = {0};
         const uint64_t kv = table_at(f, 2, 4);
         m.kv = kv;
-        put_le(kv_body + 4, ref_to(old.key, kv + 4), 4);
-        put_le(kv_body + 8, ref_to(old.value, kv + 8), 4);
+        base_put_le_n(kv_body + 4, ref_to(old.key, kv + 4), 4);
+        base_put_le_n(kv_body + 8, ref_to(old.value, kv + 8), 4);
         CN_TRY(table_write(f, kv_slots, 2, 4, kv_body, 12));
         CN_TRY(fb_string(f, (const uint8_t *)"ARROW:extension:name", 20, &m.key));
         CN_TRY(fb_string(f, (const uint8_t *)"arrow.uuid", 10, &m.value));
@@ -503,7 +482,7 @@ static cn_status field_write(struct arrow_fb *f, uint32_t i)
     return pc_array_set(&a->marks, i, &m);
 }
 
-/* The Schema table, its fields vector, then each field's tables and strings. */
+/* The Schema table, its fields vector, then the tables and strings of each field. */
 static cn_status schema_tables(struct arrow_fb *f)
 {
     struct io_arrow_write *a = f->w->arrow;
@@ -511,7 +490,7 @@ static cn_status schema_tables(struct arrow_fb *f)
     uint8_t body[8] = {0};
     const uint64_t at = table_at(f, 2, 4);
     a->top.schema = at;
-    put_le(body + 4, ref_to(a->top.fields, at + 4), 4);
+    base_put_le_n(body + 4, ref_to(a->top.fields, at + 4), 4);
     CN_TRY(table_write(f, slots, 2, 4, body, 8));
     CN_TRY(vec_begin(f, 4, f->w->n_cols, &a->top.fields));
     for (uint32_t i = 0; i < f->w->n_cols; i++) {
@@ -523,16 +502,16 @@ static cn_status schema_tables(struct arrow_fb *f)
     return CN_OK;
 }
 
-/* Message: version, header type, the header and the body length; its root is the first offset. */
+/* The Message table: version, header type, the header and the body length; its root is the first offset. */
 static cn_status message_table(struct arrow_fb *f, uint8_t header_type, uint64_t header, uint64_t body_len)
 {
     const uint16_t slots[4] = {4, 6, 8, 16};
     uint8_t body[24] = {0};
     const uint64_t at = table_at(f, 4, 8);
-    put_le(body + 4, ARROW_FB_VERSION, 2);
+    base_put_le_n(body + 4, ARROW_FB_VERSION, 2);
     body[6] = header_type;
-    put_le(body + 8, ref_to(header, at + 8), 4);
-    put_le(body + 16, body_len, 8);
+    base_put_le_n(body + 8, ref_to(header, at + 8), 4);
+    base_put_le_n(body + 16, body_len, 8);
     return table_write(f, slots, 4, 8, body, 24);
 }
 
@@ -556,9 +535,9 @@ static cn_status emit_batch(struct arrow_fb *f)
     uint8_t body[24] = {0};
     const uint64_t at = table_at(f, 3, 8);
     a->top.rb = at;
-    put_le(body + 4, ref_to(a->top.nodes, at + 4), 4);
-    put_le(body + 8, ref_to(a->top.buffers, at + 8), 4);
-    put_le(body + 16, a->group_rows, 8);
+    base_put_le_n(body + 4, ref_to(a->top.nodes, at + 4), 4);
+    base_put_le_n(body + 8, ref_to(a->top.buffers, at + 8), 4);
+    base_put_le_n(body + 16, a->group_rows, 8);
     CN_TRY(table_write(f, slots, 3, 8, body, 24));
     CN_TRY(vec_begin(f, 8, n_cols, &a->top.nodes));
     for (uint32_t i = 0; i < n_cols; i++) {
@@ -593,9 +572,9 @@ static cn_status emit_footer(struct arrow_fb *f)
     uint8_t body[16] = {0};
     const uint64_t at = table_at(f, 4, 4);
     a->top.footer = at;
-    put_le(body + 4, ARROW_FB_VERSION, 2);
-    put_le(body + 8, ref_to(a->top.schema, at + 8), 4);
-    put_le(body + 12, ref_to(a->top.blocks, at + 12), 4);
+    base_put_le_n(body + 4, ARROW_FB_VERSION, 2);
+    base_put_le_n(body + 8, ref_to(a->top.schema, at + 8), 4);
+    base_put_le_n(body + 12, ref_to(a->top.blocks, at + 12), 4);
     CN_TRY(table_write(f, slots, 4, 4, body, 16));
     CN_TRY(schema_tables(f));
     CN_TRY(vec_begin(f, 8, f->w->arrow->groups, &a->top.blocks));
@@ -610,8 +589,8 @@ static cn_status emit_footer(struct arrow_fb *f)
     return CN_OK;
 }
 
-/* A message as its encapsulation: the continuation mark, the metadata size, the flatbuffer and its padding. start is
- * the mark's offset in the output, meta_len the metadata size with its padding. */
+/* A message in its encapsulation: the continuation mark, the metadata size, the flatbuffer and its padding. start is
+ * the mark's offset in the output, and meta_len is the metadata size with its padding. */
 static cn_status message_write(struct io_write_state *w, arrow_emit_fn fn, uint64_t *start, uint64_t *meta_len)
 {
     uint64_t size = 0, again = 0;
@@ -652,7 +631,7 @@ static void stream_drop(struct tmp_stream *s)
     memset(s, 0, sizeof *s);
 }
 
-/* The stream's bytes into dst, a temp stream or the output. */
+/* Stream's bytes into dst, or the output when null. */
 static cn_status stream_copy(struct io_write_state *w, struct tmp_stream *src, struct tmp_stream *dst)
 {
     struct tmp_reader reader;
@@ -662,30 +641,15 @@ static cn_status stream_copy(struct io_write_state *w, struct tmp_stream *src, s
         uint32_t got = 0;
         status = tmp_stream_read(&reader, w->arrow->copy, sizeof w->arrow->copy, &got);
         if (status != CN_OK || got == 0) break;
-        status = tmp_stream_append(dst, (cn_slice){w->arrow->copy, got});
+        status = dst != nullptr ? tmp_stream_append(dst, (cn_slice){w->arrow->copy, got})
+                                : arrow_put(w, w->arrow->copy, got);
         if (status != CN_OK) break;
     }
     tmp_reader_close(&reader);
     return status == CN_EOF ? CN_OK : status;
 }
 
-static cn_status stream_out(struct io_write_state *w, struct tmp_stream *src)
-{
-    struct tmp_reader reader;
-    CN_TRY(tmp_reader_open(src, &reader));
-    cn_status status = CN_OK;
-    for (;;) {
-        uint32_t got = 0;
-        status = tmp_stream_read(&reader, w->arrow->copy, sizeof w->arrow->copy, &got);
-        if (status != CN_OK || got == 0) break;
-        status = arrow_put(w, w->arrow->copy, got);
-        if (status != CN_OK) break;
-    }
-    tmp_reader_close(&reader);
-    return status == CN_EOF ? CN_OK : status;
-}
-
-/* A sealed buffer into the batch's body, padded to 8; buf takes its place and its unpadded length. */
+/* Copies a sealed buffer into the batch's body, padded to 8; buf takes its place and its unpadded length. */
 static cn_status buffer_take(struct io_write_state *w, struct tmp_stream *s, struct arrow_buf *buf)
 {
     struct io_arrow_write *a = w->arrow;
@@ -722,11 +686,11 @@ static cn_status bit_flush(struct tmp_stream *s, uint8_t *bits, uint8_t *n)
 static cn_status offset_put(struct io_write_state *w, uint64_t value)
 {
     uint8_t bytes[8];
-    put_le(bytes, value, 8);
+    base_put_le_n(bytes, value, 8);
     return tmp_stream_append(&w->arrow->offsets, (cn_slice){bytes, 8});
 }
 
-/* The offset after a row: the first one is 0, written before the first row's. */
+/* Writes the offset after a row; the first offset is 0, written before that of the first row. */
 static cn_status offsets_entry(struct io_write_state *w)
 {
     struct io_arrow_write *a = w->arrow;
@@ -795,7 +759,8 @@ static cn_status cell_write(struct io_write_state *w, const val_ref *v, uint64_t
     const uint8_t cls = class_of(v);
     if (cls == AR_NONE) return io_write_lossy(w, "has no exact form in Arrow");
     if (a->cur.cls == AR_NONE) {
-        if (a->groups > 0) return io_write_lossy(w, "has no value in the first record batch, so its Arrow type is null");
+        if (a->groups > 0)
+            return io_write_lossy(w, "has no value in the first record batch, so its Arrow type is null");
         a->cur.cls = cls;
     } else if (a->cur.cls != cls) {
         return io_write_lossy(w, "holds values of more than one type, which one Arrow column cannot hold");
@@ -888,7 +853,7 @@ static cn_status group_end(struct io_write_state *w)
     CN_TRY(tmp_stream_seal(&a->body));
     uint64_t start = 0, meta = 0;
     CN_TRY(message_write(w, emit_batch, &start, &meta));
-    CN_TRY(stream_out(w, &a->body));
+    CN_TRY(stream_copy(w, &a->body, nullptr));
     const struct arrow_block block = {.offset = start, .meta = meta + 8, .body = a->body_len};
     CN_TRY(pc_array_set(&a->blocks, a->groups, &block));
     stream_drop(&a->body);

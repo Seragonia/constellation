@@ -1,39 +1,5 @@
 # W3C SPARQL query evaluation cases that fail, one per line: name, a tab, what the run shows.
-http://www.w3.org/2001/sw/DataAccess/tests/data-r2/algebra/manifest#nested-opt-2	?w stays unbound in both rows, expected 3 and 4
-http://www.w3.org/2001/sw/DataAccess/tests/data-r2/dataset/manifest#dawg-dataset-02	FROM NAMED alone still lets the default graph read the named graph's quads
-http://www.w3.org/2001/sw/DataAccess/tests/data-r2/dataset/manifest#dawg-dataset-04	FROM alone still lets GRAPH ?g read the graph it names
-http://www.w3.org/2001/sw/DataAccess/tests/data-r2/expr-equals/manifest#eq-dateTime	= of xsd:dateTime literals is false for d5 and d7
-http://www.w3.org/2001/sw/DataAccess/tests/data-r2/expr-equals/manifest#eq-graph-2	the token 1.0e0 is a native double, so it does not match the term "1.0e0"^^xsd:double
-http://www.w3.org/2001/sw/DataAccess/tests/data-r2/expr-ops/manifest#add-numbers-cast	xsd:float arithmetic returns xsd:double
-http://www.w3.org/2001/sw/DataAccess/tests/data-r2/expr-ops/manifest#divide-numbers-cast	xsd:float arithmetic returns xsd:double
-http://www.w3.org/2001/sw/DataAccess/tests/data-r2/expr-ops/manifest#multiply-numbers-cast	xsd:float arithmetic returns xsd:double
-http://www.w3.org/2001/sw/DataAccess/tests/data-r2/expr-ops/manifest#subtract-numbers-cast	xsd:float arithmetic returns xsd:double
-http://www.w3.org/2001/sw/DataAccess/tests/data-r2/expr-ops/manifest#unminus-2	unary minus of xsd:float returns xsd:double
-http://www.w3.org/2001/sw/DataAccess/tests/data-r2/i18n/manifest#normalization-2	no row for the IRI a PREFIX with ./ and ../ segments names
 http://www.w3.org/2001/sw/DataAccess/tests/data-r2/open-world/manifest#open-eq-08	!= of literals of different datatypes or language tags is an error, so those pairs drop
 http://www.w3.org/2001/sw/DataAccess/tests/data-r2/open-world/manifest#open-eq-10	!= of literals of different datatypes or language tags is an error, so those pairs drop
 http://www.w3.org/2001/sw/DataAccess/tests/data-r2/open-world/manifest#open-eq-11	!= of literals of different datatypes or language tags is an error, so those pairs drop
 http://www.w3.org/2001/sw/DataAccess/tests/data-r2/open-world/manifest#open-eq-12	!= of literals of different datatypes or language tags is an error inside the OPTIONAL filter
-http://www.w3.org/2001/sw/DataAccess/tests/data-r2/sort/manifest#dawg-sort-7	ORDER BY puts "23.0"^^xsd:float after the integers 27 and 29
-http://www.w3.org/2001/sw/DataAccess/tests/data-r2/type-promotion/manifest#type-promotion-04	xsd:float arithmetic returns xsd:double
-http://www.w3.org/2001/sw/DataAccess/tests/data-r2/type-promotion/manifest#type-promotion-05	xsd:float arithmetic returns xsd:double
-http://www.w3.org/2001/sw/DataAccess/tests/data-r2/type-promotion/manifest#type-promotion-21	xsd:float arithmetic returns xsd:double
-http://www.w3.org/2009/sparql/docs/tests/data-sparql11/aggregates/manifest#agg-avg-02	HAVING (AVG(?o) <= 2.0) drops the group whose average is an xsd:double
-http://www.w3.org/2009/sparql/docs/tests/data-sparql11/aggregates/manifest#agg-count-rows-distinct	COUNT(DISTINCT *) gives 1 per group, expected 2
-http://www.w3.org/2009/sparql/docs/tests/data-sparql11/aggregates/manifest#agg-empty-group-count-graph	a subquery inside GRAPH ?g runs once over every graph, not once per graph
-http://www.w3.org/2009/sparql/docs/tests/data-sparql11/aggregates/manifest#agg-err-01	a type error inside an aggregate expression fails the query instead of leaving the value unbound
-http://www.w3.org/2009/sparql/docs/tests/data-sparql11/aggregates/manifest#agg-sum-02	SUM over xsd:decimal and xsd:double values gives unbound
-http://www.w3.org/2009/sparql/docs/tests/data-sparql11/bindings/manifest#inline2	a subquery's trailing VALUES leaves ?s unbound
-http://www.w3.org/2009/sparql/docs/tests/data-sparql11/bindings/manifest#values-group-by-projection	a trailing VALUES after GROUP BY leaves its variable unbound
-http://www.w3.org/2009/sparql/docs/tests/data-sparql11/bindings/manifest#values-group-by-select-expression	a trailing VALUES after GROUP BY leaves its variable unbound
-http://www.w3.org/2009/sparql/docs/tests/data-sparql11/bindings/manifest#values-group-order-by	ORDER BY of a trailing VALUES variable after GROUP BY has no effect
-http://www.w3.org/2009/sparql/docs/tests/data-sparql11/cast/manifest#cast-string	xsd:string() keeps a literal's lexical form; the case expects the canonical one ("0.0"^^xsd:decimal to "0")
-http://www.w3.org/2009/sparql/docs/tests/data-sparql11/functions/manifest#coalesce01	integer division returns xsd:integer, expected xsd:decimal
-http://www.w3.org/2009/sparql/docs/tests/data-sparql11/functions/manifest#notin02	an error inside the NOT IN list fails the query
-http://www.w3.org/2009/sparql/docs/tests/data-sparql11/functions/manifest#plus-1-corrected	+ of non-numeric operands fails the query instead of leaving the value unbound
-http://www.w3.org/2009/sparql/docs/tests/data-sparql11/functions/manifest#plus-2-corrected	+ of non-numeric operands fails the query instead of leaving the value unbound
-http://www.w3.org/2009/sparql/docs/tests/data-sparql11/negation/manifest#graph-minus	MINUS inside GRAPH ?g counts the graph as a shared variable
-http://www.w3.org/2009/sparql/docs/tests/data-sparql11/project-expression/manifest#projexp02	+ of non-numeric operands fails the query instead of leaving the value unbound
-http://www.w3.org/2009/sparql/docs/tests/data-sparql11/property-path/manifest#nps_a	a negated property set of rdf:type fails with a type error
-http://www.w3.org/2009/sparql/docs/tests/data-sparql11/property-path/manifest#nps_a_inverse	a negated property set of rdf:type fails with a type error
-http://www.w3.org/2009/sparql/docs/tests/data-sparql11/subquery/manifest#subquery16	a subquery inside GRAPH ?g runs once over every graph, not once per graph

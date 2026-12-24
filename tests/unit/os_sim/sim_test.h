@@ -5,12 +5,11 @@
 #include "cn_test.h"
 #include "os_sim.h"
 
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include <stdlib.h>
 
 enum { SIM_TEST_SLAB = 65536 };
 
-/* A committed 64 KiB buffer, released with os_mem_release(buf, SIM_TEST_SLAB). */
+/* A released 64 KiB buffer. os_mem_release(buf, SIM_TEST_SLAB). */
 static inline uint8_t *sim_test_slab(void)
 {
     void *slab = nullptr;
@@ -19,7 +18,7 @@ static inline uint8_t *sim_test_slab(void)
     return slab;
 }
 
-/* Submits one request and collects it; returns its status, its byte count in *done when done is not nullptr. */
+/* Submits one request and collects it. Returns its status, and its byte count in *done when done is not nullptr. */
 static inline cn_status sim_test_io(os_file *file, uint8_t op, uint64_t offset, uint8_t *buf, uint32_t len,
                                     uint32_t *done)
 {
@@ -32,7 +31,7 @@ static inline cn_status sim_test_io(os_file *file, uint8_t op, uint64_t offset, 
     return req.status;
 }
 
-/* Collects one completion into *done, waiting as long as a real collector would; false if none came. */
+/* Collects one completion into *done, waiting as long as a real collector would. False if none came. */
 static inline bool sim_test_collect(os_io **done)
 {
     for (uint32_t tries = 0; tries < 100; tries++)
@@ -40,7 +39,7 @@ static inline bool sim_test_collect(os_io **done)
     return false;
 }
 
-/* Opens path for asynchronous read and write, creating it when create. */
+/* Opens path for asynchronous read and write, and creates it when create is set. */
 static inline os_file *sim_test_open(const char *path, bool create)
 {
     os_file *file = nullptr;
@@ -48,36 +47,19 @@ static inline os_file *sim_test_open(const char *path, bool create)
     return os_file_open(path, flags, &file, nullptr) == CN_OK ? file : nullptr;
 }
 
-/* Runs this test binary on test id alone with CN_SIM_CHILD=mode; returns its exit code. */
+/* Runs this test binary on test id alone with CN_SIM_CHILD=mode. Returns its exit code. */
 static inline uint32_t sim_test_child(const char *id, const char *mode)
 {
-    char exe[MAX_PATH], line[MAX_PATH + 64];
-    GetModuleFileNameA(nullptr, exe, MAX_PATH);
-    snprintf(line, sizeof(line), "\"%s\" %s", exe, id);
-    SetEnvironmentVariableA("CN_SIM_CHILD", mode);
-    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX); // a trapping child opens no dialog
-    STARTUPINFOA startup = {.cb = sizeof(startup)};
-    PROCESS_INFORMATION child = {0};
-    DWORD code = UINT32_MAX;
-    if (CreateProcessA(exe, line, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &child)) {
-        WaitForSingleObject(child.hProcess, INFINITE);
-        GetExitCodeProcess(child.hProcess, &code);
-        CloseHandle(child.hProcess);
-        CloseHandle(child.hThread);
-    }
-    SetEnvironmentVariableA("CN_SIM_CHILD", nullptr);
-    return code;
+    return cn_test_child(id, "CN_SIM_CHILD", mode);
 }
 
 /* The child mode of this process, or "" in a normal run. */
 static inline const char *sim_test_mode(void)
 {
-    static char mode[32];
-    if (GetEnvironmentVariableA("CN_SIM_CHILD", mode, sizeof(mode)) == 0) mode[0] = 0;
-    return mode;
+    return cn_test_env("CN_SIM_CHILD");
 }
 
-/* Whether every byte of buf[0, len) equals value. */
+/* Whether each byte of buf[0, len) is equal to value. */
 static inline bool sim_test_filled(const uint8_t *buf, uint32_t len, uint8_t value)
 {
     for (uint32_t i = 0; i < len; i++)

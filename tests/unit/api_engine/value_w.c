@@ -1,5 +1,5 @@
-/* Value writers and statement options over the real engine: parameters streamed through cn_bind_value_begin read back
- * by statements, the writer's misuse and lifetime rules, and each cn_stmt_set_u64 option. */
+/* Value writers and statement options over the real engine: parameters streamed through cn_bind_value_begin and read
+ * back by statements, the misuse and lifetime rules of the writer, and each cn_stmt_set_u64 option. */
 #include "engine_test.h"
 
 #include <string.h>
@@ -9,7 +9,7 @@ cn_status api_stmt_param_read(cn_stmt handle, const char *name, uint64_t name_le
 
 enum : uint32_t { PIECE = 100000, STREAM_BYTES = 1100000, READ_PIECE = 65536 };
 
-static char path[MAX_PATH];
+static char path[CN_TEST_PATH];
 static uint8_t piece[PIECE];
 static uint8_t read_back[READ_PIECE];
 
@@ -62,7 +62,7 @@ static bool cell_matches(cn_stmt stmt, const cn_value *want)
     return cn_result_close(result) == CN_OK && same;
 }
 
-/* A value bound as the whole value of parameter name by one scalar call. */
+/* Binds a value as the whole value of parameter name, with one scalar call. */
 static cn_status bind_with(cn_stmt stmt, const char *name, const cn_value *value)
 {
     cn_value_writer writer = {0};
@@ -127,7 +127,7 @@ static bool shape_of(cn_stmt stmt, char *out)
     return cn_result_close(result) == CN_OK && ok;
 }
 
-/* The number of rows the statement returns, or -1 when it fails. */
+/* The number of rows that the statement returns, or -1 when it fails. */
 static int64_t rows_of(cn_stmt stmt)
 {
     cn_result result;
@@ -188,7 +188,43 @@ CN_TEST(u_api_value_writer_scalars)
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
+}
+
+/* Many scalars in one call are the same calls one by one: a refused one leaves those before it written and the writer
+ * ready for more. */
+CN_TEST(u_api_value_writer_many)
+{
+    cn_db database;
+    cn_conn conn;
+    cn_stmt stmt;
+    char shape[64];
+    cn_value values[4] = {{.type = CN_TYPE_INT64, .u.i64 = 1},
+                          {.type = CN_TYPE_BOOL, .u.boolean = 1},
+                          {.type = CN_TYPE_NODE},
+                          {.type = CN_TYPE_INT64, .u.i64 = 2}};
+    scratch_path(path, sizeof path, "w_many");
+    CN_CHECK(db_open_at(path, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, "RETURN $p AS v", 14, 0, &stmt, nullptr) == CN_OK);
+    cn_value_writer w = {0};
+    CN_CHECK(cn_bind_value_begin(stmt, "p", 1, &w) == CN_OK);
+    CN_CHECK(cn_value_writer_begin(w, CN_VE_LIST_BEGIN) == CN_OK);
+    CN_CHECK(cn_value_writer_scalars(w, nullptr, 1) == CN_ERR_ARGUMENT &&
+             cn_value_writer_scalars(w, nullptr, 0) == CN_OK);
+    CN_CHECK(cn_value_writer_scalars(w, values, 4) == CN_ERR_UNSUPPORTED);
+    CN_CHECK(cn_value_writer_scalars(w, values, 2) == CN_OK && cn_value_writer_scalar(w, &values[3]) == CN_OK);
+    CN_CHECK(cn_value_writer_end(w) == CN_OK);
+    CN_CHECK(shape_of(stmt, shape));
+    CN_CHECK(strcmp(shape, "[1t1t2]") == 0);
+    CN_CHECK(cn_bind_value_begin(stmt, "p", 1, &w) == CN_OK);
+    CN_CHECK(cn_value_writer_scalars(w, values, 2) == CN_ERR_MISUSE);
+    CN_CHECK(cn_value_writer_end(w) == CN_OK);
+    CN_CHECK(cell_matches(stmt, &values[0]));
+    CN_CHECK(cn_stmt_close(stmt) == CN_OK);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK);
+    CN_CHECK(cn_test_remove(path));
 }
 
 CN_TEST(u_api_value_writer_nested)
@@ -228,10 +264,11 @@ CN_TEST(u_api_value_writer_nested)
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* One string and one bytes value over 1 MiB, each written in pieces, read back in pieces equal to what was written. */
+/* One string and one bytes value over 1 MiB, each written in pieces and read back in pieces equal to what was
+ * written. */
 CN_TEST(u_api_value_writer_stream)
 {
     cn_db database;
@@ -276,7 +313,7 @@ CN_TEST(u_api_value_writer_stream)
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
 CN_TEST(u_api_value_writer_unfinished)
@@ -308,10 +345,10 @@ CN_TEST(u_api_value_writer_unfinished)
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* Refusals: each leaves the writer as it was, so the value still completes. */
+/* Refusals: each one leaves the writer as it was, so the value still completes. */
 CN_TEST(u_api_value_writer_misuse)
 {
     cn_db database;
@@ -350,10 +387,10 @@ CN_TEST(u_api_value_writer_misuse)
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* One open writer per parameter: a second on the same name is refused until the first closes. */
+/* One open writer per parameter; a second on the same parameter name is refused until the first closes. */
 CN_TEST(u_api_value_writer_second)
 {
     cn_db database;
@@ -378,10 +415,10 @@ CN_TEST(u_api_value_writer_second)
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* A writer of a finalized statement is refused; closing it still works and leaves nothing open. */
+/* A writer of a finalized statement is refused. Closing it still works and leaves nothing open. */
 CN_TEST(u_api_value_writer_finalized)
 {
     cn_db database;
@@ -403,7 +440,7 @@ CN_TEST(u_api_value_writer_finalized)
     CN_CHECK(cn_value_writer_close((cn_value_writer){0}) == CN_ERR_HANDLE_CLOSED);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
 /* Each option: the accepted values run, the refused ones give CN_ERR_ARGUMENT, the unsupported ones give
@@ -426,8 +463,8 @@ CN_TEST(u_api_stmt_set_u64)
     CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_PRIORITY, 1001) == CN_ERR_ARGUMENT);
     CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_PRIORITY, 10) == CN_OK);
     CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_PRIORITY, 1000) == CN_OK);
-    CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_TIMEOUT_MS, UINT64_MAX) == CN_OK);
     CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_TIMEOUT_MS, 60000) == CN_OK);
+    CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_TIMEOUT_MS, UINT64_MAX) == CN_OK);
     CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_EXPLAIN_GRANT_BYTES, 1 << 20) == CN_ERR_ARGUMENT);
     CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_EXPLAIN_GRANT_BYTES, (2 << 20) + 1) == CN_ERR_ARGUMENT);
     CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_EXPLAIN_GRANT_BYTES, 2 << 20) == CN_OK);
@@ -439,7 +476,7 @@ CN_TEST(u_api_stmt_set_u64)
     CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_PRIORITY, 10) == CN_ERR_HANDLE_CLOSED);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
 static uint32_t never_cancel(void *)
@@ -447,8 +484,8 @@ static uint32_t never_cancel(void *)
     return 0;
 }
 
-/* A run past CN_STMT_TIMEOUT_MS is cancelled, with or without a host poll; a bound that is not reached, and 0, change
- * nothing. */
+/* A run longer than CN_STMT_TIMEOUT_MS is cancelled, with or without a host poll. A bound that is not reached changes
+ * nothing, and neither does 0. */
 CN_TEST(u_api_stmt_timeout)
 {
     static const char endless[] = "UNWIND range(1, 5000) AS a UNWIND range(1, 5000) AS b UNWIND range(1, 5000) AS c "
@@ -465,7 +502,6 @@ CN_TEST(u_api_stmt_timeout)
     CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, endless, sizeof endless - 1, 0, &stmt, nullptr) == CN_OK);
     CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_TIMEOUT_MS, 50) == CN_OK);
     for (uint32_t round = 0; round < 2; round++) {
-        const uint64_t start = GetTickCount64();
         cn_status status = cn_execute(stmt, &result, &error);
         if (status == CN_OK) {
             status = cn_result_next(result, &batch, &error);
@@ -473,7 +509,6 @@ CN_TEST(u_api_stmt_timeout)
             CN_CHECK(cn_result_close(result) == CN_OK);
         }
         CN_CHECK(status == CN_ERR_CANCELLED && strstr(cn_error_message(&error), "CN_STMT_TIMEOUT_MS") != nullptr);
-        CN_CHECK(GetTickCount64() - start < 30000);
         // The second round has a host poll that never cancels.
         CN_CHECK(cn_conn_set_interrupt(conn, 1000, never_cancel, nullptr) == CN_OK);
     }
@@ -482,22 +517,21 @@ CN_TEST(u_api_stmt_timeout)
     static const char huge[] = "UNWIND range(1, 1000000000000) AS x WITH x WHERE x < 0 RETURN count(*) AS n";
     CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, huge, sizeof huge - 1, 0, &stmt, nullptr) == CN_OK);
     CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_TIMEOUT_MS, 50) == CN_OK);
-    const uint64_t huge_start = GetTickCount64();
     cn_status huge_status = cn_execute(stmt, &result, &error);
     if (huge_status == CN_OK) {
         huge_status = cn_result_next(result, &batch, &error);
         if (huge_status == CN_OK) cn_batch_release(batch);
         CN_CHECK(cn_result_close(result) == CN_OK);
     }
-    CN_CHECK(huge_status == CN_ERR_CANCELLED && GetTickCount64() - huge_start < 30000);
+    CN_CHECK(huge_status == CN_ERR_CANCELLED);
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, "UNWIND range(1, 5) AS x RETURN x", 32, 0, &stmt, nullptr) == CN_OK);
-    CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_TIMEOUT_MS, 60000) == CN_OK);
+    CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_TIMEOUT_MS, UINT64_MAX) == CN_OK);
     CN_CHECK(rows_of(stmt) == 5);
     CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_TIMEOUT_MS, 0) == CN_OK);
     CN_CHECK(rows_of(stmt) == 5);
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }

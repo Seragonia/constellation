@@ -42,7 +42,7 @@ static void buf_latch_take(buf_frame *frame, enum buf_mode mode)
         sch_latch_excl(&frame->latch, buf_rank(frame));
 }
 
-/* The page's offset in its file; false for an id no file can hold. */
+/* The page's offset in its file. False for an id that no file can hold. */
 static bool buf_offset(uint64_t page_id, uint64_t *offset)
 {
     return !ckd_mul(offset, page_id, (uint64_t)FMT_PAGE_SIZE);
@@ -60,23 +60,6 @@ static void buf_expect(buf_frame *frame, uint8_t file, uint64_t page_id, fmt_pre
     buf_settle(frame, BUF_READING);
 }
 
-static void buf_read_prepare(buf_pool *pool, struct buf_request *req, buf_frame *frame)
-{
-    const struct buf_slot *slot = &pool->slots[atomic_load_explicit(&frame->file, memory_order_relaxed)];
-    req->frame = frame;
-    req->io.file = slot->file;
-    req->io.offset = atomic_load_explicit(&frame->page_id, memory_order_relaxed) * FMT_PAGE_SIZE;
-    req->io.buf = frame->data;
-    req->io.len = FMT_PAGE_SIZE;
-    req->io.op = OS_IO_READ;
-    req->io.complete = buf_read_done;
-    req->io.owner = pool;
-    if (atomic_load_explicit(&slot->kind, memory_order_relaxed) == BUF_FILE_TEMP)
-        base_obs_add(BASE_OBS_TEMP_READ, FMT_PAGE_SIZE);
-    else
-        base_obs_add(BASE_OBS_PAGES_READ, 1);
-}
-
 /* A resident page answers only the generation, type and tree it holds; a temp page its id alone. */
 static bool buf_matches(buf_pool *pool, const buf_frame *frame, uint64_t write_gen, uint8_t type, uint32_t tree)
 {
@@ -86,15 +69,16 @@ static bool buf_matches(buf_pool *pool, const buf_frame *frame, uint64_t write_g
            frame->tree == tree;
 }
 
-/* buf_fix, and with leased the binding's lease, checked under the stripe that pins or links the frame: a discard
- * advances it, then passes every stripe before it scans, so it either sees that frame or the fix sees the new lease. */
+/* buf_fix and, with leased, a check of the binding's lease under the stripe that pins or links the frame. A discard
+ * advances the lease, then passes every stripe before it scans, so either it sees that frame or the fix sees the new
+ * lease. */
 static cn_status buf_fix_at(buf_pool *pool, uint8_t file, bool leased, uint32_t lease, fmt_pref expect,
                             uint8_t expect_type, uint32_t expect_tree, enum buf_mode mode, buf_frame **out)
 {
     *out = nullptr;
     CN_ASSERT(mode <= BUF_EXCLUSIVE);
     CN_ASSERT(file < BUF_FILES);
-    // A leased fix may name a slot discarded meanwhile, so it reads the slot without asserting it is bound.
+    // A leased fix may name a slot discarded meanwhile, so it reads the slot without asserting that it is bound.
     const struct buf_slot *slot = leased ? &pool->slots[file] : buf_slot_of(pool, file);
     struct buf_worker *worker = buf_worker(pool);
     buf_pin_room(worker);
@@ -120,7 +104,7 @@ static cn_status buf_fix_at(buf_pool *pool, uint8_t file, bool leased, uint32_t 
                 status = (state & BUF_LOST) != 0 ? atomic_load_explicit(&frame->error, memory_order_relaxed) : lost;
                 frame = nullptr;
             } else {
-                // A failed read is tried again; whoever still waits on it then waits for this read.
+                // A failed read is tried again. Whoever still waits on it then waits for this read.
                 atomic_fetch_add_explicit(&frame->pins, 1, memory_order_acq_rel);
                 must_read = buf_residency(state) == BUF_DOOMED;
                 if (must_read) buf_expect(frame, file, expect.page_id, expect, expect_type, expect_tree);
@@ -151,7 +135,7 @@ static cn_status buf_fix_at(buf_pool *pool, uint8_t file, bool leased, uint32_t 
     if (must_read) {
         struct buf_request req = {0};
         struct buf_request *batch = &req;
-        buf_read_prepare(pool, &req, frame);
+        buf_request_set(pool, &req, frame, frame->data, OS_IO_READ);
         buf_submit(&batch, 1);
         sch_wait_io(pool->sch, &req.io);
     }
@@ -210,7 +194,7 @@ bool buf_try_fix_resident(buf_pool *pool, uint8_t file, fmt_pref expect, enum bu
     os_mutex_lock(stripe);
     buf_frame *frame = buf_lookup(pool, bucket, file, expect.page_id);
     uint32_t state = frame != nullptr ? atomic_load_explicit(&frame->state, memory_order_acquire) : 0;
-    // A read-ahead page is handed out only once a fix compared its type and tree.
+    // A read-ahead page is handed out only once a fix has compared its type and tree.
     bool valid = buf_residency(state) == BUF_VALID && (state & BUF_CHECKED) != 0;
     if (valid) atomic_fetch_add_explicit(&frame->pins, 1, memory_order_acq_rel);
     os_mutex_unlock(stripe);
@@ -271,13 +255,11 @@ void buf_latch(buf_pool *pool, buf_frame *frame, enum buf_mode mode)
     buf_latch_take(frame, mode);
 }
 
-// cppcheck-suppress constParameterPointer ; callers write the page through the result
 uint8_t *buf_data(buf_frame *frame)
 {
     return frame->data;
 }
 
-// cppcheck-suppress constParameterPointer ; the state word is atomic
 bool buf_shape_checked(buf_frame *frame)
 {
     return (atomic_load_explicit(&frame->state, memory_order_relaxed) & BUF_SHAPED) != 0;
@@ -288,7 +270,6 @@ void buf_shape_set(buf_frame *frame)
     atomic_fetch_or_explicit(&frame->state, BUF_SHAPED, memory_order_relaxed);
 }
 
-// cppcheck-suppress constParameterPointer ; the state word is atomic
 bool buf_part_checked(buf_frame *frame, uint32_t part)
 {
     return part < BUF_BLOCK_MARKS &&
@@ -301,7 +282,7 @@ void buf_part_set(buf_frame *frame, uint32_t part)
         atomic_fetch_or_explicit(&frame->state, 1u << (BUF_BLOCK_SHIFT + part), memory_order_relaxed);
 }
 
-/* What a new page of the file gets: the halt of a database file, or a temp file's lost pages. */
+/* What a new page of the file gets: the halt of a database file, or the write status of a temp file's lost pages. */
 static cn_status buf_write_status(const struct buf_slot *slot)
 {
     cn_status halted = atomic_load_explicit(&slot->halted, memory_order_acquire);
@@ -309,7 +290,7 @@ static cn_status buf_write_status(const struct buf_slot *slot)
 }
 
 /* A frame for a page the caller just allocated, in the file's epoch, linked, dirty, latched exclusive and pinned. A
- * stale frame of the id, left from before the id was freed, is dropped once no read, write or pin holds it; a caller
+ * stale frame of the id, left from before the id was freed, is dropped once no read, write or pin holds it. A caller
  * holding latches cannot wait for that and gets CN_ERR_NO_FRAME. */
 static cn_status buf_create(buf_pool *pool, uint8_t file, uint64_t page_id, uint8_t type, uint32_t tree,
                             buf_frame **out)
@@ -368,7 +349,7 @@ static cn_status buf_create(buf_pool *pool, uint8_t file, uint64_t page_id, uint
     frame->type = type;
     frame->tree = tree;
     atomic_store_explicit(&frame->state, BUF_VALID | BUF_DIRTY | BUF_CHECKED, memory_order_relaxed);
-    // Nobody latches a frame linked nowhere, so the latch is free even with the stripe held.
+    // Nobody latches a frame that is linked nowhere, so the latch is free even with the stripe held.
     bool latched = sch_latch_try_excl(&frame->latch, buf_rank(frame));
     CN_ASSERT(latched);
     buf_link(pool, bucket, frame);
@@ -442,8 +423,8 @@ void buf_mark_dirty(buf_pool *pool, buf_frame *frame)
     if ((before & BUF_DIRTY) == 0) buf_dirty_count(pool, frame, 1);
 }
 
-/* Reads read-ahead may start before free and clean unreferenced frames fall below the floor of the cache it has
- * filled. A frame both pinned and dirty counts twice, so the estimate errs toward pausing. */
+/* The number of reads that read-ahead may start before free frames and clean unreferenced ones fall below the floor of
+ * the cache it has filled. A frame both pinned and dirty counts twice, so the estimate errs toward pausing. */
 static uint64_t buf_read_ahead_room(const buf_pool *pool)
 {
     if (atomic_load_explicit(&pool->frames_attached, memory_order_relaxed) < pool->floor_frames) return UINT64_MAX;
@@ -509,7 +490,7 @@ void buf_prefetch(buf_pool *pool, uint8_t file, const fmt_pref *prefs, uint32_t 
             atomic_store_explicit(&req->io.done, 1, memory_order_release);
             continue;
         }
-        buf_read_prepare(pool, req, frame);
+        buf_request_set(pool, req, frame, frame->data, OS_IO_READ);
         // A READING frame is neither evicted nor detached, so the read needs no pin.
         buf_unpin(frame);
         batch[count++] = req;

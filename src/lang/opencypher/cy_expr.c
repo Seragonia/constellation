@@ -16,13 +16,14 @@ enum : uint8_t { X_ENTER = 0, X_CHILD, X_NEXT, X_SUBPLAN };
 /* Call frame flags beside CY_EF_PREDICATE. */
 enum : uint16_t { X_AGGREGATE = 0x100, X_EXISTS = 0x200 };
 
-/* Built-in functions the binder checks or treats apart: aggregates, rand(), argument kinds, result types. */
+/* Built-in functions that the binder checks or treats separately: aggregates, rand(), argument kinds and result
+ * types. */
 struct known_func {
     const char *name;
     uint8_t aggregate;
     uint8_t nondet;
-    uint8_t pad[2]; // cppcheck-suppress unusedStructMember
-    uint32_t arg0;  /* the tags the first argument may have; 0 for any */
+    uint8_t pad[2];
+    uint32_t arg0; /* the tags the first argument may have; 0 for any */
     uint32_t result;
     uint32_t elem;
 };
@@ -90,7 +91,7 @@ static cn_status deliver(struct cy_bind *bind, plan_ref expr, struct cy_type typ
         struct plan_expr record;
         CN_TRY(cy_read(bind, expr, &record, sizeof record));
         record.type.tags = type.tags;
-        // A list's item type, which UNWIND gives its column.
+        // The item type of a list, which UNWIND gives to its column.
         const struct plan_type element = {.tags = type.elem};
         if (cy_type_known((struct cy_type){type.elem, 0}))
             CN_TRY(cy_new(bind, &element, sizeof element, &record.type.element));
@@ -128,8 +129,8 @@ static struct lang_token literal_token(const struct lang_ast *node)
                                .len = node->len};
 }
 
-/* A string near or past the inline limit, built by val so a large one is a temp large value the statement counts,
- * freed with it. */
+/* A string near or past the inline limit. val builds it, so a large one becomes a temp large value that the statement
+ * counts and that is freed with it. */
 static cn_status large_string(struct cy_bind *bind, const struct lang_ast *node, uint64_t len, plan_ref *out)
 {
     struct lang_token token = literal_token(node);
@@ -170,7 +171,7 @@ static cn_status string_const(struct cy_bind *bind, const struct lang_ast *node,
     return status;
 }
 
-/* A float literal read without its underscores and suffix, after a '-' when negative. */
+/* A float literal, read without its underscores and suffix, and after a '-' when negative. */
 static cn_status float_const(struct cy_bind *bind, const struct lang_ast *node, bool negative, plan_ref *out)
 {
     struct lang_token token = literal_token(node);
@@ -231,7 +232,7 @@ static cn_status variable(struct cy_bind *bind, const struct lang_ast *node)
         return cy_fail(bind, CN_ERR_SEMANTIC, CY_DETAIL_NON_CONSTANT_EXPRESSION, node->offset,
                        "SKIP and LIMIT take a constant expression");
     CN_TRY(cy_lookup(bind, node, &var, &found));
-    if (!found) return cy_undefined(bind, node, "variable not defined");
+    if (!found) return cy_undefined(bind, node);
     bool local = (var.flags & CY_VAR_LOCAL) != 0;
     bool own_part = !local && var.part == bind->ctx.part;
     if (bind->ctx.mode == CY_MODE_AGG_ITEM && bind->ctx.in_agg == 0 && own_part)
@@ -245,7 +246,7 @@ static cn_status variable(struct cy_bind *bind, const struct lang_ast *node)
     return deliver(bind, out, var.type, 0);
 }
 
-/* Projection names: in an aggregating item, a grouping key stands for its column; in ORDER BY after DISTINCT or an
+/* Projection names: in an item that aggregates, a grouping key stands for its column; in ORDER BY after DISTINCT or an
  * aggregation, any item does. */
 static cn_status match_item(struct cy_bind *bind, const struct cy_bind_frame *frame, bool *matched)
 {
@@ -307,7 +308,7 @@ static uint8_t arith_op(uint16_t token)
     }
 }
 
-/* The checks of an arithmetic operand: + also takes strings and lists. */
+/* The checks on an arithmetic operand: + also takes strings and lists. */
 static bool arith_bad(uint8_t oper, struct cy_type type)
 {
     uint32_t allowed = CY_NUMBER | CY_NULL | CY_TEMPORAL;
@@ -360,7 +361,7 @@ static cn_status unary_done(struct cy_bind *bind, struct cy_bind_frame *frame)
     return deliver(bind, out, got.type, merge_flags(got.flags, got.flags));
 }
 
-/* STARTS WITH, ENDS WITH, CONTAINS and =~ have no plan expression kind: registry calls. */
+/* STARTS WITH, ENDS WITH, CONTAINS and =~ have no plan expression kind, so they are registry calls. */
 static const char *predicate_func(uint16_t oper)
 {
     switch (oper) {
@@ -394,7 +395,7 @@ static cn_status binary_done(struct cy_bind *bind, struct cy_bind_frame *frame, 
     const char *name = predicate_func(oper);
     if (name != nullptr) {
         plan_ref args[2] = {lhs, rhs.expr};
-        CN_TRY(cy_call(bind, pos, name, args, 2, true, &out));
+        CN_TRY(cy_call(bind, pos, name, args, 2, &out));
         return deliver(bind, out, type_of(CY_BOOL | CY_NULL, 0), flags & ~CY_V_CONST);
     }
     uint8_t arith = arith_op(oper);
@@ -405,7 +406,7 @@ static cn_status binary_done(struct cy_bind *bind, struct cy_bind_frame *frame, 
     return deliver(bind, out, arith_type(arith, lhs_type, rhs.type), flags);
 }
 
-/* a < b <= c: each pair compared, the middle operands shared, the comparisons joined by AND. */
+/* a < b <= c: each pair is compared, the middle operands are shared, and the comparisons are joined with AND. */
 static cn_status chain_operand(struct cy_bind *bind, struct cy_bind_frame *frame, struct cy_val got)
 {
     if (frame->index > 0) {
@@ -422,12 +423,12 @@ static cn_status chain_operand(struct cy_bind *bind, struct cy_bind_frame *frame
 
 /* Calls */
 
-/* The callee's text: up to cap bytes, lowered when lower is set. */
+/* The text of the callee, up to cap bytes, in lower case when lower is set. */
 static cn_status callee(struct cy_bind *bind, const struct lang_ast *call, char *text, uint32_t cap, bool lower,
                         uint32_t *len)
 {
-    static const char *const forms[] = {"ltrim", "rtrim", "btrim", "normalize", "normalize:nfd", "normalize:nfkc",
-                                        "normalize:nfkd"};
+    static const char *const forms[] = {"ltrim",         "rtrim",          "btrim",         "normalize",
+                                        "normalize:nfd", "normalize:nfkc", "normalize:nfkd"};
     uint32_t n = 0;
     uint64_t want = call->len < cap - 1 ? call->len : cap - 1;
     CN_TRY(lang_scan_read(bind->parser->scanner, call->offset, (uint8_t *)text, (uint32_t)want, &n));
@@ -444,7 +445,7 @@ static cn_status callee(struct cy_bind *bind, const struct lang_ast *call, char 
     return CN_OK;
 }
 
-/* Where an aggregate may stand: an item of a projection, or ORDER BY after an aggregating one. */
+/* Where an aggregate may be used: in an item of a projection, or in ORDER BY after a projection that aggregates. */
 static cn_status agg_allowed(struct cy_bind *bind, uint64_t pos)
 {
     struct cy_proj proj = {0};
@@ -457,8 +458,8 @@ static cn_status agg_allowed(struct cy_bind *bind, uint64_t pos)
     return CN_OK;
 }
 
-/* Whether the call is an aggregate: a built-in one by its lowered name, else a registered one of its name and argument
- * count (a host aggregate). */
+/* Whether the call is an aggregate: a built-in one, found by its lower-case name, or else a registered one with its
+ * name and number of arguments (a host aggregate). */
 static cn_status call_aggregates(struct cy_bind *bind, const struct lang_ast *call, const struct known_func *known,
                                  bool *out)
 {
@@ -510,7 +511,7 @@ static cn_status call_enter(struct cy_bind *bind, struct cy_bind_frame *frame)
     return CN_OK;
 }
 
-/* The registry entry of the call's name, or a recorded miss. */
+/* The registry entry for the name of the call, or a recorded miss. */
 static cn_status func_id(struct cy_bind *bind, const struct lang_ast *call, uint32_t argc, uint32_t *id)
 {
     char name[CALLEE_MAX];
@@ -531,8 +532,8 @@ static cn_status func_id(struct cy_bind *bind, const struct lang_ast *call, uint
     return cy_miss_function(bind, call->offset, message, (const uint8_t *)name, len);
 }
 
-/* An aggregate's column: in an item, after the grouping keys in the Aggregate's output; in ORDER BY, a hidden column
- * after the items, unless an item already is this aggregate. */
+/* The column of an aggregate. In an item, it comes after the grouping keys in the output of the Aggregate. In ORDER BY,
+ * it is a hidden column after the items, unless an item already is this aggregate. */
 static cn_status agg_done(struct cy_bind *bind, struct cy_bind_frame *frame, uint32_t argc)
 {
     struct cy_proj proj;
@@ -619,8 +620,8 @@ static cn_status map_value(struct cy_bind *bind, struct cy_bind_frame *frame, st
     return cy_expr_add(bind, frame->out, entry);
 }
 
-/* CASE: the subject, then each WHEN's values and its THEN, then ELSE, flattened into (syntax, role) lists so one
- * loop lowers them in order; each value of a WHEN pairs with the THEN that follows. */
+/* CASE: the subject, then the values of each WHEN and its THEN, then ELSE, flattened into (syntax, role) lists so that
+ * one loop lowers them in order. Each value of a WHEN is paired with the THEN that follows. */
 enum : uint64_t { ROLE_SUBJECT = 1, ROLE_WHEN, ROLE_THEN, ROLE_ELSE };
 
 static cn_status case_enter(struct cy_bind *bind, struct cy_bind_frame *frame)
@@ -685,7 +686,7 @@ static cn_status case_value(struct cy_bind *bind, struct cy_bind_frame *frame, s
     return CN_OK;
 }
 
-/* The generic loop: which children are expressions, in order. */
+/* Generic loop: expressions and children in order. */
 static bool child_is_expr(const struct cy_bind_frame *frame, uint64_t index)
 {
     switch (frame->node.kind) {
@@ -706,8 +707,9 @@ static cn_status absorb(struct cy_bind *bind, struct cy_bind_frame *frame, struc
     case CY_AST_CASE: return case_value(bind, frame, got);
     case LANG_AST_LIST:
         frame->vflags = merge_flags(frame->vflags, got.flags);
-        // An item of unknown type makes the item type unknown, also when that type reads as no tags.
-        frame->type.elem = (frame->index == 0 ? 0 : frame->type.elem) | (cy_type_known(got.type) ? got.type.tags : CY_ANY);
+        // An item of unknown type makes the item type unknown, even when that type reads as no tags.
+        frame->type.elem =
+            (frame->index == 0 ? 0 : frame->type.elem) | (cy_type_known(got.type) ? got.type.tags : CY_ANY);
         return cy_expr_add(bind, frame->out, got.expr);
     default:
         frame->vflags = merge_flags(frame->vflags, got.flags);
@@ -747,7 +749,7 @@ static cn_status label_test_done(struct cy_bind *bind, struct cy_bind_frame *fra
     return deliver(bind, out, type_of(CY_BOOL | CY_NULL, 0), frame->vflags & ~CY_V_CONST);
 }
 
-/* x IS [NOT] :: T: a registry call over the value and the type's codes, as a string constant. */
+/* x IS [NOT] :: T: a registry call on the value and on the codes of the type, given as a string constant. */
 static cn_status type_test_done(struct cy_bind *bind, struct cy_bind_frame *frame)
 {
     struct val_builder builder = {0};
@@ -772,12 +774,12 @@ static cn_status type_test_done(struct cy_bind *bind, struct cy_bind_frame *fram
     }
     CN_TRY(cy_const_built(bind, frame->node.offset, &builder, count, &codes));
     plan_ref args[2] = {frame->keep[0], codes};
-    CN_TRY(cy_call(bind, frame->node.offset, "type:is", args, 2, true, &out));
+    CN_TRY(cy_call(bind, frame->node.offset, "type:is", args, 2, &out));
     if (frame->node.op == CY_KW_NOT) CN_TRY(cy_expr2(bind, PLAN_EXPR_NOT, 0, out, 0, &out));
     return deliver(bind, out, type_of(CY_BOOL, 0), frame->vflags);
 }
 
-/* Builds the node once its expression children have all arrived. */
+/* Builds the node once all its expression children have arrived. */
 static cn_status finish(struct cy_bind *bind, struct cy_bind_frame *frame)
 {
     switch (frame->node.kind) {
@@ -800,7 +802,7 @@ static cn_status finish(struct cy_bind *bind, struct cy_bind_frame *frame)
     }
 }
 
-/* Asks for the next expression child, or finishes. */
+/* Requests the next expression child or finishes. */
 static cn_status next_child(struct cy_bind *bind, struct cy_bind_frame *frame)
 {
     while (frame->index < frame->count && !child_is_expr(frame, frame->index)) frame->index++;
@@ -842,7 +844,7 @@ static cn_status generic_enter(struct cy_bind *bind, struct cy_bind_frame *frame
     return CN_OK;
 }
 
-/* Binary nodes: AND, OR and XOR pass the predicate position on; the first operand waits in keep[0]. */
+/* Binary nodes: AND, OR and XOR pass on the predicate position, and the first operand waits in keep[0]. */
 static cn_status binary_step(struct cy_bind *bind, struct cy_bind_frame *frame)
 {
     uint16_t oper = frame->node.op;
@@ -864,7 +866,8 @@ static cn_status binary_step(struct cy_bind *bind, struct cy_bind_frame *frame)
     return binary_done(bind, frame, bind->value);
 }
 
-/* Subquery frame extra: what the watch it sets checks once the body is bound, and whether it runs inline. */
+/* The extra field of a subquery frame: what the watch it sets checks once the body is bound, and whether the subquery
+ * runs inline. */
 enum : uint32_t {
     SUB_PLAIN = 0,
     SUB_BESIDE_AGG,
@@ -875,7 +878,7 @@ enum : uint32_t {
     SUB_PATHS = 16
 };
 
-/* The comprehension variables of this context read under root, as (name, cy_var) pairs in bind->imports. */
+/* The comprehension variables of this context that are read under root, as (name, cy_var) pairs in bind->imports. */
 static cn_status imports_of(struct cy_bind *bind, plan_ref root)
 {
     struct pc_stack todo;
@@ -892,7 +895,8 @@ static cn_status imports_of(struct cy_bind *bind, plan_ref root)
         bool found = false, seen = false;
         status = cy_ast(bind, ref, &node);
         if (status == CN_OK && node.kind == LANG_AST_VARIABLE) status = cy_lookup(bind, &node, &var, &found);
-        // In a search's tests the row ends before the search: a later search's variable comes in as a value too.
+        // In a search's tests, the row ends before the search, so the variable of a later search also comes in as a
+        // value.
         found = found && var.ctx_id == bind->ctx.id &&
                 ((var.flags & CY_VAR_LOCAL) || (bind->ctx.search_tests && var.col >= bind->ctx.n_cols));
         uint64_t n_imports = 0;
@@ -923,12 +927,12 @@ static cn_status imports_of(struct cy_bind *bind, plan_ref root)
     return status == CN_EOF ? CN_OK : status;
 }
 
-/* Beside an aggregate a subquery runs before the grouping, as one more key, so it may read only grouping keys of its
- * part; in ORDER BY after DISTINCT or an aggregation it runs after the projection, which keeps no other variable. One
- * that reads a comprehension variable, or stands in a path search's test, runs inline, at each evaluation, with those
- * variables as Argument columns. */
-/* The selector keyword of shortestPath(...) or allShortestPaths(...), whose pattern is one path with a selector; 0 for
- * another pattern. */
+/* Beside an aggregate, a subquery runs before the grouping, as one more key, so it may read only the grouping keys of
+ * its part. In ORDER BY after DISTINCT or an aggregation, it runs after the projection, which keeps no other variable.
+ * A subquery that reads a comprehension variable, or that is in the test of a path search, runs inline at each
+ * evaluation, with those variables as Argument columns. */
+/* The selector keyword of shortestPath(...) or allShortestPaths(...), whose pattern is a single path with a selector; 0
+ * for any other pattern. */
 static cn_status shortest_keyword(struct cy_bind *bind, const struct lang_ast *node, uint16_t *keyword)
 {
     plan_ref ref = 0;
@@ -993,7 +997,7 @@ static cn_status key_variable(struct cy_bind *bind, const struct cy_proj *proj, 
     return CN_OK;
 }
 
-/* Beside an aggregate a subquery may read only grouping keys that are variables. */
+/* Beside an aggregate, a subquery may read only those grouping keys that are variables. */
 static cn_status keys_only(struct cy_bind *bind, uint64_t pos, plan_ref hits)
 {
     struct cy_proj proj;
@@ -1024,7 +1028,7 @@ cn_status cy_extra_key(struct cy_bind *bind, plan_ref *out)
     return cy_column(bind, proj.base + proj.n_keys - proj.n_extra + (uint32_t)used, out);
 }
 
-/* The values of the comprehension variables an inline subquery imports, in the order of its Argument columns. */
+/* The values of the comprehension variables that an inline subquery imports, in the order of its Argument columns. */
 static cn_status import_values(struct cy_bind *bind, plan_ref imports, plan_ref *values)
 {
     uint64_t count = 0;
@@ -1064,7 +1068,7 @@ static cn_status subquery_done(struct cy_bind *bind, const struct cy_bind_frame 
     if (frame->extra & SUB_PATHS) return deliver(bind, out, type_of(LIST_T, PATH_T), 0);
     if (frame->extra & SUB_PATH) { // shortestPath: the one path, or null
         plan_ref list = out;
-        CN_TRY(cy_call(bind, frame->node.offset, "head", &list, 1, true, &out));
+        CN_TRY(cy_call(bind, frame->node.offset, "head", &list, 1, &out));
         return deliver(bind, out, type_of(PATH_T | CY_NULL, 0), 0);
     }
     uint32_t tags = oper == PLAN_SUBQUERY_EXISTS ? CY_BOOL : oper == PLAN_SUBQUERY_COUNT ? INT_T : LIST_T;
@@ -1114,8 +1118,8 @@ cn_status cy_check_predicate(struct cy_bind *bind, const struct cy_val *got, uin
     return CN_OK;
 }
 
-/* Walks expr outside the queries and patterns it nests: counts those and finds aggregate calls, maybe skipping their
- * arguments. */
+/* Walks expr outside the queries and patterns nested in it. It counts those and finds aggregate calls, skipping their
+ * arguments when asked. */
 static cn_status expr_walk(struct cy_bind *bind, plan_ref expr, bool skip_aggregates, bool *aggregate,
                            uint32_t *subqueries)
 {
@@ -1170,7 +1174,7 @@ cn_status cy_count_subqueries(struct cy_bind *bind, plan_ref root, bool outside_
 /* Registry helpers used across files. */
 
 cn_status cy_call(struct cy_bind *bind, uint64_t pos, const char *name, const plan_ref *args, uint32_t argc,
-                  bool internal, plan_ref *out)
+                  plan_ref *out)
 {
     uint32_t id = UINT32_MAX;
     const struct func_entry *entry = nullptr;
@@ -1189,8 +1193,7 @@ cn_status cy_call(struct cy_bind *bind, uint64_t pos, const char *name, const pl
         (void)snprintf(message, sizeof message,
                        "openCypher needs the registry function %s with %u arguments, which is not registered yet", name,
                        argc);
-        CN_TRY(cy_miss(bind, internal ? CN_ERR_UNSUPPORTED : CN_ERR_SEMANTIC,
-                       internal ? CY_DETAIL_NOT_SUPPORTED : CY_DETAIL_UNKNOWN_FUNCTION, pos, message));
+        CN_TRY(cy_miss(bind, CN_ERR_UNSUPPORTED, CY_DETAIL_NOT_SUPPORTED, pos, message));
     }
     CN_TRY(cy_expr_new(bind, PLAN_EXPR_CALL, 0, id, 0, out));
     for (uint32_t i = 0; i < argc; i++) CN_TRY(cy_expr_add(bind, *out, args[i]));

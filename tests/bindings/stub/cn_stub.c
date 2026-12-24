@@ -5,9 +5,10 @@
  *   COPY x FROM $src / COPY (...) TO $out read every bound source and count its lines after the header as rows and
  *                                         nodes, or write three lines to the sink
  *   anything else                         CN_ERR_SYNTAX at position 0
- * Markers in a statement run inside a transaction: "stub:commit_unknown" and "stub:slow_commit" (the commit takes
- * 300 ms, calling the interrupt poll and ignoring it, as a queued commit does). Objects are never freed, only their
- * slots, so a stale handle stays harmless. */
+ * Markers in a statement run inside a transaction: "stub:commit_unknown" and "stub:slow_commit" (the commit waits until
+ * the interrupt poll fires and then ignores it, as a queued commit does). A value reader's next() on the string
+ * "stub:held_value" waits for a cancel, and the bytes it lends are gone if the reader or the database closed meanwhile.
+ * Objects are never freed, only their slots, so a stale handle stays harmless. */
 #include "cn_arrow_abi.h"
 #include "cn_record.h"
 #include "constellation.h"
@@ -34,7 +35,7 @@ static uint64_t stub_now_ms(void)
 #include <time.h>
 static void stub_sleep_ms(uint32_t ms)
 {
-    struct timespec t = {0, (long)ms * 1000000L};
+    struct timespec t = {.tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000000L};
     nanosleep(&t, nullptr);
 }
 static uint64_t stub_now_ms(void)
@@ -224,7 +225,7 @@ static cn_status slot_close(uint64_t v, uint32_t kind)
     return CN_OK;
 }
 
-/* Values: a cell is a list of reader events, each owning a copy of its scalar. */
+/* Values: a cell is a list of reader events, each of which owns a copy of its scalar. */
 struct item {
     uint32_t ev;
     cn_value v;
@@ -284,7 +285,7 @@ static bool is_large(const cn_value *v)
     return (v->type == CN_TYPE_STRING || v->type == CN_TYPE_BYTES) && v->u.bytes.len > 1000;
 }
 
-/* The value a cell shows in a batch: the scalar, or a container's type and direct item count. */
+/* The value that a cell shows in a batch: the scalar, or the type and direct item count of a container. */
 static void cell_value(const struct vlist *l, cn_value *out)
 {
     memset(out, 0, sizeof *out);
@@ -315,6 +316,7 @@ struct db {
     uint32_t n_templates;
     uint64_t memory_limit;
     uint64_t ended; /* executions not yet read as STMT_END events */
+    _Atomic uint32_t closed;
 };
 
 struct conn {
@@ -367,6 +369,7 @@ struct batch {
 };
 
 struct reader {
+    struct conn *conn;
     struct vlist l;
     uint32_t pos;
     int32_t current; /* the large item cn_value_reader_lob opens, or -1 */
@@ -375,7 +378,7 @@ struct reader {
 
 struct lob {
     uint8_t *bytes;
-    uint64_t len;
+    uint64_t len, size;
 };
 
 struct writer {
@@ -411,6 +414,8 @@ cn_status cn_open(const char *path, uint64_t path_len, const cn_open_options *o,
 
 cn_status cn_close(cn_db db)
 {
+    struct db *obj = slot_get(db.v, CN_KIND_DB);
+    if (obj) atomic_store_explicit(&obj->closed, 1, memory_order_release);
     return slot_close(db.v, CN_KIND_DB);
 }
 
@@ -572,20 +577,24 @@ cn_status cn_progress(cn_conn h, struct cn_progress *out)
     return CN_OK;
 }
 
-/* Runs for ms (or until cancelled when honor is set), calling the host poll every period. */
-static cn_status conn_wait(struct conn *c, uint64_t ms, bool honor, cn_error *e)
+/* Waits until the interrupt poll fires or, with honor, cn_cancel: honored, the call ends cancelled; ignored, it ends
+ * normally. Without a poll an ignoring wait ends at once. */
+static cn_status conn_wait(struct conn *c, bool honor, cn_error *e)
 {
-    uint64_t start = stub_now_ms(), last_poll = start;
-    while (stub_now_ms() - start < ms) {
+    uint64_t last_poll = stub_now_ms();
+    while (honor || c->poll) {
         stub_sleep_ms(2);
         if (c->poll && stub_now_ms() - last_poll >= c->period) {
             last_poll = stub_now_ms();
-            if (c->poll(c->poll_ctx) && honor) atomic_store_explicit(&c->cancel, 1, memory_order_release);
+            if (c->poll(c->poll_ctx)) {
+                if (!honor) break;
+                atomic_store_explicit(&c->cancel, 1, memory_order_release);
+            }
         }
         if (honor && atomic_load_explicit(&c->cancel, memory_order_acquire))
             return fail(e, CN_ERR_CANCELLED, CN_PHASE_RUNTIME, "statement cancelled");
     }
-    return honor ? fail(e, CN_ERR_INTERNAL, CN_PHASE_RUNTIME, "stub: long statement never cancelled") : CN_OK;
+    return CN_OK;
 }
 
 static void call_begin(struct conn *c)
@@ -616,7 +625,7 @@ static bool contains(const char *text, uint64_t len, const char *needle)
     return false;
 }
 
-/* The column names of RETURN item, item AS alias, ...: the alias, else the item's text. */
+/* The column names of RETURN item, item AS alias, ...: the alias, otherwise the text of the item. */
 static void echo_columns(struct stmt *st, const char *text, uint64_t len)
 {
     uint64_t at = 6, end = len;
@@ -727,6 +736,14 @@ cn_status cn_stmt_param_name(cn_stmt h, uint32_t i, uint64_t offset, char *buf, 
 cn_status cn_stmt_close(cn_stmt h)
 {
     return slot_close(h.v, CN_KIND_STMT);
+}
+
+/* The stub prepares openCypher only, which has no operation to name. */
+cn_status cn_stmt_set_text(cn_stmt h, uint32_t option, const char *text, uint64_t len, cn_error *e)
+{
+    (void)option, (void)text, (void)len;
+    if (!slot_get(h.v, CN_KIND_STMT)) return fail(e, CN_ERR_HANDLE_CLOSED, CN_PHASE_RUNTIME, "statement closed");
+    return fail(e, CN_ERR_ARGUMENT, CN_PHASE_RUNTIME, "stub: not a GraphQL statement");
 }
 
 cn_status cn_stmt_set_u64(cn_stmt h, uint32_t option, uint64_t value)
@@ -870,6 +887,13 @@ cn_status cn_value_writer_scalar(cn_value_writer h, const cn_value *v)
     return CN_OK;
 }
 
+cn_status cn_value_writer_scalars(cn_value_writer h, const cn_value *v, uint32_t n)
+{
+    cn_status status = CN_OK;
+    for (uint32_t i = 0; i < n && status == CN_OK; i++) status = cn_value_writer_scalar(h, &v[i]);
+    return status;
+}
+
 cn_status cn_value_writer_bytes(cn_value_writer h, const void *p, uint32_t n)
 {
     GET(struct writer, CN_KIND_VALUE_WRITER, h);
@@ -1000,7 +1024,7 @@ static cn_status run_copy(struct stmt *st, struct result **out, cn_error *e)
 static cn_status execute(struct stmt *st, struct result **out, cn_error *e)
 {
     if (st->kind == Q_RANGE) {
-        if (st->range >= LONG_RANGE) return conn_wait(st->conn, 60000, true, e);
+        if (st->range >= LONG_RANGE) return conn_wait(st->conn, true, e);
         struct result *r = result_new(st, Q_RANGE, 1, 0);
         memcpy(r->col[0], "i", 2);
         r->total = st->range;
@@ -1071,7 +1095,8 @@ cn_status cn_grammar_export(cn_conn h, uint32_t lang, cn_result *out, cn_error *
 {
     if (lang != CN_LANG_OPENCYPHER && lang != CN_LANG_SPARQL)
         return fail(e, CN_ERR_UNSUPPORTED, 0, "stub: openCypher and SPARQL only");
-    // As the engine: productions (none yet for openCypher), then the names of an empty graph, the reserved @id key.
+    // As the engine: productions (none yet for openCypher), then the names of an empty graph, which are only the
+    // reserved @id key.
     bool sparql = lang == CN_LANG_SPARQL;
     struct result *r = result_new(nullptr, Q_TABLE, 3, sparql ? 2 : 1);
     memcpy(r->col[0], "kind", 5);
@@ -1127,7 +1152,7 @@ cn_status cn_result_column_name(cn_result h, uint32_t i, uint64_t offset, char *
     return CN_OK;
 }
 
-/* Builds the next batch of r; null at the end. */
+/* Builds the next batch of r. Returns null at the end. */
 static struct batch *result_batch(struct result *r)
 {
     uint64_t rows = r->kind == Q_RANGE ? r->total : r->nrows;
@@ -1267,6 +1292,8 @@ static cn_status lob_new(const cn_value *v, cn_lob *out)
     l->len = v->u.bytes.len;
     l->bytes = stub_alloc((size_t)l->len);
     if (l->len) memcpy(l->bytes, v->u.bytes.ptr, (size_t)l->len);
+    // A value of any size without its memory: what begins with these bytes says it is 3 GiB.
+    l->size = l->len >= 5 && memcmp(l->bytes, "3 GiB", 5) == 0 ? 3ull << 30 : l->len;
     out->v = slot_new(CN_KIND_LOB, l);
     return CN_OK;
 }
@@ -1284,7 +1311,7 @@ cn_status cn_lob_open(cn_batch h, uint32_t col, uint32_t row, cn_lob *out, cn_er
 cn_status cn_lob_size(cn_lob h, uint64_t *bytes)
 {
     GET(struct lob, CN_KIND_LOB, h);
-    *bytes = obj->len;
+    *bytes = obj->size;
     return CN_OK;
 }
 
@@ -1305,9 +1332,10 @@ cn_status cn_lob_close(cn_lob h)
 }
 
 /* Value readers */
-static cn_status reader_new(const struct vlist *l, cn_value_reader *out)
+static cn_status reader_new(const struct batch *b, const struct vlist *l, cn_value_reader *out)
 {
     struct reader *r = stub_alloc(sizeof *r);
+    r->conn = b->r->st ? b->r->st->conn : nullptr;
     vlist_copy(&r->l, l);
     r->current = -1;
     out->v = slot_new(CN_KIND_VALUE_READER, r);
@@ -1321,7 +1349,19 @@ cn_status cn_value_reader_open(cn_batch h, uint32_t col, uint32_t row, cn_value_
     if (!b) return fail(e, CN_ERR_HANDLE_CLOSED, CN_PHASE_RUNTIME, "batch released");
     struct vlist *cell = batch_cell(b, col, row);
     if (!cell) return fail(e, CN_ERR_ARGUMENT, CN_PHASE_RUNTIME, "no such cell");
-    return reader_new(cell, out);
+    return reader_new(b, cell, out);
+}
+
+static void reader_hold(cn_value_reader h, struct reader *r, struct item *it)
+{
+    const cn_value *v = &it->v;
+    if (!r->conn || v->type != CN_TYPE_STRING) return;
+    if (!contains((const char *)v->u.bytes.ptr, v->u.bytes.len, "stub:held_value")) return;
+    call_begin(r->conn);
+    (void)conn_wait(r->conn, true, nullptr);
+    call_end(r->conn);
+    if (!slot_get(h.v, CN_KIND_VALUE_READER) || atomic_load_explicit(&r->conn->db->closed, memory_order_acquire))
+        memset(it->mem + (v->u.bytes.ptr - it->mem), '?', (size_t)v->u.bytes.len);
 }
 
 cn_status cn_value_reader_next(cn_value_reader h, cn_value_event *ev, cn_value *scalar, cn_error *e)
@@ -1340,6 +1380,7 @@ cn_status cn_value_reader_next(cn_value_reader h, cn_value_event *ev, cn_value *
     struct item *it = &r->l.it[r->pos];
     *ev = it->ev;
     if (it->mem) {
+        reader_hold(h, r, it);
         *scalar = it->v;
         if (is_large(scalar)) {
             scalar->flags = CN_VALUE_LARGE;
@@ -1377,12 +1418,13 @@ cn_status cn_value_reader_close(cn_value_reader h)
     return slot_close(h.v, CN_KIND_VALUE_READER);
 }
 
-/* Elements: every node has label "Person" and one property, id. */
+/* Elements: every node has the label "Person" and one property, id. */
 cn_status cn_element_open(cn_batch h, const cn_value *element, uint32_t part, const char *key, uint64_t key_len,
                           cn_value_reader *out, cn_error *e)
 {
     out->v = 0;
-    if (!slot_get(h.v, CN_KIND_BATCH)) return fail(e, CN_ERR_HANDLE_CLOSED, CN_PHASE_RUNTIME, "batch released");
+    const struct batch *b = slot_get(h.v, CN_KIND_BATCH);
+    if (!b) return fail(e, CN_ERR_HANDLE_CLOSED, CN_PHASE_RUNTIME, "batch released");
     if (element->type != CN_TYPE_NODE && element->type != CN_TYPE_RELATIONSHIP)
         return fail(e, CN_ERR_ARGUMENT, CN_PHASE_RUNTIME, "not an element");
     struct vlist l = {0};
@@ -1406,7 +1448,7 @@ cn_status cn_element_open(cn_batch h, const cn_value *element, uint32_t part, co
     } else {
         return fail(e, CN_ERR_ARGUMENT, CN_PHASE_RUNTIME, "bad part");
     }
-    cn_status s = reader_new(&l, out);
+    cn_status s = reader_new(b, &l, out);
     vlist_free(&l);
     return s;
 }
@@ -1430,7 +1472,7 @@ cn_status cn_commit(cn_conn h, cn_commit_info *info, cn_error *e)
     if (!c) return fail(e, CN_ERR_HANDLE_CLOSED, CN_PHASE_COMMIT, "connection closed");
     if (!c->in_txn) return fail(e, CN_ERR_MISUSE, CN_PHASE_COMMIT, "no transaction is open");
     call_begin(c);
-    if (c->slow_commit) (void)conn_wait(c, 300, false, e);
+    if (c->slow_commit) (void)conn_wait(c, false, e);
     call_end(c);
     c->in_txn = false;
     if (c->commit_unknown) {
@@ -1472,14 +1514,14 @@ cn_status cn_rollback(cn_conn h)
 cn_status cn_txn_token(cn_conn h, uint8_t token[32])
 {
     GET(struct conn, CN_KIND_CONN, h);
-    // As the engine: a transaction has a token from its first write.
+    // As the engine: a transaction has a token from its first write onwards.
     if (!obj->in_txn || !obj->wrote) return CN_ERR_MISUSE;
     memcpy(token, obj->token, 32);
     return CN_OK;
 }
 
-/* Arrow: int64 and string columns only; with REFERENCE a string column is the struct {value, handle, length}, its
- * values all inline. */
+/* Arrow: int64 and string columns only. With REFERENCE, a string column is the struct {value, handle, length}, and all
+ * its values are inline. */
 struct arrow_stream {
     struct result *r;
     uint32_t ncols;
@@ -1522,7 +1564,9 @@ static int stream_schema(struct ArrowArrayStream *st, struct ArrowSchema *out)
     for (uint32_t i = 0; i < a->ncols; i++) {
         const bool ref = a->types[i] == CN_TYPE_STRING && a->large_values == CN_ARROW_REFERENCE;
         blk->ptrs[i] = &blk->child[i];
-        blk->child[i] = (struct ArrowSchema){.format = a->types[i] == CN_TYPE_INT64 ? "l" : ref ? "+s" : "U",
+        blk->child[i] = (struct ArrowSchema){.format = a->types[i] == CN_TYPE_INT64 ? "l"
+                                                       : ref                        ? "+s"
+                                                                                    : "U",
                                              .name = a->r->col[i],
                                              .flags = ARROW_FLAG_NULLABLE,
                                              .n_children = ref ? 3 : 0,
@@ -1562,7 +1606,7 @@ static void array_release(struct ArrowArray *arr)
     atomic_fetch_sub_explicit(&g_arrow_live, 1, memory_order_relaxed);
 }
 
-/* Children are moved out by importers and released on their own; their memory belongs to the parent. */
+/* Importers move the children out and release them on their own. Their memory belongs to the parent. */
 static void child_release(struct ArrowArray *arr)
 {
     arr->release = nullptr;
@@ -1610,7 +1654,7 @@ static int stream_next(struct ArrowArrayStream *st, struct ArrowArray *out)
         p->child[c] = (struct ArrowArray){
             .length = b->nrows, .n_buffers = str ? 3 : 2, .buffers = p->buffers[c], .release = child_release};
         if (str && a->large_values == CN_ARROW_REFERENCE) {
-            // Every value fits: the handle column is all null, the length column the byte lengths.
+            // Every value fits, so the handle column is all null and the length column holds the byte lengths.
             uint8_t *none = stub_alloc((size_t)b->nrows / 8 + 1 + (size_t)b->nrows * 8);
             int64_t *lengths = stub_alloc((size_t)b->nrows * 8 + 8);
             for (uint32_t row = 0; row < b->nrows; row++) lengths[row] = data[row + 1] - data[row];

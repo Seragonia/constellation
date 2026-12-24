@@ -1,8 +1,8 @@
 #include "exec_internal.h"
 
-/* GraphQL's paging calls. A cursor is the base64 of a list of an item's sort key values, the element id last, as the
- * list's body (count, byte length, items); graphql_after keeps the rows that sort strictly after it, by the keys the
- * Sort operator builds, so the two never disagree. */
+/* GraphQL's paging calls. A cursor is the base64 of a list of an item's sort key values, with the element id last, in
+ * the form of the list's body (count, byte length, items). graphql_after keeps the rows that sort strictly after it, by
+ * the keys that the Sort operator builds, so the two never disagree. */
 
 enum : uint32_t {
     GQ = 1u << 6, /* CN_LANG_GRAPHQL */
@@ -11,7 +11,7 @@ enum : uint32_t {
 
 static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/* Base64 of bytes in pieces, into a string result. */
+/* Base64 of bytes that arrive in pieces, written into a string result. */
 struct b64_out {
     struct fn_out *out;
     uint8_t pending[3];
@@ -81,7 +81,7 @@ static cn_status fn_graphql_cursor(struct exec_ctx *ctx, const val_ref *args, ui
     return status;
 }
 
-/* Decoded cursor bytes: the count and byte length lead, then the items go into a list result. */
+/* Decoded cursor bytes: the count and byte length come first, then the items go into a list result. */
 struct cursor_in {
     struct fn_out *list;
     uint64_t heads[2], body;
@@ -109,7 +109,7 @@ static int b64_value(uint8_t chr)
     return found == nullptr ? -1 : (int)(found - alphabet);
 }
 
-/* The cursor text decoded into a list; CN_ERR_ARGUMENT for text no cursor call writes. */
+/* Decodes the cursor text into a list; CN_ERR_ARGUMENT for text that no cursor call writes. */
 static cn_status cursor_decode(struct exec_ctx *ctx, const struct fn_text *text, val_ref *list)
 {
     struct fn_out out;
@@ -140,49 +140,32 @@ static cn_status cursor_decode(struct exec_ctx *ctx, const struct fn_text *text,
     return status;
 }
 
-/* A sort key into a fixed buffer; past it the key is longer than any sorter takes. */
-struct key_buf {
-    struct val_sink base;
-    uint8_t *bytes;
-    uint32_t len, cap;
-};
-
-static cn_status key_buf_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
+/* The order of left against right as the Sort operator would put them under mode, descending included: the cursor's
+ * key is kept as the sorter keeps a long key, and the row's is compared with it as it is made. */
+static cn_status key_order(struct exec_ctx *ctx, struct exec_long_key *kept, uint8_t mode, const val_ref *left,
+                           const val_ref *right, bool descending, int *ord)
 {
-    struct key_buf *key = (struct key_buf *)(void *)sink;
-    if (n > key->cap - key->len) return CN_ERR_UNSUPPORTED;
-    memcpy(key->bytes + key->len, bytes, n);
-    key->len += n;
-    return CN_OK;
-}
-
-/* The order of left against right as the Sort operator would put them under mode, descending included. */
-static cn_status key_order(struct exec_ctx *ctx, uint8_t *room, uint8_t mode, const val_ref *left, const val_ref *right,
-                           bool descending, int *ord)
-{
-    struct key_buf keys[2] = {{{key_buf_write}, room, 0, EXEC_KEY_WINDOW},
-                              {{key_buf_write}, room + EXEC_KEY_WINDOW, 0, EXEC_KEY_WINDOW}};
-    cn_status status = val_key(left, mode, ctx->run.pool, &keys[0].base);
-    if (status == CN_OK) status = val_key(right, mode, ctx->run.pool, &keys[1].base);
-    if (status == CN_ERR_UNSUPPORTED)
-        return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0, "sort key longer than 32,000 bytes");
-    CN_TRY(status);
-    uint32_t common = keys[0].len < keys[1].len ? keys[0].len : keys[1].len;
-    *ord = common > 0 ? memcmp(keys[0].bytes, keys[1].bytes, common) : 0;
-    if (*ord == 0) *ord = keys[0].len < keys[1].len ? -1 : keys[0].len > keys[1].len;
+    struct exec_key_sink store = {{exec_long_key_store}, kept, 0, 0};
+    struct exec_key_sink cmp = {{exec_long_key_compare}, kept, 0, 0};
+    exec_long_key_reset(kept);
+    CN_TRY(val_key(right, mode, ctx->run.pool, &store.base));
+    CN_TRY(exec_long_key_seal(kept));
+    CN_TRY(val_key(left, mode, ctx->run.pool, &cmp.base));
+    *ord = exec_long_key_sign(&cmp);
     if (descending) *ord = -*ord;
     return CN_OK;
 }
 
-static_assert(2 * EXEC_KEY_WINDOW <= MEM_SLAB_BYTES);
+static_assert(sizeof(struct exec_long_key) <= MEM_SLAB_BYTES);
 
-/* graphql_after(cursor, key, descending, ...): whether the row's keys sort strictly after the cursor's. */
+/* graphql_after(cursor, key, descending, ...): whether row's keys sort strictly after cursor's; every row's do after a
+ * null cursor. */
 static cn_status fn_graphql_after(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
 {
     struct fn_text text;
     val_ref cursor;
     if (fn_is_null(&args[0])) {
-        *out = (val_ref){.tag = FMT_TAG_NULL};
+        *out = (val_ref){.tag = FMT_TAG_TRUE};
         return CN_OK;
     }
     if (fn_tag(&args[0]) != FMT_TAG_STRING || n % 2 == 0) return fn_type_error(ctx);
@@ -198,7 +181,13 @@ static cn_status fn_graphql_after(struct exec_ctx *ctx, const val_ref *args, uin
     status = plan_sem_get(ctx->arena, &sem);
     if (status == CN_OK) status = mem_slab_get(ctx->run.runtime, ctx->run.account, &room);
     bool have_room = status == CN_OK;
-    if (status == CN_OK) status = fn_iter_open(&iter, ctx, &cursor);
+    struct exec_long_key *kept = room.ptr;
+    if (have_room) {
+        kept->run = &ctx->run;
+        kept->tail_open = 0;
+        kept->len = 0;
+        status = fn_iter_open(&iter, ctx, &cursor);
+    }
     if (status == CN_OK && iter.count != (n - 1) / 2) status = fn_value_error(ctx);
     for (uint32_t i = 1; status == CN_OK && ord == 0 && i < n; i += 2) {
         item.tag = FMT_TAG_NULL;
@@ -206,12 +195,13 @@ static cn_status fn_graphql_after(struct exec_ctx *ctx, const val_ref *args, uin
         if (status == CN_ERR_INTERNAL || status == CN_ERR_CORRUPT_TEMP || status == CN_EOF)
             status = fn_value_error(ctx); /* items no cursor call writes */
         if (status == CN_OK)
-            status = key_order(ctx, room.ptr, sem.cmp_mode != 0 ? sem.cmp_mode : VAL_CMP_CYPHER, &args[i], &item,
+            status = key_order(ctx, kept, sem.cmp_mode != 0 ? sem.cmp_mode : VAL_CMP_CYPHER, &args[i], &item,
                                args[i + 1].tag == FMT_TAG_TRUE, &ord);
         if (item.tag == FMT_TAG_LOB_REF) /* a long item read out of a large cursor */
             exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)item.u.raw);
     }
     if (have_room) {
+        exec_long_key_reset(kept);
         fn_iter_close(&iter);
         mem_slab_put(ctx->run.runtime, ctx->run.account, room);
     }
@@ -222,7 +212,7 @@ static cn_status fn_graphql_after(struct exec_ctx *ctx, const val_ref *args, uin
 
 #define ROW(fname, fn, low, high, result)                                                                              \
     {.name = (fname),                                                                                                  \
-     .impl = (const void *)(uintptr_t)(fn), /* NOLINT(performance-no-int-to-ptr): a function pointer by contract */    \
+     .impl = (const void *)(uintptr_t)(fn),                                                                            \
      .name_len = sizeof(fname) - 1,                                                                                    \
      .langs = GQ,                                                                                                      \
      .arg_types = {PLAN_TYPE_ANY_TAGS},                                                                                \
@@ -231,12 +221,12 @@ static cn_status fn_graphql_after(struct exec_ctx *ctx, const val_ref *args, uin
      .argc_max = (high),                                                                                               \
      .kind = FUNC_SCALAR,                                                                                              \
      .error_rule = FUNC_ERR_ON_ARGUMENT,                                                                               \
-     .flags = FUNC_DETERMINISTIC | FUNC_FOLDABLE}
+     .flags = FUNC_DETERMINISTIC}
 
 static const struct func_entry rows[] = {
     ROW("graphql_cursor", fn_graphql_cursor, 1, UINT16_MAX, 1u << FMT_TAG_STRING),
-    ROW("graphql_after", fn_graphql_after, 3, UINT16_MAX,
-        1u << FMT_TAG_TRUE | 1u << FMT_TAG_FALSE | 1u << FMT_TAG_NULL),
+    ROW("graphql_after", fn_graphql_after, 3, UINT16_MAX, 1u << FMT_TAG_TRUE | 1u << FMT_TAG_FALSE),
+    ROW("id:given", fn_id_given, 1, 1, PLAN_TYPE_ANY_TAGS),
 };
 
 const struct func_entry *exec_fn_graphql_rows(uint32_t *n)

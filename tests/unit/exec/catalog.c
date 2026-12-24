@@ -106,7 +106,7 @@ static void add_named_quads(void)
     sd_quad_add(GRAPH, 2, 3, 6, 9);
 }
 
-/* Whether every quad is in the default graph (name 0), or else every named graph's row is dropped. */
+/* Whether every quad is in the default graph (name 0). */
 static bool only_default(void)
 {
     for (uint32_t i = 0; i < store_dbl.n_quads; i++)
@@ -121,8 +121,9 @@ static bool named_rows(uint32_t flags)
     return true;
 }
 
-/* CLEAR NAMED empties the three named graphs and keeps their rows and the default graph; DROP ALL then drops them and
- * clears the default graph. Zero named graphs: CLEAR NAMED does nothing, DROP ALL clears the default graph only. */
+/* CLEAR NAMED empties the three named graphs and keeps their rows and the default graph. DROP ALL then drops them and
+ * clears the default graph. With zero named graphs, CLEAR NAMED does nothing and DROP ALL clears only the default
+ * graph. */
 static void walks(bool wait, int *failed)
 {
     sd_reset();
@@ -181,8 +182,8 @@ static void schema(bool wait, int *failed)
     CN_CHECK(exec_test_close(&fixture));
 }
 
-/* SHOW is refused by name; an index or constraint operation whose arguments do not fit its layout (12-plan.md) is a
- * malformed plan. Builds and drops run in u_api_engine_schema, over the real store. */
+/* An index or constraint operation that does not fit its layout (12-plan.md) is a malformed
+ * plan. Builds and drops are run in u_api_engine_schema over the real store. */
 static void refused(int *failed)
 {
     sd_reset();
@@ -193,8 +194,6 @@ static void refused(int *failed)
     char text[64];
     for (uint32_t i = 0; i < sizeof ops / sizeof ops[0]; i++)
         CN_CHECK(run_catalog(ops[i], nullptr, 0, 1, text, sizeof text) == CN_ERR_INTERNAL);
-    CN_CHECK(run_catalog(PLAN_CATALOG_SHOW, nullptr, 0, 1, text, sizeof text) == CN_ERR_UNSUPPORTED);
-    CN_CHECK(strstr(fixture.base.error.message, "SHOW") != nullptr);
     CN_CHECK(exec_test_close(&fixture));
 }
 

@@ -1,4 +1,4 @@
-/* The shared conformance table against os_sim, each row on a fresh machine. */
+/* The shared conformance table against os_sim, with a fresh machine for each row. */
 #include "sim_test.h"
 
 #include "os_cases.h"
@@ -11,7 +11,7 @@ static bool os_case_simulated(void)
 static void os_case_parent(uint32_t row, char parent[OS_CASE_PATH])
 {
     os_sim_reset(row + 1);
-    // A disk far smaller than the largest file, like the real test machine's.
+    // A disk far smaller than the largest file, like that of the real test machine.
     os_sim_disk_limit((uint64_t)1 << 40);
     snprintf(parent, OS_CASE_PATH, "C:\\");
 }

@@ -1,5 +1,5 @@
-/* libFuzzer: CSV records under the dialect the first byte picks; records found in any cut of the input are the same,
- * unescaping never yields more content than it read, and a record fed in pieces gives the same fields. */
+/* libFuzzer: CSV records under the dialect that the first byte picks. Records found in any cut of the input are the
+ * same, unescaping never yields more content than it read, and a record fed in pieces gives the same fields. */
 #include "io_csv.h"
 
 #include <string.h>
@@ -57,7 +57,7 @@ static cn_status fed_end(void *, uint32_t decoded_len, bool quoted)
     return CN_OK;
 }
 
-/* The record at bytes fed in pieces of the sizes its own bytes pick; what it found and how far it went. */
+/* The record at bytes, fed in pieces whose sizes its own bytes pick. Gives what it found and how far it went. */
 static uint8_t feed_record(const struct io_csv_dialect *dialect, const uint8_t *bytes, uint32_t n, uint32_t *taken)
 {
     struct io_csv_stream stream = {0};
@@ -78,7 +78,7 @@ static uint8_t feed_record(const struct io_csv_dialect *dialect, const uint8_t *
             return found;
         }
         CN_ASSERT(off + give - used < n);
-        // A CR left at the end needs its follower in the next piece.
+        // A CR left at the end needs the byte that follows it in the next piece.
         want = 1 + bytes[off - (off > 0 ? 1 : 0)] % 9;
         if (want <= give - used) want = give - used + 1;
     }
@@ -109,7 +109,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         if (found == IO_CSV_BAD) break;
         CN_ASSERT(taken == len);
         CN_ASSERT(len > 0);
-        // A cut inside the record asks for more, never finds a shorter record.
+        // A cut inside the record asks for more and never finds a shorter record.
         uint32_t shorter = 0;
         if (len > 1) {
             uint8_t cut = io_csv_find(&dialect, bytes + pos, len - 1, false, &shorter, &reason);

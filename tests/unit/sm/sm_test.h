@@ -1,5 +1,5 @@
 /* Helpers for the sm tests, on the real OS and on os_sim: a space map over the buf test pool, edits run whole, a
- * release done by hand, and a walk that checks the map against a model of the pages the test owns. */
+ * release done by hand, and a walk that checks the map against a model of the pages that the test owns. */
 #ifndef CN_SM_TEST_H
 #define CN_SM_TEST_H
 
@@ -15,7 +15,7 @@ struct sm_test {
     struct fmt_root root;
     struct sm *sm;
     struct sm_edit edit;
-    CRITICAL_SECTION model; /* the model, when tasks share it */
+    atomic_flag model; /* held over the model, when tasks share it */
     /* the model: pages the test allocated, and freed runs not yet released */
     uint8_t owned[SM_TEST_PAGES_MAX / 8];
     uint32_t n_runs;
@@ -26,6 +26,16 @@ struct sm_test {
     uint64_t walk_free;
     uint64_t walk_pages;
 };
+
+static inline void sm_test_lock(struct sm_test *test)
+{
+    while (atomic_flag_test_and_set_explicit(&test->model, memory_order_acquire)) cn_test_yield();
+}
+
+static inline void sm_test_unlock(struct sm_test *test)
+{
+    atomic_flag_clear_explicit(&test->model, memory_order_release);
+}
 
 static inline bool sm_test_bit(const uint8_t *bits, uint64_t page)
 {
@@ -42,7 +52,7 @@ static inline void sm_test_put(uint8_t *bits, uint64_t page, bool set)
 static inline cn_status sm_test_start(struct sm_test *test, uint32_t n_workers, uint64_t max_file_bytes)
 {
     memset(test, 0, sizeof *test);
-    InitializeCriticalSection(&test->model);
+    atomic_flag_clear(&test->model);
     setvbuf(stdout, nullptr, _IONBF, 0);
     CN_TRY(buf_test_start(&test->base, n_workers, 64ull << 20));
     if (!buf_test_file_open(&test->base, &test->file, "sm", false, BUF_TEST_SEED)) return CN_ERR_IO;
@@ -63,27 +73,26 @@ static inline void sm_test_stop(struct sm_test *test)
     if (test->file.file != nullptr) (void)buf_test_run(&test->base, 1, sm_test_discard_body, test);
     buf_test_file_close(&test->file);
     buf_test_stop(&test->base);
-    DeleteCriticalSection(&test->model);
 }
 
-/* Pages an edit reserves beside its own: the copies of the allocation path and of a target path. */
+/* The pages that an edit reserves beside its own: the copies of the allocation path and of a target path. */
 static inline uint32_t sm_test_extra(const struct sm_test *test)
 {
     return 2u * (test->sm->height + 1u);
 }
 
-/* Moves the edit's pending frees into the model, freed in the current epoch. */
+/* Moves the pending frees of the edit into the model, freed in the current epoch. */
 static inline void sm_test_take_frees(struct sm_test *test, struct sm_edit *edit)
 {
     struct fmt_freed_row row;
     uint64_t epoch = buf_epoch(test->base.pool, test->file.slot);
-    EnterCriticalSection(&test->model);
+    sm_test_lock(test);
     while (sm_pending_take(edit, &row, 1) == 1) {
         CN_ASSERT(test->n_runs < SM_TEST_RUNS_MAX);
         test->freed_epoch[test->n_runs] = epoch;
         test->runs[test->n_runs++] = row;
     }
-    LeaveCriticalSection(&test->model);
+    sm_test_unlock(test);
 }
 
 /* Worker: one edit that allocates n pages near hint into the model. */
@@ -94,10 +103,10 @@ static inline cn_status sm_test_alloc_in(struct sm_test *test, struct sm_edit *e
     cn_status status = sm_reserve_pages(test->sm, edit, n + sm_test_extra(test), cls);
     for (uint32_t i = 0; status == CN_OK && i < n; i++) {
         uint64_t page = sm_alloc(test->sm, edit, hint);
-        EnterCriticalSection(&test->model);
+        sm_test_lock(test);
         CN_ASSERT(!sm_test_bit(test->owned, page));
         sm_test_put(test->owned, page, true);
-        LeaveCriticalSection(&test->model);
+        sm_test_unlock(test);
         if (pages != nullptr) pages[i] = page;
     }
     sm_test_take_frees(test, edit);
@@ -114,12 +123,12 @@ static inline cn_status sm_test_alloc(struct sm_test *test, uint32_t n, enum sm_
 /* Frees n owned pages from first, pending in a fresh edit that reserves nothing. */
 static inline void sm_test_free_in(struct sm_test *test, struct sm_edit *edit, uint64_t first, uint64_t n)
 {
-    EnterCriticalSection(&test->model);
+    sm_test_lock(test);
     for (uint64_t page = first; page < first + n; page++) {
         CN_ASSERT(sm_test_bit(test->owned, page));
         sm_test_put(test->owned, page, false);
     }
-    LeaveCriticalSection(&test->model);
+    sm_test_unlock(test);
     memset(edit, 0, sizeof *edit);
     edit->map = test->sm;
     sm_free(edit, first, n, buf_epoch(test->base.pool, test->file.slot));
@@ -181,9 +190,8 @@ static inline uint32_t sm_test_u32(const uint8_t *ptr)
     return (uint32_t)ptr[0] | (uint32_t)ptr[1] << 8 | (uint32_t)ptr[2] << 16 | (uint32_t)ptr[3] << 24;
 }
 
-/* Walks one map page: records it, checks each hint against what lies below, returns the most free pages of a leaf
- * under it. False on any broken rule. */
-// NOLINTNEXTLINE(misc-no-recursion): one call per map level
+/* Walks one map page: records it, checks each hint against what lies below, and returns the most free pages of a leaf
+ * under it. False if any rule is broken. */
 static inline bool sm_test_walk_page(struct sm_test *test, fmt_pref pref, uint32_t depth, uint32_t height,
                                      uint32_t *most)
 {
@@ -218,8 +226,8 @@ static inline bool sm_test_walk_page(struct sm_test *test, fmt_pref pref, uint32
     return ok;
 }
 
-/* Worker: the map against the model. Every page below the file is allocated exactly when the test owns it, a run
- * holds it, the map is made of it, or it lies below first_page; free counts and hints agree. */
+/* Worker: the map against the model. Every page below the file is allocated exactly when the test owns it, a run holds
+ * it, the map is made of it, or it lies below first_page. Free counts and hints agree. */
 static inline bool sm_test_check(struct sm_test *test)
 {
     struct sm *map = test->sm;
@@ -236,7 +244,7 @@ static inline bool sm_test_check(struct sm_test *test)
             if (sm_test_bit(test->owned, pg) || sm_test_bit(test->map_pages, pg) || sm_test_bit(held, pg)) return false;
             sm_test_put(held, pg, true);
         }
-    // Leaves are read again by page id: the walk recorded them, in order of their ranges.
+    // The leaves are read again by page id: the walk recorded them, in the order of their ranges.
     uint64_t leaves = (map->file_pages - 1) / FMT_SM_LEAF_PAGES + 1;
     for (uint64_t leaf_no = 0; leaf_no < leaves; leaf_no++) {
         struct {

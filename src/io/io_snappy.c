@@ -6,7 +6,7 @@ static uint32_t min_u32(uint64_t left, uint64_t right)
     return (uint32_t)(left < right ? left : right);
 }
 
-/* Bytes after the tag byte that the element needs. */
+/* The number of bytes that the element needs after its tag byte. */
 static uint8_t snappy_extra(uint8_t tag)
 {
     switch (tag & 3) {
@@ -21,8 +21,7 @@ static uint8_t snappy_extra(uint8_t tag)
 static cn_status snappy_element(struct io_codec_state *codec, struct io_snappy_dec *dec)
 {
     uint8_t tag = dec->pending[0];
-    uint64_t extra = 0;
-    for (uint8_t i = 0; i < dec->pending_need; i++) extra |= (uint64_t)dec->pending[1 + i] << (8 * i);
+    const uint64_t extra = base_le_n(dec->pending + 1, dec->pending_need);
     uint64_t length = 0;
     uint64_t distance = 0;
     switch (tag & 3) {
@@ -75,7 +74,7 @@ cn_status io_snappy_decode(struct io_codec_state *codec, cn_slice input, bool in
             uint8_t byte = input.ptr[used++];
             codec->consumed++;
             if (dec->shift == 28 && byte > 15) return io_codec_corrupt(codec, "snappy length preamble above 2^32");
-            // copy_distance holds the preamble's value while it is read.
+            // copy_distance holds the value of the preamble while it is read.
             dec->copy_distance |= (uint64_t)(byte & 0x7F) << dec->shift;
             dec->shift = (uint8_t)(dec->shift + 7);
             if (byte < 0x80) {
@@ -130,11 +129,6 @@ void io_snappy_encode_close(struct io_codec_state *codec)
     *enc = (struct io_snappy_enc){0};
 }
 
-static uint32_t snappy_load32(const uint8_t *bytes)
-{
-    return (uint32_t)bytes[0] | (uint32_t)bytes[1] << 8 | (uint32_t)bytes[2] << 16 | (uint32_t)bytes[3] << 24;
-}
-
 static uint8_t *snappy_literal(uint8_t *cursor, const uint8_t *src, uint32_t n)
 {
     uint32_t code = n - 1;
@@ -179,11 +173,11 @@ static void snappy_compress_block(struct io_snappy_enc *enc)
     uint32_t len = enc->block_len;
     uint32_t literal = 0;
     for (uint32_t ip = 0; len >= 4 && ip <= len - 4;) {
-        uint32_t word = snappy_load32(block + ip);
+        uint32_t word = base_le32(block + ip);
         uint32_t slot = (word * 0x1E35A7BDu) >> (32 - SNAPPY_HASH_BITS);
         uint32_t candidate = table[slot];
         table[slot] = (uint16_t)ip;
-        if (candidate >= ip || snappy_load32(block + candidate) != word) {
+        if (candidate >= ip || base_le32(block + candidate) != word) {
             ip++;
             continue;
         }

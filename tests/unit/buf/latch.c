@@ -1,7 +1,7 @@
-/* Frame latches through buf: exclusion between modes and ranks by page type. */
+/* Frame latches through buf: exclusion between modes, and ranks by page type. */
 #include "latch_test.h"
 
-/* Task 0 holds the page shared, then exclusive; task 1 shares it at once, then waits for the exclusive holder. */
+/* Task 0 holds the page shared, then exclusive. Task 1 shares it at once, then waits for the exclusive holder. */
 static void latch_body(void *arg, uint32_t index, int *failed)
 {
     struct latch_run *run = arg;
@@ -10,21 +10,21 @@ static void latch_body(void *arg, uint32_t index, int *failed)
     if (index == 0) {
         CN_CHECK(buf_test_fix(test, &run->db, 1, 0, BUF_SHARED, &frame) == CN_OK);
         atomic_store_explicit(&run->step, 1, memory_order_release);
-        CN_CHECK(latch_reach(run, 2));
+        latch_reach(run, 2);
         buf_unfix(test->pool, frame, BUF_SHARED);
         CN_CHECK(buf_test_fix(test, &run->db, 1, 0, BUF_EXCLUSIVE, &frame) == CN_OK);
         atomic_store_explicit(&run->step, 3, memory_order_release);
-        CN_CHECK(latch_reach(run, 4));
+        latch_reach(run, 4);
         latch_spin(20000000);
         CN_CHECK(atomic_load_explicit(&run->inside, memory_order_acquire) == 0);
         buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
         return;
     }
-    CN_CHECK(latch_reach(run, 1));
+    latch_reach(run, 1);
     CN_CHECK(buf_test_fix(test, &run->db, 1, 0, BUF_SHARED, &frame) == CN_OK);
     buf_unfix(test->pool, frame, BUF_SHARED);
     atomic_store_explicit(&run->step, 2, memory_order_release);
-    CN_CHECK(latch_reach(run, 3));
+    latch_reach(run, 3);
     atomic_store_explicit(&run->step, 4, memory_order_release);
     CN_CHECK(buf_test_fix(test, &run->db, 1, 0, BUF_PIN, &frame) == CN_OK);
     buf_latch(test->pool, frame, BUF_SHARED);
@@ -32,7 +32,7 @@ static void latch_body(void *arg, uint32_t index, int *failed)
     buf_unfix(test->pool, frame, BUF_SHARED);
 }
 
-/* A space-map page ranks above tree pages: latched under a tree page, never the reverse. */
+/* A space-map page ranks above tree pages: it is latched under a tree page, never the reverse. */
 static void latch_rank_body(void *arg, uint32_t, int *failed)
 {
     struct latch_run *run = arg;

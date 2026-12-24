@@ -1,6 +1,6 @@
-/* c_gremlin_grammar_cov: every method production's accepted statement passes the check phase through that production,
- * or through an earlier form of the same method that takes the same arguments; its rejected one fails with a syntax
- * error. */
+/* c_gremlin_grammar_cov: the accepted statement of every method production passes the check phase through that
+ * production, or through an earlier form of the same method that takes the same arguments. Its rejected statement fails
+ * with a syntax error. */
 #include "gremlin_test.h"
 
 static void grammar_cov_body(void *arg, uint32_t, int *failed)

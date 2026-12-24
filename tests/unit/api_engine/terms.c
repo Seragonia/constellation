@@ -38,12 +38,12 @@ static bool literal_is(const cn_value *value, const char *lexical, const char *d
            same(value->u.term.lang, value->u.term.lang_len, lang) && value->u.term.direction == CN_RDF_DIR_NONE;
 }
 
-/* Quads written before and after a reopen, the second batch naming a datatype the first did not: every term reads
- * with its parts, twice from the same cell, through a reader, and as text. */
+/* Quads written before and after a reopen, where the second batch names a datatype that the first did not. Every term
+ * reads with its parts: twice from the same cell, through a reader, and as text. */
 CN_TEST(u_api_engine_rdf_values)
 {
     static const char LANG_STRING[] = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -53,13 +53,15 @@ CN_TEST(u_api_engine_rdf_values)
     uint32_t rows = 0;
     scratch_path(path, sizeof path, "rdf_values");
     CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
-    CN_CHECK(run_sparql(conn, "INSERT DATA { <http://a> <http://p1> \"12.50\"^^<http://www.w3.org/2001/XMLSchema#decimal> "
-                              ". <http://a> <http://p2> \"x\"^^<http://t/y> . <http://a> <http://p3> \"hi\"@en . "
-                              "<http://a> <http://p4> _:b1 }"));
+    CN_CHECK(run_sparql(conn,
+                        "INSERT DATA { <http://a> <http://p1> \"12.50\"^^<http://www.w3.org/2001/XMLSchema#decimal> "
+                        ". <http://a> <http://p2> \"x\"^^<http://t/y> . <http://a> <http://p3> \"hi\"@en . "
+                        "<http://a> <http://p4> _:b1 }"));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
     CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
-    CN_CHECK(run_sparql(conn, "INSERT DATA { <http://a> <http://p5> \"-0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal> "
-                              ". <http://a> <http://p6> \"z\\\"q\"^^<http://t/w> }"));
+    CN_CHECK(run_sparql(conn,
+                        "INSERT DATA { <http://a> <http://p5> \"-0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal> "
+                        ". <http://a> <http://p6> \"z\\\"q\"^^<http://t/w> }"));
     const char *select = "SELECT ?o WHERE { <http://a> ?p ?o } ORDER BY ?p";
     CN_CHECK(cn_prepare(conn, CN_LANG_SPARQL, select, strlen(select), 0, &stmt, nullptr) == CN_OK);
     CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK && cn_result_next(result, &batch, nullptr) == CN_OK);
@@ -93,14 +95,14 @@ CN_TEST(u_api_engine_rdf_values)
     }
     CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
 
-    // Host decimals as text: plain down to an adjusted exponent of -6, else scientific.
+    // Host decimals as text: plain down to an adjusted exponent of -6, otherwise scientific.
     const struct {
         const char *digits;
         int64_t scale;
         uint8_t negative;
         const char *text;
-    } cases[] = {{"5", 6, 0, "0.000005"},  {"5", 7, 0, "5E-7"},      {"12", -3, 0, "1.2E+4"}, {"0", 2, 0, "0.00"},
-                 {"123", 0, 1, "-123"},     {"123", 5, 0, "0.00123"}, {"0", -2, 0, "0E+2"}};
+    } cases[] = {{"5", 6, 0, "0.000005"}, {"5", 7, 0, "5E-7"},      {"12", -3, 0, "1.2E+4"}, {"0", 2, 0, "0.00"},
+                 {"123", 0, 1, "-123"},   {"123", 5, 0, "0.00123"}, {"0", -2, 0, "0E+2"}};
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         value = (cn_value){.type = CN_TYPE_DECIMAL};
         value.u.decimal.digits = cases[i].digits;
@@ -116,7 +118,7 @@ CN_TEST(u_api_engine_rdf_values)
     uint8_t done = 0;
     CN_CHECK(cn_value_text(&value, CN_TEXT_PLAIN, 0, buf, sizeof buf, &n, &done) == CN_ERR_ARGUMENT);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }
 
 static cn_value host_decimal(const char *digits, int64_t scale, uint8_t negative)
@@ -130,11 +132,11 @@ static cn_value host_decimal(const char *digits, int64_t scale, uint8_t negative
 }
 
 /* Decimals, vectors and blank nodes bound by cn_bind_value and by a value writer come back as cn_batch_value gives
- * them; a digit string with a leading zero, a nonzero pad and a literal with both a datatype and a language are
+ * them. A digit string with a leading zero, a nonzero pad, and a literal with both a datatype and a language are
  * refused. */
 CN_TEST(u_api_engine_bind_terms)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -162,8 +164,9 @@ CN_TEST(u_api_engine_bind_terms)
     CN_CHECK(cn_bind_value(stmt, "b", 1, &blank) == CN_OK);
     CN_CHECK(cn_bind_value_begin(stmt, "l", 1, &writer) == CN_OK);
     cn_value small = host_decimal("5", 1, 0);
-    CN_CHECK(cn_value_writer_begin(writer, CN_VE_LIST_BEGIN) == CN_OK && cn_value_writer_scalar(writer, &small) == CN_OK &&
-             cn_value_writer_scalar(writer, &vector) == CN_OK && cn_value_writer_end(writer) == CN_OK);
+    CN_CHECK(cn_value_writer_begin(writer, CN_VE_LIST_BEGIN) == CN_OK &&
+             cn_value_writer_scalar(writer, &small) == CN_OK && cn_value_writer_scalar(writer, &vector) == CN_OK &&
+             cn_value_writer_end(writer) == CN_OK);
 
     cn_value zone = {.type = CN_TYPE_DATETIME, .u.temporal = {.zone = "Bad/Zone", .zone_len = 8}};
     CN_CHECK(cn_bind_value(stmt, "d", 1, &zone) == CN_ERR_UNKNOWN_ZONE);
@@ -204,15 +207,15 @@ CN_TEST(u_api_engine_bind_terms)
     CN_CHECK(cn_value_reader_close(reader) == CN_OK);
     CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }
 
-/* A bound list holding a 2,000-byte string, read back as cell and through a value reader, the long item through its
- * lob. */
+/* A bound list that holds a 2,000-byte string, read back as a cell and through a value reader, with the long item read
+ * through its lob. */
 CN_TEST(u_api_engine_bind_long_item)
 {
     static char big[2000];
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -231,11 +234,12 @@ CN_TEST(u_api_engine_bind_long_item)
     small.u.bytes.len = 1;
     large.u.bytes.ptr = (const uint8_t *)big;
     large.u.bytes.len = sizeof big;
-    // The long item streams in two pieces, as the bindings write it.
+    // The long item is streamed in two pieces, as the bindings write it.
     large.flags = CN_VALUE_LARGE;
-    CN_CHECK(cn_value_writer_begin(writer, CN_VE_LIST_BEGIN) == CN_OK && cn_value_writer_scalar(writer, &small) == CN_OK &&
-             cn_value_writer_scalar(writer, &large) == CN_OK && cn_value_writer_bytes(writer, big, 1000) == CN_OK &&
-             cn_value_writer_bytes(writer, big + 1000, sizeof big - 1000) == CN_OK && cn_value_writer_end(writer) == CN_OK);
+    CN_CHECK(
+        cn_value_writer_begin(writer, CN_VE_LIST_BEGIN) == CN_OK && cn_value_writer_scalar(writer, &small) == CN_OK &&
+        cn_value_writer_scalar(writer, &large) == CN_OK && cn_value_writer_bytes(writer, big, 1000) == CN_OK &&
+        cn_value_writer_bytes(writer, big + 1000, sizeof big - 1000) == CN_OK && cn_value_writer_end(writer) == CN_OK);
     CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK && cn_result_next(result, &batch, nullptr) == CN_OK);
     CN_CHECK(cn_batch_value(batch, 0, 0, &value) == CN_OK && value.type == CN_TYPE_LIST);
     // Round 0 closes its reader inside the list, right after the item's lob, as a host that stops early does.
@@ -262,13 +266,13 @@ CN_TEST(u_api_engine_bind_long_item)
     }
     CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }
 
-/* An unbound parameter names itself in the error. */
+/* Name parameter unbound itself in error. */
 CN_TEST(u_api_engine_unbound_name)
 {
-    char path[MAX_PATH], name[80];
+    char path[CN_TEST_PATH], name[80];
     uint32_t n = 0;
     cn_db database;
     cn_conn conn;
@@ -291,13 +295,13 @@ CN_TEST(u_api_engine_unbound_name)
     CN_CHECK(cn_error_phase(&err) == CN_PHASE_COMPILE);
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }
 
-/* A syntax error names the token it stopped at and offers the keywords close to it. */
+/* A syntax error names the token at which it stopped and offers the keywords close to it. */
 CN_TEST(u_api_engine_syntax_name)
 {
-    char path[MAX_PATH], name[80];
+    char path[CN_TEST_PATH], name[80];
     uint32_t n = 0;
     cn_db database;
     cn_conn conn;
@@ -311,15 +315,15 @@ CN_TEST(u_api_engine_syntax_name)
     CN_CHECK(cn_error_name(&err, name, sizeof name, &n) == CN_OK && n == 6 && memcmp(name, "RETRUN", 6) == 0);
     CN_CHECK(cn_error_suggestion(&err, 0, name, sizeof name, &n) == CN_OK && n == 6 && memcmp(name, "RETURN", 6) == 0);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }
 
-/* A string of unknown length streamed in pieces: as the parameter itself and as a list item, ended by
+/* A string of unknown length streamed in pieces, as the parameter itself and as a list item, and ended by
  * cn_value_writer_end. */
 CN_TEST(u_api_engine_bind_unknown_length)
 {
     static char big[70000];
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -349,7 +353,7 @@ CN_TEST(u_api_engine_bind_unknown_length)
     CN_CHECK(cn_batch_value(batch, 2, 0, &value) == CN_OK && value.u.i64 == 1);
     CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }
 
 /* The whole lob of a cell or of the reader's item, compared with want. */
@@ -364,11 +368,11 @@ static bool lob_is(cn_lob lob, const char *want, uint64_t len)
     return cn_lob_close(lob) == CN_OK && ok;
 }
 
-/* A decimal and a vector past an inline value bind through cn_bind_value and a value writer; the decimal's lob is its
- * text, plain or with an exponent, and the vector's its body. */
+/* A decimal and a vector longer than an inline value bind through cn_bind_value and through a value writer. The
+ * decimal's lob is its text, plain or with an exponent, and the vector's lob is its body. */
 CN_TEST(u_api_engine_bind_large_scalars)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -436,13 +440,13 @@ CN_TEST(u_api_engine_bind_large_scalars)
     CN_CHECK(cn_value_reader_close(reader) == CN_OK);
     CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }
 
-/* An RDF literal past an inline value reads through its lob as its lexical form. */
+/* RDF literals past inline values are read through their lob as lexical form, and so is a bound IRI. */
 CN_TEST(u_api_engine_lob_rdf_literal)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -452,8 +456,8 @@ CN_TEST(u_api_engine_lob_rdf_literal)
     cn_lob lob;
     static char lexical[3000], text[3100];
     memset(lexical, 'k', sizeof lexical);
-    const int len = snprintf(text, sizeof text, "SELECT ?x WHERE { BIND(\"%.*s\"@en AS ?x) }", (int)sizeof lexical,
-                             lexical);
+    const int len =
+        snprintf(text, sizeof text, "SELECT ?x WHERE { BIND(\"%.*s\"@en AS ?x) }", (int)sizeof lexical, lexical);
     scratch_path(path, sizeof path, "lob_rdf_literal");
     CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
     CN_CHECK(cn_prepare(conn, CN_LANG_SPARQL, text, (uint64_t)len, 0, &stmt, nullptr) == CN_OK);
@@ -462,8 +466,20 @@ CN_TEST(u_api_engine_lob_rdf_literal)
              value.flags == CN_VALUE_LARGE);
     CN_CHECK(cn_lob_open(batch, 0, 0, &lob, nullptr) == CN_OK && lob_is(lob, lexical, sizeof lexical));
     CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
+    cn_value iri = {.type = CN_TYPE_RDF_TERM};
+    iri.u.term.kind = CN_RDF_IRI;
+    iri.u.term.lexical = (const uint8_t *)lexical;
+    iri.u.term.lexical_len = sizeof lexical;
+    memcpy(lexical, "http://e/", 9);
+    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, "RETURN $i AS i", 14, 0, &stmt, nullptr) == CN_OK);
+    CN_CHECK(cn_bind_value(stmt, "i", 1, &iri) == CN_OK);
+    CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK && cn_result_next(result, &batch, nullptr) == CN_OK);
+    CN_CHECK(cn_batch_value(batch, 0, 0, &value) == CN_OK && value.type == CN_TYPE_RDF_TERM &&
+             value.flags == CN_VALUE_LARGE && value.u.term.kind == CN_RDF_IRI);
+    CN_CHECK(cn_lob_open(batch, 0, 0, &lob, nullptr) == CN_OK && lob_is(lob, lexical, sizeof lexical));
+    CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }
 
 static bool term_is(const cn_value *value, const char *lexical, const char *datatype, const char *lang)
@@ -474,11 +490,11 @@ static bool term_is(const cn_value *value, const char *lexical, const char *data
            same(value->u.term.lang, value->u.term.lang_len, lang);
 }
 
-/* RDF literals bound by cn_bind_value: a datatype no statement interned yet gets its id when the statement runs, on
- * every execution, and a language-tagged one reads back as rdf:langString. */
+/* RDF literals bound by cn_bind_value: a datatype that no statement has interned yet gets its id when the statement
+ * runs, on every execution. A language-tagged one reads back as rdf:langString. */
 CN_TEST(u_api_engine_bind_literal)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -512,13 +528,13 @@ CN_TEST(u_api_engine_bind_literal)
     }
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }
 
-/* Decimals at scales of ±2^62 bind, come back and print with an exponent. */
+/* Decimals at scales of ±2^62 bind, come back, and print with an exponent. */
 CN_TEST(u_api_engine_decimal_far_scales)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -539,7 +555,7 @@ CN_TEST(u_api_engine_decimal_far_scales)
     CN_CHECK(text_is(&value, CN_TEXT_PLAIN, "-2.5E+4611686018427387905"));
     CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }
 
 static cn_value literal_of(const char *lexical, uint64_t len, const char *datatype, const char *lang)
@@ -614,12 +630,13 @@ static cn_status host_literals(cn_fn_ctx *ctx, const cn_value *args, uint32_t, c
     return write_literals(w, args[0].u.boolean ? MANY_LITERALS : 1);
 }
 
-/* RDF literals written through cn_value_writer, inline and in a value past an inline one, and one bound by
- * cn_bind_value whose lexical form passes an inline value: each run interns the datatypes and reads them back. */
+/* RDF literals written through cn_value_writer, both inline and in a value longer than an inline one, and one bound
+ * by cn_bind_value whose lexical form is longer than an inline value. Each run interns the datatypes and reads them
+ * back. */
 CN_TEST(u_api_engine_literal_writer)
 {
     static char big[5000];
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -632,15 +649,14 @@ CN_TEST(u_api_engine_literal_writer)
     scratch_path(path, sizeof path, "literal_writer");
     CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
     static const char sig[] = "test.terms(many :: BOOLEAN) :: LIST OF ANY";
-    const cn_function_def fn = {.struct_size = sizeof fn, .signature = sig, .signature_len = sizeof sig - 1,
-                                .call = host_literals};
+    const cn_function_def fn = {
+        .struct_size = sizeof fn, .signature = sig, .signature_len = sizeof sig - 1, .call = host_literals};
     CN_CHECK(cn_register_function(database, &fn, nullptr) == CN_OK);
     const char *host = "RETURN test.terms(true) AS a, test.terms(false)[0] AS b";
     CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, host, strlen(host), 0, &stmt, nullptr) == CN_OK);
     CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK && cn_result_next(result, &batch, nullptr) == CN_OK);
     CN_CHECK(literals_read(batch, 0, true));
-    CN_CHECK(cn_batch_value(batch, 1, 0, &value) == CN_OK &&
-             term_is(&value, "v000", "http://example.org/t/even", ""));
+    CN_CHECK(cn_batch_value(batch, 1, 0, &value) == CN_OK && term_is(&value, "v000", "http://example.org/t/even", ""));
     CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
 
     const char *text = "RETURN $m AS m, $l AS l, $g AS g";
@@ -677,5 +693,5 @@ CN_TEST(u_api_engine_literal_writer)
     CN_CHECK(literals_read(batch, 0, false));
     CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }

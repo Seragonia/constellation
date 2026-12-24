@@ -22,17 +22,32 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import tck  # noqa: E402 - the adapter directory is added above
+import tck
 from tck import CaseError, Expectation, HarnessError
 
 TCK_ROOT = next(iter(sorted((tck.ROOT / "downloads" / "opengql-tck-d5f9e882").glob("tck-*/"))), Path("missing"))
 FEATURES = TCK_ROOT / "features"
 PIN_FILES, PIN_DEFINITIONS, PIN_CASES = 13, 91, 205
 CN_LANG_GQL = 2
-# The feature ids the front end refuses (16-languages.md, Refused by feature id).
+# The feature ids that the front end refuses (16-languages.md, Refused by feature id).
 REFUSED = frozenset(
-    {"GC01", "GG02", "GG03", "GG05", "GH02", "GQ02", "GQ11", "GQ24", "GS03", "GS04", "GS05", "GS06", "GS07", "GS08",
-     "GS15"}
+    {
+        "GC01",
+        "GG02",
+        "GG03",
+        "GG05",
+        "GH02",
+        "GQ02",
+        "GQ11",
+        "GQ24",
+        "GS03",
+        "GS04",
+        "GS05",
+        "GS06",
+        "GS07",
+        "GS08",
+        "GS15",
+    }
 )
 # A case the TCK itself marks unfinished.
 TODO_TAG = "Todo"
@@ -43,7 +58,7 @@ READINGS = {
         "three INSERTs of p with labels and properties: a bound variable is not created again, as in openCypher",
     ),
 }
-# Debug.feature repeats Create1 [4] of schemas without its feature id; it is not a case of the suite.
+# Debug.feature repeats Create1 [4] of schemas without its feature id, so it is not a case of the suite.
 SKIPPED_FILES = frozenset({"Debug.feature"})
 EMPTY_STEPS = frozenset({"the omitted graph", "any graph", "an empty catalog", "the empty-person graph"})
 ERROR_STEP = re.compile(r"an exception condition should be raised: (\w{5})")
@@ -86,8 +101,7 @@ def feature_tags(path: Path) -> frozenset[str]:
     return frozenset(tags)
 
 
-def build_case(path: Path, feature: tck.Feature, definition: tck.Definition, steps: list[tck.Step],
-               name: str) -> Case:
+def build_case(path: Path, feature: tck.Feature, definition: tck.Definition, steps: list[tck.Step], name: str) -> Case:
     tags = feature_tags(path) | {tag for text in definition.tags for tag in TAG.findall(text)}
     case = Case(f"{feature.name}: {name}", frozenset(tags))
     where = f"{path}:{definition.line}"
@@ -133,8 +147,12 @@ def expand(path: Path) -> Iterator[Case]:
                 number += 1
                 values = dict(zip(block[0], row, strict=True))
                 steps = [
-                    tck.Step(s.keyword, tck.substitute(s.text, values), tck.substitute(s.doc, values),
-                             [[tck.substitute(cell, values) for cell in line] for line in s.table])
+                    tck.Step(
+                        s.keyword,
+                        tck.substitute(s.text, values),
+                        tck.substitute(s.doc, values),
+                        [[tck.substitute(cell, values) for cell in line] for line in s.table],
+                    )
                     for s in definition.steps
                 ]
                 yield build_case(path, feature, definition, steps, f"{definition.name} #{number}")
@@ -170,13 +188,16 @@ def judge(case: Case, report: dict[str, Any]) -> list[str]:
     return problems
 
 
-# Child: one case, one fresh in-memory database, through the C API.
+# Child: one case, with one fresh in-memory database, via the C API.
 
 
 def graphs(driver: tck.Driver, names: list[str]) -> list[str]:
     """The names of the list that name a graph now."""
-    return [name for name in names
-            if driver.run(f"USE {name} MATCH (n) RETURN count(*) AS c", lang=CN_LANG_GQL)["status"] == "ok"]
+    return [
+        name
+        for name in names
+        if driver.run(f"USE {name} MATCH (n) RETURN count(*) AS c", lang=CN_LANG_GQL)["status"] == "ok"
+    ]
 
 
 def run_request(driver: tck.Driver, request: dict[str, Any]) -> dict[str, Any]:
@@ -197,8 +218,14 @@ def run_request(driver: tck.Driver, request: dict[str, Any]) -> dict[str, Any]:
                     return {"setup": setup, "query": {"status": "error", "error": not_run}}
             before, graphs_before = driver.snapshot(), graphs(driver, request["names"])
             query = driver.run(request["query"], lang=CN_LANG_GQL)
-            return {"setup": setup, "query": query, "before": before, "after": driver.snapshot(),
-                    "graphs_before": graphs_before, "graphs_after": graphs(driver, request["names"])}
+            return {
+                "setup": setup,
+                "query": query,
+                "before": before,
+                "after": driver.snapshot(),
+                "graphs_before": graphs_before,
+                "graphs_after": graphs(driver, request["names"]),
+            }
         finally:
             driver.lib.cn_disconnect(driver.conn)
     finally:
@@ -245,12 +272,23 @@ def run_case(case: Case, library: Path) -> list[str]:
     argv = [sys.executable, "-I", str(Path(__file__).resolve()), "--child"]
     with tempfile.TemporaryDirectory() as work:
         out = Path(work) / "report.json"
-        request = {"library": str(library), "out": str(out), "setup": case.setup, "query": case.query,
-                   "names": case.graph_names()}
+        request = {
+            "library": str(library),
+            "out": str(out),
+            "setup": case.setup,
+            "query": case.query,
+            "names": case.graph_names(),
+        }
         try:
-            done = subprocess.run(  # noqa: S603 - argv is built here; no shell
-                argv, input=json.dumps(request), capture_output=True, encoding="utf-8", errors="replace",
-                check=False, timeout=tck.CASE_TIMEOUT_S)
+            done = subprocess.run(
+                argv,
+                input=json.dumps(request),
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=tck.CASE_TIMEOUT_S,
+            )
         except subprocess.TimeoutExpired:
             return [f"timed out after {tck.CASE_TIMEOUT_S} s"]
         if done.returncode == tck.EXIT_HARNESS:
@@ -283,8 +321,10 @@ def run_feature(path: Path, library: Path | None) -> int:
         print(f"{verdict} {case.case_id}")
         for problem in problems:
             print(f"    {problem}")
-    print(f"{path.name}: {len(cases)} case(s), {counts['PASS']} passed, {counts['REFUSED']} refused by feature id, "
-          f"{counts['TODO']} marked Todo, {counts['READING']} taken by a reading, {counts['FAIL']} failed")
+    print(
+        f"{path.name}: {len(cases)} case(s), {counts['PASS']} passed, {counts['REFUSED']} refused by feature id, "
+        f"{counts['TODO']} marked Todo, {counts['READING']} taken by a reading, {counts['FAIL']} failed"
+    )
     return tck.EXIT_FAILED if counts["FAIL"] else tck.EXIT_OK
 
 

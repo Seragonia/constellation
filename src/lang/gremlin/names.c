@@ -1,5 +1,5 @@
-/* The parts of the Gremlin front end object that need no compile: punctuation, the runtime error table with
- * TinkerPop's texts, name quoting, compile errors and the phases of one turn. */
+/* The parts of the Gremlin front end object that need no compile: punctuation, the runtime error table with TinkerPop's
+ * texts, name quoting, compile errors and the phases of one turn. */
 #include "gremlin_internal.h"
 
 #include <stdio.h>
@@ -33,7 +33,7 @@ const struct lang_punct gremlin_puncts[GREMLIN_PUNCT_COUNT] = {
     {EXEC_DETAIL_ARG_TYPE, CN_ERR_TYPE, step ":local", "",                                                             \
      "The " step "(local) step can only take string or list of strings"}
 
-/* Sorted by (detail, func) with strcmp; u_lang_error_maps checks it. */
+/* Sorted by (detail, func); u_lang_error_maps checks it. */
 const struct lang_error_map gremlin_errors[] = {
     {EXEC_DETAIL_ARG_TYPE, CN_ERR_TYPE, "asNumber", "", "Can't parse type %1 as number."},
     COLLECTION_ROWS("combine"),
@@ -97,12 +97,12 @@ const struct lang_error_map gremlin_errors[] = {
     {EXEC_DETAIL_NUMBER_OUT_OF_RANGE, CN_ERR_ARGUMENT, "asNumber", "",
      "Can't convert number of type %1 to %2 due to overflow."},
 };
-/* Unsized above so a missing row fails here instead of leaving a zero row with a null func. */
+/* The array is unsized above, so that a missing row fails here instead of leaving a zero row with a null func. */
 static_assert(sizeof gremlin_errors / sizeof gremlin_errors[0] == GREMLIN_ERROR_COUNT);
 
 static const char hex_digits[] = "0123456789abcdef";
 
-/* A name as a Gremlin string literal: single quotes, with quote, backslash and control characters escaped. */
+/* A name as a Gremlin string literal: in single quotes, with quote, backslash and control characters escaped. */
 cn_status gremlin_quote_name(const struct base_src *name, struct val_sink *out)
 {
     uint8_t piece[256];

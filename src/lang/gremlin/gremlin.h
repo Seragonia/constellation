@@ -1,4 +1,4 @@
-/* Gremlin front end: text traversals of the 3.8.3 grammar; message-text error table. */
+/* Gremlin front end: text traversals of the 3.8.3 grammar, and the message-text error table. */
 #ifndef CN_LANG_GREMLIN_H
 #define CN_LANG_GREMLIN_H
 #include "lang.h"

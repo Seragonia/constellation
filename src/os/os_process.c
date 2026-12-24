@@ -1,4 +1,4 @@
-/* The process: id, memory counters, the memory cap and the thread count. */
+/* Process: id, memory counters, cap and threads. */
 #include "os_internal.h"
 
 #include <psapi.h>
@@ -6,7 +6,7 @@
 
 uint32_t os_process_id(void)
 {
-    // Read from the thread's own block, no system call, so it is not counted as one.
+    // This is read from the thread's own block, without a system call, so it is not counted as one.
     return GetCurrentProcessId();
 }
 
@@ -41,7 +41,7 @@ cn_status os_process_cap_set(uint64_t bytes)
     bool ok = SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limit, sizeof(limit));
     os_count(OS_CALL_OTHER);
     ok = ok && AssignProcessToJobObject(job, GetCurrentProcess());
-    // The process keeps its job alive; the handle is not needed once it is assigned.
+    // The process keeps its job alive. The handle is not needed once the job is assigned.
     CloseHandle(job);
     if (!ok) atomic_store_explicit(&os_state.cap_taken, false, memory_order_release);
     return ok ? CN_OK : CN_ERR_UNSUPPORTED;
@@ -52,7 +52,7 @@ cn_status os_process_cap_get(uint64_t *bytes)
     *bytes = 0;
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit = {0};
     os_count(OS_CALL_OTHER);
-    // A null handle names the job the process is in; outside any job the query fails.
+    // A null handle names the job that the process is in; outside any job, the query fails.
     if (!QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation, &limit, sizeof(limit), nullptr))
         return CN_ERR_NOT_FOUND;
     uint64_t cap = UINT64_MAX;
@@ -84,7 +84,7 @@ cn_status os_runtime_claim(void)
         CloseHandle(mark);
         return CN_ERR_RUNTIME_MISMATCH;
     }
-    // The handle stays open until os_runtime_release or the end of the process, either of which removes the mark.
+    // The handle stays open until os_runtime_release or the end of the process; either one removes the mark.
     os_state.mark = mark;
     atomic_store_explicit(&os_state.claimed, true, memory_order_release);
     return CN_OK;

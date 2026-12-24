@@ -1,0 +1,147 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Build and test (${{ matrix.os }}, ${{ matrix.preset }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04, macos-15]
+        preset: [release]
+        include:
+          - os: windows-2022
+            preset: asan
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - run: python -m pip install pytest
+      - name: Test inputs
+        run: python build/inputs.py
+      - uses: actions/cache@v4
+        if: runner.os == 'Windows'
+        with:
+          path: |
+            tools/llvm
+            tools/cmake
+            tools/ninja
+          key: toolchain-${{ hashFiles('build/toolchain.ps1') }}
+      - name: Toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./build/toolchain.ps1
+      - name: Toolchain (Linux)
+        if: runner.os == 'Linux'
+        # Clang 23 from apt.llvm.org; Ubuntu's own Clang 18 lacks C23 #embed and constexpr. unit_io reads numbers under
+        # a German locale.
+        run: |
+          sudo install -d /etc/apt/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/keyrings/llvm.asc > /dev/null
+          echo "deb [signed-by=/etc/apt/keyrings/llvm.asc] http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" |
+            sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y clang-23 clang-tidy-23 ninja-build locales
+          sudo locale-gen de_DE.UTF-8
+          echo "CC=clang-23" >> "$GITHUB_ENV"
+      - name: Toolchain (macOS)
+        if: runner.os == 'macOS'
+        # Homebrew's LLVM: Apple Clang lacks C23 #embed.
+        run: |
+          brew install llvm ninja
+          echo "CC=$(brew --prefix llvm)/bin/clang" >> "$GITHUB_ENV"
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: build.cmd ${{ matrix.preset }}
+      - name: Build (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: sh build.sh ${{ matrix.preset }}
+      - name: Test (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        # These three move gigabytes through temp files, more than a hosted machine has room and time for.
+        run: >-
+          tools\cmake\cmake-4.5.1-windows-x86_64\bin\ctest.exe --test-dir out\${{ matrix.preset }}
+          --output-on-failure -E "^(x_cli_formats|u_cli_os_calls|x_api_engine_string_4g)$"
+      - name: Test (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: ctest --test-dir out/${{ matrix.preset }} --output-on-failure -E "^(x_cli_formats|u_cli_os_calls|x_api_engine_string_4g)$"
+      - name: clang-tidy of the POSIX OS layer
+        if: runner.os == 'Linux'
+        run: sh build.sh lint
+
+  conformance:
+    name: Conformance (openCypher, openGQL, Gremlin, W3C SPARQL)
+    runs-on: windows-2022
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Test inputs
+        run: python build/inputs.py --conformance
+      - uses: actions/cache@v4
+        with:
+          path: |
+            tools/llvm
+            tools/cmake
+            tools/ninja
+          key: toolchain-${{ hashFiles('build/toolchain.ps1') }}
+      - name: Toolchain
+        shell: pwsh
+        run: ./build/toolchain.ps1
+      - name: Build
+        shell: cmd
+        # The conformance preset fails its configure when a family registers no test.
+        run: build.cmd conformance
+      - name: Test
+        shell: cmd
+        run: >-
+          tools\cmake\cmake-4.5.1-windows-x86_64\bin\ctest.exe --test-dir out\conformance --output-on-failure
+          -R "^(c_cypher_tck_|c_gql_tck_|c_gremlin_features_|c_sparql_w3c_eval$)"
+
+  lint:
+    name: Lint
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install ruff==0.8.0
+      - name: Test inputs
+        run: python build/inputs.py
+      - uses: actions/cache@v4
+        with:
+          path: |
+            tools/llvm
+            tools/cmake
+            tools/ninja
+          key: toolchain-${{ hashFiles('build/toolchain.ps1') }}
+      - name: Toolchain
+        shell: pwsh
+        run: ./build/toolchain.ps1
+      - name: clang-format, clang-tidy and ruff
+        shell: cmd
+        run: build\lint.cmd

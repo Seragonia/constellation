@@ -1,4 +1,4 @@
-/* Introspection: the stored schema, the types the mapping generates (T_Where, T_OrderBy, T_Input, T_Link,
+/* Introspection: the stored schema, the types that the mapping generates (T_Where, T_OrderBy, T_Input, T_Link,
  * T_ListFilter and the filters of scalars and enums) and the introspection types themselves, as constant tables. */
 #include "gql_internal.h"
 
@@ -6,13 +6,13 @@
 
 #include <string.h>
 
-/* A named type and its id, the value the tables link types by. */
+/* type: type, id: id, value: the type id the tables use to link types. */
 struct intro_entry {
     plan_ref name;
     uint64_t id;
 };
 
-/* A type of fixed shape: its kind and its fields as "name:Type", input fields alike, or its enum values. */
+/* A type of fixed shape: its kind, and its fields or input fields as "name:Type", or its enum values. */
 struct static_type {
     const char *name;
     const char *kind;
@@ -62,12 +62,18 @@ static const struct static_type static_types[] = {
              "isNull:Boolean", "contains:String", "startsWith:String", "endsWith:String")},
     {"BooleanFilter", "INPUT_OBJECT", MEMBERS("eq:Boolean", "ne:Boolean", "isNull:Boolean")},
     {"IDFilter", "INPUT_OBJECT", MEMBERS("eq:ID", "ne:ID", "in:[ID!]", "isNull:Boolean")},
+    {"IntListFilter", "INPUT_OBJECT", MEMBERS("eq:[Int]", "ne:[Int]", "isNull:Boolean")},
+    {"FloatListFilter", "INPUT_OBJECT", MEMBERS("eq:[Float]", "ne:[Float]", "isNull:Boolean")},
+    {"StringListFilter", "INPUT_OBJECT", MEMBERS("eq:[String]", "ne:[String]", "isNull:Boolean")},
+    {"BooleanListFilter", "INPUT_OBJECT", MEMBERS("eq:[Boolean]", "ne:[Boolean]", "isNull:Boolean")},
+    {"IDListFilter", "INPUT_OBJECT", MEMBERS("eq:[ID]", "ne:[ID]", "isNull:Boolean")},
 };
 enum : uint64_t { STATIC_COUNT = sizeof static_types / sizeof static_types[0] };
 /* Indexed by gql_scalar from GQL_SC_INT. */
 static const char *const scalar_names[] = {"Int", "Float", "String", "Boolean", "ID"};
 static const char *const generated_suffixes[] = {"_Where", "_OrderBy", "_Input", "_Link", "_ListFilter"};
 enum : size_t { SUFFIX_COUNT = sizeof generated_suffixes / sizeof generated_suffixes[0] };
+enum : size_t { SUFFIX_ORDER = 1, SUFFIX_INPUT = 2 };
 
 static const struct gql_intro_field schema_fields[] = {
     {"description", 0, GQL_LINK_NONE, 0, 0, 0, {0}},
@@ -202,16 +208,16 @@ static cn_status cell_cstr(struct gql_names *names, plan_ref *row, const char *t
 static cn_status list_new(struct plan_arena *arena, plan_ref *out)
 {
     struct plan_expr expr = {.kind = PLAN_EXPR_LIST, .type = {.tags = PLAN_TYPE_ANY_TAGS}};
-    return gql_rec_new(arena, &expr, sizeof expr, out);
+    return plan_arena_new(arena, &expr, sizeof expr, out);
 }
 
 static cn_status list_add(struct plan_arena *arena, plan_ref list, plan_ref item)
 {
     struct plan_expr expr;
-    CN_TRY(gql_rec_get(arena, list, &expr, sizeof expr));
+    CN_TRY(plan_arena_read(arena, list, &expr, sizeof expr));
     CN_TRY(plan_list_append(arena, &expr.children, item));
     expr.child_count++;
-    return gql_rec_put(arena, list, &expr, sizeof expr);
+    return plan_arena_write(arena, list, &expr, sizeof expr);
 }
 
 /* A list of type ids, or null for a type that has none of them. */
@@ -240,7 +246,7 @@ static cn_status name_add(struct gql_lower *lower, const struct gql_source *name
     struct intro_entry entry = {.id = ++lower->intro.next_id};
     plan_ref ref = 0;
     CN_TRY(gql_name_from(&lower->names, name, 0, &entry.name));
-    CN_TRY(gql_rec_new(lower->names.arena, &entry, sizeof entry, &ref));
+    CN_TRY(plan_arena_new(lower->names.arena, &entry, sizeof entry, &ref));
     *id = entry.id;
     return plan_list_append(lower->names.arena, &lower->intro.names, ref);
 }
@@ -256,7 +262,7 @@ static cn_status name_id(struct gql_lower *lower, const struct gql_source *name,
         struct intro_entry entry;
         bool equal = false;
         CN_TRY(plan_list_get(arena, lower->intro.names, i, &ref));
-        CN_TRY(gql_rec_get(arena, ref, &entry, sizeof entry));
+        CN_TRY(plan_arena_read(arena, ref, &entry, sizeof entry));
         CN_TRY(gql_record_is(&lower->names, entry.name, name, &equal));
         if (equal) *id = entry.id;
     }
@@ -277,16 +283,18 @@ static cn_status suffix_id(struct gql_lower *lower, plan_ref type_name, const ch
     return name_id(lower, &joined, id);
 }
 
-/* A TYPE row. interfaces and possible are lists of type ids; a wrapper has no name and the type it wraps. */
+/* A TYPE row. interfaces and possible are lists of type ids; a wrapper has no name, but has the type that it wraps. */
 struct type_row {
     const char *kind;
     const struct gql_source *name;
     uint64_t id, of_type;
     plan_ref interfaces, possible, description, specified_by;
     uint64_t interface_count, possible_count;
+    bool one_of;
+    uint8_t pad[7];
 };
 
-/* A description: the model's text, null when it has none. */
+/* A description: the model's text, or null when it has none. */
 static cn_status cell_description(struct gql_lower *lower, plan_ref *row, plan_ref record)
 {
     struct gql_source text;
@@ -309,7 +317,8 @@ static cn_status type_row(struct gql_lower *lower, const struct type_row *type)
     CN_TRY(cell_description(lower, &row, type->specified_by));
     CN_TRY(cell_ids(arena, &row, type->interfaces, type->interface_count, object || interface));
     CN_TRY(cell_ids(arena, &row, type->possible, type->possible_count, abstract));
-    CN_TRY(strcmp(type->kind, "INPUT_OBJECT") == 0 ? cell_false(arena, &row) : cell_nulls(arena, &row, 1));
+    const val_ref one_of = {.tag = type->one_of ? FMT_TAG_TRUE : FMT_TAG_FALSE};
+    CN_TRY(strcmp(type->kind, "INPUT_OBJECT") == 0 ? cell_value(arena, &row, &one_of) : cell_nulls(arena, &row, 1));
     return row_add(lower, GQL_IN_TYPE, row);
 }
 
@@ -319,7 +328,7 @@ static cn_status named_row(struct gql_lower *lower, const char *kind, const stru
     return type_row(lower, &row);
 }
 
-/* A type reference: the named type wrapped in LIST and NON_NULL as written, each wrapper a row of its own. */
+/* A type reference: the named type wrapped in LIST and NON_NULL as written, with each wrapper a row of its own. */
 static cn_status wrap(struct gql_lower *lower, const char *kind, uint64_t *id)
 {
     struct type_row row = {.kind = kind, .id = ++lower->intro.next_id, .of_type = *id};
@@ -366,7 +375,7 @@ static cn_status field_ref(struct gql_lower *lower, uint64_t named, const struct
     return CN_OK;
 }
 
-/* A type written as text: Name, Name!, [Name], [Name!] or [Name!]!, Name a type of the tables above. */
+/* A type written as text: Name, Name!, [Name], [Name!] or [Name!]!, where Name is a type of the tables above. */
 static cn_status type_text(struct gql_lower *lower, const char *text, uint64_t *id)
 {
     size_t len = strlen(text);
@@ -382,7 +391,7 @@ static cn_status type_text(struct gql_lower *lower, const char *text, uint64_t *
     return type_ref(lower, named, list, item_non_null, non_null, id);
 }
 
-/* isDeprecated and deprecationReason: the model's @deprecated reason, false and null when there is none. */
+/* isDeprecated and deprecationReason: the model's @deprecated reason, or false and null when there is none. */
 static cn_status cell_deprecation(struct gql_lower *lower, plan_ref *row, plan_ref reason)
 {
     if (reason == 0) {
@@ -442,7 +451,7 @@ static cn_status enum_row(struct gql_lower *lower, uint64_t owner, const struct 
     return row_add(lower, GQL_IN_ENUM, row);
 }
 
-/* Arguments written "name:Type" or "name:Type=default", separated by commas, as INPUT rows of owner. */
+/* Arguments written "name:Type" or "name:Type=default", separated by commas, become INPUT rows of owner. */
 static cn_status static_arguments(struct gql_lower *lower, uint64_t owner, const char *text, size_t len)
 {
     while (len > 0) {
@@ -466,7 +475,7 @@ static cn_status static_arguments(struct gql_lower *lower, uint64_t owner, const
     return CN_OK;
 }
 
-/* A static type's members: enum values, or fields "name(arguments):Type", input fields "name:Type". */
+/* Members of a static type: enum values or "name(arguments):Type" for input fields. */
 static cn_status emit_static(struct gql_lower *lower, const struct static_type *type)
 {
     struct gql_source name = gql_source_text(type->name);
@@ -497,7 +506,7 @@ static cn_status emit_static(struct gql_lower *lower, const struct static_type *
     return CN_OK;
 }
 
-/* The directives of the spec: their arguments as static_arguments writes them, and where they may appear. */
+/* The directives of the spec: their arguments in the form that static_arguments reads, and where they may appear. */
 struct static_directive {
     const char *name;
     const char *arguments;
@@ -545,7 +554,7 @@ static cn_status emit_roots(struct gql_lower *lower)
     plan_ref row = 0;
     CN_TRY(named_row(lower, "OBJECT", &query, lower->intro.query_id));
     if (lower->intro.mutation_id != 0) CN_TRY(named_row(lower, "OBJECT", &mutation, lower->intro.mutation_id));
-    CN_TRY(cell_nulls(arena, &row, 1));
+    CN_TRY(cell_description(lower, &row, lower->model.description));
     CN_TRY(cell_id(arena, &row, lower->intro.query_id));
     CN_TRY(cell_id(arena, &row, lower->intro.mutation_id));
     CN_TRY(cell_nulls(arena, &row, 1));
@@ -553,8 +562,25 @@ static cn_status emit_roots(struct gql_lower *lower)
     return emit_directives(lower);
 }
 
-/* A model type's name, then for an object, interface or union its generated input types, for an enum or a custom
- * scalar its filter. */
+/* The generated types that type has: no T_OrderBy without a field to order by, T_Input only for a node type, since an
+ * input type without fields is not valid. */
+static cn_status generates(struct gql_lower *lower, const struct gql_mtype *type, bool has[SUFFIX_COUNT])
+{
+    for (size_t i = 0; i < SUFFIX_COUNT; i++) has[i] = true;
+    has[SUFFIX_ORDER] = false;
+    has[SUFFIX_INPUT] = type->is_node != 0;
+    for (uint64_t i = 0; i < type->field_count && !has[SUFFIX_ORDER]; i++) {
+        plan_ref ref = 0;
+        struct gql_mfield field;
+        CN_TRY(plan_list_get(lower->names.arena, type->fields, i, &ref));
+        CN_TRY(plan_arena_read(lower->names.arena, ref, &field, sizeof field));
+        has[SUFFIX_ORDER] = field.scalar < GQL_SC_OBJECT;
+    }
+    return CN_OK;
+}
+
+/* A type name of the model, for an object, interface or union, the input type it generated; for an enum or custom
+ * scalar the filters of a value and of a list. */
 static cn_status register_type(struct gql_lower *lower, const struct gql_mtype *type)
 {
     struct gql_source name;
@@ -567,43 +593,53 @@ static cn_status register_type(struct gql_lower *lower, const struct gql_mtype *
     }
     if (type->kind == GQL_ENUM_TYPE || type->kind == GQL_SCALAR_TYPE) {
         struct gql_source filter = gql_source_join(&name, "Filter", false);
+        CN_TRY(name_add(lower, &filter, &id));
+        filter = gql_source_join(&name, "ListFilter", false);
         return name_add(lower, &filter, &id);
     }
+    bool has[SUFFIX_COUNT];
+    CN_TRY(generates(lower, type, has));
     for (size_t i = 0; i < SUFFIX_COUNT && type->kind != GQL_INPUT_TYPE; i++) {
+        if (!has[i]) continue;
         struct gql_source generated = gql_source_join(&name, generated_suffixes[i], false);
         CN_TRY(name_add(lower, &generated, &id));
     }
     return CN_OK;
 }
 
-/* The named type of a model field's values and the type that filters it. */
+/* The type that a model's field names, and the one that filters its values. */
 static cn_status field_named(struct gql_lower *lower, const struct gql_mfield *field, uint64_t *named, uint64_t *filter)
 {
+    const char *suffix = field->list ? "ListFilter" : "Filter";
     if (field->scalar >= GQL_SC_INT && field->scalar <= GQL_SC_ID) {
         struct gql_source name = gql_source_text(scalar_names[field->scalar - GQL_SC_INT]);
-        struct gql_source filter_name = gql_source_join(&name, "Filter", false);
+        struct gql_source filter_name = gql_source_join(&name, suffix, false);
         CN_TRY(name_id(lower, &name, named));
         return name_id(lower, &filter_name, filter);
     }
     struct gql_mtype target;
     struct gql_source name;
-    CN_TRY(gql_rec_get(lower->names.arena, field->target, &target, sizeof target));
+    CN_TRY(plan_arena_read(lower->names.arena, field->target, &target, sizeof target));
     CN_TRY(gql_source_of(&lower->names, target.name, &name));
     CN_TRY(name_id(lower, &name, named));
-    return suffix_id(lower, target.name, field->scalar >= GQL_SC_OBJECT ? "_ListFilter" : "Filter", filter);
+    return suffix_id(lower, target.name, field->scalar >= GQL_SC_OBJECT ? "_ListFilter" : suffix, filter);
 }
 
-/* where, orderBy, first and after of a list field over the type named type_name. */
-static cn_status list_arguments(struct gql_lower *lower, uint64_t field, plan_ref type_name)
+/* where orderBy, first, after of list field over type. */
+static cn_status list_arguments(struct gql_lower *lower, uint64_t field, const struct gql_mtype *type)
 {
     uint64_t where = 0, order = 0, number = 0, text = 0;
-    CN_TRY(suffix_id(lower, type_name, "_Where", &where));
-    CN_TRY(suffix_id(lower, type_name, "_OrderBy", &order));
-    CN_TRY(type_ref(lower, order, true, true, false, &order));
+    bool has[SUFFIX_COUNT];
+    CN_TRY(generates(lower, type, has));
+    CN_TRY(suffix_id(lower, type->name, "_Where", &where));
     CN_TRY(type_text(lower, "Int", &number));
     CN_TRY(type_text(lower, "String", &text));
     CN_TRY(input_text(lower, field, "where", where));
-    CN_TRY(input_text(lower, field, "orderBy", order));
+    if (has[SUFFIX_ORDER]) {
+        CN_TRY(suffix_id(lower, type->name, "_OrderBy", &order));
+        CN_TRY(type_ref(lower, order, true, true, false, &order));
+        CN_TRY(input_text(lower, field, "orderBy", order));
+    }
     CN_TRY(input_text(lower, field, "first", number));
     return input_text(lower, field, "after", text);
 }
@@ -618,7 +654,7 @@ static cn_status member_ids(struct gql_lower *lower, plan_ref members, uint64_t 
         struct gql_source name;
         uint64_t id = 0;
         CN_TRY(plan_list_get(arena, members, i, &ref));
-        CN_TRY(gql_rec_get(arena, ref, &member, sizeof member));
+        CN_TRY(plan_arena_read(arena, ref, &member, sizeof member));
         CN_TRY(gql_source_of(&lower->names, member.name, &name));
         CN_TRY(name_id(lower, &name, &id));
         CN_TRY(plan_list_append(arena, ids, id));
@@ -626,20 +662,23 @@ static cn_status member_ids(struct gql_lower *lower, plan_ref members, uint64_t 
     return CN_OK;
 }
 
-/* T_Where (and, or, not, a filter per field), T_OrderBy (a direction per scalar field), T_Input (a value per
- * property, a T_Link per relationship), T_Link (connect, disconnect) and T_ListFilter (some, none, every). */
+/* T_Where (and, or, not, a filter per field), T_OrderBy (a direction per scalar field), T_Input (a value per property,
+ * a T_Link per relationship), T_Link (connect, disconnect) and T_ListFilter (some, none, every). */
 static cn_status emit_generated(struct gql_lower *lower, const struct gql_mtype *type)
 {
     struct plan_arena *arena = lower->names.arena;
     uint64_t ids[SUFFIX_COUNT] = {0}, where_list = 0, direction = 0;
     struct gql_source name;
+    bool has[SUFFIX_COUNT];
+    CN_TRY(generates(lower, type, has));
     CN_TRY(gql_source_of(&lower->names, type->name, &name));
     for (size_t i = 0; i < SUFFIX_COUNT; i++) {
+        if (!has[i]) continue;
         struct gql_source generated = gql_source_join(&name, generated_suffixes[i], false);
         CN_TRY(name_id(lower, &generated, &ids[i]));
         CN_TRY(named_row(lower, "INPUT_OBJECT", &generated, ids[i]));
     }
-    uint64_t where = ids[0], order = ids[1], input = ids[2], link = ids[3], list_filter = ids[4];
+    uint64_t where = ids[0], order = ids[SUFFIX_ORDER], input = ids[SUFFIX_INPUT], link = ids[3], list_filter = ids[4];
     CN_TRY(type_ref(lower, where, true, true, false, &where_list));
     CN_TRY(input_text(lower, where, "and", where_list));
     CN_TRY(input_text(lower, where, "or", where_list));
@@ -656,15 +695,16 @@ static cn_status emit_generated(struct gql_lower *lower, const struct gql_mtype 
         struct gql_source field_name;
         uint64_t named = 0, filter = 0, value = 0;
         CN_TRY(plan_list_get(arena, type->fields, i, &ref));
-        CN_TRY(gql_rec_get(arena, ref, &field, sizeof field));
+        CN_TRY(plan_arena_read(arena, ref, &field, sizeof field));
         CN_TRY(gql_source_of(&lower->names, field.name, &field_name));
         CN_TRY(field_named(lower, &field, &named, &filter));
-        CN_TRY(input_row(lower, where, &field_name, filter, 0, nullptr, 0));
+        // The filter of a list of lists has no type: its items would need one for each depth.
+        if (field.inner == 0) CN_TRY(input_row(lower, where, &field_name, filter, 0, nullptr, 0));
         if (field.scalar < GQL_SC_OBJECT) CN_TRY(input_row(lower, order, &field_name, direction, 0, nullptr, 0));
-        if (field.map == GQL_MAP_ID) continue;
+        if (field.map == GQL_MAP_ID || !has[SUFFIX_INPUT]) continue;
         if (field.scalar >= GQL_SC_OBJECT) {
             struct gql_mtype target;
-            CN_TRY(gql_rec_get(arena, field.target, &target, sizeof target));
+            CN_TRY(plan_arena_read(arena, field.target, &target, sizeof target));
             CN_TRY(suffix_id(lower, target.name, "_Link", &value));
         } else {
             CN_TRY(field_ref(lower, named, &field, false, &value));
@@ -674,7 +714,7 @@ static cn_status emit_generated(struct gql_lower *lower, const struct gql_mtype 
     return CN_OK;
 }
 
-/* An enum or custom scalar: its values and its filter. */
+/* The values of an enum or custom scalar, and its filters. */
 static cn_status emit_leaf(struct gql_lower *lower, const struct gql_mtype *type, const struct gql_source *name,
                            uint64_t id)
 {
@@ -682,6 +722,7 @@ static cn_status emit_leaf(struct gql_lower *lower, const struct gql_mtype *type
     struct plan_arena *arena = lower->names.arena;
     uint64_t filter = 0, list = 0, boolean = 0;
     struct gql_source filter_name = gql_source_join(name, "Filter", false);
+    struct gql_source list_name = gql_source_join(name, "ListFilter", false);
     struct type_row row = {.kind = type->kind == GQL_ENUM_TYPE ? "ENUM" : "SCALAR",
                            .name = name,
                            .id = id,
@@ -695,6 +736,11 @@ static cn_status emit_leaf(struct gql_lower *lower, const struct gql_mtype *type
     CN_TRY(input_text(lower, filter, "in", list));
     CN_TRY(type_text(lower, "Boolean", &boolean));
     CN_TRY(input_text(lower, filter, "isNull", boolean));
+    CN_TRY(name_id(lower, &list_name, &filter));
+    CN_TRY(named_row(lower, "INPUT_OBJECT", &list_name, filter));
+    CN_TRY(type_ref(lower, id, true, false, false, &list));
+    for (size_t i = 0; i < 2; i++) CN_TRY(input_text(lower, filter, operators[i], list));
+    CN_TRY(input_text(lower, filter, "isNull", boolean));
     for (uint64_t i = 0; type->kind == GQL_ENUM_TYPE && i < type->member_count; i++) {
         plan_ref value = 0, description = 0, deprecation = 0;
         struct gql_source value_name;
@@ -707,7 +753,7 @@ static cn_status emit_leaf(struct gql_lower *lower, const struct gql_mtype *type
     return CN_OK;
 }
 
-/* A node type's root fields (its list and its by-id field) and its mutations. */
+/* The root fields of a node type (its list and its by-id field) and its mutations. */
 static cn_status emit_node_roots(struct gql_lower *lower, const struct gql_mtype *type, const struct gql_source *name,
                                  uint64_t id)
 {
@@ -718,7 +764,7 @@ static cn_status emit_node_roots(struct gql_lower *lower, const struct gql_mtype
     struct gql_source root = gql_source_join(&label, "", true), by_id = gql_source_join(&label, "ById", true);
     CN_TRY(type_ref(lower, id, true, true, true, &list));
     CN_TRY(field_row(lower, lower->intro.query_id, &root, list, 0, 0, &field));
-    CN_TRY(list_arguments(lower, field, type->name));
+    CN_TRY(list_arguments(lower, field, type));
     CN_TRY(field_row(lower, lower->intro.query_id, &by_id, id, 0, 0, &field));
     CN_TRY(type_text(lower, "ID!", &id_type));
     CN_TRY(input_text(lower, field, "id", id_type));
@@ -746,11 +792,11 @@ static cn_status emit_input_type(struct gql_lower *lower, const struct gql_mtype
         struct gql_source field_name, type_name;
         uint64_t value = 0;
         CN_TRY(plan_list_get(arena, type->fields, i, &ref));
-        CN_TRY(gql_rec_get(arena, ref, &field, sizeof field));
+        CN_TRY(plan_arena_read(arena, ref, &field, sizeof field));
         CN_TRY(gql_source_of(&lower->names, field.name, &field_name));
         if (field.target != 0) {
             struct gql_mtype target;
-            CN_TRY(gql_rec_get(arena, field.target, &target, sizeof target));
+            CN_TRY(plan_arena_read(arena, field.target, &target, sizeof target));
             CN_TRY(gql_source_of(&lower->names, target.name, &type_name));
         } else {
             type_name = gql_source_text(scalar_names[field.scalar - GQL_SC_INT]);
@@ -765,7 +811,7 @@ static cn_status emit_input_type(struct gql_lower *lower, const struct gql_mtype
     return CN_OK;
 }
 
-/* A model type's row with its fields, the types generated for it and, for a node type, its root fields. */
+/* The row of a model type with its fields, the types generated for it and, for a node type, its root fields. */
 static cn_status emit_type(struct gql_lower *lower, const struct gql_mtype *type)
 {
     static const char *const kinds[] = {"SCALAR", "OBJECT", "INTERFACE", "UNION", "ENUM", "INPUT_OBJECT"};
@@ -775,8 +821,11 @@ static cn_status emit_type(struct gql_lower *lower, const struct gql_mtype *type
     CN_TRY(gql_source_of(&lower->names, type->name, &name));
     CN_TRY(name_id(lower, &name, &id));
     if (type->kind == GQL_ENUM_TYPE || type->kind == GQL_SCALAR_TYPE) return emit_leaf(lower, type, &name, id);
-    struct type_row row = {
-        .kind = kinds[type->kind - GQL_SCALAR_TYPE], .name = &name, .id = id, .description = type->description};
+    struct type_row row = {.kind = kinds[type->kind - GQL_SCALAR_TYPE],
+                           .name = &name,
+                           .id = id,
+                           .description = type->description,
+                           .one_of = type->one_of != 0};
     if (type->kind == GQL_INPUT_TYPE) return emit_input_type(lower, type, &row);
     CN_TRY(member_ids(lower, type->interfaces, type->interface_count, &row.interfaces));
     row.interface_count = type->interface_count;
@@ -792,15 +841,15 @@ static cn_status emit_type(struct gql_lower *lower, const struct gql_mtype *type
         struct gql_source field_name;
         uint64_t named = 0, filter = 0, value = 0, field_id = 0;
         CN_TRY(plan_list_get(arena, type->fields, i, &ref));
-        CN_TRY(gql_rec_get(arena, ref, &field, sizeof field));
+        CN_TRY(plan_arena_read(arena, ref, &field, sizeof field));
         CN_TRY(gql_source_of(&lower->names, field.name, &field_name));
         CN_TRY(field_named(lower, &field, &named, &filter));
         CN_TRY(field_ref(lower, named, &field, field.non_null, &value));
         CN_TRY(field_row(lower, id, &field_name, value, field.description, field.deprecation, &field_id));
         if (field.scalar >= GQL_SC_OBJECT && field.list) {
             struct gql_mtype target;
-            CN_TRY(gql_rec_get(arena, field.target, &target, sizeof target));
-            CN_TRY(list_arguments(lower, field_id, target.name));
+            CN_TRY(plan_arena_read(arena, field.target, &target, sizeof target));
+            CN_TRY(list_arguments(lower, field_id, &target));
         }
     }
     if (!type->is_node) return CN_OK;
@@ -815,10 +864,10 @@ static cn_status model_type(struct gql_lower *lower, uint64_t index, struct gql_
 {
     plan_ref ref = 0;
     CN_TRY(plan_list_get(lower->names.arena, lower->model.types, index, &ref));
-    return gql_rec_get(lower->names.arena, ref, out, sizeof *out);
+    return plan_arena_read(lower->names.arena, ref, out, sizeof *out);
 }
 
-/* Names first, so a row can link any type; then the rows, a type per step. */
+/* Names first, so that a row can link any type; then the rows, one type per step. */
 cn_status gql_intro_step(struct gql_lower *lower)
 {
     struct gql_intro *intro = &lower->intro;
@@ -852,6 +901,36 @@ cn_status gql_intro_step(struct gql_lower *lower)
     return CN_OK;
 }
 
+cn_status gql_intro_check(struct gql_names *names, const struct gql_model *model)
+{
+    struct plan_arena *arena = names->arena;
+    struct gql_lower lower = {.names = *names, .model = *model};
+    uint64_t count = 0;
+    while (lower.intro.step <= model->type_count) CN_TRY(gql_intro_step(&lower));
+    CN_TRY(plan_list_count(arena, lower.intro.names, &count));
+    for (uint64_t i = 0; i < model->type_count; i++) {
+        struct gql_mtype type;
+        struct gql_source name;
+        uint64_t named = 0;
+        CN_TRY(model_type(&lower, i, &type));
+        CN_TRY(gql_source_of(names, type.name, &name));
+        for (uint64_t j = 0; j < count; j++) {
+            plan_ref ref = 0;
+            struct intro_entry entry;
+            bool equal = false;
+            CN_TRY(plan_list_get(arena, lower.intro.names, j, &ref));
+            CN_TRY(plan_arena_read(arena, ref, &entry, sizeof entry));
+            CN_TRY(gql_record_is(names, entry.name, &name, &equal));
+            named += equal;
+        }
+        if (named != 1)
+            return gql_fail(names, CN_ERR_SEMANTIC, CN_DIAG_OTHER, 0,
+                            "The type \"%s\" has the name of a type that every schema has or that is generated.", &name,
+                            nullptr);
+    }
+    return CN_OK;
+}
+
 cn_status gql_intro_values(struct gql_lower *lower, uint8_t kind, plan_ref *out)
 {
     struct plan_arena *arena = lower->names.arena;
@@ -862,7 +941,7 @@ cn_status gql_intro_values(struct gql_lower *lower, uint8_t kind, plan_ref *out)
     plan_ref params = 0;
     struct plan_node *node = nullptr;
     CN_TRY(plan_node_new(arena, PLAN_OP_VALUES, out));
-    CN_TRY(gql_rec_new(arena, &values, sizeof values, &params));
+    CN_TRY(plan_arena_new(arena, &values, sizeof values, &params));
     CN_TRY(plan_node_pin(arena, *out, &node));
     node->params = params;
     plan_node_unpin(arena, *out);

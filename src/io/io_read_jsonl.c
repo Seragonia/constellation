@@ -1,6 +1,6 @@
-/* JSON Lines on the CSV reader's framing: a line is one object, its keys name the columns, each value keeps its own
- * JSON type unless its column declares one. Keys are found through an index by name hash, rebuilt from the columns at
- * each call, so it needs no room in a parked reader. */
+/* JSON Lines on the framing of the CSV reader: a line is one object, its keys name the columns, and each value keeps
+ * its own JSON type unless its column declares one. Keys are found through an index by name hash. The index is rebuilt
+ * from the columns at each call, so it needs no room in a parked reader. */
 #include "io_json.h"
 
 #include <string.h>
@@ -17,7 +17,7 @@ static struct io_jsonl *jl_of(struct io_reader_state *reader)
     return io_csv_jsonl(reader);
 }
 
-/* Hash (FNV-1a) and length of a name, fed in pieces. */
+/* The hash (FNV-1a) and length of a name, fed in pieces. */
 struct hash {
     uint32_t h;
     uint64_t len;
@@ -59,7 +59,7 @@ static cn_status key_hash(struct io_nt_line *line, uint64_t key, struct hash *ha
     return io_json_string(line, key, buf, CHUNK, hash_piece, hash, nullptr);
 }
 
-/* A key compared with a column's name, piece by piece; CN_EOF stops the decoding at the first difference. */
+/* Compares a key with a column's name, piece by piece; CN_EOF stops the decoding at the first difference. */
 struct compare {
     struct io_reader_state *reader;
     uint64_t begin;
@@ -101,7 +101,7 @@ static cn_status slot_put(struct io_jsonl *jl, uint32_t h, uint32_t col)
     }
 }
 
-/* The index sized for n columns at most half full, holding the first n_cols columns. */
+/* Builds the index, sized to be at most half full with n columns, from the first n_cols columns. */
 static cn_status index_build(struct io_reader_state *reader, uint32_t n)
 {
     struct io_jsonl *jl = jl_of(reader);
@@ -120,7 +120,8 @@ static cn_status index_build(struct io_reader_state *reader, uint32_t n)
     return CN_OK;
 }
 
-/* The column a key names, UINT32_MAX when none; *hash when the index was probed (hash->len 0 otherwise). */
+/* The column that a key names, or UINT32_MAX when there is none; *hash is set when the index was probed (hash->len is 0
+ * otherwise). */
 static cn_status find(struct io_reader_state *reader, struct io_nt_line *line, uint64_t key, uint32_t *col,
                       struct hash *hash)
 {
@@ -171,7 +172,8 @@ void io_jsonl_close(struct io_reader_state *reader)
     *jl = (struct io_jsonl){0};
 }
 
-/* The one object of a line: *pos its '{', false for a blank line; CN_ERR_IMPORT_CORRUPT with *at and *reason. */
+/* The one object of a line: *pos is its '{', and *empty is set for a blank line; CN_ERR_IMPORT_CORRUPT with *at and
+ * *reason. */
 static cn_status object_of(struct io_jsonl *jl, struct io_nt_line *line, uint64_t *pos, bool *empty, uint64_t *at,
                            const char **reason)
 {
@@ -195,7 +197,7 @@ static cn_status object_of(struct io_jsonl *jl, struct io_nt_line *line, uint64_
     return CN_OK;
 }
 
-/* Sampling: each key not yet a column becomes one. */
+/* Sampling: each key that is not a column yet becomes one. */
 struct sample_walk {
     struct io_reader_state *reader;
     struct io_nt_line *line;
@@ -215,7 +217,7 @@ static cn_status sample_member(void *ctx, uint64_t key, uint64_t, uint64_t)
     struct io_jsonl *jl = jl_of(reader);
     uint32_t col = 0;
     struct hash hash = {0};
-    // A key not found was hashed by the probe.
+    // A key that was not found was hashed by the probe.
     CN_TRY(find(reader, walk->line, key, &col, &hash));
     if (col != UINT32_MAX) return CN_OK;
     const uint32_t n = io_csv_n_cols(reader);
@@ -288,7 +290,7 @@ static cn_status gather_piece(void *ctx, cn_slice piece)
     return CN_OK;
 }
 
-/* A string's text in scratch for a temporal column; false past an inline value. */
+/* Decodes a string's text into scratch for a temporal column; *fits is false when it is longer than an inline value. */
 static cn_status short_text(struct io_reader_state *reader, struct io_nt_line *line, uint64_t pos, cn_slice *text,
                             bool *fits)
 {
@@ -301,7 +303,8 @@ static cn_status short_text(struct io_reader_state *reader, struct io_nt_line *l
     return CN_OK;
 }
 
-/* The value at pos for a column of type tag (0: any): *value, or *fit false. A built value leaves builder open. */
+/* The value at pos for a column of type tag (0 for any): *value, or *fit false when it does not fit. A built value
+ * leaves builder open. */
 static cn_status cell_value(struct io_reader_state *reader, struct io_nt_line *line, uint64_t pos, uint8_t tag,
                             struct val_builder *builder, bool *built, val_ref *value, bool *fit)
 {
@@ -336,7 +339,7 @@ static cn_status cell_value(struct io_reader_state *reader, struct io_nt_line *l
     return CN_OK;
 }
 
-/* A built value not handed to a batch: a temp large value is dropped with its builder. */
+/* Closes a built value that was not handed to a batch: a temp large value is dropped with its builder. */
 static void built_close(struct io_reader_state *reader, struct val_builder *builder, bool built, const val_ref *value)
 {
     if (!built) return;
@@ -426,7 +429,7 @@ cn_status io_jsonl_set(struct io_reader_state *reader, struct exec_batch *out, s
             built_close(reader, &builder, built, &value);
             return status;
         }
-        // io_set_value takes a temp large value over, also when it fails.
+        // io_set_value takes over a temp large value, even when it fails.
         if (value.tag != FMT_TAG_NULL) status = io_set_value(reader, out, col + 1, &value);
         if (built) val_builder_close(&builder);
         CN_TRY(status);

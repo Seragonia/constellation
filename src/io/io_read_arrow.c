@@ -1,5 +1,5 @@
 /* The arrow reader: the byte form of io_arrow.h, read by position from the source bound with cn_bind_arrow_source, or
- * from the arrow_c byte form an Arrow IPC stream or file converts into at open. */
+ * from the arrow_c byte form into which an Arrow IPC stream or file is converted at open. */
 #include "io_arrow.h"
 #include "io_conv.h"
 #include "io_read.h"
@@ -23,11 +23,6 @@ static struct io_read_arrow *ar_of(struct io_reader_state *reader)
 static uint8_t *win(const struct io_reader_state *reader, uint32_t at)
 {
     return (uint8_t *)reader->window.ptr + at;
-}
-
-static uint32_t rd_u32(const uint8_t *p)
-{
-    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
 static cn_status corrupt(struct io_reader_state *reader, uint64_t offset)
@@ -57,7 +52,7 @@ static void stream_close(void *ctx)
     (void)ctx;
 }
 
-/* n bytes at pos, read into the buffer when they are not all in it. */
+/* The n bytes at pos, read into the buffer when they are not all in it. */
 static cn_status bytes_at(struct io_reader_state *reader, uint64_t pos, uint32_t n, const uint8_t **out)
 {
     struct io_read_arrow *a = ar_of(reader);
@@ -80,12 +75,12 @@ static cn_status bytes_at(struct io_reader_state *reader, uint64_t pos, uint32_t
     return CN_OK;
 }
 
-/* The name of the column whose header starts at *pos, into the text area; *pos moves past the header. */
+/* Puts the name of the column whose header starts at *pos into the text area; *pos moves past the header. */
 static cn_status column_at(struct io_reader_state *reader, uint64_t *pos, struct io_column *out)
 {
     const uint8_t *p = nullptr;
     CN_TRY(bytes_at(reader, *pos, 4, &p));
-    const uint32_t len = rd_u32(p);
+    const uint32_t len = base_le32(p);
     if (len > IO_ARROW_NAME_MAX)
         return io_source_error(reader, CN_ERR_IMPORT_LIMIT, *pos, "Arrow column name above 1,024 bytes");
     CN_TRY(bytes_at(reader, *pos + 4, len + 2, &p));
@@ -96,7 +91,7 @@ static cn_status column_at(struct io_reader_state *reader, uint64_t *pos, struct
     return CN_OK;
 }
 
-/* An Arrow IPC source, made seekable in the window's first bytes, converted into a temp stream of arrow_c bytes. */
+/* Converts an Arrow IPC source, made seekable in the window's first bytes, into a temp stream of arrow_c bytes. */
 static cn_status convert_stream(struct io_reader_state *reader)
 {
     struct io_read_arrow *a = ar_of(reader);
@@ -142,7 +137,9 @@ cn_status io_arrow_open(struct io_reader_state *reader)
     const uint8_t *p = nullptr;
     CN_TRY(bytes_at(reader, 0, AR_HEAD_BYTES, &p));
     if (memcmp(p, IO_ARROW_MAGIC, IO_ARROW_MAGIC_BYTES) != 0) return corrupt(reader, 0);
-    a->n_cols = rd_u32(p + IO_ARROW_MAGIC_BYTES);
+    a->n_cols = base_le32(p + IO_ARROW_MAGIC_BYTES);
+    if (a->n_cols >= EXEC_SCHEMA_COLS_MAX) // column 0 is the input sequence
+        return io_source_error(reader, CN_ERR_IMPORT_LIMIT, 0, "more than 65,534 columns");
     a->pos = AR_HEAD_BYTES;
     for (uint32_t i = 0; i < a->n_cols; i++) {
         struct io_column column;
@@ -151,14 +148,14 @@ cn_status io_arrow_open(struct io_reader_state *reader)
     return CN_OK;
 }
 
-/* status u32, column u32, reason: the reason NUL-terminated in the text area. */
+/* Reads status u32, column u32 and the reason, which is put NUL-terminated in the text area. */
 static cn_status failure_at(struct io_reader_state *reader, cn_status *status, uint32_t *column, const char **reason)
 {
     struct io_read_arrow *a = ar_of(reader);
     const uint8_t *p = nullptr;
     CN_TRY(bytes_at(reader, a->pos, 11, &p));
-    *status = (cn_status)rd_u32(p + 1);
-    *column = rd_u32(p + 5);
+    *status = (cn_status)base_le32(p + 1);
+    *column = base_le32(p + 5);
     const uint32_t len = (uint32_t)p[9] | (uint32_t)p[10] << 8;
     if (len > IO_ARROW_REASON_MAX || *status == CN_OK) return corrupt(reader, a->pos);
     CN_TRY(bytes_at(reader, a->pos + 11, len, &p));
@@ -184,7 +181,7 @@ static cn_status row_failure(struct io_reader_state *reader, uint64_t row, cn_st
     return base_error_set(reader->ctx->run.error, status, 0, message);
 }
 
-/* A large value's body into a temp large value the batch takes a reference to. */
+/* Puts a large value's body into a temp large value to which the batch takes a reference. */
 static cn_status long_cell(struct io_reader_state *reader, struct exec_batch *out, uint32_t col, uint8_t tag,
                            uint64_t len)
 {
@@ -270,7 +267,6 @@ cn_status io_arrow_next(struct io_reader_state *reader, struct exec_batch *out)
                 snprintf(message, sizeof message, "source #%u: %s", reader->src->ordinal, reason);
                 return base_error_set(reader->ctx->run.error, status, 0, message);
             }
-            reader->counts.rows_read++;
             CN_TRY(row_failure(reader, ++a->record, status, column, reason));
             continue;
         }
@@ -279,7 +275,7 @@ cn_status io_arrow_next(struct io_reader_state *reader, struct exec_batch *out)
         if (status == CN_PENDING) break;
         CN_TRY(status);
         a->pos++;
-        // Rows count from 1, as in messages and rejects: sequence 0 is an existing node's in the loader's sort.
+        // Rows count from 1, as in messages and rejects; in the loader's sort, sequence 0 belongs to an existing node.
         val_ref sequence = {.tag = FMT_TAG_INTEGER, .u.i = (int64_t)a->record + 1};
         CN_TRY(exec_batch_cell_set(reader->ctx, out, 0, &sequence));
         for (uint32_t col = 1; col <= a->n_cols; col++) CN_TRY(cell(reader, out, col));
@@ -315,33 +311,9 @@ cn_status io_arrow_schema(struct io_reader_state *reader, struct io_schema *out)
     return CN_OK;
 }
 
-/* Parked, the reader keeps its position and the converted stream is saved; the buffer is read again. */
-cn_status io_arrow_park(struct io_reader_state *reader)
-{
-    struct io_read_arrow *a = ar_of(reader);
-    a->buf_len = 0;
-    if (a->stream_open && !a->parked) {
-        tmp_stream_save(&a->stream, a->saved);
-        a->parked = true;
-    }
-    return CN_OK;
-}
-
-cn_status io_arrow_unpark(struct io_reader_state *reader)
-{
-    struct io_read_arrow *a = ar_of(reader);
-    a->buf_len = 0;
-    if (a->parked) {
-        CN_TRY(tmp_stream_load(&reader->ctx->run, a->saved, &a->stream));
-        a->parked = false;
-    }
-    return CN_OK;
-}
-
 void io_arrow_close(struct io_reader_state *reader)
 {
     struct io_read_arrow *a = ar_of(reader);
-    if (a->parked) io_drop_saved(&reader->ctx->run, a->saved);
-    else if (a->stream_open) tmp_stream_drop(&a->stream);
+    if (a->stream_open) tmp_stream_drop(&a->stream);
     *a = (struct io_read_arrow){0};
 }

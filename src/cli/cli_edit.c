@@ -1,6 +1,7 @@
-/* The interactive line editor: keys from a terminal in raw mode with VT input, one byte at a time. */
+/* The interactive line editor: takes keys from a terminal in raw mode with VT input, one byte at a time. */
 #include <string.h>
 
+#include "base.h"
 #include "cli.h"
 
 void cli_edit_init(struct cli_edit *edit, uint8_t *line, uint32_t cap)
@@ -15,7 +16,8 @@ static bool continuation(uint8_t byte)
 
 static uint32_t prev_char(const struct cli_edit *edit, uint32_t at)
 {
-    while (at > 0 && continuation(edit->line[--at])) {}
+    while (at > 0 && continuation(edit->line[--at])) {
+    }
     return at;
 }
 
@@ -55,7 +57,7 @@ void cli_edit_set(struct cli_edit *edit, const uint8_t *text, uint32_t len)
     edit->len = edit->cursor = len;
 }
 
-/* The final byte of a CSI or SS3 sequence; the parameter bytes before it are in esc. */
+/* The final byte of a CSI or SS3 sequence. The parameter bytes before it are in esc. */
 static uint32_t escape(struct cli_edit *edit, uint8_t final)
 {
     const uint8_t param = edit->esc_len > 2 ? edit->esc[2] : 0;
@@ -100,8 +102,8 @@ uint32_t cli_edit_key(struct cli_edit *edit, uint8_t byte)
     case 0x08:
         if (edit->cursor > 0) erase(edit, prev_char(edit, edit->cursor), edit->cursor);
         return CLI_EDIT_MORE;
-    case 0x01: edit->cursor = 0; return CLI_EDIT_MORE;          // Ctrl+A
-    case 0x05: edit->cursor = edit->len; return CLI_EDIT_MORE;  // Ctrl+E
+    case 0x01: edit->cursor = 0; return CLI_EDIT_MORE;                     // Ctrl+A
+    case 0x05: edit->cursor = edit->len; return CLI_EDIT_MORE;             // Ctrl+E
     case 0x0B: erase(edit, edit->cursor, edit->len); return CLI_EDIT_MORE; // Ctrl+K
     case 0x15: erase(edit, 0, edit->cursor); return CLI_EDIT_MORE;         // Ctrl+U
     default: break;
@@ -114,6 +116,20 @@ uint32_t cli_edit_key(struct cli_edit *edit, uint8_t byte)
     return edit->len + 4 > edit->cap && edit->cursor == edit->len && ends_whole(edit) ? CLI_EDIT_FULL : CLI_EDIT_MORE;
 }
 
+/* The terminal columns of the character at: two for East Asian wide characters and emoji, none for a combining mark. */
+static uint32_t char_columns(const struct cli_edit *edit, uint32_t at)
+{
+    static const uint32_t wide[][2] = {{0x1100, 0x115F},   {0x2E80, 0xA4CF},  {0xAC00, 0xD7A3}, {0xF900, 0xFAFF},
+                                       {0xFE30, 0xFE6F},   {0xFF00, 0xFF60},  {0xFFE0, 0xFFE6}, {0x1F300, 0x1F64F},
+                                       {0x1F900, 0x1F9FF}, {0x20000, 0x3FFFD}};
+    uint32_t c = 0;
+    (void)base_utf8_next(edit->line + at, edit->len - at, &c);
+    if ((c >= 0x0300 && c <= 0x036F) || c == 0x200D || (c >= 0xFE00 && c <= 0xFE0F)) return 0;
+    for (uint32_t i = 0; i < sizeof wide / sizeof wide[0]; i++)
+        if (c >= wide[i][0] && c <= wide[i][1]) return 2;
+    return 1;
+}
+
 static uint32_t put_count(uint8_t *out, uint32_t n)
 {
     char digits[12];
@@ -124,18 +140,31 @@ static uint32_t put_count(uint8_t *out, uint32_t n)
     return k;
 }
 
-uint32_t cli_edit_draw(const struct cli_edit *edit, const char *prompt, uint8_t *out)
+uint32_t cli_edit_draw(const struct cli_edit *edit, const char *prompt, uint32_t columns, uint8_t *out)
 {
+    // The row's last column stays free: a character there would make the terminal wrap.
+    const uint32_t head = (uint32_t)strlen(prompt) + 1;
+    const uint32_t room = columns == 0 ? UINT32_MAX : columns > head ? columns - head : 0;
+    uint32_t first = edit->cursor, last = edit->cursor, before = 0, back = 0;
+    while (first > 0) {
+        const uint32_t at = prev_char(edit, first), wide = char_columns(edit, at);
+        if (before + wide > room) break;
+        before += wide;
+        first = at;
+    }
+    while (last < edit->len) {
+        const uint32_t wide = char_columns(edit, last);
+        if (before + back + wide > room) break;
+        back += wide;
+        last = next_char(edit, last);
+    }
     uint32_t n = 0;
     out[n++] = '\r';
-    memcpy(out + n, prompt, strlen(prompt));
-    n += (uint32_t)strlen(prompt);
-    memcpy(out + n, edit->line, edit->len);
-    n += edit->len;
+    memcpy(out + n, prompt, head - 1);
+    n += head - 1;
+    for (uint32_t at = first; at < last; at++) out[n++] = edit->line[at] == '\t' ? ' ' : edit->line[at];
     memcpy(out + n, "\x1b[K", 3);
     n += 3;
-    uint32_t back = 0;
-    for (uint32_t at = edit->cursor; at < edit->len; at++) back += !continuation(edit->line[at]);
     if (back > 0) {
         out[n++] = 0x1B;
         out[n++] = '[';

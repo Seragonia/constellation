@@ -1,10 +1,10 @@
-/* cn_element_open: labels, properties and one property of nodes and relationships, read at the batch's view. */
+/* cn_element_open: the labels, the properties and one property of nodes and relationships, read at the batch's view. */
 #include "engine_test.h"
 
 #include <stdlib.h>
 
-/* The reader's events as text: [ ] and { } around containers, a space before each item, key: before a value, a
- * string as is, a large one as #length, its bytes read through its lob and checked to be all 'y'. */
+/* The reader's events as text: [ ] and { } around containers, a space before each item, key: before a value, and a
+ * string as is. A large string is written as #length, with its bytes read through its lob and checked to be all 'y'. */
 static bool events_text(cn_value_reader reader, char *out, size_t cap)
 {
     size_t len = 0;
@@ -40,7 +40,8 @@ static bool events_text(cn_value_reader reader, char *out, size_t cap)
                 if (cn_lob_close(lob) != CN_OK) return false;
                 snprintf(piece, sizeof piece, " #%llu%s", (unsigned long long)size, after);
             } else if (value.type == CN_TYPE_STRING) {
-                snprintf(piece, sizeof piece, " %.*s%s", (int)value.u.bytes.len, (const char *)value.u.bytes.ptr, after);
+                snprintf(piece, sizeof piece, " %.*s%s", (int)value.u.bytes.len, (const char *)value.u.bytes.ptr,
+                         after);
             } else if (value.type == CN_TYPE_INT64) {
                 snprintf(piece, sizeof piece, " %lld", (long long)value.u.i64);
             } else if (value.type == CN_TYPE_FLOAT64) {
@@ -61,7 +62,7 @@ static bool events_text(cn_value_reader reader, char *out, size_t cap)
     }
 }
 
-/* The part of the element as text, or the open's status as text. */
+/* The part of the element as text, or the status of the open as text. */
 static void part_text(cn_batch batch, const cn_value *element, uint32_t part, const char *key, char *out, size_t cap)
 {
     cn_value_reader reader;
@@ -88,11 +89,11 @@ static cn_status prepare(cn_conn conn, const char *text, cn_stmt *stmt)
     return cn_prepare(conn, CN_LANG_OPENCYPHER, text, strlen(text), 0, stmt, nullptr);
 }
 
-/* A node with two labels, small and large properties and a relationship, read from cells, a list and a path; one
- * property, an absent one; an autocommit write's own rows; and a reader already open on the batch. */
+/* A node with two labels, small and large properties and a relationship, read from cells, a list and a path. Also one
+ * property and an absent one, the rows of an autocommit write itself, and a reader already open on the batch. */
 CN_TEST(u_api_engine_element_open)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -142,7 +143,7 @@ CN_TEST(u_api_engine_element_open)
     CN_CHECK(cn_element_open(batch, &node, 9, nullptr, 0, &reader, nullptr) == CN_ERR_ARGUMENT);
     CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
 
-    // An autocommit write reads its own rows' elements.
+    // An autocommit write reads the elements of its own rows.
     CN_CHECK(prepare(conn, "CREATE (n:W {k: 'v'}) RETURN n", &stmt) == CN_OK);
     CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK && cn_result_next(result, &batch, nullptr) == CN_OK);
     CN_CHECK(cn_batch_value(batch, 0, 0, &node) == CN_OK && node.type == CN_TYPE_NODE);
@@ -150,14 +151,14 @@ CN_TEST(u_api_engine_element_open)
     CN_CHECK(part_is(batch, &node, CN_PART_PROPERTIES, nullptr, "{ k: v }"));
     CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* 400 properties, one with a 1,500-byte name, past an inline value, so the reader walks them as a large value; and
- * labels past one. */
+/* 400 properties, one of them with a 1,500-byte name. They exceed an inline value, so the reader walks them as a large
+ * value. The labels exceed one too. */
 CN_TEST(u_api_engine_element_many)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -182,7 +183,7 @@ CN_TEST(u_api_engine_element_many)
     CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK && cn_result_next(result, &batch, nullptr) == CN_OK);
     CN_CHECK(cn_batch_value(batch, 0, 0, &node) == CN_OK && node.type == CN_TYPE_NODE);
     CN_CHECK(part_is(batch, &node, CN_PART_LABELS, nullptr, "[ M N O ]"));
-    // Properties come in the element's stored order: each once, whatever the order.
+    // Properties come in the element's stored order, so the test checks each one once, whatever the order.
     char *got = malloc(cap);
     CN_CHECK(got != nullptr);
     part_text(batch, &node, CN_PART_PROPERTIES, nullptr, got, cap);
@@ -200,15 +201,15 @@ CN_TEST(u_api_engine_element_many)
     free(want);
     CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* A batch of an autocommit read keeps its view: the node deleted after it by another connection still reads, also
- * after the result and statement close. A batch of an explicit transaction reads while it is open, then
- * CN_ERR_HANDLE_CLOSED. */
+/* A batch of an autocommit read keeps its view: a node that another connection deletes afterwards still reads, even
+ * after the result and statement close. A batch of an explicit transaction reads while the transaction is open, then
+ * gives CN_ERR_HANDLE_CLOSED. */
 CN_TEST(u_api_engine_element_view)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn, other;
     cn_stmt stmt;
@@ -246,5 +247,43 @@ CN_TEST(u_api_engine_element_view)
     CN_CHECK(cn_batch_release(batch) == CN_OK);
     CN_CHECK(cn_disconnect(other) == CN_OK && cn_disconnect(conn) == CN_OK);
     CN_CHECK(all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
+}
+
+/* A batch of a read-only transaction keeps that transaction as its view after its commit, and after its rollback: the
+ * property reads as it was while another connection changes it and then deletes the node, also once the connection
+ * runs a later transaction. */
+CN_TEST(u_api_engine_element_read_only_view)
+{
+    char path[CN_TEST_PATH];
+    cn_db database;
+    cn_conn conn, other;
+    cn_stmt stmt;
+    cn_result result;
+    cn_batch batch;
+    cn_value node;
+    scratch_path(path, sizeof path, "element_read_only_view");
+    CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(cn_connect(database, &other, nullptr) == CN_OK);
+    for (uint32_t commit = 0; commit < 2; commit++) {
+        CN_CHECK(exec_text(conn, "CREATE (:R {k: 1})") == CN_OK);
+        CN_CHECK(cn_begin(conn, CN_TXN_READ_ONLY, nullptr) == CN_OK);
+        CN_CHECK(prepare(conn, "MATCH (n:R) RETURN n", &stmt) == CN_OK);
+        CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK && cn_result_next(result, &batch, nullptr) == CN_OK);
+        CN_CHECK(cn_batch_value(batch, 0, 0, &node) == CN_OK && node.type == CN_TYPE_NODE);
+        CN_CHECK(cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
+        CN_CHECK((commit ? cn_commit(conn, nullptr, nullptr) : cn_rollback(conn)) == CN_OK);
+        CN_CHECK(exec_text(other, "MATCH (n:R) SET n.k = 2") == CN_OK);
+        CN_CHECK(part_is(batch, &node, CN_PART_PROPERTY, "k", " 1"));
+        CN_CHECK(cn_begin(conn, CN_TXN_READ_ONLY, nullptr) == CN_OK);
+        CN_CHECK(query_i64(conn, "MATCH (n:R) RETURN n.k") == 2);
+        CN_CHECK(exec_text(other, "MATCH (n:R) DETACH DELETE n") == CN_OK);
+        CN_CHECK(part_is(batch, &node, CN_PART_PROPERTIES, nullptr, "{ k: 1 }"));
+        CN_CHECK(cn_rollback(conn) == CN_OK);
+        CN_CHECK(part_is(batch, &node, CN_PART_LABELS, nullptr, "[ R ]"));
+        CN_CHECK(cn_batch_release(batch) == CN_OK);
+    }
+    CN_CHECK(cn_disconnect(other) == CN_OK && cn_disconnect(conn) == CN_OK);
+    CN_CHECK(all_closed(database) && cn_close(database) == CN_OK);
+    CN_CHECK(cn_test_remove(path));
 }

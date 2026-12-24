@@ -1,7 +1,7 @@
-/* Large values and the elements of graph values through handles: a cn_lob reads a string or bytes cell of a batch in
- * pieces, a large decimal as its text and a large RDF literal as its lexical form; a value reader opens the lob of a
- * large scalar it is at, and cn_element_open walks a node's or a relationship's labels and properties. A lob holds its
- * batch alive through its parent handle, so its temp large values stay until it is closed. */
+/* Large values and the elements of graph values, read through handles. A cn_lob reads a string or bytes cell of a batch
+ * in pieces, a large decimal as its text and a large RDF literal as its lexical form. A value reader opens the lob of a
+ * large scalar it is at, and cn_element_open walks the labels and properties of a node or relationship. A lob keeps its
+ * batch alive through its parent handle, so the batch's temp large values stay until the lob is closed. */
 #include "api_stmt.h"
 #include "store.h"
 
@@ -14,7 +14,7 @@ static void lob_flag_set(struct api_value_ctx *vc, bool *flag, bool value)
     api_vc_unlock(vc);
 }
 
-/* Claims the flag: false when it was already set by an open lob of the same batch or reader. */
+/* Claims the flag. False when an open lob of the same batch or reader had already set it. */
 static bool lob_claim(struct api_value_ctx *vc, bool *flag)
 {
     api_vc_lock(vc);
@@ -33,7 +33,7 @@ struct lob_job {
     uint32_t n;
 };
 
-/* Pages are read by a worker: the buffer pool keys its per-thread state by the worker slot. */
+/* A worker reads the pages, because the buffer pool keys its per-thread state by the worker slot. */
 static enum sch_turn_result lob_read_turn(void *state, struct sch_wait_desc *wait, cn_status *status)
 {
     (void)wait;
@@ -74,8 +74,8 @@ static enum sch_turn_result items_read_turn(void *state, struct sch_wait_desc *w
     return SCH_DONE;
 }
 
-static cn_status items_read_task(const struct api_value_ctx *vc, const struct val_items *items, bool key,
-                                 uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
+static cn_status items_read_task(const struct api_value_ctx *vc, const struct val_items *items, bool key, uint64_t off,
+                                 uint8_t *dst, uint32_t cap, uint32_t *n)
 {
     struct items_job job = {.items = items, .key = key, .off = off, .dst = dst, .cap = cap};
     cn_status status = api_vc_task(vc, items_read_turn, &job);
@@ -83,11 +83,17 @@ static cn_status items_read_task(const struct api_value_ctx *vc, const struct va
     return status;
 }
 
-/* A scalar whose content is bytes, read through a lob; a large path is read by the reader's steps instead. */
+/* Kinds stored as a length and then the content. */
+static bool lob_counted(uint8_t tag)
+{
+    return tag == FMT_TAG_STRING || tag == FMT_TAG_BYTES || tag == FMT_TAG_IRI;
+}
+
+/* Whether the value is a scalar whose content is bytes, read through a lob. A large path is read by the reader's steps
+ * instead. */
 static bool lob_readable(uint8_t tag)
 {
-    return tag == FMT_TAG_STRING || tag == FMT_TAG_BYTES || tag == FMT_TAG_DECIMAL || tag == FMT_TAG_VECTOR ||
-           tag == FMT_TAG_RDF_LITERAL;
+    return lob_counted(tag) || tag == FMT_TAG_DECIMAL || tag == FMT_TAG_VECTOR || tag == FMT_TAG_RDF_LITERAL;
 }
 
 static const uint32_t pow10[9] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000};
@@ -105,8 +111,8 @@ static cn_status raw_take(struct api_cell_lob *lob, uint64_t off, uint8_t *dst, 
     return CN_OK;
 }
 
-/* The text of val_text: plain when the exponent is at most 0 and the adjusted exponent at least -6, else one digit,
- * the others after a point, and E with the signed adjusted exponent. */
+/* The text of val_text: plain when the exponent is at most 0 and the adjusted exponent at least -6. Otherwise it is one
+ * digit, the others after a point, and E with the signed adjusted exponent. */
 static cn_status decimal_layout(struct api_cell_lob *lob)
 {
     struct api_dec_text *dec = &lob->dec;
@@ -117,9 +123,10 @@ static cn_status decimal_layout(struct api_cell_lob *lob)
     *dec = (struct api_dec_text){0};
     if (n < 10 || head[0] > 1 || !base_rd_leb128(&cur, &dec->n_limbs) || dec->n_limbs == 0) return CN_ERR_CORRUPT_PAGE;
     dec->limbs_at = (uint64_t)(cur.p - head);
-    if (dec->n_limbs != (lob->len - dec->limbs_at) / 4 || (lob->len - dec->limbs_at) % 4 != 0) return CN_ERR_CORRUPT_PAGE;
+    if (dec->n_limbs != (lob->len - dec->limbs_at) / 4 || (lob->len - dec->limbs_at) % 4 != 0)
+        return CN_ERR_CORRUPT_PAGE;
     CN_TRY(raw_take(lob, dec->limbs_at + 4 * (dec->n_limbs - 1), top, 4));
-    const uint32_t limb = (uint32_t)top[0] | (uint32_t)top[1] << 8 | (uint32_t)top[2] << 16 | (uint32_t)top[3] << 24;
+    const uint32_t limb = base_le32(top);
     if (limb == 0) return CN_ERR_CORRUPT_PAGE;
     dec->top_digits = 1;
     while (dec->top_digits < 9 && limb >= pow10[dec->top_digits]) dec->top_digits++;
@@ -156,7 +163,7 @@ static cn_status decimal_layout(struct api_cell_lob *lob)
     return CN_OK;
 }
 
-/* Up to cap digits from digit first, read a run of limbs at a time. */
+/* Up to cap digits from digit first, reading a run of limbs at a time. */
 static cn_status digits_read(struct api_cell_lob *lob, uint64_t first, uint8_t *dst, uint32_t cap)
 {
     const struct api_dec_text *dec = &lob->dec;
@@ -169,8 +176,7 @@ static cn_status digits_read(struct api_cell_lob *lob, uint64_t first, uint8_t *
         const uint64_t low = high + 1 >= LIMBS ? high + 1 - LIMBS : 0;
         CN_TRY(raw_take(lob, dec->limbs_at + 4 * low, limbs, (uint32_t)(4 * (high - low + 1))));
         for (uint64_t p = place; done < cap && p / 9 >= low; p--) {
-            const uint8_t *at = limbs + 4 * (p / 9 - low);
-            const uint32_t limb = (uint32_t)at[0] | (uint32_t)at[1] << 8 | (uint32_t)at[2] << 16 | (uint32_t)at[3] << 24;
+            const uint32_t limb = base_le32(limbs + 4 * (p / 9 - low));
             dst[done++] = (uint8_t)('0' + limb / pow10[p % 9] % 10);
             if (p == 0) break;
         }
@@ -178,13 +184,16 @@ static cn_status digits_read(struct api_cell_lob *lob, uint64_t first, uint8_t *
     return CN_OK;
 }
 
-/* Up to cap bytes of a large decimal's text from off, its parts in order. */
+/* Up to cap bytes of a large decimal's text from off, with its parts in order. */
 static cn_status text_read(struct api_cell_lob *lob, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
 {
     const struct api_dec_text *dec = &lob->dec;
-    const uint64_t ends[6] = {dec->prefix_len, dec->prefix_len + dec->zeros, dec->prefix_len + dec->zeros + dec->split,
+    const uint64_t ends[6] = {dec->prefix_len,
+                              dec->prefix_len + dec->zeros,
+                              dec->prefix_len + dec->zeros + dec->split,
                               dec->prefix_len + dec->zeros + dec->split + dec->mid,
-                              dec->prefix_len + dec->zeros + dec->digits + dec->mid, lob->len};
+                              dec->prefix_len + dec->zeros + dec->digits + dec->mid,
+                              lob->len};
     *n = 0;
     uint64_t start = 0;
     for (uint32_t part = 0; part < 6 && *n < cap; start = ends[part++]) {
@@ -203,7 +212,7 @@ static cn_status text_read(struct api_cell_lob *lob, uint64_t off, uint8_t *dst,
     return CN_OK;
 }
 
-/* A large decimal reads as its text, a large RDF literal as its lexical form after its length head; the others as
+/* A large decimal reads as its text, a large RDF literal as its lexical form after its length head, and the others as
  * their encoding. */
 static cn_status lob_typed(struct api_cell_lob *lob, uint8_t inner)
 {
@@ -221,8 +230,8 @@ static cn_status lob_typed(struct api_cell_lob *lob, uint8_t inner)
     return CN_OK;
 }
 
-/* Sets lob from a cell: a small string or bytes reads its own bytes; a large one reads its content length from the
- * head at the start of its stored bytes, and its content follows the head. Only path takes a large path. */
+/* Sets lob from a cell. A small string or bytes cell reads its own bytes. A large one reads its content length from the
+ * head at the start of its stored bytes, and its content follows the head. A large path is accepted only with path. */
 cn_status api_lob_fill(struct api_cell_lob *lob, const val_ref *cell, bool path)
 {
     lob->items = nullptr;
@@ -242,7 +251,7 @@ cn_status api_lob_fill(struct api_cell_lob *lob, const val_ref *cell, bool path)
     lob->loc = *loc;
     lob->bytes = nullptr;
     lob->skip = 0;
-    if (inner != FMT_TAG_STRING && inner != FMT_TAG_BYTES) {
+    if (!lob_counted(inner)) {
         // Any other large value is its whole encoding after the tag, with no length head.
         lob->skip = 0;
         lob->len = loc->lob.len;
@@ -260,14 +269,14 @@ cn_status api_lob_fill(struct api_cell_lob *lob, const val_ref *cell, bool path)
     return CN_OK;
 }
 
-/* Up to cap bytes of a large lob from off: through the items of a long level, or the stored bytes. */
+/* Up to cap bytes of a large lob from off: through the items of a long level, or from the stored bytes. */
 cn_status api_lob_piece(struct api_cell_lob *lob, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
 {
     if (lob->items != nullptr) return items_read_task(lob->vc, lob->items, lob->key, lob->skip + off, dst, cap, n);
     return lob_read_task(lob->vc, &lob->loc, lob->skip + off, dst, cap, n);
 }
 
-/* Starts lob on a cell read through vc, its flag claimed; the flag is cleared again when the fill fails. */
+/* Starts lob on a cell read through vc and claims its flag. The flag is cleared again when the fill fails. */
 static cn_status lob_begin(struct api_value_ctx *vc, bool *flag, struct api_cell_lob *lob, const val_ref *cell)
 {
     if (!lob_claim(vc, flag)) return CN_ERR_RESULT_CREDIT;
@@ -294,11 +303,7 @@ cn_status cn_lob_open(cn_batch handle, uint32_t col, uint32_t row, cn_lob *out, 
     base_error_set(&error, CN_OK, 0, nullptr);
     if (out == nullptr) return lob_error(&error, CN_ERR_ARGUMENT, "out is null", err);
     out->v = 0;
-    cn_status status = api_enter(&runtime);
-    if (status == CN_OK) {
-        status = api_acquire(runtime, handle.v, CN_KIND_BATCH, &object);
-        if (status != CN_OK) api_leave();
-    }
+    cn_status status = api_object_begin(handle.v, CN_KIND_BATCH, nullptr, &runtime, &object, nullptr);
     if (status != CN_OK) return lob_error(&error, status, "the batch handle is closed, or a wrong thread called", err);
     batch = object;
     status = batch_cell(batch, col, row, false, &cell);
@@ -307,29 +312,23 @@ cn_status cn_lob_open(cn_batch handle, uint32_t col, uint32_t row, cn_lob *out, 
         status = api_handle_new(runtime, CN_KIND_LOB, &batch->lob, api_slot_of(handle.v), &out->v);
         if (status != CN_OK) lob_flag_set(&batch->vc, &batch->lob_open, false);
     }
-    api_release(runtime, api_slot_of(handle.v));
-    api_leave();
-    if (status != CN_OK) base_error_set(&error, status, 0, "no string, bytes or large value at this cell, or a lob is open");
+    api_object_end(runtime, handle.v);
+    if (status != CN_OK)
+        base_error_set(&error, status, 0, "no string, bytes or large value at this cell, or a lob is open");
     return api_error_out(err, &error);
 }
 
-/* The lob the handle names, a host call's argument lob without entering the API: runtime stays nullptr then. */
+/* The lob the handle names. The argument lob of a host call is found without entering the API, and runtime then stays
+ * nullptr. */
 static cn_status lob_object(cn_lob handle, struct api_runtime **runtime, struct api_cell_lob **lob)
 {
-    void *object = nullptr;
     if ((*lob = api_fn_lob(handle.v)) != nullptr) return CN_OK;
-    CN_TRY(api_enter(runtime));
-    cn_status status = api_acquire(*runtime, handle.v, CN_KIND_LOB, &object);
-    if (status != CN_OK) api_leave();
-    *lob = object;
-    return status;
+    return api_object_begin(handle.v, CN_KIND_LOB, nullptr, runtime, (void **)lob, nullptr);
 }
 
 static void lob_end(struct api_runtime *runtime, cn_lob handle)
 {
-    if (runtime == nullptr) return;
-    api_release(runtime, api_slot_of(handle.v));
-    api_leave();
+    if (runtime != nullptr) api_object_end(runtime, handle.v);
 }
 
 cn_status cn_lob_size(cn_lob handle, uint64_t *bytes)
@@ -361,7 +360,7 @@ cn_status cn_lob_read(cn_lob handle, uint64_t offset, void *buf, uint32_t cap, u
         uint64_t left = lob->len - offset;
         uint32_t want = left < cap ? (uint32_t)left : cap;
         if (lob->large) {
-            status = want == 0 ? CN_OK
+            status = want == 0   ? CN_OK
                      : lob->text ? text_read(lob, offset, buf, want, n)
                                  : api_lob_piece(lob, offset, buf, want, n);
             if (status == CN_EOF) status = CN_OK;
@@ -371,7 +370,10 @@ cn_status cn_lob_read(cn_lob handle, uint64_t offset, void *buf, uint32_t cap, u
         }
     }
     lob_end(runtime, handle);
-    if (status != CN_OK) base_error_set(&error, status, 0, "the read is past the end of the value");
+    if (status != CN_OK)
+        base_error_set(&error, status, 0,
+                       status == CN_ERR_ARGUMENT ? "the read is past the end of the value"
+                                                 : "the value could not be read");
     return api_error_out(err, &error);
 }
 
@@ -396,7 +398,7 @@ void api_lob_destroy(struct api_runtime *, void *object)
     lob_flag_set(lob->vc, lob->in_use, false);
 }
 
-/* A lob on the last key or value of the long container the reader is in: read through that container's items. */
+/* A lob on the last key or value of the long container the reader is in, read through the items of that container. */
 static cn_status item_lob_begin(struct api_reader *reader)
 {
     const bool key = reader->item_part == 1;
@@ -419,7 +421,7 @@ static cn_status item_lob_begin(struct api_reader *reader)
     return status;
 }
 
-/* The reader's lob begun: on the last key or value of its long container, or on its large top. */
+/* Begins the reader's lob: on the last key or value of its long container, or on its large top. */
 static cn_status reader_lob_begin(struct api_reader *reader)
 {
     if (reader->long_depth != 0 && reader->item_part != 0) return item_lob_begin(reader);
@@ -439,23 +441,20 @@ cn_status cn_value_reader_lob(cn_value_reader handle, cn_lob *out)
         out->v = API_FN_LOB(fn_reader->fn_arg);
         return CN_OK;
     }
-    CN_TRY(api_enter(&runtime));
-    cn_status status = api_acquire(runtime, handle.v, CN_KIND_VALUE_READER, &object);
+    cn_status status = api_object_begin(handle.v, CN_KIND_VALUE_READER, nullptr, &runtime, &object, nullptr);
+    if (status != CN_OK) return status;
+    struct api_reader *reader = object;
+    status = reader_lob_begin(reader);
     if (status == CN_OK) {
-        struct api_reader *reader = object;
-        status = reader_lob_begin(reader);
-        if (status == CN_OK) {
-            status = api_handle_new(runtime, CN_KIND_LOB, &reader->lob, api_slot_of(handle.v), &out->v);
-            if (status != CN_OK) lob_flag_set(reader->vc, &reader->lob_open, false);
-        }
-        api_release(runtime, api_slot_of(handle.v));
+        status = api_handle_new(runtime, CN_KIND_LOB, &reader->lob, api_slot_of(handle.v), &out->v);
+        if (status != CN_OK) lob_flag_set(reader->vc, &reader->lob_open, false);
     }
-    api_leave();
+    api_object_end(runtime, handle.v);
     return status;
 }
 
-/* An element part built on a worker at the batch's view: labels as a list of strings, properties as a list of names
- * and values in turn, one property as itself. */
+/* An element part built on a worker at the batch's view: labels as a list of strings, properties as a list of
+ * alternating names and values, one property as itself. */
 struct element_job {
     struct api_reader *reader;
     struct txn *txn;
@@ -510,7 +509,7 @@ static cn_status element_label(void *ctx, uint64_t label)
     return name_item(job, job->owner.kind == FMT_TAG_NODE ? FMT_NAME_LABEL : FMT_NAME_RTYPE, label);
 }
 
-/* A property's value as a whole item: its inline encoding, or a stored large value's tag and stored bytes. */
+/* A property's value as a whole item: its inline encoding, or the tag and stored bytes of a stored large value. */
 static cn_status value_item(struct element_job *job, cn_slice enc, bool is_lob)
 {
     if (!is_lob) return element_append(job, enc.ptr, (uint32_t)enc.len);
@@ -541,7 +540,7 @@ static cn_status element_seen(void *, uint64_t)
     return CN_OK;
 }
 
-/* One property: the reader's top is its value, null when the element has none. */
+/* One property: the reader's top is its value, or null when the element has none. */
 static cn_status element_one(struct element_job *job)
 {
     struct api_reader *reader = job->reader;
@@ -552,21 +551,13 @@ static cn_status element_one(struct element_job *job)
     uint8_t value[FMT_INLINE_VALUE_MAX + 1];
     CN_TRY(store_name_find(job->txn, FMT_NAME_PROPERTY, &name, &found, &prop));
     reader->top = (val_ref){.tag = FMT_TAG_NULL};
-    // A name no element has: the element must still be visible.
+    // No element has this name, but the element must still be visible.
     if (!found) return store_element_labels(job->txn, &job->owner, element_seen, nullptr);
     CN_TRY(store_element_prop(job->txn, &job->owner, prop, value, &len, &is_lob, &found));
     if (!found) return CN_OK;
-    if (is_lob) {
-        lob_loc loc;
-        CN_TRY(store_row_lob(job->txn, (cn_slice){value, len}, &loc));
-        reader->top.tag = FMT_TAG_LOB_REF;
-        memcpy(reader->top.u.raw, &loc, sizeof loc);
-        return CN_OK;
-    }
     if (len > sizeof reader->element_body) return CN_ERR_CORRUPT_PAGE;
     memcpy(reader->element_body, value, len);
-    base_cursor cur = {reader->element_body, reader->element_body + len};
-    return val_decode(&cur, &reader->top) && cur.p == cur.end ? CN_OK : CN_ERR_CORRUPT_PAGE;
+    return store_row_value(job->txn, (cn_slice){reader->element_body, len}, is_lob, &reader->top);
 }
 
 static cn_status element_build(struct element_job *job)
@@ -600,8 +591,8 @@ static enum sch_turn_result element_turn(void *state, struct sch_wait_desc *wait
     return SCH_DONE;
 }
 
-/* The transaction the batch's elements are read at: its run's view, or the connection's transaction the statement ran
- * in while it is open, which takes the connection's call (*conn set). */
+/* The transaction the batch's elements are read at: its run's view or, while it is open, the connection's transaction
+ * the statement ran in. The latter takes the connection's call (*conn set). */
 static cn_status element_txn(struct api_run *run, struct api_conn **conn, struct txn **txn)
 {
     *conn = nullptr;
@@ -629,7 +620,7 @@ static const char *element_message(cn_status status)
     }
 }
 
-/* The element's labels, properties or one property, as a value reader over a value built at the batch's view. */
+/* The element's labels, its properties or one property, as a value reader over a value built at the batch's view. */
 cn_status cn_element_open(cn_batch handle, const cn_value *element, uint32_t part, const char *key, uint64_t key_len,
                           cn_value_reader *out, cn_error *err)
 {
@@ -658,11 +649,7 @@ cn_status cn_element_open(cn_batch handle, const cn_value *element, uint32_t par
         job.owner.rel_id = element->u.relationship.id;
         memcpy(&job.owner.type, element->u.raw + 32, sizeof job.owner.type);
     }
-    cn_status status = api_enter(&runtime);
-    if (status == CN_OK) {
-        status = api_acquire(runtime, handle.v, CN_KIND_BATCH, &object);
-        if (status != CN_OK) api_leave();
-    }
+    cn_status status = api_object_begin(handle.v, CN_KIND_BATCH, nullptr, &runtime, &object, nullptr);
     if (status != CN_OK) return lob_error(&error, status, "the batch handle is closed, or a wrong thread called", err);
     struct api_batch *batch = object;
     struct api_conn *conn = nullptr;
@@ -676,11 +663,10 @@ cn_status cn_element_open(cn_batch handle, const cn_value *element, uint32_t par
         job.reader->base = job.reader->top.u.s.ptr;
         if (status == CN_OK)
             status = api_handle_new(runtime, CN_KIND_VALUE_READER, job.reader, api_slot_of(handle.v), &out->v);
-        if (status != CN_OK) api_reader_destroy(runtime, job.reader);
+        if (status != CN_OK) api_reader_destroy(job.reader);
     }
     if (conn != nullptr) api_call_end(conn);
-    api_release(runtime, api_slot_of(handle.v));
-    api_leave();
+    api_object_end(runtime, handle.v);
     if (status != CN_OK) base_error_set(&error, status, 0, element_message(status));
     return api_error_out(err, &error);
 }

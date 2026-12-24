@@ -1,6 +1,4 @@
 /* Maintenance claims across threads, and the catalog cache's version rule and torn-read guard. */
-#include <windows.h>
-
 #include "cn_test.h"
 #include "store_internal.h"
 
@@ -12,18 +10,18 @@ static _Atomic uint32_t taken[TREES];
 static _Atomic uint32_t violations;
 static _Atomic uint32_t next_thread;
 
-static DWORD WINAPI claim_thread(void *)
+static int claim_thread(void *)
 {
     uint64_t seed = (uint64_t)atomic_fetch_add(&next_thread, 1) * 7919 + 1;
     for (uint32_t i = 0; i < ITERATIONS; i++) {
         seed = seed * 6364136223846793005ull + 1442695040888963407ull;
         uint32_t tree = (uint32_t)(seed >> 33) % TREES;
         uint32_t slot = 0;
-        // Trees 0 and 1 differ only in their index, tree 2 in its tag.
+        // Trees 0 and 1 differ only in their index, and tree 2 differs in its tag.
         if (!store_claim_take(claims, SLOTS, tree == 2 ? FMT_KS_IN : FMT_KS_OUT, 5, tree == 1, &slot)) continue;
         if (atomic_fetch_add(&holders[tree], 1) != 0) atomic_fetch_add(&violations, 1);
         atomic_fetch_add(&taken[tree], 1);
-        YieldProcessor();
+        cn_test_yield();
         atomic_fetch_sub(&holders[tree], 1);
         store_claim_drop(claims, slot);
     }
@@ -32,11 +30,11 @@ static DWORD WINAPI claim_thread(void *)
 
 CN_TEST(u_store_claim_race)
 {
-    HANDLE threads[THREADS];
+    cn_test_thread *threads[THREADS];
     atomic_store(&next_thread, 0);
-    for (uint32_t i = 0; i < THREADS; i++) threads[i] = CreateThread(nullptr, 0, claim_thread, nullptr, 0, nullptr);
-    WaitForMultipleObjects(THREADS, threads, TRUE, INFINITE);
-    for (uint32_t i = 0; i < THREADS; i++) CloseHandle(threads[i]);
+    for (uint32_t i = 0; i < THREADS; i++) threads[i] = cn_test_thread_start(claim_thread, nullptr);
+    for (uint32_t i = 0; i < THREADS; i++)
+        CN_CHECK(threads[i] != nullptr && cn_test_thread_wait(threads[i], UINT32_MAX, nullptr));
     CN_CHECK(atomic_load(&violations) == 0);
     for (uint32_t i = 0; i < TREES; i++) CN_CHECK(atomic_load(&taken[i]) > 0);
     for (uint32_t i = 0; i < SLOTS; i++) CN_CHECK(atomic_load(&claims[i].state) == 0);
@@ -69,7 +67,7 @@ static struct cat_entry cat_make(uint64_t id, uint64_t version)
     return entry;
 }
 
-static DWORD WINAPI cat_writer(void *)
+static int cat_writer(void *)
 {
     for (uint64_t ver = 1; !atomic_load(&cat_stop); ver++) {
         struct cat_entry entry = cat_make(42, ver);
@@ -89,20 +87,21 @@ CN_TEST(u_store_cat_cache_version)
     CN_CHECK(!store_cat_lookup(&cache, CAT_GRAPH, 7, 4, &out));
     CN_CHECK(!store_cat_lookup(&cache, CAT_INDEX, 7, 3, &out));
     CN_CHECK(!store_cat_lookup(&cache, CAT_GRAPH, 8, 3, &out));
-    // A descriptor longer than a slot's body is not kept: its reader takes it from the tree.
+    // A descriptor longer than the body of a slot is not kept, so its reader takes it from the tree.
     entry = cat_make(9, 3);
     entry.len = STORE_CAT_BODY + 1;
     store_cat_fill(&cache, &entry);
     CN_CHECK(!store_cat_lookup(&cache, CAT_GRAPH, 9, 3, &out));
     // Readers racing a writer see whole entries or miss.
-    HANDLE writer = CreateThread(nullptr, 0, cat_writer, nullptr, 0, nullptr);
+    cn_test_thread *writer = cn_test_thread_start(cat_writer, nullptr);
+    CN_CHECK(writer != nullptr);
     uint32_t hits = 0;
     struct store_cat_slot *slot = nullptr;
     while (slot == nullptr)
         for (uint32_t i = 0; i < CAT_N && slot == nullptr; i++)
             if (atomic_load(&cat_slots[i].words[1]) == 42) slot = &cat_slots[i];
     for (uint32_t i = 0; i < 1000000; i++) {
-        // Ask for the version the slot holds right now, so most reads race a fill of the same entry.
+        // Ask for the version that the slot holds right now, so that most reads race a fill of the same entry.
         uint64_t version = atomic_load(&slot->words[0]);
         if (store_cat_lookup(&cache, CAT_GRAPH, 42, version, &out)) {
             hits++;
@@ -111,8 +110,7 @@ CN_TEST(u_store_cat_cache_version)
         }
     }
     atomic_store(&cat_stop, true);
-    WaitForSingleObject(writer, INFINITE);
-    CloseHandle(writer);
+    CN_CHECK(cn_test_thread_wait(writer, UINT32_MAX, nullptr));
     CN_CHECK(atomic_load(&cat_torn) == 0);
     CN_CHECK(hits > 0);
 }

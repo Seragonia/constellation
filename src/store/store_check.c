@@ -13,6 +13,8 @@ enum : uint32_t {
     CK_CUT_AT = 400,
     CK_CUT_LEN = 418,
     CK_QUAD_KEY = 17,
+    CK_FT_HEAD = 18, /* a record of a document: its side, a problem's kind, its tokens and a posting's copy of them */
+    CK_FT_KEY = 34,
 };
 
 enum ck_ks {
@@ -31,6 +33,9 @@ enum ck_ks {
     CK_ID2TERM,
     CK_TERM2ID,
     CK_CATALOG,
+    CK_FT_DOC,
+    CK_FT_POST,
+    CK_FT_STAT,
     CK_KS_COUNT,
 };
 enum : uint32_t { CK_PASS_COUNT = CK_STAT + 1 };
@@ -54,18 +59,22 @@ enum ck_step {
     STEP_IX_EXPECT,
     STEP_IX_UNIQUE,
     STEP_IX_STAT,
+    STEP_FT_POSTINGS,
+    STEP_FT_TOTALS,
+    STEP_FT_DF = STEP_FT_TOTALS + 2,
     STEP_COUNT,
 };
 
 enum ck_rs_phase : uint8_t { CK_RS_NEW, CK_RS_FEED, CK_RS_READY, CK_RS_DRAIN };
 
-/* How a sorted stream is drained: exact and exists compare two sides of one key; count compares a count of side 0
- * records with the value side 1 carries; dup finds equal values of a unique index; names and terms look each distinct
- * id up. */
-enum ck_mode : uint8_t { MODE_EXACT, MODE_EXISTS, MODE_COUNT, MODE_OWNER, MODE_NAMES, MODE_TERMS };
+/* How a sorted stream is drained: exact vs side (compare two sides of one key); count vs value (compare a count of
+ * records in side 0 with the value in side 1); dup vs value (compare equal values of a unique index); names vs id (look
+ * each distinct id up); terms vs id (same); postings (a document in side 0 with the postings it has in side 1). */
+enum ck_mode : uint8_t { MODE_EXACT, MODE_EXISTS, MODE_COUNT, MODE_OWNER, MODE_NAMES, MODE_TERMS, MODE_POSTINGS };
 
-/* The records of an owner-keyed sort: side 0 expected (the element's membership, its owner, one value per property),
- * side 1 the stored entries. Each record's head is side, role, an aux byte and a lob flag. */
+/* The records of an owner-keyed sort. Side 0 is what is expected (the membership of the element, its owner, and one
+ * value per property), and side 1 is the stored entries. The head of each record is its side, its role, an aux byte and
+ * a lob flag. */
 enum ck_role : uint8_t { ROLE_MEMBER, ROLE_OWNER, ROLE_VALUE, ROLE_ENTRY };
 
 struct ck_kinfo {
@@ -88,6 +97,9 @@ static const struct ck_kinfo ck_kinfo[CK_KS_COUNT] = {
     [CK_ID2TERM] = {FMT_KS_ID2TERM, 0},
     [CK_TERM2ID] = {FMT_KS_TERM2ID, 0},
     [CK_CATALOG] = {FMT_KS_CATALOG, 0},
+    [CK_FT_DOC] = {FMT_KS_FT_DOC, 26},
+    [CK_FT_POST] = {FMT_KS_FT_POST, CK_FT_KEY},
+    [CK_FT_STAT] = {FMT_KS_FT_STAT, 27},
 };
 
 /* Expanding feeds: a row stands for the keys of its set, or for a record computed from its values. */
@@ -104,6 +116,7 @@ enum ck_expand : uint8_t {
     EXP_TERMIDS,
     EXP_QCOUNT,
     EXP_QSTAT,
+    EXP_FT,
 };
 
 struct ck_col {
@@ -116,17 +129,16 @@ struct ck_feed {
     uint8_t n;
     struct ck_col rec[2];
     uint8_t expand;
-    uint8_t kind;    /* EXP_NAME: the name kind; EXP_OWNER_VALUE: the property's position in the index */
-    bool bounded;    /* KS_LABEL rows of the index's label only */
-    bool by_prop;    /* KS_NPROP or KS_EPROP rows of prop only */
+    uint8_t kind; /* EXP_NAME: the name kind; EXP_OWNER_VALUE: the property's position in the index */
+    bool bounded; /* KS_LABEL rows of the index's label only */
+    bool by_prop; /* KS_NPROP or KS_EPROP rows of prop only */
     uint64_t prop;
 };
 
 struct ck_cfg {
     uint8_t mode;
     uint8_t prefix; /* 0: 8 bytes per column of feeds[0] */
-    bool long_keys; /* keys longer than prefix, as an index entry is */
-    uint8_t kinds[2]; /* 0: the legacy kinds of the exact and exists steps */
+    uint8_t kind;   /* 0: the legacy kinds of the exact and exists steps */
     uint64_t subject;
 };
 
@@ -135,9 +147,11 @@ struct ck_join_spec {
     uint64_t bval;
     enum ck_ks gk;
     bool keep_zero;
+    enum ck_ks sk;
+    uint8_t at; /* where the columns after the graph, and the index, begin in both keyspaces */
 };
 
-/* A reopen starts at the key after the last read: the last key with a zero byte appended. */
+/* A reopen starts at the key after the last one read, which is that key with a zero byte appended. */
 struct ck_scan {
     uint8_t low[FMT_KEY_MAX];
     uint32_t low_len;
@@ -160,10 +174,10 @@ struct ck_join {
     bool started, gh, sh;
 };
 
-/* carry: a record taken from the sorter but not finished, so a paused report does not take it again. */
+/* carry: a record that was taken from the sorter but is not finished, so that a paused report does not take it
+ * again. */
 struct ck_sorted {
     struct ck_scan scan;
-    bool long_keys; /* a long-key sorter parks only after its finish step has begun */
     uint8_t ckey[CK_CANON_MAX];
     uint8_t cpay[CK_SIDE_MAX];
     uint32_t ckey_len, cpay_len, feed;
@@ -185,7 +199,7 @@ struct ck_dict {
     uint8_t phase;
 };
 
-/* One element of an owner-keyed sort: its expected entry, built from its values once its records are all read. */
+/* One element of an owner-keyed sort: its expected entry, built from its values once all its records are read. */
 struct ck_owner {
     uint8_t key[8];
     uint8_t owner[32];
@@ -196,20 +210,21 @@ struct ck_owner {
     struct store_key expect;
 };
 
-/* A unique index's first stored entry of a value, which later equal values compare with. */
+/* The first stored entry of a value in a unique index, with which later equal values are compared. */
 struct ck_uniq {
     uint8_t first[FMT_KEY_MAX];
     uint32_t first_len;
     bool have;
 };
 
-/* The index being checked: its catalog fields, its cut entries counted by the actual side, and the catalog cursor
- * that persists across index steps. */
+/* The index being checked: its catalog fields, its cut entries counted by the actual side, and the catalog cursor that
+ * persists across index steps. */
 struct ck_ix {
     struct store_cat_cursor cur;
     uint64_t id, label, key_index, props[CAT_PROPS_MAX], cut;
+    uint64_t docs, tokens; /* of a full-text index, from its documents */
     uint8_t n_props, element;
-    bool open, unique, have, exhausted;
+    bool open, unique, text, exhausted;
 };
 
 struct ck_work {
@@ -267,12 +282,12 @@ static const struct ck_feed rel_ids[] = {
     {CK_OUT, 1, {{0, 1, {34}}}, EXP_NONE, 0, false, false, 0},
     {CK_EPROP, 1, {{1, 1, {18}}}, EXP_NONE, 0, false, false, 0},
 };
-/* Invariant 8, labels: each node's label set against KS_LABEL, both ways. */
+/* Invariant 8, labels: the label set of each node against KS_LABEL, both ways. */
 static const struct ck_feed label_sets[] = {
     {CK_NODE, 1, {{0, 2, {10, 18}}}, EXP_LABELS, 0, false, false, 0},
     {CK_LABEL, 1, {{1, 2, {10, 18}}}, EXP_NONE, 0, false, false, 0},
 };
-/* Invariant 2: each element's property keys against KS_NPROP and KS_EPROP, both ways. */
+/* Invariant 2: the property keys of each element against KS_NPROP and KS_EPROP, both ways. */
 static const struct ck_feed nprop_sets[] = {
     {CK_NODE, 1, {{0, 2, {10, 18}}}, EXP_NPROPS, 0, false, false, 0},
     {CK_NPROP, 1, {{1, 2, {10, 18}}}, EXP_NONE, 0, false, false, 0},
@@ -293,7 +308,7 @@ static const struct ck_feed quads_spog_ospg[] = {
 static const struct ck_feed quad_terms[] = {
     {CK_SPOG, 1, {{0, 3, {10, 18, 26}}, {0, 0, {0}}}, EXP_TERMIDS, 0, false, false, 0},
 };
-/* Invariant 7 of names: every label, type and property key id a row holds resolves to a name. */
+/* Invariant 7 of names: every label, type and property key id that a row holds resolves to a name. */
 static const struct ck_feed name_refs[] = {
     {CK_LABEL, 1, {{0, 1, {10}}}, EXP_NAME, FMT_NAME_LABEL, false, false, 0},
     {CK_RTYPE, 1, {{0, 1, {10}}}, EXP_NAME, FMT_NAME_RTYPE, false, false, 0},
@@ -302,24 +317,20 @@ static const struct ck_feed name_refs[] = {
     {CK_EPROP, 1, {{0, 1, {10}}}, EXP_NAME, FMT_NAME_PROPERTY, false, false, 0},
 };
 static const struct ck_join_spec joins[4] = {
-    {STAT_NODES, 0, CK_LABEL, false},
-    {STAT_RELS, 0, CK_RTYPE, false},
-    {STAT_PROP_VALUES, 1, CK_NPROP, true},
-    {STAT_PROP_VALUES, 2, CK_EPROP, true},
+    {STAT_NODES, 0, CK_LABEL, false, CK_STAT, 10},
+    {STAT_RELS, 0, CK_RTYPE, false, CK_STAT, 10},
+    {STAT_PROP_VALUES, 1, CK_NPROP, true, CK_STAT, 10},
+    {STAT_PROP_VALUES, 2, CK_EPROP, true, CK_STAT, 10},
 };
-
-static uint64_t be64(const uint8_t *p)
-{
-    uint64_t val = 0;
-    for (uint32_t i = 0; i < 8; i++) val = (val << 8) | p[i];
-    return val;
-}
+static const struct ck_join_spec term_docs = {FMT_FT_STAT_DF, 0, CK_FT_POST, true, CK_FT_STAT, 18};
+static const struct ck_feed postings[] = {
+    {.ks = CK_FT_DOC, .expand = EXP_FT},
+    {.ks = CK_FT_POST, .expand = EXP_FT},
+};
 
 static int64_t le64(const uint8_t *p)
 {
-    uint64_t val = 0;
-    val |= base_le64(p);
-    return (int64_t)val;
+    return (int64_t)base_le64(p);
 }
 
 static bool corrupt(cn_status status)
@@ -347,10 +358,11 @@ static void scan_consume(struct ck_scan *scan, cn_slice key)
     scan->started = true;
 }
 
-/* The rows of tag in the graph, from the reopen point; a bounded feed reads the rows whose second id is within. */
+/* The rows of tag in the graph, from the reopen point. A bounded feed reads the rows whose second id is within. */
 static cn_status scan_open(struct check *st, const struct ck_scan *scan, struct store_iter *it, uint16_t tag,
-                           uint64_t index, bool bounded, uint64_t within)
+                           bool bounded, uint64_t within)
 {
+    const uint64_t index = fmt_keyspace(tag)->per_index ? st->ix.key_index : 0;
     struct store_key lo, hi;
     cn_slice low = {nullptr, 0}, high = {nullptr, 0};
     if (bounded) {
@@ -387,7 +399,7 @@ static cn_status report_row(struct check *st, uint8_t kind, uint64_t subject, cn
     return report(st, kind, ks, 0, subject, key, expected, found);
 }
 
-/* A CN_PENDING from the sink ends the step, which is already marked finished. */
+/* CN_PENDING from sink ends step (already finished). */
 static cn_status fail(struct check *st, uint32_t mask, uint16_t ks, cn_status status)
 {
     if (!corrupt(status)) return status;
@@ -468,8 +480,8 @@ static cn_status feed_set(struct check *st, const struct ck_feed *feed, uint8_t 
     return CN_OK;
 }
 
-/* A node's label set; the last set read stays cached while the next nodes share its id, a set past the cache is read
- * each time. */
+/* The label set of a node. The last set read stays cached while the next nodes share its id. A set too large for the
+ * cache is read each time. */
 static cn_status feed_labels(struct check *st, const struct ck_feed *feed, uint64_t set_id, uint64_t subject)
 {
     if (!st->label_cached || st->label_set != set_id) {
@@ -488,19 +500,19 @@ static cn_status feed_labels(struct check *st, const struct ck_feed *feed, uint6
     return CN_OK;
 }
 
-/* The owner of an entry of index element (1 node, 2 relationship) in graph: its key's last bytes. */
+/* The owner of an entry in graph, for an index of element (1 node, 2 relationship): the last bytes of its key. */
 static void owner_of(const uint8_t *entry, uint32_t len, uint8_t element, uint64_t graph, struct store_owner *owner)
 {
     if (element != 2) {
-        *owner = (struct store_owner){.kind = FMT_TAG_NODE, .graph = graph, .node = be64(entry + len - 8)};
+        *owner = (struct store_owner){.kind = FMT_TAG_NODE, .graph = graph, .node = base_be64(entry + len - 8)};
         return;
     }
     *owner = (struct store_owner){.kind = FMT_TAG_RELATIONSHIP,
                                   .graph = graph,
-                                  .node = be64(entry + len - 32),
-                                  .type = be64(entry + len - 24),
-                                  .dst = be64(entry + len - 16),
-                                  .rel_id = be64(entry + len - 8)};
+                                  .node = base_be64(entry + len - 32),
+                                  .type = base_be64(entry + len - 24),
+                                  .dst = base_be64(entry + len - 16),
+                                  .rel_id = base_be64(entry + len - 8)};
 }
 
 static uint32_t owner_len(uint8_t element)
@@ -508,15 +520,16 @@ static uint32_t owner_len(uint8_t element)
     return element == 2 ? 32u : 8u;
 }
 
-/* Whether a KS_KEY entry's value component is cut: exactly CK_CUT_LEN bytes with 0xFF 0xFF at CK_CUT_AT. */
+/* Whether the value component of a KS_KEY entry is cut: exactly CK_CUT_LEN bytes, with 0xFF 0xFF at CK_CUT_AT. */
 static bool entry_cut(const uint8_t *entry, uint32_t len, uint8_t element)
 {
-    if (len < CK_ENTRY_HEAD + owner_len(element) || len - CK_ENTRY_HEAD - owner_len(element) != CK_CUT_LEN) return false;
+    if (len < CK_ENTRY_HEAD + owner_len(element) || len - CK_ENTRY_HEAD - owner_len(element) != CK_CUT_LEN)
+        return false;
     return entry[CK_ENTRY_HEAD + CK_CUT_AT] == 0xFF && entry[CK_ENTRY_HEAD + CK_CUT_AT + 1] == 0xFF;
 }
 
-/* The owner-keyed records of an index check, keyed by the element's id (8 bytes): the element's membership or its
- * relationship's owner, one value per indexed property, and the stored entries (which count the cut ones). */
+/* The owner-keyed records of an index check, keyed by the id of the element (8 bytes): the membership of the element or
+ * the owner of its relationship, one value per indexed property, and the stored entries (which count the cut ones). */
 static cn_status expand_owner(struct check *st, const struct ck_feed *feed, const struct store_row *row)
 {
     uint8_t payload[CK_SIDE_MAX] = {feed->expand == EXP_OWNER_RAW ? 1u : 0u};
@@ -525,7 +538,7 @@ static cn_status expand_owner(struct check *st, const struct ck_feed *feed, cons
         payload[1] = ROLE_MEMBER;
         return sort_put(st, row->key.ptr + 18, 8, 0, payload, CK_OWNER_HEAD);
     case EXP_OWNER_REL:
-        if (be64(row->key.ptr + 18) != st->ix.label) return CN_OK;
+        if (base_be64(row->key.ptr + 18) != st->ix.label) return CN_OK;
         payload[1] = ROLE_OWNER;
         memcpy(payload + CK_OWNER_HEAD, row->key.ptr + 10, 32);
         return sort_put(st, row->key.ptr + 34, 8, 0, payload, CK_OWNER_HEAD + 32);
@@ -546,8 +559,84 @@ static cn_status expand_owner(struct check *st, const struct ck_feed *feed, cons
     }
 }
 
+/* The token count of a KS_FT_DOC row, or what is wrong with the row. */
+static cn_status document_read(struct check *st, const struct store_row *row, uint64_t *tokens, uint8_t *problem)
+{
+    val_ref body;
+    CN_TRY(store_row_value(st->txn, row->value, row->value_is_lob, &body));
+    struct fmt_ft_doc_tail tail = {0};
+    uint8_t kind = 0;
+    const uint8_t *owner = nullptr;
+    base_cursor cur = {nullptr, nullptr};
+    if (body.tag == FMT_TAG_BYTES) cur = (base_cursor){body.u.s.ptr, body.u.s.ptr + body.u.s.len};
+    const bool ok = base_rd_u8(&cur, &kind) && (kind == FMT_TAG_NODE || kind == FMT_TAG_RELATIONSHIP) &&
+                    base_rd_bytes(&cur, kind == FMT_TAG_NODE ? 16 : 40, &owner) &&
+                    fmt_ft_doc_tail_decode(&cur, &tail) && cur.p == cur.end;
+    if (!ok) *problem = STORE_CHECK_CORRUPT;
+    *tokens = tail.token_count;
+    return CN_OK;
+}
+
+/* The tf and the document's token count of a KS_FT_POST row, or what is wrong with the row: it holds tf positions, one
+ * at least, ascending and below the token count. */
+static cn_status posting_read(struct check *st, const struct store_row *row, uint64_t counts[2], uint8_t *problem)
+{
+    val_ref body;
+    CN_TRY(store_row_value(st->txn, row->value, row->value_is_lob, &body));
+    lob_loc loc = {0};
+    if (body.tag == FMT_TAG_LOB_REF) memcpy(&loc, body.u.raw, sizeof loc);
+    *problem = STORE_CHECK_CORRUPT;
+    if ((body.tag == FMT_TAG_LOB_REF ? loc.lob.inner_tag : body.tag) != FMT_TAG_BYTES) return CN_OK;
+    struct val_reader reader;
+    CN_TRY(val_reader_open(&reader, &body, &st->run));
+    uint8_t buf[512];
+    uint64_t n = 0, pos = 0;
+    base_cursor cur = {buf, buf};
+    for (bool eof = false; !eof;) {
+        const size_t kept = base_cursor_remaining(&cur);
+        memmove(buf, cur.p, kept);
+        uint32_t got = 0;
+        const cn_status status = val_reader_read(&reader, buf + kept, (uint32_t)(sizeof buf - kept), &got);
+        if (status != CN_OK && status != CN_EOF) return status;
+        eof = status == CN_EOF;
+        cur = (base_cursor){buf, buf + kept + got};
+        for (uint64_t value = 0; base_rd_leb128(&cur, &value); n++) {
+            if (n < 2) {
+                counts[n] = value;
+                continue;
+            }
+            if (value >= counts[1] - pos) return CN_OK;
+            if (n > 2 && value == 0) {
+                *problem = STORE_CHECK_ORDER;
+                return CN_OK;
+            }
+            pos += value;
+        }
+        if (base_cursor_remaining(&cur) >= 10) return CN_OK;
+    }
+    if (n > 2 && n - 2 == counts[0] && cur.p == cur.end) *problem = 0;
+    return CN_OK;
+}
+
+/* A document, or a posting, in the order of the documents. */
+static cn_status expand_text(struct check *st, const struct ck_feed *feed, const struct store_row *row)
+{
+    const bool posting = feed->ks == CK_FT_POST;
+    const struct ck_scan *scan = &st->w.rs.scan;
+    uint8_t rec[CK_FT_HEAD + CK_FT_KEY] = {posting};
+    uint64_t counts[2] = {0};
+    CN_TRY(posting ? posting_read(st, row, counts, &rec[1]) : document_read(st, row, &counts[0], &rec[1]));
+    if (scan->started && store_key_cmp((cn_slice){scan->low, scan->low_len - 1}, row->key) >= 0)
+        rec[1] = STORE_CHECK_ORDER;
+    base_put_le64(rec + 2, counts[0]);
+    base_put_le64(rec + 10, counts[1]);
+    memcpy(rec + CK_FT_HEAD, row->key.ptr, row->key.len);
+    return sort_put(st, row->key.ptr + row->key.len - 8, 8, posting, rec, CK_FT_HEAD + (uint32_t)row->key.len);
+}
+
 static cn_status expand_row(struct check *st, const struct ck_feed *feed, const struct store_row *row)
 {
+    if (feed->expand == EXP_FT) return expand_text(st, feed, row);
     if (row->value_is_lob && feed->expand != EXP_NAME && feed->expand != EXP_OWNER_VALUE) return CN_ERR_CORRUPT_PAGE;
     switch (feed->expand) {
     case EXP_OWNER_MEMBER:
@@ -569,15 +658,14 @@ static cn_status expand_row(struct check *st, const struct ck_feed *feed, const 
     }
     case EXP_QCOUNT: {
         /* kind 1: (p, 0), kind 2: (0, g) for a named graph, kind 3: (0, 0) for every quad. */
-        const uint64_t p = be64(row->key.ptr + 18), g = be64(row->key.ptr + 34);
         uint8_t key[CK_QUAD_KEY] = {1};
         const uint8_t none[9] = {0};
-        for (uint32_t i = 0; i < 8; i++) key[1 + i] = (uint8_t)(p >> (56 - 8 * i));
+        memcpy(key + 1, row->key.ptr + 18, 8);
         CN_TRY(sort_put(st, key, sizeof key, 0, none, sizeof none));
-        if (g != 0) {
+        if (base_be64(row->key.ptr + 34) != 0) {
             key[0] = 2;
-            for (uint32_t i = 0; i < 8; i++) key[1 + i] = 0;
-            for (uint32_t i = 0; i < 8; i++) key[9 + i] = (uint8_t)(g >> (56 - 8 * i));
+            memset(key + 1, 0, 8);
+            memcpy(key + 9, row->key.ptr + 34, 8);
             CN_TRY(sort_put(st, key, sizeof key, 0, none, sizeof none));
         }
         key[0] = 3;
@@ -588,7 +676,7 @@ static cn_status expand_row(struct check *st, const struct ck_feed *feed, const 
         if (row->key.ptr[10] != STAT_QUADS) return CN_OK;
         if (row->value.len != 9 || row->value.ptr[0] != FMT_TAG_INTEGER) return CN_ERR_CORRUPT_PAGE;
         /* Kind 1 (p, 0), kind 2 (0, g), kind 3 (0, 0) for the total, kind 4 any other pair. */
-        const uint64_t a = be64(row->key.ptr + 11), b = be64(row->key.ptr + 19);
+        const uint64_t a = base_be64(row->key.ptr + 11), b = base_be64(row->key.ptr + 19);
         uint8_t key[CK_QUAD_KEY];
         key[0] = a != 0 && b == 0 ? 1 : a == 0 && b != 0 ? 2 : a == 0 ? 3 : 4;
         memcpy(key + 1, row->key.ptr + 11, 8);
@@ -598,32 +686,26 @@ static cn_status expand_row(struct check *st, const struct ck_feed *feed, const 
         memcpy(payload + 1, row->value.ptr + 1, 8);
         return sort_put(st, key, sizeof key, 1, payload, sizeof payload);
     }
-    case EXP_LABELS: {
+    case EXP_LABELS:
+    case EXP_NPROPS: {
         base_cursor cur = {row->value.ptr, row->value.ptr + row->value.len};
         struct fmt_node_row node;
         if (!fmt_node_row_decode(&cur, &node) || cur.p != cur.end) return CN_ERR_CORRUPT_PAGE;
-        return feed_labels(st, feed, node.label_set, be64(row->key.ptr + 10));
+        const uint64_t subject = base_be64(row->key.ptr + 10);
+        if (feed->expand == EXP_LABELS) return feed_labels(st, feed, node.label_set, subject);
+        return feed_set(st, feed, FMT_NAME_PROP_SET, node.prop_set, FMT_KS_NPROP, subject);
     }
-    case EXP_NPROPS:
-    case EXP_EPROPS: break;
-    default: break;
-    }
-    const uint64_t subject = be64(row->key.ptr + (feed->expand == EXP_EPROPS ? 34 : 10));
-    if (feed->expand == EXP_EPROPS) {
+    default:
         if (row->value.len != 8) return CN_ERR_CORRUPT_PAGE;
-        return feed_set(st, feed, FMT_NAME_PROP_SET, (uint64_t)le64(row->value.ptr), FMT_KS_EPROP, subject);
+        return feed_set(st, feed, FMT_NAME_PROP_SET, base_le64(row->value.ptr), FMT_KS_EPROP,
+                        base_be64(row->key.ptr + 34));
     }
-    base_cursor cur = {row->value.ptr, row->value.ptr + row->value.len};
-    struct fmt_node_row node;
-    if (!fmt_node_row_decode(&cur, &node) || cur.p != cur.end) return CN_ERR_CORRUPT_PAGE;
-    return feed_set(st, feed, FMT_NAME_PROP_SET, node.prop_set, FMT_KS_NPROP, subject);
 }
 
 static cn_status feed_ks(struct check *st, const struct ck_feed *feed, struct ck_scan *scan)
 {
     struct store_iter *it = &st->it[0];
-    const uint64_t index = feed->ks == CK_KEY ? st->ix.key_index : 0;
-    cn_status status = scan_open(st, scan, it, ck_kinfo[feed->ks].tag, index, feed->bounded || feed->by_prop,
+    cn_status status = scan_open(st, scan, it, ck_kinfo[feed->ks].tag, feed->bounded || feed->by_prop,
                                  feed->by_prop ? feed->prop : st->ix.label);
     if (status == CN_OK) {
         struct ck_cursor cur = {.it = it, .ctx = st->ctx};
@@ -673,17 +755,12 @@ static bool group_is(const struct check *st, cn_slice key)
     return g->group_open && g->group_len == key.len && memcmp(g->group, key.ptr, key.len) == 0;
 }
 
-static uint8_t kind_of(const struct ck_cfg *cfg, uint32_t side, uint8_t legacy)
-{
-    return cfg->kinds[0] != 0 ? cfg->kinds[side] : legacy;
-}
-
-static cn_status report_side(struct check *st, const struct ck_cfg *cfg, uint32_t side, int64_t expected,
-                             int64_t found, uint8_t legacy)
+static cn_status report_side(struct check *st, const struct ck_cfg *cfg, uint32_t side, int64_t expected, int64_t found,
+                             uint8_t legacy)
 {
     const struct ck_group *g = &st->w.grp;
     const cn_slice row = {g->side[side] + 1, g->side_len[side] - 1};
-    return report_row(st, kind_of(cfg, side, legacy), cfg->subject, row, expected, found);
+    return report_row(st, cfg->kind != 0 ? cfg->kind : legacy, cfg->subject, row, expected, found);
 }
 
 static cn_status group_exact_end(struct check *st, const struct ck_cfg *cfg)
@@ -770,14 +847,14 @@ static cn_status drain_exists(struct check *st, struct ck_sorted *rs)
 static cn_status count_end(struct check *st)
 {
     const struct ck_group *g = &st->w.grp;
-    const uint64_t a = be64(g->group + 1), b = be64(g->group + 9);
+    const uint64_t a = base_be64(g->group + 1), b = base_be64(g->group + 9);
     const int64_t expected = (int64_t)g->side_n[0];
     if (expected == g->val1) return CN_OK;
-    return report(st, STORE_CHECK_STAT, FMT_KS_STATDELTA, STAT_QUADS, a != 0 ? a : b, (cn_slice){g->group, g->group_len},
-                  expected, g->val1);
+    return report(st, STORE_CHECK_STAT, FMT_KS_STATDELTA, STAT_QUADS, a != 0 ? a : b,
+                  (cn_slice){g->group, g->group_len}, expected, g->val1);
 }
 
-/* Side 0 records count the quads of a key; a side 1 record is the statistic row, its value in the payload. */
+/* Side 0 records count the quads of a key. A side 1 record is the statistic row, with its value in the payload. */
 static cn_status drain_count(struct check *st, struct ck_sorted *rs)
 {
     struct ck_group *g = &st->w.grp;
@@ -805,30 +882,69 @@ static cn_status drain_count(struct check *st, struct ck_sorted *rs)
     return CN_OK;
 }
 
-/* A value of an encoding, as the key of a tuple reads it: inline, or a large value's locator. */
-static cn_status value_of_enc(struct check *st, const uint8_t *enc, uint32_t len, bool lob, val_ref *out)
+/* Every token of a document is in one of its postings. Nothing is known of a document or posting with a problem. */
+static cn_status document_end(struct check *st)
 {
-    base_cursor cur = {enc, enc + len};
-    if (!lob) return val_decode(&cur, out) && cur.p == cur.end ? CN_OK : CN_ERR_CORRUPT_PAGE;
-    lob_loc loc = {0};
-    if (!fmt_lob_decode(&cur, &loc.lob) || cur.p != cur.end) return CN_ERR_CORRUPT_PAGE;
-    const struct txn_env *env = txn_env(st->txn);
-    loc = lob_loc_of(env->pool, env->sm, &loc.lob);
-    *out = (val_ref){.tag = FMT_TAG_LOB_REF};
-    static_assert(sizeof loc <= sizeof out->u.raw);
-    memcpy(out->u.raw, &loc, sizeof loc);
+    const struct ck_group *g = &st->w.grp;
+    if (g->side_len[0] == 0 || g->side_len[1] != 0 || (int64_t)g->side_n[1] == g->val1) return CN_OK;
+    return report_row(st, STORE_CHECK_COUNT, st->ix.id, (cn_slice){g->side[0], g->side_len[0]}, g->val1,
+                      (int64_t)g->side_n[1]);
+}
+
+/* Side 0: the document's row, with its tokens. Side 1: its postings, each with its tf and its copy of the tokens. */
+static cn_status drain_postings(struct check *st, struct ck_sorted *rs)
+{
+    struct ck_group *g = &st->w.grp;
+    for (;;) {
+        CN_TRY(drain_take(st, rs, &st->sst));
+        if (!rs->carry) break;
+        const cn_slice key = {rs->ckey, rs->ckey_len};
+        if (g->group_open && !group_is(st, key)) {
+            g->group_open = false;
+            CN_TRY(document_end(st));
+        }
+        if (!g->group_open) group_start(st, key);
+        const cn_slice row = {rs->cpay + CK_FT_HEAD, rs->cpay_len - CK_FT_HEAD};
+        const uint32_t side = rs->cpay[0];
+        const uint8_t problem = rs->cpay[1];
+        const int64_t count = le64(rs->cpay + 2), copied = le64(rs->cpay + 10);
+        rs->carry = false;
+        if (side == 0) {
+            g->side_n[0]++;
+            g->val1 = count;
+            st->ix.docs++;
+            st->ix.tokens += (uint64_t)count;
+        } else {
+            g->side_n[1] += (uint64_t)count;
+        }
+        if (side == 0 ? problem == 0 : problem != 0) {
+            memcpy(g->side[side], row.ptr, row.len);
+            g->side_len[side] = (uint32_t)row.len;
+        }
+        if (problem != 0)
+            CN_TRY(report_row(st, problem, st->ix.id, row, 0, 0));
+        else if (side == 1 && g->side_n[0] == 0)
+            CN_TRY(report_row(st, STORE_CHECK_MISSING, st->ix.id, row, 1, 0));
+        else if (side == 1 && g->side_len[0] != 0 && copied != g->val1)
+            CN_TRY(report_row(st, STORE_CHECK_COUNT, st->ix.id, row, g->val1, copied));
+    }
+    if (g->group_open) {
+        g->group_open = false;
+        CN_TRY(document_end(st));
+    }
     return CN_OK;
 }
 
 static cn_status own_value(void *ctx, uint32_t idx, val_ref *out, bool *present)
 {
-    const struct ck_owner *own = &((struct check *)ctx)->w.own;
+    const struct check *st = ctx;
+    const struct ck_owner *own = &st->w.own;
     *present = (own->have & (1u << idx)) != 0;
     if (!*present) return CN_OK;
-    return value_of_enc((struct check *)ctx, own->val[idx], own->val_len[idx], own->val_lob[idx], out);
+    return store_row_value(st->txn, (cn_slice){own->val[idx], own->val_len[idx]}, own->val_lob[idx], out);
 }
 
-/* The element's expected entry: its values' key and then its owner, as the writer keys it. */
+/* The expected entry of the element: the key of its values, then its owner, as the writer keys it. */
 static cn_status own_expect(struct check *st)
 {
     struct ck_owner *own = &st->w.own;
@@ -856,8 +972,8 @@ static void own_start(struct check *st, cn_slice key)
     own->have = 0;
 }
 
-/* Closes the element's group: its expected entry is missing when no stored entry matched it, and it goes to the value
- * order of a unique index. */
+/* Closes the group of the element. Its expected entry is missing when no stored entry matched it, and the entry goes to
+ * the value order of a unique index. */
 static cn_status own_end(struct check *st)
 {
     struct ck_owner *own = &st->w.own;
@@ -871,9 +987,9 @@ static cn_status own_end(struct check *st)
     return report_row(st, STORE_CHECK_ENTRY_MISSING, st->ix.id, (cn_slice){own->expect.b, own->expect.len}, 1, 0);
 }
 
-/* The records of one element at a time: side 0 gives its expected entry, side 1 its stored entries, each compared with
- * it; a stored entry that is not the expected one is extra. The group closes before its missing report, so a
- * CN_PENDING from the sink does not repeat it. */
+/* Reads the records of one element at a time. Side 0 gives its expected entry. Side 1 gives its stored entries, each
+ * compared with the expected one, and a stored entry that differs is extra. The group closes before its missing entry
+ * is reported, so a CN_PENDING from the sink does not repeat it. */
 static cn_status drain_owner(struct check *st, struct ck_sorted *rs)
 {
     struct ck_owner *own = &st->w.own;
@@ -912,55 +1028,8 @@ static cn_status drain_owner(struct check *st, struct ck_sorted *rs)
     return CN_OK;
 }
 
-/* The full values of two owners' properties compare equal in the Cypher key order, the way a uniqueness check
- * compares them under a cut key. Scratch comes from the run context, so no statement is needed. */
-struct cut_cmp {
-    struct val_ctx ctx;
-    uint8_t a[STORE_DVAL_MAX], b[STORE_DVAL_MAX];
-};
-static_assert(sizeof(struct cut_cmp) <= MEM_SLAB_BYTES);
-
-static cn_status prop_value(struct check *st, const struct store_owner *owner, uint64_t prop, uint8_t *buf,
-                            val_ref *out, bool *found)
-{
-    const bool rel = owner->kind == FMT_TAG_RELATIONSHIP;
-    const uint16_t tag = rel ? FMT_KS_EPROP : FMT_KS_NPROP;
-    struct store_key key;
-    store_key_ids(&key, tag, (const uint64_t[]){owner->graph, prop, rel ? owner->rel_id : owner->node}, 3);
-    uint32_t len = 0;
-    bool lob = false;
-    CN_TRY(store_point_read(st->txn, tag, owner->graph, 0, store_key_slice(&key), buf, &len, &lob, found));
-    if (!*found) return CN_OK;
-    return value_of_enc(st, buf, len, lob, out);
-}
-
-static cn_status cut_same(struct check *st, const struct store_owner *first, const struct store_owner *second,
-                          bool *same)
-{
-    mem_slab slab;
-    CN_TRY(mem_slab_get(st->run.runtime, st->run.account, &slab));
-    struct cut_cmp *cmp = slab.ptr;
-    memset(cmp, 0, sizeof *cmp);
-    cmp->ctx.pool = txn_env(st->txn)->pool;
-    cn_status status = CN_OK;
-    *same = true;
-    for (uint32_t i = 0; i < st->ix.n_props && *same && status == CN_OK; i++) {
-        val_ref left, right;
-        bool has_left = false, has_right = false;
-        int8_t ord = 0;
-        uint8_t rel = 0;
-        status = prop_value(st, first, st->ix.props[i], cmp->a, &left, &has_left);
-        if (status == CN_OK) status = prop_value(st, second, st->ix.props[i], cmp->b, &right, &has_right);
-        if (status == CN_OK && has_left && has_right)
-            status = val_compare(&left, &right, VAL_CMP_CYPHER, &cmp->ctx, &ord, &rel);
-        *same = has_left && has_right && ord == 0;
-    }
-    mem_slab_put(st->run.runtime, st->run.account, slab);
-    return status;
-}
-
-/* The expected entries of a unique index in value order: the entries of one value are adjacent, so each one after the
- * value's first is a duplicate when its values are equal (a cut entry compares the full values). */
+/* The expected entries of a unique index in value order. The entries of one value are adjacent, so each one after the
+ * first is a duplicate when its values are equal (for a cut entry, the full values are compared). */
 static cn_status unique_key(struct check *st, cn_slice entry)
 {
     struct ck_uniq *uq = &st->w.uq;
@@ -979,7 +1048,7 @@ static cn_status unique_key(struct check *st, cn_slice entry)
         struct store_owner first, second;
         owner_of(uq->first, len, st->ix.element, st->graph, &first);
         owner_of(entry.ptr, len, st->ix.element, st->graph, &second);
-        CN_TRY(cut_same(st, &first, &second, &same));
+        CN_TRY(store_props_same(st->txn, &st->run, st->ix.props, st->ix.n_props, &first, &second, &same));
     }
     if (!same) return CN_OK;
     return report_row(st, STORE_CHECK_UNIQUE, st->ix.id, entry, 1, 2);
@@ -1002,7 +1071,8 @@ static cn_status vst_begin(struct check *st)
     return CN_OK;
 }
 
-/* The unique index's check, after its owner pass has fed vst: each value's first owner is compared with the others. */
+/* The check of the unique index, after its owner pass has fed vst: the first owner of each value is compared with the
+ * others. */
 static cn_status run_unique(struct check *st)
 {
     struct ck_sorted *vs = &st->vs;
@@ -1041,13 +1111,15 @@ static cn_status drain_lookup(struct check *st, struct ck_sorted *rs, const stru
         rs->carry = false;
         cn_status status = CN_OK;
         if (cfg->mode == MODE_TERMS) {
-            const uint64_t id = be64(rs->ckey);
+            const uint64_t id = base_be64(rs->ckey);
             status = store_term_get(st->txn, st->graph, id, &discard);
-            if (status == CN_ERR_ENTITY_NOT_FOUND) status = report(st, STORE_CHECK_TERM, FMT_KS_ID2TERM, 0, id, key, 1, 0);
+            if (status == CN_ERR_ENTITY_NOT_FOUND)
+                status = report(st, STORE_CHECK_TERM, FMT_KS_ID2TERM, 0, id, key, 1, 0);
         } else {
-            const uint64_t id = be64(rs->ckey + 1);
+            const uint64_t id = base_be64(rs->ckey + 1);
             status = store_name_get(st->txn, rs->ckey[0], id, &discard);
-            if (status == CN_ERR_ENTITY_NOT_FOUND) status = report(st, STORE_CHECK_NAME, FMT_KS_NAMES, 0, id, key, 1, 0);
+            if (status == CN_ERR_ENTITY_NOT_FOUND)
+                status = report(st, STORE_CHECK_NAME, FMT_KS_NAMES, 0, id, key, 1, 0);
         }
         CN_TRY(status);
     }
@@ -1062,10 +1134,8 @@ static cn_status run_sorted(struct check *st, const struct ck_feed *feeds, uint3
     if (gated(st, mask)) return CN_OK;
     if (rs->phase == CK_RS_NEW) {
         const uint32_t prefix = cfg->prefix != 0 ? cfg->prefix : 8u * feeds[0].rec[0].n;
-        rs->long_keys = cfg->long_keys;
-        const struct sort_spec spec = {.slabs = cfg->long_keys ? SORT_SLABS_LONG_MIN : SORT_SLABS_MIN,
+        const struct sort_spec spec = {.slabs = SORT_SLABS_MIN,
                                        .prefix_len = prefix,
-                                       .long_keys = cfg->long_keys,
                                        .limit = UINT64_MAX,
                                        .unique = cfg->mode == MODE_NAMES || cfg->mode == MODE_TERMS};
         CN_TRY(sort_open(&st->sst, &st->run, &spec));
@@ -1073,14 +1143,12 @@ static cn_status run_sorted(struct check *st, const struct ck_feed *feeds, uint3
         rs->phase = CK_RS_FEED;
     }
     if (rs->parked) {
-        CN_TRY(sort_unpark(&st->sst, rs->long_keys ? SORT_SLABS_LONG_MIN : SORT_SLABS_MIN));
+        CN_TRY(sort_unpark(&st->sst, SORT_SLABS_MIN));
         rs->parked = false;
     }
     if (rs->phase == CK_RS_FEED) {
         while (rs->feed < n) {
-            cn_status status = feed_ks(st, &feeds[rs->feed], &rs->scan);
-            if (status == CN_WAIT) return status;
-            CN_TRY(status);
+            CN_TRY(feed_ks(st, &feeds[rs->feed], &rs->scan));
             if (gated(st, mask)) return CN_OK;
             rs->feed++;
             memset(&rs->scan, 0, sizeof rs->scan);
@@ -1091,23 +1159,21 @@ static cn_status run_sorted(struct check *st, const struct ck_feed *feeds, uint3
         for (bool ready = false; !ready;) CN_TRY(sort_finish_step(&st->sst, &ready));
         rs->phase = CK_RS_DRAIN;
     }
-    cn_status status = CN_OK;
     switch (cfg->mode) {
-    case MODE_EXACT: status = drain_exact(st, rs, cfg); break;
-    case MODE_EXISTS: status = drain_exists(st, rs); break;
-    case MODE_COUNT: status = drain_count(st, rs); break;
-    case MODE_OWNER: status = drain_owner(st, rs); break;
-    default: status = drain_lookup(st, rs, cfg); break;
+    case MODE_EXACT: return drain_exact(st, rs, cfg);
+    case MODE_EXISTS: return drain_exists(st, rs);
+    case MODE_COUNT: return drain_count(st, rs);
+    case MODE_OWNER: return drain_owner(st, rs);
+    case MODE_POSTINGS: return drain_postings(st, rs);
+    default: return drain_lookup(st, rs, cfg);
     }
-    CN_TRY(status);
-    return CN_OK;
 }
 
 static cn_status pass_order(struct check *st, enum ck_ks ks)
 {
     struct store_iter *it = &st->it[0];
     struct ck_scan *scan = &st->w.scan[0];
-    cn_status status = scan_open(st, scan, it, ck_kinfo[ks].tag, 0, false, 0);
+    cn_status status = scan_open(st, scan, it, ck_kinfo[ks].tag, false, 0);
     if (status == CN_OK) {
         struct ck_cursor cur = {.it = it, .ctx = st->ctx};
         for (;;) {
@@ -1139,42 +1205,44 @@ static cn_status pass_order(struct check *st, enum ck_ks ks)
     return fail(st, 1u << ks, ck_kinfo[ks].tag, status);
 }
 
-static cn_status step_group(struct ck_cursor *cur, struct ck_scan *scan, uint64_t *subject, uint64_t *count)
+static cn_status step_group(struct ck_cursor *cur, struct ck_scan *scan, uint32_t at, struct ck_join *jn)
 {
     const struct store_row *row = nullptr;
     cn_status status = cur_peek(cur, &row);
-    if (status != CN_OK) return status;
-    *subject = be64(row->key.ptr + 10);
-    *count = 0;
-    for (;;) {
-        status = cur_peek(cur, &row);
-        if (status == CN_EOF) return CN_OK;
-        if (status != CN_OK) return status;
-        if (be64(row->key.ptr + 10) != *subject) return CN_OK;
+    jn->gh = status == CN_OK;
+    jn->gcnt = 0;
+    if (jn->gh) jn->gsub = base_be64(row->key.ptr + at);
+    while (status == CN_OK && base_be64(row->key.ptr + at) == jn->gsub) {
         cur->pos++;
         scan_consume(scan, row->key);
-        (*count)++;
+        jn->gcnt++;
+        status = cur_peek(cur, &row);
     }
+    return status == CN_EOF ? CN_OK : status;
 }
 
 static cn_status step_stat(struct ck_cursor *cur, struct ck_scan *scan, const struct ck_join_spec *want,
-                           uint64_t *subject, int64_t *value, uint8_t *key, uint32_t *key_len)
+                           struct ck_join *jn)
 {
+    jn->sh = false;
     for (;;) {
         const struct store_row *row = nullptr;
         cn_status status = cur_peek(cur, &row);
-        if (status != CN_OK) return status;
+        if (status != CN_OK) return status == CN_EOF ? CN_OK : status;
         cur->pos++;
         scan_consume(scan, row->key);
-        if (row->key.ptr[10] != want->stat || be64(row->key.ptr + 19) != want->bval || be64(row->key.ptr + 27) != 0)
+        if (row->key.len != ck_kinfo[want->sk].len) return CN_ERR_CORRUPT_PAGE;
+        if (row->key.ptr[want->at] != want->stat) continue;
+        if (want->sk == CK_STAT && (base_be64(row->key.ptr + 19) != want->bval || base_be64(row->key.ptr + 27) != 0))
             continue;
         if (row->value_is_lob || row->value.len != 9 || row->value.ptr[0] != FMT_TAG_INTEGER)
             return CN_ERR_CORRUPT_PAGE;
-        if (!want->keep_zero && be64(row->key.ptr + 11) == 0) continue;
-        *subject = be64(row->key.ptr + 11);
-        *value = le64(row->value.ptr + 1);
-        memcpy(key, row->key.ptr, row->key.len);
-        *key_len = (uint32_t)row->key.len;
+        jn->ssub = base_be64(row->key.ptr + want->at + 1);
+        if (!want->keep_zero && jn->ssub == 0) continue;
+        jn->sval = le64(row->value.ptr + 1);
+        memcpy(jn->skey, row->key.ptr, row->key.len);
+        jn->skey_len = (uint32_t)row->key.len;
+        jn->sh = true;
         return CN_OK;
     }
 }
@@ -1185,67 +1253,37 @@ static cn_status join_run(struct check *st, const struct ck_join_spec *spec, str
 {
     struct ck_cursor g = {.it = &st->it[0], .ctx = st->ctx}, s = {.it = &st->it[1], .ctx = st->ctx};
     struct ck_join *jn = &st->w.join;
-    cn_status status = CN_OK;
     if (!jn->started) {
         jn->started = true;
-        status = step_group(&g, gscan, &jn->gsub, &jn->gcnt);
-        if (status != CN_OK && status != CN_EOF) return status;
-        jn->gh = status == CN_OK;
-        status = step_stat(&s, sscan, spec, &jn->ssub, &jn->sval, jn->skey, &jn->skey_len);
-        if (status != CN_OK && status != CN_EOF) return status;
-        jn->sh = status == CN_OK;
+        CN_TRY(step_group(&g, gscan, spec->at, jn));
+        CN_TRY(step_stat(&s, sscan, spec, jn));
     }
     while (jn->gh || jn->sh) {
         if (!take_budget(st)) return CN_WAIT;
-        if (jn->gh && (!jn->sh || jn->gsub < jn->ssub)) {
-            const uint64_t sub = jn->gsub, cnt = jn->gcnt;
-            status = step_group(&g, gscan, &jn->gsub, &jn->gcnt);
-            if (status != CN_OK && status != CN_EOF) return status;
-            jn->gh = status == CN_OK;
-            CN_TRY(report(st, STORE_CHECK_STAT, ck_kinfo[CK_STAT].tag, spec->stat, sub, (cn_slice){nullptr, 0},
-                          (int64_t)cnt, 0));
-        } else if (jn->sh && (!jn->gh || jn->ssub < jn->gsub)) {
-            uint8_t key[FMT_KEY_MAX];
-            const uint32_t key_len = jn->skey_len;
-            memcpy(key, jn->skey, key_len);
-            const uint64_t sub = jn->ssub;
-            const int64_t val = jn->sval;
-            status = step_stat(&s, sscan, spec, &jn->ssub, &jn->sval, jn->skey, &jn->skey_len);
-            if (status != CN_OK && status != CN_EOF) return status;
-            jn->sh = status == CN_OK;
-            // A statistic that fell back to zero keeps its row: nothing is counted for it and nothing is wrong.
-            if (val != 0)
-                CN_TRY(report(st, STORE_CHECK_STAT, ck_kinfo[CK_STAT].tag, spec->stat, sub, (cn_slice){key, key_len}, 0,
-                              val));
-        } else {
-            uint8_t key[FMT_KEY_MAX];
-            const uint32_t key_len = jn->skey_len;
-            memcpy(key, jn->skey, key_len);
-            const uint64_t sub = jn->gsub, cnt = jn->gcnt;
-            const int64_t val = jn->sval;
-            status = step_group(&g, gscan, &jn->gsub, &jn->gcnt);
-            if (status != CN_OK && status != CN_EOF) return status;
-            jn->gh = status == CN_OK;
-            status = step_stat(&s, sscan, spec, &jn->ssub, &jn->sval, jn->skey, &jn->skey_len);
-            if (status != CN_OK && status != CN_EOF) return status;
-            jn->sh = status == CN_OK;
-            if (cnt != (uint64_t)val)
-                CN_TRY(report(st, STORE_CHECK_STAT, ck_kinfo[CK_STAT].tag, spec->stat, sub, (cn_slice){key, key_len},
-                              (int64_t)cnt, val));
-        }
+        const bool counted = jn->gh && (!jn->sh || jn->gsub <= jn->ssub);
+        const bool stated = jn->sh && (!jn->gh || jn->ssub <= jn->gsub);
+        const uint64_t sub = counted ? jn->gsub : jn->ssub;
+        // A statistic that fell back to zero keeps its row: nothing is counted for it and nothing is wrong.
+        const int64_t cnt = counted ? (int64_t)jn->gcnt : 0, val = stated ? jn->sval : 0;
+        uint8_t key[FMT_KEY_MAX];
+        const cn_slice row = stated ? (cn_slice){key, jn->skey_len} : (cn_slice){nullptr, 0};
+        if (stated) memcpy(key, jn->skey, jn->skey_len);
+        if (counted) CN_TRY(step_group(&g, gscan, spec->at, jn));
+        if (stated) CN_TRY(step_stat(&s, sscan, spec, jn));
+        if (cnt != val) CN_TRY(report(st, STORE_CHECK_STAT, ck_kinfo[spec->sk].tag, spec->stat, sub, row, cnt, val));
     }
     return CN_OK;
 }
 
-/* Subject 0 of a count is the total, which the totals check. */
+/* Subject 0 of a count is the total, which the totals check covers. */
 static cn_status join_step(struct check *st, const struct ck_join_spec *spec)
 {
-    const uint32_t mask = (1u << spec->gk) | (1u << CK_STAT);
+    const uint32_t mask = (1u << spec->gk) | (1u << spec->sk);
     if (gated(st, mask)) return CN_OK;
     struct ck_scan *gscan = &st->w.scan[0], *sscan = &st->w.scan[1];
-    cn_status status = scan_open(st, gscan, &st->it[0], ck_kinfo[spec->gk].tag, 0, false, 0);
+    cn_status status = scan_open(st, gscan, &st->it[0], ck_kinfo[spec->gk].tag, false, 0);
     if (status == CN_OK) {
-        status = scan_open(st, sscan, &st->it[1], ck_kinfo[CK_STAT].tag, 0, false, 0);
+        status = scan_open(st, sscan, &st->it[1], ck_kinfo[spec->sk].tag, false, 0);
         if (status == CN_OK) status = join_run(st, spec, gscan, sscan);
         store_iter_close(&st->it[1]);
     }
@@ -1270,12 +1308,12 @@ static cn_status totals_step(struct check *st, uint32_t which)
     return fail(st, mask, ck_kinfo[CK_STAT].tag, status);
 }
 
-/* Invariant 3 of the dictionaries: every KS_ID2TERM term finds its own id, and the two dictionaries hold as many entries
- * as each other. */
+/* Invariant 3 of the dictionaries: every KS_ID2TERM term finds its own id, and both dictionaries hold the same number
+ * of entries. */
 static cn_status check_term(struct check *st, const struct store_row *row)
 {
     if (row->value_is_lob) return CN_OK;
-    const uint64_t id = be64(row->key.ptr + 10);
+    const uint64_t id = base_be64(row->key.ptr + 10);
     base_cursor cur = {row->value.ptr, row->value.ptr + row->value.len};
     val_ref term;
     if (!val_decode(&cur, &term) || cur.p != cur.end)
@@ -1291,7 +1329,7 @@ static cn_status dict_scan(struct check *st, enum ck_ks ks, uint64_t *n)
 {
     struct store_iter *it = &st->it[0];
     struct ck_scan *scan = &st->w.scan[0];
-    cn_status status = scan_open(st, scan, it, ck_kinfo[ks].tag, 0, false, 0);
+    cn_status status = scan_open(st, scan, it, ck_kinfo[ks].tag, false, 0);
     if (status == CN_OK) {
         struct ck_cursor cur = {.it = it, .ctx = st->ctx};
         for (;;) {
@@ -1304,9 +1342,9 @@ static cn_status dict_scan(struct check *st, enum ck_ks ks, uint64_t *n)
             }
             cur.pos++;
             (*n)++;
+            scan_consume(scan, row->key);
             if (ks == CK_ID2TERM) status = check_term(st, row);
             if (status != CN_OK) break;
-            scan_consume(scan, row->key);
         }
         if (status == CN_EOF) status = CN_OK;
     }
@@ -1322,6 +1360,7 @@ static cn_status step_dict(struct check *st)
     for (;;) {
         if (dc->phase == 2) {
             if (dc->n[0] == dc->n[1]) return CN_OK;
+            st->w.finished = true;
             return report(st, STORE_CHECK_TERM, FMT_KS_TERM2ID, 0, 0, (cn_slice){nullptr, 0}, (int64_t)dc->n[0],
                           (int64_t)dc->n[1]);
         }
@@ -1334,7 +1373,8 @@ static cn_status step_dict(struct check *st)
     }
 }
 
-/* The catalog's indexes and uniqueness or node key constraints that keep KS_KEY entries, one at a time. */
+/* The catalog's indexes over values and over text, and uniqueness / node key constraints that hold KS_KEY entries, one
+ * at a time. */
 static cn_status step_ix_fetch(struct check *st)
 {
     if (!st->ix.open) {
@@ -1343,60 +1383,39 @@ static cn_status step_ix_fetch(struct check *st)
     }
     for (;;) {
         struct cat_entry entry;
+        struct ck_ix ix = {.open = true};
         cn_status status = store_constraints_next(st->txn, &st->ix.cur, &entry);
-        if (status == CN_EOF) {
-            st->ix.exhausted = true;
-            return CN_OK;
+        if (status == CN_OK && (entry.kind == CAT_INDEX || entry.kind == CAT_FT_INDEX)) {
+            struct cat_index ci;
+            status = store_cat_index_decode(&entry, &ci);
+            ix.text = entry.kind == CAT_FT_INDEX;
+            if (status == CN_OK && (ix.text || ci.index_kind == CAT_INDEX_VALUE)) {
+                ix.id = ci.id, ix.label = ci.label, ix.key_index = ci.key_index, ix.element = ci.element;
+                ix.n_props = ci.n_props;
+                memcpy(ix.props, ci.props, sizeof ix.props);
+            }
+        } else if (status == CN_OK && entry.kind == CAT_CONSTRAINT) {
+            struct cat_constraint cons;
+            status = store_cat_constraint_decode(&entry, &cons);
+            if (status == CN_OK && (cons.kind == CAT_CONSTRAINT_UNIQUE || cons.kind == CAT_CONSTRAINT_NODE_KEY)) {
+                ix.id = cons.id, ix.label = cons.label, ix.key_index = cons.key_index, ix.element = cons.element;
+                ix.n_props = cons.n_props;
+                memcpy(ix.props, cons.props, sizeof ix.props);
+                ix.unique = true;
+            }
         }
         if (status != CN_OK) {
             st->ix.exhausted = true;
-            return fail(st, 1u << CK_CATALOG, FMT_KS_CATALOG, status);
+            return fail(st, 1u << CK_CATALOG, FMT_KS_CATALOG, status == CN_EOF ? CN_OK : status);
         }
-        uint64_t id = 0, label = 0, key_index = 0, props[CAT_PROPS_MAX];
-        uint8_t n_props = 0, element = 0;
-        bool unique = false;
-        if (entry.kind == CAT_INDEX) {
-            struct cat_index ci;
-            status = store_cat_index_decode(&entry, &ci);
-            if (status != CN_OK) {
-                st->ix.exhausted = true;
-                return fail(st, 1u << CK_CATALOG, FMT_KS_CATALOG, status);
-            }
-            if (ci.index_kind != CAT_INDEX_VALUE || ci.key_index == 0) continue;
-            id = ci.id, label = ci.label, key_index = ci.key_index, element = ci.element;
-            n_props = ci.n_props;
-            memcpy(props, ci.props, sizeof props);
-        } else if (entry.kind == CAT_CONSTRAINT) {
-            struct cat_constraint cons;
-            status = store_cat_constraint_decode(&entry, &cons);
-            if (status != CN_OK) {
-                st->ix.exhausted = true;
-                return fail(st, 1u << CK_CATALOG, FMT_KS_CATALOG, status);
-            }
-            if ((cons.kind != CAT_CONSTRAINT_UNIQUE && cons.kind != CAT_CONSTRAINT_NODE_KEY) || cons.key_index == 0)
-                continue;
-            id = cons.id, label = cons.label, key_index = cons.key_index, element = cons.element;
-            n_props = cons.n_props;
-            memcpy(props, cons.props, sizeof props);
-            unique = true;
-        } else {
-            continue;
-        }
-        st->ix = (struct ck_ix){.cur = st->ix.cur,
-                                .id = id,
-                                .label = label,
-                                .key_index = key_index,
-                                .n_props = n_props,
-                                .element = element,
-                                .open = true,
-                                .unique = unique,
-                                .have = true};
-        memcpy(st->ix.props, props, sizeof props);
+        if (ix.key_index == 0) continue;
+        ix.cur = st->ix.cur;
+        st->ix = ix;
         return CN_OK;
     }
 }
 
-/* The index's expected entries against its stored KS_KEY entries, element by element, both ways. */
+/* The expected entries of the index against its stored KS_KEY entries, element by element, both ways. */
 static cn_status step_ix_expect(struct check *st)
 {
     const bool rel = st->ix.element == 2;
@@ -1421,12 +1440,37 @@ static cn_status step_ix_stat(struct check *st)
 {
     if (gated(st, 1u << CK_KEY)) return CN_OK;
     int64_t value = 0;
-    cn_status status = store_stat_read(st->txn, st->graph, STAT_INDEX_KEYS, (const uint64_t[]){st->ix.key_index, 0, 0},
-                                       &value);
+    cn_status status =
+        store_stat_read(st->txn, st->graph, STAT_INDEX_KEYS, (const uint64_t[]){st->ix.key_index, 0, 0}, &value);
     if (status != CN_OK) return fail(st, 1u << CK_KEY, FMT_KS_STATDELTA, status);
     if (value == (int64_t)st->ix.cut) return CN_OK;
+    st->w.finished = true;
     return report(st, STORE_CHECK_STAT, FMT_KS_STATDELTA, STAT_INDEX_KEYS, st->ix.id, (cn_slice){nullptr, 0},
                   (int64_t)st->ix.cut, value);
+}
+
+/* The documents or the tokens the statistics of a full-text index count. */
+static cn_status text_totals_step(struct check *st, uint32_t which)
+{
+    const uint32_t mask = (1u << CK_FT_DOC) | (1u << CK_FT_POST) | (1u << CK_FT_STAT);
+    if (gated(st, mask)) return CN_OK;
+    const uint8_t stat = which == 0 ? FMT_FT_STAT_DOCS : FMT_FT_STAT_TOKENS;
+    const int64_t want = (int64_t)(which == 0 ? st->ix.docs : st->ix.tokens);
+    struct store_key key;
+    store_key_ids(&key, FMT_KS_FT_STAT, (const uint64_t[]){st->graph, st->ix.key_index}, 2);
+    store_key_u8(&key, stat);
+    store_key_u64(&key, 0);
+    uint8_t val[STORE_DVAL_MAX] = {0};
+    uint32_t len = 0;
+    bool lob = false, found = false;
+    cn_status status = store_point_read(st->txn, FMT_KS_FT_STAT, st->graph, st->ix.key_index, store_key_slice(&key),
+                                        val, &len, &lob, &found);
+    if (status == CN_OK && found && (lob || len != 9 || val[0] != FMT_TAG_INTEGER)) status = CN_ERR_CORRUPT_PAGE;
+    if (status != CN_OK) return fail(st, 1u << CK_FT_STAT, FMT_KS_FT_STAT, status);
+    const int64_t value = found ? le64(val + 1) : 0;
+    if (value == want) return CN_OK;
+    st->w.finished = true;
+    return report(st, STORE_CHECK_STAT, FMT_KS_FT_STAT, stat, st->ix.id, store_key_slice(&key), want, value);
 }
 
 static cn_status run_step(struct check *st, uint32_t step)
@@ -1434,9 +1478,10 @@ static cn_status run_step(struct check *st, uint32_t step)
     static const struct ck_cfg exact_legacy = {.mode = MODE_EXACT};
     static const struct ck_cfg exists_legacy = {.mode = MODE_EXISTS};
     static const struct ck_cfg count_quads = {.mode = MODE_COUNT, .prefix = CK_QUAD_KEY};
-    static const struct ck_cfg quads_order = {.mode = MODE_EXACT, .prefix = 32, .kinds = {STORE_CHECK_QUAD, STORE_CHECK_QUAD}};
+    static const struct ck_cfg quads_order = {.mode = MODE_EXACT, .prefix = 32, .kind = STORE_CHECK_QUAD};
     static const struct ck_cfg terms = {.mode = MODE_TERMS, .prefix = 8};
     static const struct ck_cfg names = {.mode = MODE_NAMES, .prefix = 9};
+    static const struct ck_cfg by_document = {.mode = MODE_POSTINGS, .prefix = 8};
     if (step < CK_PASS_COUNT) return pass_order(st, (enum ck_ks)step);
     if (step < STEP_JOIN) return totals_step(st, step - STEP_TOTALS);
     if (step < STEP_TWIN) return join_step(st, &joins[step - STEP_JOIN]);
@@ -1463,7 +1508,10 @@ static cn_status run_step(struct check *st, uint32_t step)
     case STEP_IX_FETCH: return step_ix_fetch(st);
     case STEP_IX_EXPECT: return step_ix_expect(st);
     case STEP_IX_UNIQUE: return run_unique(st);
-    default: return step_ix_stat(st);
+    case STEP_IX_STAT: return step_ix_stat(st);
+    case STEP_FT_POSTINGS: return run_sorted(st, postings, 2, &by_document);
+    case STEP_FT_DF: return join_step(st, &term_docs);
+    default: return text_totals_step(st, step - STEP_FT_TOTALS);
     }
 }
 
@@ -1471,7 +1519,7 @@ static cn_status run_step(struct check *st, uint32_t step)
 static cn_status park(struct check *st)
 {
     struct ck_sorted *rs = &st->w.rs;
-    if (rs->open && !rs->parked && !(rs->long_keys && rs->phase == CK_RS_FEED)) {
+    if (rs->open && !rs->parked) {
         CN_TRY(sort_park(&st->sst));
         rs->parked = true;
     }
@@ -1485,8 +1533,9 @@ static cn_status park(struct check *st)
 static uint32_t next_step(const struct check *st)
 {
     switch (st->step) {
-    case STEP_IX_STAT: return STEP_IX_FETCH;
-    case STEP_IX_FETCH: return st->ix.exhausted ? STEP_COUNT : STEP_IX_EXPECT;
+    case STEP_IX_STAT:
+    case STEP_FT_DF: return STEP_IX_FETCH;
+    case STEP_IX_FETCH: return st->ix.exhausted ? STEP_COUNT : st->ix.text ? STEP_FT_POSTINGS : STEP_IX_EXPECT;
     default: return st->step + 1;
     }
 }
@@ -1498,8 +1547,8 @@ static void step_done(struct check *st)
     memset(&st->w, 0, sizeof st->w);
 }
 
-/* Whether the instance's KS_GRAPHS row reads DROPPED at the snapshot: its model is gone for the check, purge removes
- * it. */
+/* Whether the KS_GRAPHS row of the instance reads DROPPED at the snapshot. Its model is then gone for the check, and
+ * purge removes it. */
 static cn_status instance_dead(struct txn *txn, const struct run_ctx *ctx, struct store_iter *it, uint64_t graph,
                                bool *dead)
 {

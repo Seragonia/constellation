@@ -1,9 +1,9 @@
-/* The binder pieces: integer literals at both int64 ends, the scope table, suggestions, signatures, error tables and
+/* The binder pieces: integer literals at both int64 ends, the scope table, suggestions, signatures, error tables, and
  * the node of an operator procedure. */
 #include "exec.h"
 #include "lang_test.h"
 
-/* The int64 of the first token of text, or the error's detail as a negative number. */
+/* The int64 of the first token of text, or the detail of the error as a negative number. */
 static int64_t integer_of(struct lang_test *test, const char *text, uint32_t flags, bool negative, cn_status *status)
 {
     cn_slice slice = {(const uint8_t *)text, strlen(text)};
@@ -92,7 +92,7 @@ static void big_body(void *arg, uint32_t, int *failed)
 {
     struct lang_test *test = arg;
     uint32_t cypher = LANG_TEST_CYPHER_FLAGS;
-    // Both ends valid with the minus folded in; one past them an error at the literal.
+    // Both ends are valid with the minus folded in, and one past them is an error at the literal.
     CN_CHECK(overflows(test, "9223372036854775808", cypher, false));
     CN_CHECK(integer_is(test, "9223372036854775808", true, INT64_MIN));
     CN_CHECK(integer_is(test, "0x8000000000000000", true, INT64_MIN));
@@ -124,14 +124,14 @@ CN_TEST(u_lang_big_integer_token)
 
 static const uint8_t bind_key[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
 
-static cn_status declare(struct binder *binder, const char *name, uint8_t kind, struct bind_sym *out)
+static cn_status declare(struct binder *binder, const char *name, uint64_t *declared_at)
 {
     plan_ref record = 0;
     CN_TRY(bind_name_new(binder, (const uint8_t *)name, strlen(name), &record));
-    return bind_declare(binder, record, kind, out);
+    return bind_declare(binder, record, declared_at);
 }
 
-/* A lang_name over the bytes of a fresh record. */
+/* A lang_name on bytes of fresh record. */
 static cn_status name_of(struct binder *binder, const char *text, struct lang_name *out)
 {
     plan_ref record = 0;
@@ -149,43 +149,40 @@ static void scope_body(void *arg, uint32_t, int *failed)
 {
     struct lang_test *test = arg;
     struct binder binder;
-    struct bind_sym sym;
     struct lang_name name;
+    uint64_t at = 0;
+    bool bound = false;
     CN_CHECK(bind_open(&binder, &test->arena, &test->base.ctx, bind_key) == CN_OK);
-    // 100,000 distinct names in one scope, each found again.
+    // 100,000 names, all distinct, all found again.
     char text[32];
     for (uint32_t i = 0; i < 100000; i++) {
         snprintf(text, sizeof text, "v%u", i);
-        CN_CHECK(declare(&binder, text, BIND_KIND_VALUE, &sym) == CN_OK && !sym.bound);
+        binder.clause = i;
+        CN_CHECK(declare(&binder, text, &at) == CN_OK && at == i);
     }
     for (uint32_t i = 0; i < 100000; i += 7) {
         snprintf(text, sizeof text, "v%u", i);
         CN_CHECK(name_of(&binder, text, &name) == CN_OK);
-        CN_CHECK(bind_resolve(&binder, &name, BIND_KIND_ANY, &sym) == CN_OK && sym.bound &&
-                 sym.kind == BIND_KIND_VALUE);
+        CN_CHECK(bind_resolve(&binder, &name, &bound, &at) == CN_OK && bound && at == i);
     }
-    // 100,000 nested scopes, each shadowing x; the innermost wins, popping restores the outer ones.
+    // 100,000 nested scopes, each shadowing x. The innermost wins, and popping restores the outer ones.
     for (uint32_t i = 0; i < 100000; i++) {
         CN_CHECK(bind_scope_push(&binder) == CN_OK);
         binder.clause = i;
-        CN_CHECK(declare(&binder, "x", i % 2 ? BIND_KIND_NODE : BIND_KIND_VALUE, &sym) == CN_OK && !sym.bound);
+        CN_CHECK(declare(&binder, "x", &at) == CN_OK && at == i);
     }
     CN_CHECK(name_of(&binder, "x", &name) == CN_OK);
-    CN_CHECK(bind_resolve(&binder, &name, BIND_KIND_ANY, &sym) == CN_OK && sym.declared_at == 99999);
+    CN_CHECK(bind_resolve(&binder, &name, &bound, &at) == CN_OK && bound && at == 99999);
     for (uint32_t i = 0; i < 99999; i++) CN_CHECK(bind_scope_pop(&binder) == CN_OK);
-    CN_CHECK(bind_resolve(&binder, &name, BIND_KIND_ANY, &sym) == CN_OK && sym.declared_at == 0);
+    CN_CHECK(bind_resolve(&binder, &name, &bound, &at) == CN_OK && bound && at == 0);
     CN_CHECK(bind_scope_pop(&binder) == CN_OK);
-    CN_CHECK(bind_resolve(&binder, &name, BIND_KIND_ANY, &sym) == CN_OK && !sym.bound);
-    // Same scope, same kind: the same entry; another kind: an error naming the variable.
+    CN_CHECK(bind_resolve(&binder, &name, &bound, &at) == CN_OK && !bound);
+    // A second declaration in the same scope finds the first.
     CN_CHECK(bind_scope_push(&binder) == CN_OK);
-    struct bind_sym first, again;
-    CN_CHECK(declare(&binder, "n", BIND_KIND_NODE, &first) == CN_OK);
-    CN_CHECK(declare(&binder, "n", BIND_KIND_NODE, &again) == CN_OK && again.bound && again.entry == first.entry);
-    CN_CHECK(declare(&binder, "n", BIND_KIND_RELATIONSHIP, &again) == CN_ERR_SEMANTIC &&
-             test->base.error.detail == LANG_DETAIL_VARIABLE_ALREADY_BOUND && test->base.error.name_len == 1);
-    CN_CHECK(name_of(&binder, "n", &name) == CN_OK);
-    CN_CHECK(bind_resolve(&binder, &name, BIND_KIND_PATH, &sym) == CN_ERR_SEMANTIC &&
-             test->base.error.detail == LANG_DETAIL_VARIABLE_TYPE_CONFLICT);
+    binder.clause = 7;
+    CN_CHECK(declare(&binder, "n", &at) == CN_OK && at == 7);
+    binder.clause = 8;
+    CN_CHECK(declare(&binder, "n", &at) == CN_OK && at == 7);
     CN_CHECK(bind_scope_pop(&binder) == CN_OK);
     CN_CHECK(bind_scope_pop(&binder) == CN_EOF);
     bind_close(&binder);
@@ -199,7 +196,7 @@ CN_TEST(u_lang_scope_linear)
     CN_CHECK(lang_test_stop(&test));
 }
 
-/* The error's name and suggestions as "name: s1 s2 s3". */
+/* The name of the error and its suggestions, as "name: s1 s2 s3". */
 static void diag_print(const struct base_error *err, char *out, size_t cap)
 {
     int n = snprintf(out, cap, "%.*s:", err->name_len, (const char *)err->names[0]);
@@ -225,15 +222,14 @@ static void suggest_body(void *arg, uint32_t, int *failed)
 {
     struct lang_test *test = arg;
     struct binder binder;
-    struct bind_sym sym;
+    uint64_t at = 0;
     CN_CHECK(bind_open(&binder, &test->arena, &test->base.ctx, bind_key) == CN_OK);
     static const char *const names[] = {"person", "persons", "pearson", "age", "x", "\xc3\xa9t\xc3\xa9", "movie"};
-    for (uint32_t i = 0; i < sizeof names / sizeof names[0]; i++)
-        CN_CHECK(declare(&binder, names[i], BIND_KIND_VALUE, &sym) == CN_OK);
+    for (uint32_t i = 0; i < sizeof names / sizeof names[0]; i++) CN_CHECK(declare(&binder, names[i], &at) == CN_OK);
     // A shadowed name is offered once.
     CN_CHECK(bind_scope_push(&binder) == CN_OK);
-    CN_CHECK(declare(&binder, "person", BIND_KIND_NODE, &sym) == CN_OK);
-    // One edit, one transposition, three edits; ties in byte order; case folded.
+    CN_CHECK(declare(&binder, "person", &at) == CN_OK);
+    // One edit, one transposition and three edits, with ties in byte order and case folded.
     CN_CHECK(suggests(test, &binder, "persn", "persn: person pearson persons"));
     CN_CHECK(suggests(test, &binder, "preson", "preson: person persons"));
     CN_CHECK(suggests(test, &binder, "PERSON", "PERSON: person pearson persons"));
@@ -242,7 +238,7 @@ static void suggest_body(void *arg, uint32_t, int *failed)
     CN_CHECK(suggests(test, &binder, "\xc3\x89TE", "\xc3\x89TE: \xc3\xa9t\xc3\xa9"));
     CN_CHECK(suggests(test, &binder, "zzzzzz", "zzzzzz:"));
     CN_CHECK(suggests(test, &binder, "y", "y: x"));
-    // A name above 64 bytes: no suggestion, kept as its longest prefix of whole characters within 64 bytes.
+    // A name above 64 bytes gets no suggestion and is kept as its longest prefix of whole characters within 64 bytes.
     char long_name[80];
     memset(long_name, 'a', 63);
     memcpy(long_name + 63, "\xc3\xa9zz", 5);
@@ -332,11 +328,11 @@ static cn_status analyze_open(exec_op *, struct exec_ctx *)
     return CN_OK;
 }
 
-/* db.analyze binds to an Analyze node writing (CATALOG, 0), as opt registers it, and its graph. */
+/* db.analyze binds to an Analyze node writing (CATALOG, 0), as opt registers it, and to its graph. */
 static void procedure_body(void *arg, uint32_t, int *failed)
 {
     struct lang_test *test = arg;
-    // unit_lang has no opt, so the test registers the decl opt_register gives Analyze.
+    // unit_lang has no opt, so the test registers the decl that opt_register gives Analyze.
     static const exec_vtab vtab = {.open = analyze_open};
     struct exec_op_decl decl = {.min_slabs = 6, .want_slabs = 6, .flags = EXEC_OP_WRITES};
     decl.effects.inline_entries[0] = (struct plan_effect){.kind = PLAN_EFFECT_CATALOG, .id = 0};
@@ -392,7 +388,7 @@ static cn_status deferring_step(struct lang_compile *comp, bool *done)
     return CN_OK;
 }
 
-/* A front end that defers ends the compile done, with no plan and no validation. */
+/* When a front end defers, the compile ends done, with no plan and no validation. */
 static void defer_body(void *arg, uint32_t, int *failed)
 {
     struct lang_test *test = arg;
@@ -404,9 +400,8 @@ static void defer_body(void *arg, uint32_t, int *failed)
     compile.frontend = &frontend;
     compile.ctx = &ctx;
     bool done = false;
-    CN_CHECK(!lang_compile_deferred(&compile));
     CN_CHECK(lang_compile_step(&compile, &done) == CN_OK && done);
-    CN_CHECK(lang_compile_deferred(&compile) && lang_compile_result(&compile) == 0);
+    CN_CHECK(compile.done && lang_compile_result(&compile) == 0);
     CN_CHECK(lang_compile_step(&compile, &done) == CN_OK && done);
 }
 
@@ -418,7 +413,8 @@ CN_TEST(u_lang_compile_defer)
     CN_CHECK(lang_test_stop(&test));
 }
 
-/* u_lang_bound_graph: outside a transaction the statement's bound graph is the default graph's instance, 1. */
+/* u_lang_bound_graph: outside a transaction, the bound graph of the statement is the instance of the default graph,
+ * 1. */
 static void bound_graph_body(void *arg, uint32_t, int *failed)
 {
     struct lang_test *test = arg;

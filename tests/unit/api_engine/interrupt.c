@@ -1,11 +1,11 @@
-/* A connection's interrupt poll over the real engine. */
+/* The interrupt poll of a connection over the real engine. */
 #include "engine_test.h"
 
 #include "api_internal.h"
 #include "ckpt.h"
 
 struct poll_state {
-    DWORD host;          /* the thread that calls the API */
+    uint64_t host;       /* the thread that calls the API */
     uint32_t calls;      /* polls seen */
     uint32_t answer;     /* what the poll returns */
     bool foreign_thread; /* a poll ran on another thread */
@@ -14,7 +14,7 @@ struct poll_state {
 static uint32_t poll_fn(void *ctx)
 {
     struct poll_state *state = ctx;
-    if (GetCurrentThreadId() != state->host) state->foreign_thread = true;
+    if (cn_test_thread_self() != state->host) state->foreign_thread = true;
     state->calls++;
     return state->answer;
 }
@@ -43,13 +43,13 @@ static int64_t count_of(cn_conn conn, const char *text)
  * thread. */
 CN_TEST(u_api_interrupt)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     scratch_path(path, sizeof path, "interrupt");
     cn_db database;
     cn_conn conn;
     CN_CHECK(db_open_at(path, &database) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
-    struct poll_state state = {.host = GetCurrentThreadId()};
+    struct poll_state state = {.host = cn_test_thread_self()};
     CN_CHECK(cn_conn_set_interrupt(conn, 10, poll_fn, &state) == CN_OK);
 
     // A long statement runs until the poll answers.
@@ -67,7 +67,7 @@ CN_TEST(u_api_interrupt)
     CN_CHECK(status == CN_ERR_CANCELLED && state.calls > 0);
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
 
-    // A write cancelled inside an explicit transaction: the transaction is rolled back.
+    // A write is cancelled inside an explicit transaction, and the transaction is rolled back.
     state.answer = 0;
     CN_CHECK(cn_begin(conn, 0, nullptr) == CN_OK);
     CN_CHECK(exec_text(conn, "CREATE (:Kept)") == CN_OK);
@@ -78,7 +78,7 @@ CN_TEST(u_api_interrupt)
     state.answer = 0;
     CN_CHECK(count_of(conn, "MATCH (n) RETURN count(n)") == 0);
 
-    // A commit that waits for nothing returns its outcome whatever the poll says.
+    // A commit that waits for nothing returns its outcome, whatever the poll says.
     CN_CHECK(cn_begin(conn, 0, nullptr) == CN_OK);
     CN_CHECK(exec_text(conn, "CREATE (:Kept)") == CN_OK);
     state.answer = 1;
@@ -89,25 +89,28 @@ CN_TEST(u_api_interrupt)
     CN_CHECK(!state.foreign_thread);
 
     CN_CHECK(cn_disconnect(conn) == CN_OK && cn_close(database) == CN_OK);
-    DeleteFileA(path);
+    cn_test_remove(path);
 }
 
 #ifdef CKPT_TEST_HOLD
-/* While checkpoints are held, commits fill the log until one waits in P1 for log room: the poll cancels it, its
- * transaction is rolled back, and once checkpoints run again the next commit succeeds. */
+/* While checkpoints are held, commits fill the log until one waits in P1 for log room. The poll cancels it and its
+ * transaction is rolled back. Once checkpoints run again, the next commit succeeds. */
 CN_TEST(u_api_interrupt_p1)
 {
-    char path[MAX_PATH], text[1024];
+    char path[CN_TEST_PATH], text[1024];
     scratch_path(path, sizeof path, "interrupt_p1");
     cn_db database;
     cn_conn conn;
     struct ckpt *ckp = nullptr;
-    const cn_open_options options = {
-        .flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
-        .struct_size = sizeof options, .memory_limit = 256ull << 20, .threads = 2, .log_bytes = 1ull << 20};
+    const cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                                     .struct_size = sizeof options,
+                                     .busy_timeout_ms = UINT32_MAX,
+                                     .memory_limit = 256ull << 20,
+                                     .threads = 2,
+                                     .log_bytes = 1ull << 20};
     CN_CHECK(cn_open(path, strlen(path), &options, &database, nullptr) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK && api_db_ckpt(database, &ckp) == CN_OK);
-    struct poll_state state = {.host = GetCurrentThreadId()};
+    struct poll_state state = {.host = cn_test_thread_self()};
     CN_CHECK(cn_conn_set_interrupt(conn, 10, poll_fn, &state) == CN_OK);
     ckpt_test_hold(ckp, true);
     cn_status committed = CN_OK;
@@ -128,6 +131,6 @@ CN_TEST(u_api_interrupt_p1)
     CN_CHECK(exec_text(conn, "CREATE (:After)") == CN_OK && count_of(conn, "MATCH (n:After) RETURN count(n)") == 1);
     CN_CHECK(!state.foreign_thread);
     CN_CHECK(cn_disconnect(conn) == CN_OK && cn_close(database) == CN_OK);
-    DeleteFileA(path);
+    cn_test_remove(path);
 }
 #endif

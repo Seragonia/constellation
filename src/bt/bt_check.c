@@ -187,7 +187,7 @@ static cn_status enter_inner(struct ck_run *run, struct ck_frame *f)
 static cn_status packed_leaf(struct ck_run *run, const struct ck_frame *f, const uint8_t *page)
 {
     struct ck_state *st = run->st;
-    const struct packed_form *form = packed_form_of(st->tree.keyspace);
+    const struct fmt_keyspace_info *form = packed_form_of(st->tree.keyspace);
     if (form == nullptr) return CN_ERR_CORRUPT_PAGE;
     const uint32_t key_len = 8u * st->ref.key_cols;
     uint8_t prev[CK_KEY], key[CK_KEY];
@@ -267,7 +267,8 @@ static cn_status inner_next(struct ck_run *run, struct ck_frame *f)
     if (ok && f->next + 1 < f->n) ok = inner_cell(page, f->next + 1, &edge);
     if (ok) {
         struct ck_frame *child = &st->stack[st->depth];
-        *child = (struct ck_frame){.pref = cell.child, .level = f->level - 1, .kind = f->level > 1 ? CK_INNER : CK_LEAF};
+        *child =
+            (struct ck_frame){.pref = cell.child, .level = f->level - 1, .kind = f->level > 1 ? CK_INNER : CK_LEAF};
         if (f->next == 0) {
             child->has_lo = f->has_lo;
             key_store(child->lo, &child->lo_len, key_of(f->lo, f->lo_len));
@@ -303,11 +304,12 @@ static void lob_push(struct ck_state *st, const struct fmt_lob *lob)
     st->lobs[st->lob_depth++] = (struct ck_lob){.pref = lob->root, .level = lob->depth, .n_data = lob_pages(lob->len)};
 }
 
-/* The next large value of a packed leaf, from block f->next and row f->row on: its values that are references. */
+/* The next large value of a packed leaf, from block f->next and row f->row on: those of its values that are
+ * references. */
 static cn_status packed_next(struct ck_run *run, struct ck_frame *f)
 {
     struct ck_state *st = run->st;
-    const struct packed_form *form = packed_form_of(st->tree.keyspace);
+    const struct fmt_keyspace_info *form = packed_form_of(st->tree.keyspace);
     if (form == nullptr || !form->has_value) {
         st->depth--;
         return CN_OK;
@@ -362,7 +364,7 @@ static cn_status leaf_next(struct ck_run *run, struct ck_frame *f)
             return corrupt_at(run, f->pref, f->level, CN_ERR_CORRUPT_PAGE);
         }
         if (!cell.value_is_lob) continue;
-        // The reference is the cell's last LOB_BYTES, as the writer and the maintenance read it: a delta cell has its
+        // The reference is the cell's last LOB_BYTES, as the writer and the maintenance read it. A delta cell has its
         // flag byte before it.
         struct fmt_lob lob;
         base_cursor cur = {cell.value.ptr + cell.value.len - LOB_BYTES, cell.value.ptr + cell.value.len};
@@ -388,6 +390,7 @@ static cn_status enter_lob(struct ck_run *run, struct ck_lob *f)
         if (status == CN_ERR_CORRUPT_PAGE) return drop_lob(run, f, status);
         CN_TRY(status);
         buf_unfix(run->pool, frame, BUF_SHARED);
+        st->pages += st->tree.tree_id == BT_TREE_ID_DELTA;
         st->lob_depth--;
         return CN_OK;
     }
@@ -407,6 +410,7 @@ static cn_status enter_lob(struct ck_run *run, struct ck_lob *f)
         return report(run, BT_CHECK_CORRUPT, f->pref.page_id, f->level, CN_ERR_CORRUPT_PAGE, need, n,
                       (cn_slice){nullptr, 0});
     }
+    st->pages += st->tree.tree_id == BT_TREE_ID_DELTA;
     f->n = n;
     f->next = 0;
     f->entered = true;
@@ -503,9 +507,8 @@ cn_status bt_check_tree(buf_pool *pool, struct sm *map, const struct fmt_tree_re
             CN_TRY(report(&run, BT_CHECK_CORRUPT, ref->root.page_id, 0, CN_ERR_CORRUPT_PAGE, 0, 0,
                           (cn_slice){nullptr, 0}));
         } else if (ref->root.page_id != 0) {
-            st->stack[0] = (struct ck_frame){.pref = ref->root,
-                                             .level = ref->height - 1,
-                                             .kind = ref->height > 1 ? CK_INNER : CK_LEAF};
+            st->stack[0] = (struct ck_frame){
+                .pref = ref->root, .level = ref->height - 1, .kind = ref->height > 1 ? CK_INNER : CK_LEAF};
             st->depth = 1;
         }
     }

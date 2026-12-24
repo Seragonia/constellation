@@ -57,7 +57,7 @@ static void round_trip(struct exec_batch *dest, int *failed)
     CN_CHECK(exec_batch_check(dest, exec_batch_bytes(dest), fixture.ctx.run.error) == CN_OK);
 }
 
-/* Each field the writer would not produce is refused alone. */
+/* Each field that the writer would not produce is refused alone. */
 static void refusals(struct exec_batch *dest, int *failed)
 {
     uint8_t *copy = (uint8_t *)dest + MEM_SLAB_BYTES / 2;
@@ -93,7 +93,7 @@ static void refusals(struct exec_batch *dest, int *failed)
 #undef REFUSED
 }
 
-/* A row of 40 strings of 1,000 bytes passes 32,768 bytes: its largest cells become temp large values. */
+/* A row of 40 strings of 1,000 bytes passes 32,768 bytes, so its largest cells become temp large values. */
 static void spill(struct exec_batch *batch, int *failed)
 {
     struct exec_col_def cols[40];
@@ -126,7 +126,7 @@ static void spill(struct exec_batch *batch, int *failed)
     CN_CHECK(tmp_test_stats(&fixture.base).extents_used < spilled);
 }
 
-/* A full batch says so, and a row that does not fit what is left waits for the next batch. */
+/* A full batch says so, and a row that does not fit in what is left waits for the next batch. */
 static void full(struct exec_batch *dest, int *failed)
 {
     struct exec_col_def col = {EXEC_COL_CELL, 0, 0};
@@ -147,7 +147,7 @@ static void full(struct exec_batch *dest, int *failed)
     CN_CHECK(n == EXEC_BATCH_ROWS_MAX);
 }
 
-/* A batch without columns carries only its rows: a full one says so, and it passes the spool's check. */
+/* A batch without columns carries only its rows. A full one says so, and it passes the spool's check. */
 static void no_columns(struct exec_batch *dest, int *failed)
 {
     CN_CHECK(exec_batch_init(dest, nullptr, 0, 0, 0) == CN_OK && dest->capacity == EXEC_BATCH_ROWS_MAX);
@@ -174,7 +174,7 @@ static val_ref rel_value(const struct exec_rel *rel)
     return value;
 }
 
-/* Node cells come back as their graph and id; a null and an unbound one are a bit each, as in the other kinds. */
+/* Node cells come back as their graph and id. A null and an unbound one are a bit each, as in the other kinds. */
 static void node_column(struct exec_batch *dest, int *failed)
 {
     const struct exec_col_def defs[] = {
@@ -220,8 +220,8 @@ static struct exec_node fill_node(uint64_t row, uint64_t k)
     return (struct exec_node){row, k + 100};
 }
 
-/* Whether out's rows from first hold n copies of input row row in its first three columns, and the filled pair in the
- * last two when filled, nulls otherwise. */
+/* Whether out's rows from first hold n copies of input row row in its first three columns, and in the last two the
+ * filled pair when filled, or nulls otherwise. */
 static bool repeat_match(struct exec_batch *in, uint32_t row, struct exec_batch *out, uint32_t first, uint32_t n,
                          bool filled)
 {
@@ -244,8 +244,8 @@ static bool repeat_match(struct exec_batch *in, uint32_t row, struct exec_batch 
     return true;
 }
 
-/* Layouts and the prefix test, then copies of rows: one, five and seventy each (across a bitmap word), the five-row
- * ones filling the last two columns. */
+/* Layouts and the prefix test, then copies of rows: one, five and seventy each (across a bitmap word), where the
+ * five-row ones fill the last two columns. */
 static void rows_repeat(struct exec_batch *in, struct exec_batch *out, int *failed)
 {
     const struct exec_col_def in_defs[] = {
@@ -326,7 +326,7 @@ static val_ref wide_cells[WIDE];
 static struct exec_col_def wide_defs[EXEC_COLS_MAX];
 static const uint8_t letters[] = "abcdefghijklmnopqrstuvwxyz";
 
-/* Row 0 is sparse, so its body stays inline; row 1 is dense and holds a large value, so its body streams. */
+/* Row 0 is sparse, so its body stays inline. Row 1 is dense and holds a large value, so its body streams. */
 static val_ref wide_value(uint32_t col, uint32_t row, const val_ref *lob)
 {
     if (col == 700 && row == 1) return *lob;
@@ -349,7 +349,7 @@ static bool wide_rows_match(struct exec_batch *batch, uint32_t first, const val_
     return true;
 }
 
-/* Strings in CELL columns, integers in FIXED8 ones, shifted right by shift columns. */
+/* Strings in CELL columns and integers in FIXED8 ones, shifted right by shift columns. */
 static void wide_layout(uint32_t shift)
 {
     for (uint32_t i = 0; i < EXEC_COLS_MAX; i++)
@@ -399,7 +399,7 @@ static void wide_body(void *, uint32_t, int *failed)
     spare[body[0].u.s.ptr - (const uint8_t *)batch + 1] = 0;
     CN_CHECK(exec_batch_check((struct exec_batch *)(void *)spare, len, fixture.ctx.run.error) == CN_ERR_CORRUPT_TEMP);
 
-    /* Overflow columns are set in order; a row that breaks it is left out with what it took. */
+    /* Overflow columns are set in order. A row that breaks the order is left out, with what it took. */
     const uint64_t live = exec_lobs_live(fixture.ctx.lobs);
     CN_CHECK(exec_batch_row_begin(batch) == CN_OK);
     CN_CHECK(exec_batch_cell_set(&fixture.ctx, batch, 900, &lob) == CN_OK);
@@ -430,7 +430,7 @@ static void wide_body(void *, uint32_t, int *failed)
     CN_CHECK(wide_rows_match(copy, WIDE_SHIFT, &lob));
     exec_batch_unref(fixture.ctx.lobs, copy);
 
-    /* A sorter record carries the body as one cell, and the spool keeps the rows' references until it closes. */
+    /* A sorter record carries the body as one cell, and the spool keeps the references of the rows until it closes. */
     wide_layout(0);
     CN_CHECK(exec_batch_init(copy, wide_defs, WIDE, 0, 0) == CN_OK);
     for (uint32_t row = 0; row < 2; row++) {
@@ -464,7 +464,6 @@ CN_TEST(u_op_flat_state)
 {
     struct exec_batch batch = {0};
     for (uint32_t group = 0; group < EXEC_COLS_MAX; group++) {
-        exec_batch_assert_flat(&batch, group);
         CN_CHECK(exec_batch_flat(&batch));
         batch.unflat[group / 64] = UINT64_C(1) << (group % 64);
         CN_CHECK(!exec_batch_flat(&batch));

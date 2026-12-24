@@ -6,7 +6,7 @@
 
 enum : uint32_t { STREAM_OFFSETS = 100000, STREAM_BATCH = 1000, STREAM_PIECE_MAX = 60, STREAM_READ_MAX = 200 };
 
-/* Reads cap bytes at offset and checks them against the key's sequence. */
+/* Reads cap bytes at offset and checks them against the sequence of the key. */
 static bool stream_read_at_holds(struct tmp_stream *stream, uint64_t key, uint64_t offset, uint32_t cap)
 {
     static uint8_t got[STREAM_READ_MAX];
@@ -16,7 +16,7 @@ static bool stream_read_at_holds(struct tmp_stream *stream, uint64_t key, uint64
            tmp_test_holds(got, key, offset, n);
 }
 
-/* An offset below length in the writer's tail, or just before it, so reads cross into the tail. */
+/* An offset below length in the tail of the writer, or just before it, so that reads cross into the tail. */
 static uint64_t stream_pick(const struct tmp_stream *stream, uint64_t *rng)
 {
     uint64_t pick = tmp_test_next(rng);
@@ -47,7 +47,8 @@ static void read_while_append_body(void *arg, uint32_t, int *failed)
         uint32_t cap = 1 + (uint32_t)(tmp_test_next(&rng) % STREAM_READ_MAX);
         CN_CHECK(stream_read_at_holds(&stream, 1, offsets[i], cap));
         if ((i + 1) % STREAM_BATCH != 0) continue;
-        // The batch before this one, now old, reads the same bytes after later appends; in order, so few loads.
+        // The batch before this one, now old, reads the same bytes after later appends. It reads in order, so there are
+        // few loads.
         uint32_t from = i + 1 < 2 * STREAM_BATCH ? 0 : i + 1 - 2 * STREAM_BATCH;
         memcpy(batch, &offsets[from], sizeof(batch));
         qsort(batch, STREAM_BATCH, sizeof(batch[0]), stream_order);
@@ -71,7 +72,7 @@ CN_TEST(u_tmp_read_while_append)
     tmp_test_stop(&test);
 }
 
-/* The extent the index names for ordinal, TMP_NONE when none. */
+/* The extent that the index names for ordinal, or TMP_NONE when there is none. */
 static uint64_t stream_extent(struct tmp_stream *stream, uint64_t ordinal)
 {
     uint64_t extent = TMP_NONE;
@@ -102,7 +103,8 @@ static void forward_body(void *arg, uint32_t, int *failed)
         CN_CHECK(tmp_stream_read(&reader, bytes, cap, &got) == CN_OK);
         CN_CHECK(got > 0 && tmp_test_holds(bytes, 1, reader.pos - got, got));
     }
-    // A read frees the extents the reads before it passed; each left the index before it went back to the free list.
+    // A read frees the extents that the reads before it passed. Each left the index before it went back to the free
+    // list.
     CN_CHECK(forward.released == 2);
     uint32_t got = 0;
     CN_CHECK(tmp_stream_read(&reader, bytes, 1, &got) == CN_OK && got == 1);
@@ -117,14 +119,14 @@ static void forward_body(void *arg, uint32_t, int *failed)
         (void)tmp_stream_rewind(&reader);
         tmp_test_no_trap();
     }
-    // Another stream takes the freed extents; the first one's index still names none of them.
+    // Another stream takes the freed extents, and the index of the first one still names none of them.
     CN_CHECK(tmp_stream_create(&test->ctx, TMP_REWINDABLE, &other) == CN_OK);
     CN_CHECK(tmp_test_append(&other, 2, 3ull * TMP_PAYLOAD_BYTES + 1, TMP_PAYLOAD_BYTES, bytes) == CN_OK);
     for (uint32_t i = 0; i < 3; i++) CN_CHECK(stream_extent(&other, i) == freed[2 - i]);
     for (uint32_t i = 0; i < 3; i++) CN_CHECK(stream_extent(&forward, i) == TMP_NONE);
     CN_CHECK(tmp_stream_read_at(&forward, 3ull * TMP_PAYLOAD_BYTES, bytes, 100, &n) == CN_OK && n == 100);
     CN_CHECK(tmp_test_holds(bytes, 1, 3ull * TMP_PAYLOAD_BYTES, n));
-    // The writer's window: whole extents below the offset only.
+    // The window of the writer: whole extents below the offset only.
     tmp_stream_release_below(&forward, 4ull * TMP_PAYLOAD_BYTES - 1);
     CN_CHECK(forward.released == 3);
     tmp_stream_release_below(&forward, 4ull * TMP_PAYLOAD_BYTES);
@@ -135,7 +137,7 @@ static void forward_body(void *arg, uint32_t, int *failed)
     // A new reader starts at the oldest readable byte, and the read to the end frees every extent.
     CN_CHECK(tmp_test_read_all(&forward, 1, 7000, bytes));
     CN_CHECK(forward.released == forward.completed && forward.completed == 6);
-    // All freed, the partial last extent too: the end stays readable as the end.
+    // All extents are freed, even the partial last one, and the end stays readable as the end.
     CN_CHECK(tmp_reader_open(&forward, &reader) == CN_OK && reader.pos == forward.length);
     CN_CHECK(tmp_stream_read(&reader, bytes, 10, &n) == CN_EOF && n == 0);
     CN_CHECK(tmp_stream_read_at(&forward, forward.length, bytes, 10, &n) == CN_OK && n == 0);
@@ -145,7 +147,7 @@ static void forward_body(void *arg, uint32_t, int *failed)
     CN_CHECK(tmp_test_balanced(test, 0));
     tmp_stream_drop(&forward);
     CN_CHECK(tmp_test_balanced(test, 0) && tmp_test_slabs(test) == 1);
-    // An index page goes back with the last entry it holds: past 509 of 600 extents, one of the two is left.
+    // An index page goes back with the last entry that it holds: past 509 of 600 extents, one of the two is left.
     CN_CHECK(tmp_stream_create(&test->ctx, TMP_FORWARD, &forward) == CN_OK);
     CN_CHECK(tmp_test_append(&forward, 1, 600ull * TMP_PAYLOAD_BYTES, TMP_PAYLOAD_BYTES, bytes) == CN_OK);
     CN_CHECK(forward.height == 1 && tmp_test_balanced(test, 602));
@@ -196,7 +198,7 @@ CN_TEST(u_tmp_stream_modes)
     tmp_test_stop(&test);
 }
 
-/* Reads once through the reader: the status, and n checked against the key at the reader's position. */
+/* Reads once through the reader. Returns the status, and n is checked against the key at the position of the reader. */
 static cn_status stream_read_once(struct tmp_reader *reader, uint64_t key, uint32_t cap, uint32_t *n)
 {
     static uint8_t got[TMP_EXTENT_BYTES];
@@ -218,7 +220,8 @@ static void edges_body(void *arg, uint32_t, int *failed)
     CN_CHECK(tmp_stream_create(&test->ctx, TMP_REWINDABLE, &stream) == CN_OK && stream.id == id + 1);
     CN_CHECK(tmp_space_new_id(test->space) == id + 2);
     tmp_stream_drop(&stream);
-    // Empty: nothing to read before the seal, the end after it, and no tail slab or extent either way.
+    // Empty: there is nothing to read before the seal, the end comes after it, and there is no tail slab or extent
+    // either way.
     CN_CHECK(tmp_stream_create(&test->ctx, TMP_FORWARD, &stream) == CN_OK);
     CN_CHECK(tmp_stream_append(&stream, (cn_slice){bytes, 0}) == CN_OK);
     CN_CHECK(tmp_reader_open(&stream, &reader) == CN_OK);
@@ -242,7 +245,7 @@ static void edges_body(void *arg, uint32_t, int *failed)
     CN_CHECK(tmp_test_slabs(test) == 2);
     tmp_stream_drop(&stream);
     CN_CHECK(tmp_test_balanced(test, 0) && tmp_test_slabs(test) == 1);
-    // A reader follows a writer that is still appending: the tail, then the same bytes once written.
+    // A reader follows a writer that is still appending: it reads the tail, then the same bytes once they are written.
     CN_CHECK(tmp_stream_create(&test->ctx, TMP_FORWARD, &stream) == CN_OK);
     CN_CHECK(tmp_reader_open(&stream, &reader) == CN_OK);
     for (uint32_t round = 0; round < 9; round++) {
@@ -282,6 +285,43 @@ static void edges_body(void *arg, uint32_t, int *failed)
     tmp_stream_drop(&stream);
 }
 
+/* A reader reads ahead in the slabs it asks for, 2, 4, 8 or TMP_DEPTH, and reads the stream back whole. */
+static void reader_depth_body(void *arg, uint32_t, int *failed)
+{
+    struct tmp_test *test = arg;
+    static uint8_t piece[TMP_PAYLOAD_BYTES];
+    enum : uint64_t { LENGTH = 21 * TMP_PAYLOAD_BYTES + 77 };
+    mem_runtime *runtime = test->base.runtime;
+    for (uint32_t slabs = 2; slabs <= TMP_DEPTH; slabs *= 2) {
+        struct tmp_stream stream;
+        CN_CHECK(tmp_stream_create(&test->ctx, TMP_FORWARD, &stream) == CN_OK);
+        CN_CHECK(tmp_test_append(&stream, slabs, LENGTH, 1000, piece) == CN_OK && tmp_stream_seal(&stream) == CN_OK);
+        struct tmp_reader reader;
+        CN_CHECK(tmp_reader_open(&stream, &reader) == CN_OK);
+        const uint32_t used = mem_used_of(runtime, test->account);
+        tmp_reader_buffer(&reader, slabs);
+        CN_CHECK(reader.ahead != nullptr && mem_used_of(runtime, test->account) == used + slabs);
+        for (uint64_t at = 0; at < LENGTH;) {
+            uint32_t n = 0;
+            CN_CHECK(tmp_stream_read(&reader, piece, 999, &n) == CN_OK && n && tmp_test_holds(piece, slabs, at, n));
+            at += n;
+        }
+        uint32_t n = 0;
+        CN_CHECK(tmp_stream_read(&reader, piece, 999, &n) == CN_EOF);
+        tmp_reader_close(&reader);
+        tmp_stream_drop(&stream);
+        CN_CHECK(tmp_test_balanced(test, 0) && tmp_test_slabs(test) == 1);
+    }
+}
+
+CN_TEST(u_tmp_reader_depth)
+{
+    static struct tmp_test test;
+    CN_CHECK(tmp_test_start(&test, 1, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base, 1, reader_depth_body, &test));
+    tmp_test_stop(&test);
+}
+
 CN_TEST(u_tmp_stream_edges)
 {
     static struct tmp_test test;
@@ -309,7 +349,8 @@ static void saved_put(uint8_t *saved, uint32_t offset, uint64_t value)
     CN_ASSERT(written);
 }
 
-/* A copy of good with one u64 (or, for bytes, one byte) changed is refused with message, the stream left zeroed. */
+/* A copy of good with one u64 (or, for bytes, one byte) changed is refused with message, and the stream is left
+ * zeroed. */
 static bool saved_refused(struct tmp_test *test, const uint8_t *good, uint32_t offset, uint64_t value, bool byte,
                           const char *message)
 {
@@ -337,7 +378,8 @@ static void save_body(void *arg, uint32_t, int *failed)
         tmp_stream_save(&stream, rewindable);
         tmp_test_no_trap();
     }
-    // A rewindable stream with an index page: saved, the stream owns nothing; loaded, it reads and drops whole.
+    // A rewindable stream with an index page: once saved, the stream owns nothing. Once loaded, it reads and drops
+    // whole.
     CN_CHECK(tmp_stream_create(&test->ctx, TMP_REWINDABLE, &stream) == CN_OK);
     CN_CHECK(tmp_test_append(&stream, 1, 9ull * TMP_PAYLOAD_BYTES + 1, TMP_PAYLOAD_BYTES, bytes) == CN_OK);
     CN_CHECK(tmp_stream_seal(&stream) == CN_OK && stream.height == 1);
@@ -349,7 +391,7 @@ static void save_body(void *arg, uint32_t, int *failed)
     CN_CHECK(tmp_test_read_all(&stream, 1, 7000, bytes) && tmp_test_read_all(&stream, 1, TMP_PAYLOAD_BYTES, bytes));
     tmp_stream_drop(&stream);
     CN_CHECK(tmp_test_balanced(test, 0));
-    // A forward stream read past its first index page's extents goes on from retained.
+    // A forward stream read past the extents of its first index page goes on from retained.
     CN_CHECK(tmp_stream_create(&test->ctx, TMP_FORWARD, &stream) == CN_OK);
     CN_CHECK(tmp_test_append(&stream, 2, 600ull * TMP_PAYLOAD_BYTES + 5, TMP_PAYLOAD_BYTES, bytes) == CN_OK);
     CN_CHECK(tmp_stream_seal(&stream) == CN_OK && tmp_reader_open(&stream, &reader) == CN_OK);
@@ -371,7 +413,7 @@ static void save_body(void *arg, uint32_t, int *failed)
     tmp_stream_save(&stream, empty);
     CN_CHECK(tmp_stream_load(&test->ctx, empty, &stream) == CN_OK && tmp_test_read_all(&stream, 3, 10, bytes));
     tmp_stream_drop(&stream);
-    // Every field the saver would not write is refused alone.
+    // Every field that the saver would not write is refused alone.
     uint8_t live[TMP_SAVED_BYTES];
     CN_CHECK(tmp_stream_create(&test->ctx, TMP_REWINDABLE, &stream) == CN_OK);
     CN_CHECK(tmp_test_append(&stream, 1, 9ull * TMP_PAYLOAD_BYTES + 1, TMP_PAYLOAD_BYTES, bytes) == CN_OK);
@@ -398,7 +440,7 @@ static void save_body(void *arg, uint32_t, int *failed)
     CN_CHECK(saved_refused(test, live, SAVED_ROOT, tmp_test_stats(test).file_extents + 1, false,
                            "saved temp stream with a bad root entry"));
     CN_CHECK(saved_refused(test, live, SAVED_ROOT + 8, page, false, "saved temp stream with a bad root entry"));
-    // A forward stream that still names a subtree it released, or is released past its extents.
+    // A forward stream that still names a subtree that it released, or is released past its extents.
     CN_CHECK(saved_refused(test, forward, SAVED_ROOT, 5, false, "saved temp stream with a bad root entry"));
     CN_CHECK(saved_refused(test, forward, SAVED_RELEASED, 602, false,
                            "saved temp stream released past what its mode allows"));

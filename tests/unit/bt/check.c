@@ -1,5 +1,5 @@
-/* The structure walk of one tree: clean trees of three heights, resumable calls, and one fault at a time (a flipped byte,
- * swapped entries with the checksum resealed, a separator that excludes its child's keys, wrong counts in the
+/* The structure walk of one tree: clean trees of three heights, resumable calls, and one fault at a time (a flipped
+ * byte, swapped entries with the checksum resealed, a separator that excludes its child's keys, wrong counts in the
  * reference). */
 #include "bt_test.h"
 
@@ -44,7 +44,7 @@ static cn_status check_visit(void *ctx, uint64_t page, uint32_t tree_id)
     return CN_OK;
 }
 
-/* Walks the tree in calls of budget pages until it is done. */
+/* Walks the tree in calls of budget pages each until it is done. */
 static cn_status walk(struct bt_test *test, const struct fmt_tree_ref *ref, uint32_t budget)
 {
     n_seen = n_visit = 0;
@@ -66,8 +66,8 @@ static cn_status put_keys(struct bt_test *test, bt_tree *tree, uint32_t n, uint3
 {
     uint8_t kbuf[64], vbuf[1200];
     for (uint32_t id = 0; id < n; id++) {
-        cn_status status = bt_test_put(test, tree, bt_test_key(kbuf, id, 0, 0),
-                                       bt_test_val(vbuf, id, 0, val_len), BT_PUT_UPSERT);
+        cn_status status =
+            bt_test_put(test, tree, bt_test_key(kbuf, id, 0, 0), bt_test_val(vbuf, id, 0, val_len), BT_PUT_UPSERT);
         if (status != CN_OK) return status;
     }
     return CN_OK;
@@ -92,8 +92,8 @@ static uint64_t leaf_of(struct bt_test *test, const bt_tree *tree, uint64_t id)
     return leaf;
 }
 
-/* Writes page out, drops its frame, and reads it back to edit: change edits the bytes, then the page is written
- * resealed when reseal is set, and as edited otherwise. */
+/* Writes page out, drops its frame, and reads it back to edit. change edits the bytes, then the page is written,
+ * resealed when reseal is set and as edited otherwise. */
 static bool edit_page(struct bt_test *test, uint64_t page, bool reseal, void (*change)(uint8_t *bytes))
 {
     uint8_t *bytes = test->s.base.scratch;
@@ -123,7 +123,8 @@ static void swap_first_entries(uint8_t *bytes)
     bytes[b + 1] = hi;
 }
 
-/* The last separator of an inner page becomes 0xFF bytes, the same length: every key of its child falls below it. */
+/* The last separator of an inner page becomes 0xFF bytes of the same length, so every key of its child falls below
+ * it. */
 static void raise_last_separator(uint8_t *bytes)
 {
     const uint32_t n = (uint32_t)bytes[28] | (uint32_t)bytes[29] << 8;
@@ -174,7 +175,8 @@ CN_TEST(u_bt_check_empty)
     bt_test_stop(test);
 }
 
-/* A walk in calls of one page, paused every other problem, reports what one whole call reports, in order. */
+/* A walk in calls of one page, paused every other problem, reports the same problems as one whole call, in the same
+ * order. */
 static void resume_body(void *arg, uint32_t, int *failed)
 {
     struct bt_test *test = arg;
@@ -297,7 +299,7 @@ static cn_status write_value(struct bt_test *test, uint64_t owner, uint64_t len,
     return lob_write_end(&writer, out);
 }
 
-/* A tree whose one entry is a large value of depth 1 (index page and two data pages) and one of depth 0. */
+/* A tree whose one entry is a large value of depth 1 (an index page and two data pages), then one of depth 0. */
 static void lobs_body(void *arg, uint32_t, int *failed)
 {
     struct bt_test *test = arg;
@@ -333,7 +335,7 @@ CN_TEST(u_bt_check_lobs)
     bt_test_stop(test);
 }
 
-/* A packed tree of 300 rows whose rows 5 and 150 are references, to a large value of depth 1 and to one of depth 0. */
+/* A packed tree of 300 rows, where rows 5 and 150 are references to a large value of depth 1 and to one of depth 0. */
 static void packed_lobs_body(void *arg, uint32_t, int *failed)
 {
     struct bt_test *test = arg;

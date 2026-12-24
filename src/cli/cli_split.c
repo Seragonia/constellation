@@ -23,13 +23,20 @@ bool cli_split_pending(const struct cli_split *split)
     return split->statement_text;
 }
 
+bool cli_split_busy(const struct cli_split *split)
+{
+    return split->statement_text || split->state != CLI_SCAN_TEXT || split->prev == '/' ||
+           (split->prev == '-' && split->lang == CN_LANG_GQL);
+}
+
 static bool cli_blank(uint8_t byte)
 {
     return byte == ' ' || byte == '\t' || byte == '\r';
 }
 
 /* openCypher and GQL: strings in ' and ", names in `, comments // and slash-star; GQL also --. Pairs are
- * found by the previous character, so a block may end between the two. */
+ * found by the previous character, so a block may end between the two. A comment before any statement text is taken
+ * up to its end alone, so the lines after it can be dot commands and a statement's text starts after it. */
 static bool cli_scan_semicolon(struct cli_split *split, const uint8_t *bytes, uint64_t len, uint64_t *body,
                                uint64_t *used)
 {
@@ -54,11 +61,15 @@ static bool cli_scan_semicolon(struct cli_split *split, const uint8_t *bytes, ui
                 split->prev = 0;
             } else if (prev == '-' && byte == '-' && split->lang == CN_LANG_GQL) {
                 split->state = CLI_SCAN_LINE_COMMENT;
+            } else if (prev == '/' || (prev == '-' && split->lang == CN_LANG_GQL)) {
+                split->statement_text = true; // the byte before was text, not a comment's start
             }
-            if (!cli_blank(byte) && byte != '\n') split->statement_text = true;
+            const bool opener = byte == '/' || (byte == '-' && split->lang == CN_LANG_GQL);
+            if (split->state == CLI_SCAN_TEXT && !opener && !cli_blank(byte) && byte != '\n')
+                split->statement_text = true;
             break;
         case CLI_SCAN_QUOTED:
-            // A doubled quote closes and reopens, which needs no state of its own.
+            // A doubled quote closes and reopens the string, which needs no state of its own.
             if (split->after_backslash)
                 split->after_backslash = false;
             else if (byte == '\\' && split->quote != '`')
@@ -68,12 +79,13 @@ static bool cli_scan_semicolon(struct cli_split *split, const uint8_t *bytes, ui
             split->prev = 0;
             break;
         case CLI_SCAN_LINE_COMMENT:
-            if (byte == '\n') split->state = CLI_SCAN_TEXT;
-            break;
         case CLI_SCAN_BLOCK_COMMENT:
-            if (prev == '*' && byte == '/') {
-                split->state = CLI_SCAN_TEXT;
-                split->prev = 0;
+            if (split->state == CLI_SCAN_LINE_COMMENT ? byte != '\n' : prev != '*' || byte != '/') break;
+            split->state = CLI_SCAN_TEXT;
+            split->prev = 0;
+            if (!split->statement_text) {
+                *body = *used = i + 1;
+                return false;
             }
             break;
         default: break;

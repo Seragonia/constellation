@@ -1,5 +1,5 @@
-/* x_harness_no_popup: a library that imports from broken_missing, which the build deletes after linking, so loading
- * it fails the way a missing sanitizer runtime does. */
+/* x_harness_no_popup: a library that imports from broken_missing, which the build deletes after linking, so loading it
+ * fails the way a missing sanitizer runtime does. */
 #include <stdint.h>
 
 #if defined(_WIN32)

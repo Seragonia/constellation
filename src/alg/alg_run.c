@@ -42,16 +42,9 @@ const struct alg_desc *alg_find(cn_slice name)
     return nullptr;
 }
 
-// cppcheck-suppress-begin constParameterPointer ; alg.h fixes these signatures; callers write the run's state through
-// them
 void *alg_self(struct alg_run *run)
 {
     return alg_core_of(run)->self;
-}
-
-const struct alg_args *alg_args_of(const struct alg_run *run)
-{
-    return &alg_core_of(run)->args;
 }
 
 uint64_t alg_node_count(const struct alg_run *run)
@@ -59,13 +52,12 @@ uint64_t alg_node_count(const struct alg_run *run)
     return alg_core_of(run)->n_nodes;
 }
 
-/* Registration and the slab budget. */
+/* Registration. */
 
-static cn_status reg_add(struct alg_core *core, void *handle, uint8_t kind, bool persist, uint32_t slabs)
+static cn_status reg_add(struct alg_core *core, void *handle, uint8_t kind)
 {
     CN_ASSERT(core->n_regs < ALG_STATE_MAX);
-    core->regs[core->n_regs++] = (struct alg_reg){.handle = handle, .slabs = slabs, .kind = kind, .persist = persist};
-    core->held += slabs;
+    core->regs[core->n_regs++] = (struct alg_reg){.handle = handle, .kind = kind};
     return CN_OK;
 }
 
@@ -75,42 +67,46 @@ static void cache_drop(struct alg_core *core, const void *handle)
         if (core->cache[i].arr == handle) core->cache[i].arr = nullptr;
 }
 
+/* Parks or closes a sorter; the grant it grew by goes back with its slabs. */
+static cn_status sorter_release(struct alg_core *core, struct alg_reg *reg, bool park)
+{
+    uint32_t grown = sort_growth(reg->handle) - reg->returned;
+    cn_status status = CN_OK;
+    if (park)
+        status = sort_park(reg->handle);
+    else
+        sort_close(reg->handle);
+    if (grown != 0) (void)mem_grant_shrink(core->ctx->runtime, core->ctx->account, grown);
+    reg->returned += grown;
+    return status;
+}
+
 static void reg_close(struct alg_core *core, struct alg_reg *reg)
 {
     cache_drop(core, reg->handle);
     switch (reg->kind) {
     case ALG_REG_ARRAY: pc_array_close(reg->handle); break;
     case ALG_REG_PQ: pc_pq_close(reg->handle); break;
-    case ALG_REG_SORTER: sort_close(reg->handle); break;
+    case ALG_REG_SORTER: (void)sorter_release(core, reg, false); break;
     case ALG_REG_QUEUE: pc_queue_close(reg->handle); break;
     case ALG_REG_STACK: pc_stack_close(reg->handle); break;
-    default: {
-        struct tmp_stream *stream = reg->handle;
-        if (reg->saved && tmp_stream_load(core->ctx, reg->image, stream) != CN_OK) {
-            // A saved stream that does not load again owns nothing the drop can find; the space reclaims it at close.
-            *stream = (struct tmp_stream){0};
-        }
-        tmp_stream_drop(stream);
-        break;
     }
-    }
-    core->held -= reg->slabs;
 }
 
-static cn_status core_array(struct alg_core *core, struct pc_array *arr, uint64_t n, uint32_t elem, bool persist)
+static cn_status core_array(struct alg_core *core, struct pc_array *arr, uint32_t elem, uint64_t hint, bool persist)
 {
     CN_ASSERT(elem >= 1 && elem <= PC_ELEM_MAX);
-    uint64_t need = n / (MEM_SLAB_BYTES / elem) + 1;
-    bool fits = n > 0 && need <= 8192 && core->held + need + 1 + ALG_RESERVE_SLABS <= core->budget;
     cache_drop(core, arr);
-    CN_TRY(pc_array_open(arr, core->ctx, elem, fits ? n : 0));
-    CN_TRY(reg_add(core, arr, ALG_REG_ARRAY, persist, fits ? (uint32_t)need + 1 : 0));
+    CN_TRY(pc_array_open(arr, core->ctx, elem, hint));
+    CN_TRY(reg_add(core, arr, ALG_REG_ARRAY));
     core->regs[core->n_regs - 1].elem = elem;
+    core->regs[core->n_regs - 1].persist = persist;
     return CN_OK;
 }
 
 cn_status alg_read(struct alg_core *core, struct pc_array *arr, uint64_t idx, void *dst)
 {
+    if (pc_array_slabs(arr) != nullptr) return pc_array_get(arr, idx, dst);
     struct alg_cached *victim = &core->cache[0];
     for (uint32_t i = 0; i < ALG_CACHE_SLOTS; i++) {
         struct alg_cached *slot = &core->cache[i];
@@ -121,12 +117,11 @@ cn_status alg_read(struct alg_core *core, struct pc_array *arr, uint64_t idx, vo
         }
         if (slot->used < victim->used) victim = slot;
     }
-    // In-grant arrays read without a fix, so only paged ones are worth a block.
     const struct alg_reg *reg = nullptr;
     for (uint32_t i = 0; i < core->n_regs && reg == nullptr; i++)
         if (core->regs[i].handle == arr) reg = &core->regs[i];
     uint64_t size = pc_array_size(arr);
-    if (reg == nullptr || reg->slabs != 0 || idx >= size) return pc_array_get(arr, idx, dst);
+    if (reg == nullptr || idx >= size) return pc_array_get(arr, idx, dst);
     uint32_t per = ALG_CACHE_BYTES / reg->elem;
     uint64_t first = idx - idx % per;
     uint32_t n = size - first < per ? (uint32_t)(size - first) : per;
@@ -144,6 +139,7 @@ cn_status alg_read(struct alg_core *core, struct pc_array *arr, uint64_t idx, vo
 cn_status alg_write(struct alg_core *core, struct pc_array *arr, uint64_t idx, const void *src)
 {
     CN_TRY(pc_array_set(arr, idx, src));
+    if (pc_array_slabs(arr) != nullptr) return CN_OK;
     for (uint32_t i = 0; i < ALG_CACHE_SLOTS; i++) {
         struct alg_cached *slot = &core->cache[i];
         if (slot->arr == arr && idx - slot->first < slot->n)
@@ -152,49 +148,37 @@ cn_status alg_write(struct alg_core *core, struct pc_array *arr, uint64_t idx, c
     return CN_OK;
 }
 
-cn_status alg_state_array(struct alg_run *run, struct pc_array *arr, uint64_t n, uint32_t elem_size, bool persist)
+cn_status alg_state_array(struct alg_run *run, struct pc_array *arr, uint32_t elem_size, bool persist)
 {
-    return core_array(alg_core_of(run), arr, n, elem_size, persist);
+    return core_array(alg_core_of(run), arr, elem_size, PC_HINT_GROW, persist);
 }
 
 cn_status alg_state_pq(struct alg_run *run, struct pc_pq *heap, uint32_t elem_size)
 {
     struct alg_core *core = alg_core_of(run);
     CN_TRY(pc_pq_open(heap, core->ctx, elem_size, ALG_SORT_SLABS));
-    return reg_add(core, heap, ALG_REG_PQ, false, 0);
+    return reg_add(core, heap, ALG_REG_PQ);
 }
 
 cn_status alg_state_sorter(struct alg_run *run, struct sorter *sorter, const struct sort_spec *spec)
 {
     struct alg_core *core = alg_core_of(run);
-    // The reserve holds 4 slabs; half the budget no array holds widens the merge fan-in, half stays for arrays.
-    uint32_t spare = core->budget > core->held + ALG_RESERVE_SLABS ? core->budget - core->held - ALG_RESERVE_SLABS : 0;
-    uint32_t extra = spare / 2 < ALG_SORT_SLABS_MAX - spec->slabs ? spare / 2 : ALG_SORT_SLABS_MAX - spec->slabs;
-    struct sort_spec sized = *spec;
-    sized.slabs += extra;
-    CN_TRY(sort_open(sorter, core->ctx, &sized));
-    return reg_add(core, sorter, ALG_REG_SORTER, false, extra);
+    CN_TRY(sort_open(sorter, core->ctx, spec));
+    return reg_add(core, sorter, ALG_REG_SORTER);
 }
 
 cn_status alg_state_queue(struct alg_run *run, struct pc_queue *queue, uint32_t elem_size)
 {
     struct alg_core *core = alg_core_of(run);
     CN_TRY(pc_queue_open(queue, core->ctx, elem_size));
-    return reg_add(core, queue, ALG_REG_QUEUE, false, 0);
+    return reg_add(core, queue, ALG_REG_QUEUE);
 }
 
 cn_status alg_state_stack(struct alg_run *run, struct pc_stack *stack, uint32_t elem_size)
 {
     struct alg_core *core = alg_core_of(run);
     CN_TRY(pc_stack_open(stack, core->ctx, elem_size));
-    return reg_add(core, stack, ALG_REG_STACK, false, 0);
-}
-
-cn_status alg_state_stream(struct alg_run *run, struct tmp_stream *stream, enum tmp_mode mode)
-{
-    struct alg_core *core = alg_core_of(run);
-    CN_TRY(tmp_stream_create(core->ctx, mode, stream));
-    return reg_add(core, stream, ALG_REG_STREAM, false, 0);
+    return reg_add(core, stack, ALG_REG_STACK);
 }
 
 void alg_state_close(struct alg_run *run, void *handle)
@@ -208,9 +192,7 @@ void alg_state_close(struct alg_run *run, void *handle)
     }
     CN_ASSERT(false);
 }
-// cppcheck-suppress-end constParameterPointer
 
-// cppcheck-suppress constParameterPointer ; the combine callback's type takes acc_len as a non-const pointer
 // NOLINTNEXTLINE(readability-non-const-parameter): sort_combine_fn takes non-const acc and acc_len
 cn_status alg_sum_u64(void *, uint8_t *acc, uint32_t *acc_len, const uint8_t *next, uint32_t next_len)
 {
@@ -226,7 +208,7 @@ cn_status alg_sum_u64(void *, uint8_t *acc, uint32_t *acc_len, const uint8_t *ne
 cn_status alg_sort_add(struct alg_core *core, struct sorter *sorter, const uint8_t *key, uint32_t key_len,
                        const uint8_t *payload, uint32_t payload_len)
 {
-    // The sorter needs a total order: equal keys take their arrival number.
+    // The sorter needs a total order, so equal keys take their arrival number.
     uint32_t slot = 0;
     while (slot < core->n_regs && core->regs[slot].handle != sorter) slot++;
     CN_ASSERT(slot < core->n_regs);
@@ -242,18 +224,10 @@ cn_status alg_sort_add(struct alg_core *core, struct sorter *sorter, const uint8
 
 /* The rank map. */
 
-// cppcheck-suppress-begin constParameterPointer ; alg.h fixes these signatures; callers write the run's state through
-// them
-cn_status alg_node_rank(struct alg_run *run, uint64_t node, uint64_t *rank)
-{
-    return alg_core_rank(alg_core_of(run), node, rank);
-}
-
 cn_status alg_node_id(struct alg_run *run, uint64_t rank, uint64_t *node)
 {
     return alg_core_id(alg_core_of(run), rank, node);
 }
-// cppcheck-suppress-end constParameterPointer
 
 cn_status alg_core_rank(struct alg_core *core, uint64_t node, uint64_t *rank)
 {
@@ -265,7 +239,7 @@ cn_status alg_core_rank(struct alg_core *core, uint64_t node, uint64_t *rank)
     uint64_t base = core->id_min & ~(uint64_t)(ALG_BLOCK_IDS - 1);
     uint64_t off = node - base;
     uint8_t block[ALG_BLOCK_BYTES];
-    CN_TRY(pc_array_get(&core->blocks, off / ALG_BLOCK_IDS, block));
+    CN_TRY(alg_read(core, &core->blocks, off / ALG_BLOCK_IDS, block));
     uint32_t bit = (uint32_t)(off % ALG_BLOCK_IDS);
     if ((block[bit / 8] >> (bit % 8) & 1) == 0) return CN_ERR_NOT_FOUND;
     uint64_t below = 0;
@@ -300,7 +274,7 @@ static cn_status node_add(struct alg_core *core, uint64_t id)
     return pc_array_set(&core->inv, core->n_nodes++, &id);
 }
 
-/* After the ids are in inv: a range without holes needs no map. */
+/* Runs after the ids are in inv. A range without holes needs no map. */
 static void nodes_done(struct alg_core *core, struct alg_run *run)
 {
     core->dense = core->n_nodes == 0 || core->id_max - core->id_min == core->n_nodes - 1;
@@ -320,7 +294,7 @@ static cn_status phase_blocks(struct alg_core *core)
 {
     uint64_t base = core->id_min & ~(uint64_t)(ALG_BLOCK_IDS - 1);
     if (core->build_rank == 0) {
-        CN_TRY(core_array(core, &core->blocks, (core->id_max - base) / ALG_BLOCK_IDS + 1, ALG_BLOCK_BYTES, false));
+        CN_TRY(core_array(core, &core->blocks, ALG_BLOCK_BYTES, PC_HINT_GROW, false));
         memset(core->block, 0, sizeof core->block);
         core->build_at = 0;
     }
@@ -345,16 +319,16 @@ static cn_status phase_nodes(struct alg_core *core, struct alg_run *run)
 {
     if (core->build_rank == 0) {
         core->build_rank = 1;
-        CN_TRY(core_array(core, &core->inv, core->est_nodes, 8, false));
+        CN_TRY(core_array(core, &core->inv, 8, PC_HINT_GROW, false));
         alg_scan_init(core, &core->build_scan, FMT_KS_NODE, nullptr, 0);
     }
     for (;;) {
         if (alg_tick(core)) return CN_OK;
-        cn_slice key, value;
-        cn_status status = alg_scan_next(core, &core->build_scan, &key, &value);
+        uint32_t row = 0;
+        cn_status status = alg_scan_next(core, &core->build_scan, &row);
         if (status == CN_EOF) break;
         CN_TRY(status);
-        CN_TRY(node_add(core, alg_key_u64(key, 0)));
+        CN_TRY(node_add(core, core->rows->columns[0][row]));
     }
     alg_scan_suspend(core, &core->build_scan);
     nodes_done(core, run);
@@ -380,8 +354,8 @@ static cn_status phase_label_sort(struct alg_core *core, struct alg_run *run)
     }
     while (core->label_at < core->n_labels) {
         if (alg_tick(core)) return CN_OK;
-        cn_slice key, value;
-        cn_status status = alg_scan_next(core, &core->build_scan, &key, &value);
+        uint32_t row = 0;
+        cn_status status = alg_scan_next(core, &core->build_scan, &row);
         if (status == CN_EOF) {
             alg_scan_suspend(core, &core->build_scan);
             if (++core->label_at < core->n_labels) CN_TRY(scan_label(core));
@@ -389,11 +363,11 @@ static cn_status phase_label_sort(struct alg_core *core, struct alg_run *run)
         }
         CN_TRY(status);
         uint8_t id[8];
-        alg_be64(id, alg_key_u64(key, 1));
+        base_put_be64(id, core->rows->columns[1][row]);
         CN_TRY(alg_sort_add(core, &core->build_sort, id, 8, nullptr, 0));
     }
     for (bool ready = false; !ready;) CN_TRY(sort_finish_step(&core->build_sort, &ready));
-    CN_TRY(core_array(core, &core->inv, core->est_nodes, 8, false));
+    CN_TRY(core_array(core, &core->inv, 8, PC_HINT_GROW, false));
     core->phase = ALG_PH_LABEL_READ;
     return CN_OK;
 }
@@ -406,18 +380,158 @@ static cn_status phase_label_read(struct alg_core *core, struct alg_run *run)
         cn_status status = sort_next(&core->build_sort, &key, &payload);
         if (status == CN_EOF) break;
         CN_TRY(status);
-        CN_TRY(node_add(core, alg_rd_be64(key.ptr)));
+        CN_TRY(node_add(core, base_be64(key.ptr)));
     }
     alg_state_close(run, &core->build_sort);
     nodes_done(core, run);
     return CN_OK;
 }
 
-/* The simple view: unique neighbour ranks of each node in both directions, without self-loops. */
+/* The adjacency. */
+
+void alg_want_adjacency(struct alg_core *core, uint8_t dirs, uint8_t check)
+{
+    core->adj_dirs = dirs;
+    core->adj_check = check;
+    core->adj_weighted = core->args.weight_prop != 0;
+}
+
+/* What the arrays of n_nodes nodes and the graph's relationships take. */
+static uint64_t adj_bytes(const struct alg_core *core, uint64_t n_nodes)
+{
+    uint64_t dirs = (uint64_t)__builtin_popcount(core->adj_dirs);
+    uint64_t entry = (n_nodes <= 1ull << 32 ? 4 : 8) + (core->adj_weighted ? 8 : 0);
+    if ((core->desc->flags & ALG_SIMPLE_VIEW) != 0) return 8 * (n_nodes + 1) + 2 * core->est_rels * entry;
+    return dirs * (8 * (n_nodes + 1) + core->est_rels * entry);
+}
+
+static bool adj_fits(const struct alg_core *core)
+{
+    uint64_t room = (uint64_t)mem_grow_preview(core->ctx->runtime) * MEM_SLAB_BYTES;
+    return core->state_bytes <= room && adj_bytes(core, core->n_nodes) <= room - core->state_bytes;
+}
+
+/* The entries not written yet, in the text buffer. */
+struct adj_buf {
+    uint64_t off[ALG_EDGE_RUN];
+    uint64_t far[ALG_EDGE_RUN]; /* packed, far_bytes each */
+    double wgt[ALG_EDGE_RUN];
+    uint32_t n_off, n;
+};
+static_assert(sizeof(struct adj_buf) <= ALG_TEXT_BYTES);
+
+static struct adj_buf *adj_buf_of(struct alg_core *core)
+{
+    return (struct adj_buf *)(void *)core->text;
+}
+
+/* The neighbours stay on pages when they would take the room of the state, which is read at random. */
+static cn_status adj_start(struct alg_core *core, uint8_t half)
+{
+    struct alg_adj *adj = &core->adj[half];
+    if (core->far_bytes == 0) {
+        core->far_bytes = core->n_nodes <= 1ull << 32 ? 4 : 8;
+        core->adj_grows = adj_fits(core);
+    }
+    uint64_t hint = core->adj_grows ? PC_HINT_GROW : 0;
+    core->adj_half = half;
+    core->build_rank = core->build_at = 0;
+    memset(core->text, 0, sizeof(struct adj_buf));
+    CN_TRY(core_array(core, &adj->off, 8, PC_HINT_GROW, false));
+    CN_TRY(core_array(core, &adj->far, core->far_bytes, hint, false));
+    return core->adj_weighted ? core_array(core, &adj->wgt, 8, hint, false) : CN_OK;
+}
+
+static cn_status adj_flush_off(struct alg_core *core)
+{
+    struct adj_buf *buf = adj_buf_of(core);
+    CN_TRY(pc_array_write_run(&core->adj[core->adj_half].off, core->build_rank - buf->n_off, buf->n_off, buf->off));
+    buf->n_off = 0;
+    return CN_OK;
+}
+
+static cn_status adj_flush(struct alg_core *core)
+{
+    struct adj_buf *buf = adj_buf_of(core);
+    struct alg_adj *adj = &core->adj[core->adj_half];
+    CN_TRY(pc_array_write_run(&adj->far, core->build_at - buf->n, buf->n, buf->far));
+    if (core->adj_weighted) CN_TRY(pc_array_write_run(&adj->wgt, core->build_at - buf->n, buf->n, buf->wgt));
+    buf->n = 0;
+    return CN_OK;
+}
+
+/* The offsets of the ranks up to last begin at the next entry. */
+static cn_status adj_offsets(struct alg_core *core, uint64_t last)
+{
+    struct adj_buf *buf = adj_buf_of(core);
+    while (core->build_rank <= last) {
+        buf->off[buf->n_off++] = core->build_at;
+        core->build_rank++;
+        if (buf->n_off == ALG_EDGE_RUN) CN_TRY(adj_flush_off(core));
+    }
+    return CN_OK;
+}
+
+/* Entries come by rank. */
+static cn_status adj_put(struct alg_core *core, uint64_t rank, uint64_t far, double wgt)
+{
+    struct adj_buf *buf = adj_buf_of(core);
+    CN_TRY(adj_offsets(core, rank));
+    if (core->far_bytes == 4) {
+        const uint32_t low = (uint32_t)far;
+        memcpy((uint8_t *)buf->far + 4 * (size_t)buf->n, &low, 4);
+    } else {
+        buf->far[buf->n] = far;
+    }
+    buf->wgt[buf->n++] = wgt;
+    core->build_at++;
+    return buf->n == ALG_EDGE_RUN ? adj_flush(core) : CN_OK;
+}
+
+static cn_status adj_finish(struct alg_core *core)
+{
+    CN_TRY(adj_offsets(core, core->n_nodes));
+    CN_TRY(adj_flush_off(core));
+    return adj_flush(core);
+}
+
+/* One pass per direction: its keys are already by node, type and neighbour. */
+static cn_status phase_adj(struct alg_core *core, struct alg_run *run)
+{
+    if (!core->adj_open) {
+        while (core->adj_half < 2 && (core->adj_dirs & (ALG_DIR_OUT << core->adj_half)) == 0) core->adj_half++;
+        if (core->adj_half == 2) {
+            core->adj_ready = core->adj_dirs != 0;
+            core->phase = ALG_PH_START;
+            return CN_OK;
+        }
+        CN_TRY(adj_start(core, core->adj_half));
+        CN_TRY(alg_edges_open(run, &core->build_it, UINT64_MAX, (uint8_t)(ALG_DIR_OUT << core->adj_half)));
+        core->adj_open = true;
+    }
+    for (;;) {
+        if (alg_tick(core)) return CN_OK;
+        struct alg_edge edge;
+        double wgt = 1.0;
+        cn_status status = alg_edges_next(&core->build_it, nullptr, &edge);
+        if (status == CN_EOF) break;
+        CN_TRY(status);
+        if (core->adj_weighted) CN_TRY(alg_weight_checked(core, &edge, core->adj_check, &wgt));
+        core->adj_negative |= wgt < 0.0;
+        CN_TRY(adj_put(core, edge.src, edge.dst, wgt));
+    }
+    alg_edges_close(&core->build_it);
+    CN_TRY(adj_finish(core));
+    core->adj_open = false;
+    core->adj_half++;
+    return CN_OK;
+}
+
+/* The simple view: the unique neighbour ranks of each node in both directions, without self-loops. */
 static cn_status phase_proj_add(struct alg_core *core, struct alg_run *run)
 {
     if ((core->desc->flags & ALG_SIMPLE_VIEW) == 0) {
-        core->phase = ALG_PH_START;
+        core->phase = ALG_PH_ADJ;
         return CN_OK;
     }
     if (core->build_rank == 0) {
@@ -434,11 +548,11 @@ static cn_status phase_proj_add(struct alg_core *core, struct alg_run *run)
         CN_TRY(status);
         if (edge.src == edge.dst) continue;
         uint8_t key[16];
-        alg_be64(key, edge.src);
-        alg_be64(key + 8, edge.dst);
+        base_put_be64(key, edge.src);
+        base_put_be64(key + 8, edge.dst);
         CN_TRY(alg_sort_add(core, &core->build_sort, key, 16, nullptr, 0));
-        alg_be64(key, edge.dst);
-        alg_be64(key + 8, edge.src);
+        base_put_be64(key, edge.dst);
+        base_put_be64(key + 8, edge.src);
         CN_TRY(alg_sort_add(core, &core->build_sort, key, 16, nullptr, 0));
     }
     alg_edges_close(&core->build_it);
@@ -446,15 +560,17 @@ static cn_status phase_proj_add(struct alg_core *core, struct alg_run *run)
     return CN_OK;
 }
 
-static cn_status phase_proj_sort(struct alg_core *core, struct alg_run *run)
+static cn_status phase_proj_sort(struct alg_core *core)
 {
     bool ready = false;
     CN_TRY(sort_finish_step(&core->build_sort, &ready));
     if (!ready) return CN_OK;
-    CN_TRY(alg_state_array(run, &core->adj_off, core->n_nodes + 1, 8, false));
-    CN_TRY(alg_state_array(run, &core->adj, 2 * core->est_rels, 8, false));
-    core->build_rank = 0;
-    core->build_at = 0;
+    // The sorter, last registered, leaves the memory it grew by when the adjacency needs it.
+    if (sort_growth(&core->build_sort) != 0 && !adj_fits(core)) {
+        CN_TRY(sorter_release(core, &core->regs[core->n_regs - 1], true));
+        CN_TRY(sort_unpark(&core->build_sort, ALG_SORT_SLABS));
+    }
+    CN_TRY(adj_start(core, 0));
     core->phase = ALG_PH_PROJ_READ;
     return CN_OK;
 }
@@ -467,13 +583,10 @@ static cn_status phase_proj_read(struct alg_core *core, struct alg_run *run)
         cn_status status = sort_next(&core->build_sort, &key, &payload);
         if (status == CN_EOF) break;
         CN_TRY(status);
-        uint64_t from = alg_rd_be64(key.ptr);
-        for (; core->build_rank <= from; core->build_rank++)
-            CN_TRY(alg_set_u64(&core->adj_off, core->build_rank, core->build_at));
-        CN_TRY(alg_set_u64(&core->adj, core->build_at++, alg_rd_be64(key.ptr + 8)));
+        CN_TRY(adj_put(core, base_be64(key.ptr), base_be64(key.ptr + 8), 1.0));
     }
-    for (; core->build_rank <= core->n_nodes; core->build_rank++)
-        CN_TRY(alg_set_u64(&core->adj_off, core->build_rank, core->build_at));
+    CN_TRY(adj_finish(core));
+    core->adj_ready = true;
     alg_state_close(run, &core->build_sort);
     core->phase = ALG_PH_START;
     return CN_OK;
@@ -496,10 +609,9 @@ static cn_status core_open(struct alg_run *run, const struct alg_desc *desc, con
     core->args = *args;
     core->view = input->view;
     core->ctx = input->ctx;
-    core->budget = input->budget_slabs;
-    core->homes = (struct store_iter *)((uint8_t *)slab.ptr + ALG_HOMES_OFFSET);
+    core->home = (struct store_iter *)((uint8_t *)slab.ptr + ALG_HOME_OFFSET);
+    core->rows = (struct fmt_block *)((uint8_t *)slab.ptr + ALG_ROWS_OFFSET);
     core->self = (uint8_t *)slab.ptr + ALG_SELF_OFFSET;
-    for (uint32_t home = 0; home < ALG_HOMES; home++) core->home_owner[home] = nullptr;
     const uint64_t subject[3] = {0, 0, 0};
     int64_t nodes = 0, rels = 0;
     CN_TRY(store_stat_read(input->view, args->graph, STAT_NODES, subject, &nodes));
@@ -509,9 +621,9 @@ static cn_status core_open(struct alg_run *run, const struct alg_desc *desc, con
     CN_TRY(alg_list_ids(core, &args->types, &core->types, &core->n_types, &core->all_types));
     CN_TRY(alg_list_ids(core, &args->labels, &core->labels, &core->n_labels, &core->all_labels));
     CN_TRY(alg_list_ids(core, &args->sources, &core->sources, &core->n_sources, &core->all_sources));
-    // The lists and the options are borrowed for this call only: plan reads the options, nothing reads them later.
+    // The lists and the options are borrowed for this call only: plan reads the options, and nothing reads them later.
     core->options = args->options;
-    core->args.labels = core->args.types = core->args.sources = core->args.options = alg_null_value();
+    core->args.labels = core->args.types = core->args.sources = core->args.options = val_null();
     if (args->dir > ALG_DIR_BOTH) return alg_fail(core, CN_ERR_ARGUMENT, "direction %u is not 1, 2 or 3", args->dir);
     if (core->args.dir == 0) core->args.dir = ALG_DIR_OUT;
     return CN_OK;
@@ -519,8 +631,15 @@ static cn_status core_open(struct alg_run *run, const struct alg_desc *desc, con
 
 static void estimate_finish(const struct alg_core *core, struct alg_estimate *out)
 {
-    uint64_t room = core->budget > ALG_RESERVE_SLABS ? (uint64_t)(core->budget - ALG_RESERVE_SLABS) : 0;
-    out->fits = out->state_bytes <= room * MEM_SLAB_BYTES;
+    // Beside the state and the adjacency: the rank map's ids, and a directory and a part-filled slab per container.
+    const uint64_t adj =
+        core->adj_dirs != 0 || (core->desc->flags & ALG_SIMPLE_VIEW) != 0 ? adj_bytes(core, core->est_nodes) : 0;
+    const uint64_t fixed = 8 * core->est_nodes + 2ull * ALG_STATE_MAX * MEM_SLAB_BYTES;
+    const uint64_t room = (uint64_t)mem_grow_preview(core->ctx->runtime) * MEM_SLAB_BYTES;
+    const bool state_fits = fixed <= room && out->state_bytes <= room - fixed;
+    out->fits = state_fits && adj <= room - fixed - out->state_bytes;
+    if (state_fits && !out->fits) out->page_reads_per_pass = adj / FMT_PAGE_SIZE + 1;
+    out->state_bytes += adj;
     double passes = out->passes == UINT64_MAX ? 1.0 : (double)out->passes;
     double per_pass =
         out->fits ? (double)(core->est_rels + core->est_nodes) * 2e-8 : (double)out->page_reads_per_pass * 1e-4;
@@ -535,7 +654,7 @@ cn_status alg_estimate(const struct alg_desc *desc, const struct alg_args *args,
     cn_status status = core_open(&run, desc, args, input);
     if (status == CN_OK) status = desc->plan(&run, out);
     if (status == CN_OK) {
-        alg_core_of(&run)->options = alg_null_value();
+        alg_core_of(&run)->options = val_null();
         estimate_finish(alg_core_of(&run), out);
     }
     alg_run_close(&run);
@@ -545,14 +664,14 @@ cn_status alg_estimate(const struct alg_desc *desc, const struct alg_args *args,
 cn_status alg_run_open(struct alg_run *run, const struct alg_desc *desc, const struct alg_args *args,
                        const struct alg_input *input, const struct alg_sink *sink)
 {
-    CN_ASSERT(input->budget_slabs >= ALG_SLABS_MIN);
     cn_status status = core_open(run, desc, args, input);
     struct alg_core *core = alg_core_of(run);
     if (status == CN_OK) {
         core->sink = *sink;
         struct alg_estimate est = {0};
         status = desc->plan(run, &est);
-        core->options = alg_null_value();
+        core->options = val_null();
+        core->state_bytes = est.state_bytes;
     }
     if (status != CN_OK) {
         alg_run_close(run);
@@ -584,7 +703,7 @@ static bool in_self(const struct alg_core *core, const void *handle)
     return ptr >= self && ptr < self + core->desc->self_bytes;
 }
 
-/* The elements of a chunk: as many as fit the text buffer, which no run uses between turns. */
+/* The number of elements in a chunk: as many as fit the text buffer, which no run uses between turns. */
 static uint64_t chunk_elems(uint32_t elem, uint64_t left)
 {
     uint64_t room = ALG_TEXT_BYTES / elem;
@@ -654,7 +773,6 @@ static cn_status save_part(struct alg_core *core, const struct alg_image_io *out
     return CN_OK;
 }
 
-// cppcheck-suppress-begin constParameterPointer ; alg_internal.h fixes these signatures; the run's core is written
 cn_status alg_run_save(struct alg_run *run, const struct alg_image_io *out, bool *done)
 {
     struct alg_core *core = alg_core_of(run);
@@ -679,7 +797,6 @@ void alg_run_stop_at_units(struct alg_run *run)
 {
     alg_core_of(run)->stop_at_unit = true;
 }
-// cppcheck-suppress-end constParameterPointer
 
 bool alg_run_at_unit(const struct alg_run *run)
 {
@@ -728,7 +845,7 @@ static cn_status restore_part(struct alg_core *core)
             return restore_fail(core);
         // The open overwrites the stale handle the self block brought back.
         struct pc_array *arr = (struct pc_array *)((uint8_t *)core->self + rec.offset);
-        CN_TRY(core_array(core, arr, rec.count, rec.elem, rec.persist != 0));
+        CN_TRY(core_array(core, arr, rec.elem, PC_HINT_GROW, rec.persist != 0));
         core->image_at = rec.persist ? 0 : UINT64_MAX;
         core->image_count = rec.count;
         if (!rec.persist) core->image_reg--;
@@ -765,8 +882,9 @@ static cn_status step_phases(struct alg_core *core, struct alg_run *run, struct 
         case ALG_PH_LABEL_READ: CN_TRY(phase_label_read(core, run)); break;
         case ALG_PH_BLOCKS: CN_TRY(phase_blocks(core)); break;
         case ALG_PH_PROJ_ADD: CN_TRY(phase_proj_add(core, run)); break;
-        case ALG_PH_PROJ_SORT: CN_TRY(phase_proj_sort(core, run)); break;
+        case ALG_PH_PROJ_SORT: CN_TRY(phase_proj_sort(core)); break;
         case ALG_PH_PROJ_READ: CN_TRY(phase_proj_read(core, run)); break;
+        case ALG_PH_ADJ: CN_TRY(phase_adj(core, run)); break;
         case ALG_PH_START:
             if (core->image.read != nullptr) {
                 core->phase = ALG_PH_RESTORE;
@@ -779,13 +897,23 @@ static cn_status step_phases(struct alg_core *core, struct alg_run *run, struct 
         case ALG_PH_RUN: {
             bool finished = false;
             cn_status status = core->desc->step(run, wait, &finished);
-            // A last row may fill the sink: the run is still done.
+            // A last row may fill the sink, but the run is still done.
             if (finished && (status == CN_OK || status == CN_PENDING)) core->phase = ALG_PH_DONE;
             return status;
         }
         default: *done = true; return CN_OK;
         }
         if (core->phase == phase && core->work < ALG_TURN_WORK) return CN_OK;
+    }
+    return CN_OK;
+}
+
+/* Arrays go to pages, in the order they were opened, while the grant is asked for slabs. */
+static cn_status give_back(struct alg_core *core)
+{
+    for (uint32_t i = 0; i < core->n_regs; i++) {
+        if (mem_grant_shrink_request(core->ctx->runtime, core->ctx->account) == 0) break;
+        if (core->regs[i].kind == ALG_REG_ARRAY) CN_TRY(pc_array_park(core->regs[i].handle));
     }
     return CN_OK;
 }
@@ -799,6 +927,7 @@ cn_status alg_run_step(struct alg_run *run, struct sch_wait_desc *wait, bool *do
         core->status = alg_fail(core, CN_ERR_CANCELLED, "the algorithm was cancelled");
     core->work = 0;
     core->at_unit = false;
+    if (core->status == CN_OK) core->status = give_back(core);
     cn_status status = core->status != CN_OK ? core->status : step_phases(core, run, wait, done);
     if (core->phase == ALG_PH_DONE) *done = true;
     alg_scans_suspend(core);
@@ -806,8 +935,6 @@ cn_status alg_run_step(struct alg_run *run, struct sch_wait_desc *wait, bool *do
     return status;
 }
 
-// cppcheck-suppress-begin constParameterPointer ; alg.h fixes these signatures; callers write the run's state through
-// them
 cn_status alg_emit(struct alg_run *run, const val_ref *row, uint32_t n_cols)
 {
     struct alg_core *core = alg_core_of(run);
@@ -826,10 +953,7 @@ void alg_unit_end(struct alg_run *run)
     core->pos.major++;
     core->pos.minor = 0;
 }
-// cppcheck-suppress-end constParameterPointer
 
-// cppcheck-suppress-begin constParameterPointer ; alg.h fixes these signatures; callers write the run's state through
-// them
 cn_status alg_run_park(struct alg_run *run)
 {
     struct alg_core *core = alg_core_of(run);
@@ -838,45 +962,27 @@ cn_status alg_run_park(struct alg_run *run)
     for (uint32_t i = 0; i < core->n_regs; i++) {
         struct alg_reg *reg = &core->regs[i];
         switch (reg->kind) {
-        case ALG_REG_ARRAY:
-            CN_TRY(pc_array_park(reg->handle));
-            core->held -= reg->slabs;
-            reg->slabs = 0;
-            break;
+        case ALG_REG_ARRAY: CN_TRY(pc_array_park(reg->handle)); break;
         case ALG_REG_PQ: CN_TRY(pc_pq_park(reg->handle)); break;
-        case ALG_REG_SORTER: CN_TRY(sort_park(reg->handle)); break;
+        case ALG_REG_SORTER: CN_TRY(sorter_release(core, reg, true)); break;
         case ALG_REG_QUEUE:
         case ALG_REG_STACK: break;
-        default: {
-            struct tmp_stream *stream = reg->handle;
-            if (!reg->saved && stream->sealed && stream->status == CN_OK) {
-                tmp_stream_save(stream, reg->image);
-                reg->saved = true;
-            }
-            break;
-        }
         }
     }
     return CN_OK;
 }
 
-cn_status alg_run_unpark(struct alg_run *run, uint32_t slabs)
+cn_status alg_run_unpark(struct alg_run *run)
 {
     struct alg_core *core = alg_core_of(run);
     if (core == nullptr) return CN_OK;
-    core->budget = slabs > core->budget ? slabs : core->budget;
     for (uint32_t i = 0; i < core->n_regs; i++) {
         struct alg_reg *reg = &core->regs[i];
         if (reg->kind == ALG_REG_PQ) CN_TRY(pc_pq_unpark(reg->handle, ALG_SORT_SLABS));
-        if (reg->kind == ALG_REG_SORTER) CN_TRY(sort_unpark(reg->handle, ALG_SORT_SLABS + reg->slabs));
-        if (reg->kind == ALG_REG_STREAM && reg->saved) {
-            CN_TRY(tmp_stream_load(core->ctx, reg->image, reg->handle));
-            reg->saved = false;
-        }
+        if (reg->kind == ALG_REG_SORTER) CN_TRY(sort_unpark(reg->handle, ALG_SORT_SLABS));
     }
     return CN_OK;
 }
-// cppcheck-suppress-end constParameterPointer
 
 void alg_run_close(struct alg_run *run)
 {

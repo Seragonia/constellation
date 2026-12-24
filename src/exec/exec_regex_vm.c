@@ -2,7 +2,7 @@
 
 #include <string.h>
 
-enum : uint32_t { CANCEL_STEPS = 4096, RX_WINDOW = 252, RX_VEC_HINT = 64 };
+enum : uint32_t { CANCEL_STEPS = 4096, RX_WINDOW = 252 };
 
 static cn_status tick(struct exec_regex *rx)
 {
@@ -17,7 +17,7 @@ void rx_mem_open(struct rx_mem *mem, struct run_ctx *run)
     if (mem_slab_get(run->runtime, run->account, &mem->slab) != CN_OK) mem->slab.ptr = nullptr;
 }
 
-void rx_mem_close(struct rx_mem *mem)
+static void rx_mem_close(struct rx_mem *mem)
 {
     if (mem->slab.ptr != nullptr) mem_slab_put(mem->run->runtime, mem->run->account, mem->slab);
     *mem = (struct rx_mem){0};
@@ -85,7 +85,6 @@ struct rx_run {
     uint32_t word_mask;
     uint32_t word_mask_u;
 
-
     bool word_negated;
 };
 
@@ -138,7 +137,6 @@ static cn_status in_cp_before(struct rx_run *run, uint64_t pos, uint32_t *cp, ui
     size_t got = base_utf8_next(bytes + (start - low), (size_t)(pos - start), cp);
     if (got != pos - start) {
         *cp = 0xFFFD;
-        got = 1;
         start = pos - 1;
     }
     *n = (uint32_t)(pos - start);
@@ -288,8 +286,10 @@ static cn_status is_word(struct rx_run *run, uint32_t cp, uint32_t n, bool unico
     uint8_t cat = base_ucd_category(cp);
     uint32_t mask = unicode ? run->word_mask_u : run->word_mask;
     bool in_mask = cat < 32 && ((mask >> cat) & 1u) != 0;
-    if (unicode) *word = base_ucd_is_alphabetic(cp) || in_mask || cp == 0x200c || cp == 0x200d;
-    else *word = run->word_negated ? !in_mask : (in_mask || cp == '_');
+    if (unicode)
+        *word = base_ucd_is_alphabetic(cp) || in_mask || cp == 0x200c || cp == 0x200d;
+    else
+        *word = run->word_negated ? !in_mask : (in_mask || cp == '_');
     return CN_OK;
 }
 
@@ -507,9 +507,7 @@ enum : uint8_t { F_ALT = 1, F_RESTORE, F_BARRIER };
 
 struct bt_frame {
     uint8_t kind;
-    uint8_t look;
-    uint16_t pad;
-    uint32_t pad2;
+    uint8_t pad[7];
     uint64_t pc, pos, val, aux, prev;
 };
 static_assert(sizeof(struct bt_frame) == 48);
@@ -605,8 +603,7 @@ static cn_status backref(struct bt *b, const struct rx_insn *in, uint64_t *pos, 
 
 static cn_status look_enter(struct bt *b, uint64_t at, const struct rx_insn *in, uint64_t *pc, uint64_t *pos, bool *ok)
 {
-    struct bt_frame bar = {
-        .kind = F_BARRIER, .look = (uint8_t)in->a, .pc = at, .pos = *pos, .val = *pos, .prev = b->barrier};
+    struct bt_frame bar = {.kind = F_BARRIER, .pc = at, .pos = *pos, .val = *pos, .prev = b->barrier};
     *ok = true;
     if (in->a == RXL_BEHIND || in->a == RXL_NOT_BEHIND) {
         struct rx_insn end;
@@ -893,15 +890,100 @@ cn_status exec_regex_group(struct exec_regex *rx, uint32_t group, uint64_t *star
     return CN_OK;
 }
 
+/* A compiled program a statement keeps for its later rows, at the start of the slab its program is in; its pattern and
+ * flags follow it. */
+struct exec_regex_kept {
+    struct exec_regex rx;
+    struct exec_regex_kept *next;
+    uint32_t n_pattern, n_flags;
+    uint8_t text[];
+};
+enum : uint32_t { KEPT_MAX = 4, KEPT_TEXT = 4096 };
+
+static void kept_close(struct exec_regex_kept *kept)
+{
+    struct run_ctx *run = kept->rx.mem.run;
+    struct exec_regex rx = kept->rx; // the struct goes with its slab
+    exec_regex_close(&rx);
+    (void)mem_grant_shrink(run->runtime, run->account, 1);
+}
+
+void exec_regexes_close(struct exec_regex_kept *kept)
+{
+    while (kept != nullptr) {
+        struct exec_regex_kept *next = kept->next;
+        kept_close(kept);
+        kept = next;
+    }
+}
+
+static bool kept_is(const struct exec_regex_kept *kept, uint8_t dialect, const struct fn_text *pattern,
+                    const struct fn_text *flags)
+{
+    const uint64_t n_flags = flags == nullptr ? 0 : flags->len;
+    return kept->rx.dialect == dialect && kept->n_pattern == pattern->len && kept->n_flags == n_flags &&
+           (pattern->len == 0 || memcmp(kept->text, pattern->bytes, pattern->len) == 0) &&
+           (n_flags == 0 || memcmp(kept->text + pattern->len, flags->bytes, n_flags) == 0);
+}
+
+/* The program of a pattern: one the statement keeps, or a new one, kept when the grant has a slab for it; else in own,
+ * which the caller closes. */
+static cn_status regex_open(struct exec_ctx *ctx, uint8_t dialect, const struct fn_text *pattern,
+                            const struct fn_text *flags, bool quiet, struct exec_regex *own, struct exec_regex **out)
+{
+    struct run_ctx *run = &ctx->run;
+    struct exec_regex_kept **list = ctx->stmt == nullptr ? nullptr : exec_regexes(ctx->stmt);
+    const uint64_t n_flags = flags == nullptr ? 0 : flags->len;
+    memset(own, 0, sizeof *own);
+    *out = own;
+    if (list == nullptr || pattern->large || (flags != nullptr && flags->large) || pattern->len > KEPT_TEXT ||
+        n_flags > KEPT_TEXT)
+        return exec_regex_compile_in(ctx, dialect, pattern, flags, own, quiet);
+    uint32_t n = 0;
+    struct exec_regex_kept **last = list;
+    for (struct exec_regex_kept *kept = *list; kept != nullptr; kept = kept->next, n++) {
+        if (kept_is(kept, dialect, pattern, flags)) {
+            *out = &kept->rx;
+            return CN_OK;
+        }
+        if (kept->next != nullptr) last = &kept->next;
+    }
+    if (n == KEPT_MAX) {
+        kept_close(*last);
+        *last = nullptr;
+    }
+    mem_slab slab;
+    if (!mem_grant_grow(run->runtime, run->account, 1))
+        return exec_regex_compile_in(ctx, dialect, pattern, flags, own, quiet);
+    if (mem_slab_get(run->runtime, run->account, &slab) != CN_OK) {
+        (void)mem_grant_shrink(run->runtime, run->account, 1);
+        return exec_regex_compile_in(ctx, dialect, pattern, flags, own, quiet);
+    }
+    struct exec_regex_kept *kept = slab.ptr;
+    const uint32_t used = (uint32_t)(sizeof *kept + pattern->len + n_flags);
+    *kept = (struct exec_regex_kept){.n_pattern = (uint32_t)pattern->len, .n_flags = (uint32_t)n_flags};
+    kept->rx.mem = (struct rx_mem){.run = run, .slab = slab, .used = (used + 7) & ~7u};
+    if (pattern->len != 0) memcpy(kept->text, pattern->bytes, pattern->len);
+    if (n_flags != 0) memcpy(kept->text + pattern->len, flags->bytes, n_flags);
+    cn_status status = exec_regex_compile_in(ctx, dialect, pattern, flags, &kept->rx, quiet);
+    if (status != CN_OK) {
+        kept_close(kept);
+        return status;
+    }
+    kept->next = *list;
+    *list = kept;
+    *out = &kept->rx;
+    return CN_OK;
+}
+
 cn_status exec_regex_test(struct exec_ctx *ctx, uint8_t dialect, const struct fn_text *pattern,
                           const struct fn_text *flags, const struct fn_text *subject, uint8_t mode, bool quiet,
                           bool *found)
 {
-    struct exec_regex rx;
-    memset(&rx, 0, sizeof rx);
-    cn_status status = exec_regex_compile_in(ctx, dialect, pattern, flags, &rx, quiet);
-    if (status == CN_OK) status = exec_regex_find(&rx, subject, 0, mode, false, found);
-    exec_regex_close(&rx);
+    struct exec_regex own, *rx = nullptr;
+    cn_status status = regex_open(ctx, dialect, pattern, flags, quiet, &own, &rx);
+    if (status == CN_OK) status = exec_regex_find(rx, subject, 0, mode, false, found);
+    exec_regex_close(&own);
     return status;
 }
 
@@ -949,30 +1031,29 @@ cn_status exec_regex_replace(struct exec_ctx *ctx, const struct fn_text *pattern
                              const struct fn_text *subject, const struct fn_text *replacement, struct fn_out *result,
                              bool quiet, bool *failed)
 {
-    struct exec_regex rx;
-    memset(&rx, 0, sizeof rx);
+    struct exec_regex own, *rx = nullptr;
     *failed = false;
-    cn_status status = exec_regex_compile_in(ctx, EXEC_REGEX_XPATH, pattern, flags, &rx, quiet);
+    cn_status status = regex_open(ctx, EXEC_REGEX_XPATH, pattern, flags, quiet, &own, &rx);
     uint64_t from = 0, copied = 0;
     while (status == CN_OK && !*failed) {
         bool found = false;
-        status = exec_regex_find(&rx, subject, from, EXEC_REGEX_SEARCH, true, &found);
+        status = exec_regex_find(rx, subject, from, EXEC_REGEX_SEARCH, true, &found);
         if (status != CN_OK || !found) break;
         uint64_t start = 0, end = 0;
         bool set = false;
-        status = exec_regex_group(&rx, 0, &start, &end, &set);
+        status = exec_regex_group(rx, 0, &start, &end, &set);
         if (status != CN_OK) break;
         if (end == start) {
             *failed = true;
             break;
         }
         status = fn_text_copy(result, subject, copied, start);
-        if (status == CN_OK) status = replacement_add(&rx, subject, replacement, result, failed);
+        if (status == CN_OK) status = replacement_add(rx, subject, replacement, result, failed);
         copied = end;
         from = end;
     }
     if (status == CN_OK && !*failed) status = fn_text_copy(result, subject, copied, subject->len);
-    exec_regex_close(&rx);
+    exec_regex_close(&own);
     return status;
 }
 

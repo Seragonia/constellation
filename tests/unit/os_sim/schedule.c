@@ -27,7 +27,7 @@ static void writer_b(void *arg)
     append_thrice(arg, 'B');
 }
 
-/* Two writers under one schedule; returns the log they leave. */
+/* Two writers under one schedule. Returns the log that they leave. */
 static bool run_writers(const uint8_t *points, uint32_t n, char log[16])
 {
     os_sim_reset(12);
@@ -64,7 +64,8 @@ CN_TEST(u_os_sim_threads)
     char quiet[16], busy[16], again[16];
     uint8_t never[64] = {0}, always[64];
     memset(always, 1, sizeof(always));
-    // Without switches each writer runs until it ends; switching at every point interleaves them, the same way twice.
+    // Without switches, each writer runs until it ends. Switching at every point interleaves them, and does so the same
+    // way twice.
     CN_CHECK(run_writers(never, sizeof(never), quiet) && memcmp(quiet, "AAABBB", 6) == 0);
     CN_CHECK(run_writers(always, sizeof(always), busy) && memcmp(busy, "AAABBB", 6) != 0);
     CN_CHECK(run_writers(always, sizeof(always), again) && memcmp(busy, again, 6) == 0);
@@ -99,7 +100,7 @@ CN_TEST(u_os_sim_threads)
     CN_CHECK(state.used == 100);
     CN_CHECK(os_io_queue_depth() == 32);
 
-    // Taking a latch is a switch point, so another thread can run between a latch word and the code it guards.
+    // Taking a latch is a switch point, so another thread can run between a latch word and the code that it guards.
     os_sim_reset(15);
     uint8_t switch_now[1] = {1};
     state = (struct shared){0};
@@ -112,7 +113,7 @@ CN_TEST(u_os_sim_threads)
     os_thread_join(0);
     os_mutex_deinit(&state.mutex);
 
-    // Latches nest within a rank and show in the held set.
+    // Latches nest within a rank, and appear in the held set.
     os_rank_enter(OS_RANK_TREE_LATCH, true);
     os_rank_enter(OS_RANK_TREE_LATCH, true);
     os_rank_leave(OS_RANK_TREE_LATCH);
@@ -121,7 +122,6 @@ CN_TEST(u_os_sim_threads)
     CN_CHECK(os_rank_held() == 0);
 }
 
-// cppcheck-suppress constParameterCallback ; os_thread_start fixes the entry signature
 static void spin(void *arg)
 {
     const volatile uint32_t *flag = arg;
@@ -137,13 +137,13 @@ CN_TEST(u_os_sim_budget)
         static volatile uint32_t never_set;
         if (strcmp(mode, "stall") == 0) {
             os_sim_budget(UINT64_MAX, 200);
-            if (os_thread_start(0, spin, (void *)&never_set, 262144) != CN_OK) ExitProcess(2);
+            if (os_thread_start(0, spin, (void *)&never_set, 262144) != CN_OK) _Exit(2);
             os_thread_join(0); // traps: the spinning thread holds the baton without an os call
         }
         os_sim_budget(1000, 10000);
         uint32_t calls = strcmp(mode, "steps") == 0 ? 2000 : 100;
         for (uint32_t i = 0; i < calls; i++) (void)os_now_monotonic_ns();
-        ExitProcess(0);
+        _Exit(0);
     }
     CN_CHECK(sim_test_child("u_os_sim_budget", "stall") != 0);
     CN_CHECK(sim_test_child("u_os_sim_budget", "steps") != 0);
@@ -155,7 +155,6 @@ struct workload {
     uint8_t *slab;
 };
 
-// cppcheck-suppress constParameterCallback ; os_thread_start fixes the entry signature
 static void io_worker(void *arg)
 {
     const struct workload *work = arg;
@@ -175,14 +174,14 @@ static void io_worker(void *arg)
     }
 }
 
-/* A run with two writing threads, random bytes and a crash; returns its trace hash. */
+/* A run with two writing threads, random bytes and a crash. Returns its trace hash. */
 static uint64_t replay(uint64_t seed, uint64_t *content)
 {
     os_sim_reset(seed);
     *content = 0;
     uint8_t *slab = sim_test_slab();
     os_file *file = sim_test_open("C:\\replay.db", true);
-    // The durable name survives the crash; the unsynced writes are what the crash picks from.
+    // The durable name survives the crash, and the unsynced writes are what the crash picks from.
     bool verified = false;
     if (slab == nullptr || file == nullptr || os_file_create_durable(file, "C:\\replay.db", &verified) != CN_OK)
         return 0;
@@ -216,7 +215,7 @@ CN_TEST(u_os_sim_determinism)
     CN_CHECK(os_random(second, 8) == CN_OK && memcmp(first, second, 8) == 0);
 }
 
-/* Starts writer_a, then runs call with the schedule points; returns how many marks the writer left by then. */
+/* Starts writer_a, then runs call with the schedule points. Returns how many marks the writer has left by then. */
 static uint32_t marks_after(void (*call)(void), const uint8_t *points, uint32_t n)
 {
     os_sim_reset(20);
@@ -245,7 +244,7 @@ static void clock_read(void)
 
 CN_TEST(u_os_sim_switch_points)
 {
-    // Leaving a latch and reading the clock are switch points too: here the enter runs on and the leave switches.
+    // Leaving a latch and reading the clock are switch points too. Here the enter runs on and the leave switches.
     const uint8_t enter_then_leave[2] = {0, 1}, now[1] = {1};
     CN_CHECK(marks_after(latch_round_trip, enter_then_leave, 2) == 3);
     CN_CHECK(marks_after(clock_read, now, 1) == 3);
@@ -253,7 +252,7 @@ CN_TEST(u_os_sim_switch_points)
 
 CN_TEST(u_os_sim_collect_early)
 {
-    // A collect may return 0 before its timeout with no completion and no wake token, as an alerted real one does.
+    // A collect may return 0 before its timeout with no completion and no wake token, as a real alerted one does.
     os_sim_reset(21);
     uint32_t early = 0;
     os_io *done = nullptr;
@@ -267,8 +266,8 @@ CN_TEST(u_os_sim_collect_early)
 
 CN_TEST(u_os_sim_collect_late)
 {
-    // A collect with a timeout may end with requests still in flight, which later collects return; one collect takes
-    // at most 64 completions, as from the real port.
+    // A collect with a timeout may end with requests still in flight, which later collects return. One collect takes at
+    // most 64 completions, as from the real port.
     os_sim_reset(23);
     uint8_t *slab = sim_test_slab();
     os_file *file = sim_test_open("C:\\late.db", true);
@@ -318,8 +317,8 @@ static void lock_and_mark(void *arg)
 }
 
 /* The host holds the mutex while a worker blocks on it, then unlocks it and locks it again at once. The first two
- * points start the worker and let it block; the third is the relock's switch point, the first at which the woken
- * worker can run, and a fourth the host's next unlock. Writes the order the two took the mutex in. */
+ * points start the worker and let it block. The third is the switch point of the relock, the first at which the woken
+ * worker can run, and a fourth is the host's next unlock. Writes the order in which the two took the mutex. */
 static bool relock_order(const uint8_t *points, uint32_t n, char order[2])
 {
     os_sim_reset(22);
@@ -343,9 +342,8 @@ static bool relock_order(const uint8_t *points, uint32_t n, char order[2])
 
 CN_TEST(u_os_sim_mutex_barging)
 {
-    // As with an SRW lock, an unlock hands the mutex to nobody: the woken waiter retries, and the unlocker may take
-    // it back first.
-    // A woken waiter that runs while the host holds the mutex again blocks again.
+    // As with an SRW lock, an unlock hands the mutex to nobody: the woken waiter retries, and the unlocker may take it
+    // back first. A woken waiter that runs while the host holds the mutex again blocks again.
     char order[2];
     const uint8_t host_first[3] = {1, 0, 0}, worker_first[3] = {1, 0, 1}, woken_meanwhile[4] = {1, 0, 0, 1};
     CN_CHECK(relock_order(host_first, 3, order) && memcmp(order, "HB", 2) == 0);

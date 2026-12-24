@@ -1,9 +1,9 @@
 #include "cn_test.h"
 #include "exec_test.h"
 
-/* ConstructGraph over Values solutions, with the Distinct the language puts above it: one quad over several solutions
- * with a duplicate triple, two quads, template positions that do not fit (a literal or a null subject, a null object),
- * thousands of solutions parked after every turn, and a 1,500-byte literal object. */
+/* ConstructGraph over Values solutions, with the Distinct that the language puts above it: one quad over several
+ * solutions with a duplicate triple, two quads, template positions that do not fit (a literal or a null subject, a null
+ * object), thousands of solutions parked after every turn, and a 1,500-byte literal object. */
 
 enum : uint32_t { MANY = 3000, LARGE = 1500, TEXT = 1u << 17 };
 
@@ -58,8 +58,8 @@ static void batch_text(struct exec_ctx *ctx, const struct exec_batch *b, char *o
         }
 }
 
-/* Runs root to its end, parking the statement after every result batch when park is set; the text of the rows and the
- * parks that gave back slabs. */
+/* Runs root to its end, parking the statement after every result batch when park is set. Gives the text of the rows and
+ * the number of parks that gave back slabs. */
 static cn_status run(plan_ref root, bool park, char *out, size_t cap, uint32_t *parks)
 {
     struct exec_stmt stmt;
@@ -91,7 +91,8 @@ static bool text_is(plan_ref root, const char *want)
     uint32_t parks = 0;
     cn_status status = run(root, false, text, sizeof text, &parks);
     bool same = status == CN_OK && strcmp(text, want) == 0;
-    if (!same) printf("  status %d (%s) got %.300s\n  want %.300s\n", (int)status, fixture.base.error.message, text, want);
+    if (!same)
+        printf("  status %d (%s) got %.300s\n  want %.300s\n", (int)status, fixture.base.error.message, text, want);
     return same;
 }
 
@@ -116,28 +117,20 @@ static void two_quads(int *failed)
              text_is(root, "<ex:a>,<ex:p>,<ex:b>;<ex:b>,<ex:q>,<ex:a>;<ex:c>,<ex:p>,<ex:d>;<ex:d>,<ex:q>,<ex:c>;"));
 }
 
-/* A literal subject, a null subject and a null object skip their triples; a literal object is kept. */
+/* A literal subject, a null subject and a null object skip their triples. A literal object is kept. */
 static void skips(int *failed)
 {
     plan_ref null = exec_test_const(&fixture, &(val_ref){.tag = FMT_TAG_NULL});
-    plan_ref cells[10] = {iri("ex:a"),
-                          iri("ex:b"),
-                          exec_test_str(&fixture, "x"),
-                          iri("ex:b"),
-                          null,
-                          iri("ex:b"),
-                          iri("ex:c"),
-                          exec_test_str(&fixture, "y"),
-                          iri("ex:a"),
-                          null};
+    plan_ref cells[10] = {iri("ex:a"), iri("ex:b"), exec_test_str(&fixture, "x"), iri("ex:b"), null,
+                          iri("ex:b"), iri("ex:c"), exec_test_str(&fixture, "y"), iri("ex:a"), null};
     plan_ref in = exec_test_values(&fixture, 5, 2, cells, in2);
     plan_ref q = quad(col(0), iri("ex:p"), col(1));
     plan_ref root = triples(in, 1, &q);
     CN_CHECK(root != 0 && text_is(root, "<ex:a>,<ex:p>,<ex:b>;<ex:c>,<ex:p>,y;"));
 }
 
-/* MANY solutions with distinct triples, run unparked and parked after every result batch: the same rows, and the
- * statement gives back slabs at the parks. */
+/* MANY solutions with distinct triples, run unparked and parked after every result batch: the rows are the same, and
+ * the statement gives back slabs at the parks. */
 static void many(int *failed)
 {
     static plan_ref cells[2 * MANY];

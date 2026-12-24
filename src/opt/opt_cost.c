@@ -55,7 +55,7 @@ uint32_t opt_pick(const struct opt_cand *cands, uint32_t n)
         if (opt_before(cands[i].cost, cands[i].ordinal, cands[best].cost, cands[best].ordinal)) best = i;
     double cheapest = cands[best].cost;
     if (!(cands[best].upper > opt_mul(100, cheapest))) return best;
-    // The estimate may be badly wrong: among the near-cheapest, the one whose worst case is smallest.
+    // The estimate may be badly wrong, so among the near-cheapest, take the one whose worst case is smallest.
     uint32_t safe = best;
     for (uint32_t i = 0; i < n; i++)
         if (cands[i].cost <= opt_mul(2, cheapest) &&
@@ -75,7 +75,8 @@ void opt_spill(uint16_t kind, double rows, uint64_t width, double *temp_bytes, d
     double memory = (double)(decl->want_slabs > 0 ? decl->want_slabs : 1) * (double)MEM_SLAB_BYTES;
     if (bytes <= memory) return;
     *temp_bytes = bytes;
-    // Runs of one memory load each, merged fanout at a time; a loop, not log(), so every platform counts alike.
+    // Runs of one memory load each, merged fanout at a time. This is a loop rather than log(), so every platform counts
+    // the same.
     double runs = bytes / memory, fanout = decl->want_slabs > 2 ? decl->want_slabs - 1 : 2;
     while (runs > 1 && *passes < 64) {
         runs = runs / fanout;
@@ -93,7 +94,6 @@ void opt_pick_min(struct opt_pick_run *run, const struct opt_cand *cand, uint64_
 {
     if (!run->any || opt_cand_cmp(cand->cost, cand->ordinal, run->best.cost, run->best.ordinal) < 0) {
         run->best = *cand;
-        run->best_at = pos;
         run->safe = *cand;
         run->safe_at = pos;
     }

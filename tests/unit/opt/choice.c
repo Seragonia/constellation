@@ -1,4 +1,4 @@
-/* The chooser, clamped arithmetic and the KS_HIST row codec. */
+/* Chooser, clamped arithmetic and KS_HIST row codec. */
 #include "opt_test.h"
 
 #include <math.h>
@@ -21,17 +21,18 @@ CN_TEST(u_opt_pick_order)
         for (uint32_t i = 0; i < 4; i++) item[i] = base[perms[perm][i]];
         CN_CHECK(pick_ordinal(item, 4) == 4);
     }
-    // The winner's upper bound within 100x of its estimate: it stays, though another's upper is smaller.
+    // The upper bound of the winner is within 100x of its estimate, so it stays, though another candidate has a smaller
+    // upper bound.
     const struct opt_cand calm[3] = {{10, 1000, 0}, {15, 20, 1}, {11, 11, 2}};
     CN_CHECK(pick_ordinal(calm, 3) == 0);
-    // Past 100x: the smallest upper bound among those within 2x of the cheapest, never one past 2x.
+    // Past 100x: the smallest upper bound among the candidates within 2x of the cheapest wins, never one past 2x.
     const struct opt_cand risky[4] = {{10, 1e6, 0}, {15, 100, 1}, {19, 200, 2}, {30, 1, 3}};
     for (uint32_t perm = 0; perm < 24; perm++) {
         struct opt_cand item[4];
         for (uint32_t i = 0; i < 4; i++) item[i] = risky[perms[perm][i]];
         CN_CHECK(pick_ordinal(item, 4) == 1);
     }
-    // The 2x branch alone: nobody else is close enough, so the risky winner stays.
+    // The 2x branch alone: no other candidate is close enough, so the risky winner stays.
     const struct opt_cand alone[2] = {{10, 1e6, 0}, {21, 22, 1}};
     CN_CHECK(pick_ordinal(alone, 2) == 0);
     // Equal upper bounds in the safe pass go to the smaller ordinal.
@@ -45,7 +46,8 @@ static void cost_body(void *arg, uint32_t, int *failed)
     ot_count(STAT_NODES, 0, 0, 1000000000000);
     ot_count(STAT_NODES, 3, 0, 1000000000);
     ot_count(STAT_RELS, 0, 0, 1000000000000000);
-    // A 60-relation cross product of 10^9 rows each (10^540) and a long path: every estimate finite, the plan built.
+    // A cross product of 60 relations of 10^9 rows each (10^540) and a long path: every estimate is finite, and the
+    // plan is built.
     plan_ref root = ot_scan(test, ot_label(test, 3), 0);
     for (uint32_t i = 1; i < 60; i++)
         root = ot_join(test, PLAN_JOIN_CROSS, root, ot_scan(test, ot_label(test, 3), 0), false);

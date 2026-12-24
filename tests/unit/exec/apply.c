@@ -52,7 +52,6 @@ static const struct exec_agg_vtab cnt_vt = {
 
 static uint32_t cnt_register(void)
 {
-    // NOLINTNEXTLINE(performance-no-int-to-ptr): the test registers into its own table
     struct exec_funcs *funcs = (struct exec_funcs *)(uintptr_t)fixture.ctx.funcs;
     struct func_entry entry = {.name = "cnt",
                                .impl = &cnt_vt,
@@ -68,7 +67,7 @@ static uint32_t cnt_register(void)
     return exec_func_id(funcs, found);
 }
 
-/* Outer rows: n nodes cycling 1, 3, 4, 2. */
+/* Outer rows: n nodes cycling through 1, 3, 4, 2. */
 static plan_ref outer(uint32_t n)
 {
     static const uint64_t ids[] = {1, 3, 4, 2};
@@ -95,9 +94,8 @@ static void first_outer_row(plan_ref node)
     plan_arena_unpin(&fixture.arena, col_ref);
 }
 
-/* The inner side: Argument, Expand out of the node, and with agg the count of the far nodes twice, the second
- * giving [] over no row. Tagged rows carry the
- * outer-row id first and group on it. */
+/* The inner side: arg, expand from node, with agg, twice the count of the far nodes.
+ * Tagged rows have outer row id first and group by it. */
 static plan_ref inner(bool tagged, bool agg)
 {
     uint32_t base = tagged ? 1 : 0;
@@ -112,9 +110,7 @@ static plan_ref inner(bool tagged, bool agg)
     plan_ref far_col = exec_test_col(&fixture, base + 2);
     plan_ref items[2] = {0};
     for (uint32_t i = 0; i < 2; i++) {
-        struct plan_agg_item spec = {.func = cnt,
-                                     .empty_result = i == 0 ? PLAN_EMPTY_FUNCTION : PLAN_EMPTY_LIST,
-                                     .args = exec_test_list(&fixture, 1, &far_col)};
+        struct plan_agg_item spec = {.func = cnt, .args = exec_test_list(&fixture, 1, &far_col)};
         items[i] = exec_test_object(&fixture, &spec, sizeof spec);
     }
     plan_ref key = exec_test_col(&fixture, 0);
@@ -126,7 +122,7 @@ static plan_ref inner(bool tagged, bool agg)
     return root;
 }
 
-/* The rows of child under ORDER BY a string that every row shares, so the order kept is the input's. */
+/* The rows of child under ORDER BY a string that every row shares, so the order kept is that of the input. */
 static plan_ref by_text(plan_ref child, uint32_t n_out, const uint32_t *tags)
 {
     struct plan_sort_key key = {.expr = exec_test_str(&fixture, "same")};
@@ -176,9 +172,9 @@ static void counts(int *failed)
     size_t len = 0;
     for (uint32_t i = 0; i < MANY; i++)
         len += (size_t)snprintf(many + len, sizeof many - len, "%s",
-                                (const char *[]){"n1,2,2;", "n3,0,[];", "n4,0,[];", "n2,1,1;"}[i % 4]);
+                                (const char *[]){"n1,2,2;", "n3,0,0;", "n4,0,0;", "n2,1,1;"}[i % 4]);
     const uint32_t tags[] = {NODE_TAGS, INT_TAGS, PLAN_TYPE_ANY_TAGS};
-    const char *four = "n1,2,2;n3,0,[];n4,0,[];n2,1,1;";
+    const char *four = "n1,2,2;n3,0,0;n4,0,0;n2,1,1;";
     for (uint32_t tagged = 0; tagged < 2; tagged++)
         for (uint8_t kind = PLAN_JOIN_INNER; kind <= PLAN_JOIN_LEFT; kind++) {
             CN_CHECK(rows_are(apply(4, inner(tagged, true), kind, 0, 3, tags), 40, four));
@@ -197,7 +193,6 @@ static void kinds(int *failed)
 {
     const uint32_t tags[] = {NODE_TAGS, NODE_TAGS, REL_TAGS, NODE_TAGS};
     const uint32_t mark_tags[] = {NODE_TAGS, BOOL_TAGS};
-    const uint32_t count_tags[] = {NODE_TAGS, INT_TAGS};
     for (uint32_t tagged = 0; tagged < 2; tagged++) {
         uint32_t n_pair = 4;
         const char *pairs = "n1,n1,r500,n2;n1,n1,r501,n3;n2,n2,r502,n3;";
@@ -206,15 +201,12 @@ static void kinds(int *failed)
         CN_CHECK(rows_are(apply(4, inner(tagged, false), PLAN_JOIN_LEFT, 0, n_pair, tags), 16,
                           "n1,n1,r500,n2;n1,n1,r501,n3;n3,-,-,-;n4,-,-,-;n2,n2,r502,n3;"));
         CN_CHECK(rows_are(apply(4, inner(tagged, false), PLAN_JOIN_SEMI, 0, 1, tags), 40, "n1;n2;"));
-        CN_CHECK(rows_are(apply(4, inner(tagged, false), PLAN_JOIN_ANTI, 0, 1, tags), 16, "n3;n4;"));
         CN_CHECK(rows_are(apply(4, inner(tagged, false), PLAN_JOIN_MARK, 0, 2, mark_tags), 40, "n1,t;n3,f;n4,f;n2,t;"));
-        CN_CHECK(
-            rows_are(apply(4, inner(tagged, false), PLAN_JOIN_COUNT, 0, 2, count_tags), 16, "n1,2;n3,0;n4,0;n2,1;"));
     }
 }
 
-/* CALL { WITH p MATCH (p)-->(c) RETURN c LIMIT 1 }, with SKIP 1, and with ORDER BY c DESC LIMIT 1: one outer row
- * per chunk, so each counts per parent. */
+/* CALL { WITH p MATCH (p)-->(c) RETURN c LIMIT 1 }, with SKIP 1, and with ORDER BY c DESC LIMIT 1. There is one outer
+ * row per chunk, so each counts per parent. */
 static void limits(int *failed)
 {
     const uint32_t tags[] = {NODE_TAGS, NODE_TAGS, REL_TAGS, NODE_TAGS};
@@ -233,8 +225,8 @@ static void limits(int *failed)
     CN_CHECK(rows_are(apply(4, top_plan, PLAN_JOIN_INNER, one, 4, tags), 16, "n1,n1,r501,n3;n2,n2,r502,n3;"));
 }
 
-/* A per-row Apply over 20,000 outer rows with a Filter inside, alone or under a COUNT, compiles its sub-plan once:
- * the arena grows no more than over 200 rows. */
+/* A per-row Apply over 20,000 outer rows with a Filter inside, alone or under a COUNT, compiles its sub-plan once: the
+ * arena grows no more than over 200 rows. */
 static plan_ref probe(void)
 {
     plan_ref ref = 0;
@@ -288,7 +280,7 @@ static uint64_t apply_growth(uint32_t n_rows, bool counted, uint32_t *batches)
 static void flat(int *failed)
 {
     uint32_t batches = 0;
-    /* a one-row chunk never reaches a temp stream */
+    /* a one-row chunk never reaches temp stream */
     struct base_obs obs = {0};
     base_obs_now = &obs;
     bool ran = apply_growth(200, false, &batches) != UINT64_MAX;
@@ -337,8 +329,8 @@ static void padding(int *failed)
 }
 
 /* ORDER BY a string above an Apply and above an Eager cut, at every grant from the smallest that runs: the rows come
- * out as without the Sort. At the smallest the Sort has a stage of its own, so nothing asks it to park while it takes
- * rows; with more, the Apply's stage holds it too, and its frame keeps what the Sort keeps. */
+ * out as they do without the Sort. At the smallest the Sort has a stage of its own, so nothing asks it to park while it
+ * takes rows. With more, the Apply's stage holds it too, and its frame keeps what the Sort keeps. */
 static void sort_above(int *failed)
 {
     static char want[MANY * 16], got[MANY * 16];
@@ -352,7 +344,8 @@ static void sort_above(int *failed)
         const cn_status status = exec_test_rows(&fixture, root, grant, got, sizeof got, &batches);
         if (status == CN_ERR_MEMORY_LIMIT) continue;
         if (ran++ == 0) CN_CHECK(exec_sort_test_input_parks == 0);
-        if (status != CN_OK || strcmp(want, got) != 0) printf("  Apply then Sort at %u slabs: status %d\n", grant, (int)status);
+        if (status != CN_OK || strcmp(want, got) != 0)
+            printf("  Apply then Sort at %u slabs: status %d\n", grant, (int)status);
         CN_CHECK(status == CN_OK && strcmp(want, got) == 0);
     }
     CN_CHECK(ran >= 10);
@@ -365,7 +358,8 @@ static void sort_above(int *failed)
         const cn_status status = exec_test_rows(&fixture, by_text(cut, 1, tags), grant, got, sizeof got, &batches);
         if (status == CN_ERR_MEMORY_LIMIT) continue;
         if (ran++ == 0) CN_CHECK(exec_sort_test_input_parks == 0);
-        if (status != CN_OK || strcmp(want, got) != 0) printf("  Eager then Sort at %u slabs: status %d\n", grant, (int)status);
+        if (status != CN_OK || strcmp(want, got) != 0)
+            printf("  Eager then Sort at %u slabs: status %d\n", grant, (int)status);
         CN_CHECK(status == CN_OK && strcmp(want, got) == 0);
     }
     CN_CHECK(ran >= 10);

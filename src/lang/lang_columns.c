@@ -8,30 +8,26 @@
 #define TAG(t) (1u << (t))
 enum : uint32_t { ANY = PLAN_TYPE_ANY_TAGS, NODE = TAG(FMT_TAG_NODE), REL = TAG(FMT_TAG_RELATIONSHIP) };
 
-/* The row being built: out holds its column references by position (0 = not filled yet), n its width. */
+/* The row being built: out holds its column references by position (0 means not filled yet) and n is its width. */
 struct cols {
     struct plan_arena *arena;
     struct base_error *err;
     struct pc_array out;
     uint64_t n;
-    uint64_t base;  /* the columns passed through; what the operator adds comes after and is one group */
-    uint64_t shift; /* Merge numbers its columns after the outer row, which its output leaves out */
-    plan_ref same;  /* the list the row was started from, while nothing was added */
-    plan_ref prefix; /* the list holding the first base columns while out does not: most operators keep them */
-    uint8_t flags;  /* of every new column's type */
+    uint64_t base;     /* the columns passed through; what the operator adds comes after and is one group */
+    uint64_t shift;    /* Merge numbers its columns after the outer row, which its output leaves out */
+    plan_ref same;     /* the list the row was started from, while nothing was added */
+    plan_ref prefix;   /* the list holding the first base columns while out does not: most operators keep them */
+    uint8_t flags;     /* of every new column's type */
+    uint8_t pad_flags; /* of the inner columns of a LEFT row, which one without inner rows leaves unbound */
     bool quads;
 };
 
-/* A copy of the object at ref; zeroes for no object, as a node without a parameter record has. */
+/* A copy of the object at ref, or zeroes when there is no object, as for a node without a parameter record. */
 static cn_status obj_get(struct plan_arena *arena, plan_ref ref, void *out, uint32_t bytes)
 {
-    void *pinned = nullptr;
     memset(out, 0, bytes);
-    if (ref == 0) return CN_OK;
-    CN_TRY(plan_arena_pin(arena, ref, &pinned));
-    memcpy(out, pinned, bytes);
-    plan_arena_unpin(arena, ref);
-    return CN_OK;
+    return ref == 0 ? CN_OK : plan_arena_read(arena, ref, out, bytes);
 }
 
 static cn_status bad(struct cols *row, const char *message)
@@ -68,7 +64,7 @@ static cn_status put(struct cols *row, uint64_t idx, const struct plan_column *c
     return CN_OK;
 }
 
-/* A column the operator adds at col; a column of its input is already bound and keeps its type. */
+/* A column that the operator adds at col. A column of its input is already bound and keeps its type. */
 static cn_status add(struct cols *row, uint64_t col, uint8_t kind, uint32_t tags)
 {
     if (col == PLAN_COL_NONE || col < row->shift + row->base) return CN_OK;
@@ -76,7 +72,7 @@ static cn_status add(struct cols *row, uint64_t col, uint8_t kind, uint32_t tags
     return put(row, col - row->shift, &made);
 }
 
-/* The column at ref again at idx, in group, under name when not 0. */
+/* The column at ref repeated at idx, in group, under name when name is not 0. */
 static cn_status copy(struct cols *row, uint64_t idx, plan_ref ref, uint32_t group, plan_ref name)
 {
     struct plan_column col;
@@ -86,8 +82,8 @@ static cn_status copy(struct cols *row, uint64_t idx, plan_ref ref, uint32_t gro
     return put(row, idx, &col);
 }
 
-/* Starts the row from the columns of list, which pass through; out takes them only when one is replaced, so an
- * operator adding a column to a wide row copies the list a block at a time. */
+/* Starts the row from the columns of list, which pass through. out takes them only when one is replaced, so an operator
+ * that adds a column to a wide row copies the list a block at a time. */
 static cn_status base_of(struct cols *row, plan_ref list)
 {
     uint64_t count = 0;
@@ -107,7 +103,8 @@ static cn_status child_cols(struct plan_arena *arena, const struct plan_node *no
     return CN_OK;
 }
 
-/* A column per expression of list, after the row so far; one that only reads an input column is that column. */
+/* One column per expression of list, after the row so far. An expression that only reads an input column is that
+ * column. */
 static cn_status exprs_add(struct cols *row, plan_ref input, plan_ref list)
 {
     uint64_t count = 0, n_in = 0, first = row->n;
@@ -128,7 +125,7 @@ static cn_status exprs_add(struct cols *row, plan_ref input, plan_ref list)
     return CN_OK;
 }
 
-/* A value column at each column of a list of integers; mask drops PLAN_PATH_BIND_ONE. */
+/* A value column at each column in a list of integers; mask drops PLAN_PATH_BIND_ONE. */
 static cn_status ints_add(struct cols *row, plan_ref list, uint64_t mask)
 {
     uint64_t count = 0;
@@ -180,7 +177,7 @@ static cn_status seek_add(struct cols *row, const struct plan_node *node)
     return add(row, params.out_col, nodes ? PLAN_COL_NODE : rels ? PLAN_COL_RELATIONSHIP : PLAN_COL_VALUE, ANY);
 }
 
-/* Over quads the end is a term and the path a list of them. */
+/* Over quads, the end is a term, and the path is a list of terms. */
 static cn_status path_add(struct cols *row, const struct plan_node *node)
 {
     struct plan_path_search params;
@@ -190,22 +187,15 @@ static cn_status path_add(struct cols *row, const struct plan_node *node)
     return ints_add(row, params.bindings, PLAN_PATH_BIND_ONE - 1);
 }
 
-/* Join and Apply: the left (outer) columns, then the right (inner) ones, none, or the mark. */
+/* Join and Apply: left (outer) columns, then right (inner); of an Apply also none, or mark. */
 static cn_status pair_cols(struct cols *row, const struct plan_node *node)
 {
-    uint32_t mark = PLAN_COL_NONE;
-    if (node->op == PLAN_OP_JOIN || node->op == PLAN_OP_HASH_JOIN) {
-        struct plan_join params;
-        CN_TRY(obj_get(row->arena, node->params, &params, sizeof params));
-        mark = params.mark_col;
-    } else {
+    if (node->join_kind == PLAN_JOIN_SEMI) return CN_OK;
+    if (node->join_kind == PLAN_JOIN_MARK) {
         struct plan_apply params;
         CN_TRY(obj_get(row->arena, node->params, &params, sizeof params));
-        mark = params.mark_col;
+        return add(row, params.mark_col, PLAN_COL_VALUE, ANY);
     }
-    if (node->join_kind == PLAN_JOIN_SEMI || node->join_kind == PLAN_JOIN_ANTI) return CN_OK;
-    if (node->join_kind == PLAN_JOIN_MARK || node->join_kind == PLAN_JOIN_COUNT)
-        return add(row, mark, PLAN_COL_VALUE, ANY);
     plan_ref right = 0;
     uint64_t count = 0, n_left = row->n;
     CN_TRY(child_cols(row->arena, node, 1, &right));
@@ -216,6 +206,7 @@ static cn_status pair_cols(struct cols *row, const struct plan_node *node)
         CN_TRY(plan_list_get(row->arena, right, i, &ref));
         CN_TRY(obj_get(row->arena, ref, &col, sizeof col));
         col.group += (uint32_t)n_left;
+        if (node->join_kind == PLAN_JOIN_LEFT) col.type.flags |= row->pad_flags;
         CN_TRY(put(row, n_left + i, &col));
     }
     return CN_OK;
@@ -258,8 +249,8 @@ static cn_status ranged_cols(struct cols *row, const struct plan_node *node, con
     return CN_OK;
 }
 
-/* Union, Intersect, Except: output column i is a column of each child, or of none; the first child that has it gives
- * its kind and name. Without a map the children's columns match by position. */
+/* Union, Intersect, Except: output column i is a column of each child, or of none, and the first child that has it
+ * gives its kind and name. Without a map, the children's columns match by position. */
 static cn_status set_op_cols(struct cols *row, const struct plan_node *node, plan_ref first)
 {
     struct plan_set_op params;
@@ -292,7 +283,7 @@ static cn_status set_op_cols(struct cols *row, const struct plan_node *node, pla
     return CN_OK;
 }
 
-/* Result: the chosen input columns under their names. */
+/* Result: the selected input columns under their names. */
 static cn_status result_cols(struct cols *row, const struct plan_node *node, plan_ref input)
 {
     struct plan_result params;
@@ -312,7 +303,8 @@ static cn_status result_cols(struct cols *row, const struct plan_node *node, pla
     return CN_OK;
 }
 
-/* The columns of node over input, its first child's columns; arg is the row its Argument leaves receive. */
+/* The columns of node over input, which are the columns of its first child; arg is the row that its Argument leaves
+ * receive. */
 static cn_status node_cols(struct cols *row, const struct plan_node *node, plan_ref input, plan_ref arg)
 {
     uint64_t n_args = 0;
@@ -355,9 +347,7 @@ static cn_status node_cols(struct cols *row, const struct plan_node *node, plan_
         for (uint64_t i = 0; i < n_funcs; i++) CN_TRY(add(row, n_keys + i, PLAN_COL_VALUE, ANY));
         return CN_OK;
     }
-    case PLAN_OP_UNION:
-    case PLAN_OP_INTERSECT:
-    case PLAN_OP_EXCEPT: return set_op_cols(row, node, input);
+    case PLAN_OP_UNION: return set_op_cols(row, node, input);
     case PLAN_OP_RESULT: return result_cols(row, node, input);
     case PLAN_OP_JOIN:
     case PLAN_OP_HASH_JOIN:
@@ -381,7 +371,7 @@ static cn_status node_cols(struct cols *row, const struct plan_node *node, plan_
         return add(row, params.to_col, PLAN_COL_NODE, NODE);
     }
     case PLAN_OP_UNWIND: {
-        // The item type the front end knows of the list, a list or null.
+        // The type the front end knows for the items of the list, which is a list or null.
         struct plan_unwind params;
         struct plan_expr list;
         struct plan_type item = {.tags = ANY};
@@ -414,7 +404,7 @@ static cn_status node_cols(struct cols *row, const struct plan_node *node, plan_
         return CN_OK;
     case PLAN_OP_FILE_WRITE:
     case PLAN_OP_PARQUET_WRITE: return add(row, 0, PLAN_COL_VALUE, TAG(FMT_TAG_INTEGER)); // rows_written
-    case PLAN_OP_PARQUET_TRANSPOSE: // group, column, row, value
+    case PLAN_OP_PARQUET_TRANSPOSE:                                                       // group, column, row, value
         for (uint64_t i = 0; i < 3; i++) CN_TRY(add(row, i, PLAN_COL_VALUE, TAG(FMT_TAG_INTEGER)));
         return add(row, 3, PLAN_COL_VALUE, ANY);
     case PLAN_OP_FILTER:
@@ -437,7 +427,6 @@ static cn_status node_cols(struct cols *row, const struct plan_node *node, plan_
     case PLAN_OP_PROFILE: return base_of(row, input);
     case PLAN_OP_EXPAND_INTO:
     case PLAN_OP_MULTIWAY_EXPAND:
-    case PLAN_OP_SPOOL:
     case PLAN_OP_AGG_FANOUT:
     case PLAN_OP_HASH_AGG:
     case PLAN_OP_HASH_DISTINCT:
@@ -457,8 +446,8 @@ static cn_status finish(struct cols *row, plan_ref node_ref)
     for (uint64_t i = from; row->same == 0 && i < row->n; i++) {
         plan_ref ref = 0;
         CN_TRY(pc_array_get(&row->out, i, &ref));
-        // A front end may number a column past ones nothing fills (a sub-plan placed where the row is narrower than
-        // where it was bound): those are in the row and stay null.
+        // A front end may give a column a number past columns that nothing fills, as when a sub-plan is placed where
+        // the row is narrower than where it was bound. Those columns are in the row and stay null.
         const struct plan_column gap = {
             .type = {.tags = ANY, .flags = row->flags}, .group = (uint32_t)row->base, .kind = PLAN_COL_VALUE};
         if (ref == 0) CN_TRY(col_new(row, &gap, &ref));
@@ -483,7 +472,7 @@ static cn_status push_list(struct plan_arena *arena, struct pc_stack *stack, pla
     return CN_OK;
 }
 
-/* The expressions of a holder that may run an inline SUBQUERY: Project items, a Filter's test, PathSearch tests. */
+/* The expressions of a holder that may run an inline SUBQUERY: Project items, a Filter's test, and PathSearch tests. */
 static cn_status push_holder(struct plan_arena *arena, struct pc_stack *stack, const struct plan_node *node)
 {
     if (node->op == PLAN_OP_PROJECT) {
@@ -512,7 +501,7 @@ static cn_status push_holder(struct plan_arena *arena, struct pc_stack *stack, c
     return CN_OK;
 }
 
-/* The SUBQUERY whose sub-plan is the holder's child pos; CN_ERR_NOT_FOUND when no expression of the holder runs it. */
+/* The SUBQUERY whose sub-plan is child pos of the holder; CN_ERR_NOT_FOUND when no expression of the holder runs it. */
 static cn_status find_inline(struct plan_arena *arena, struct run_ctx *run, const struct plan_node *node, uint64_t pos,
                              struct plan_expr *out)
 {
@@ -530,9 +519,9 @@ static cn_status find_inline(struct plan_arena *arena, struct run_ctx *run, cons
     return status == CN_EOF ? CN_ERR_NOT_FOUND : status;
 }
 
-/* The row the Argument leaves below child pos receive: an Apply's arguments; a Repeat body's input; for an inline
- * sub-plan, its holder's first input columns, then a value per child of its SUBQUERY. Any other child sees what its
- * parent's Argument sees. */
+/* The row that the Argument leaves below child pos receive: the arguments of an Apply, the input of a Repeat body, or,
+ * for an inline sub-plan, the first input columns of its holder and then one value per child of its SUBQUERY. Any other
+ * child sees what its parent's Argument sees. */
 static cn_status child_arg(struct cols *row, struct run_ctx *run, const struct plan_node *node, uint64_t pos,
                            plan_ref *arg)
 {
@@ -572,14 +561,14 @@ static cn_status child_arg(struct cols *row, struct run_ctx *run, const struct p
     return CN_OK;
 }
 
-/* A node on the walk: its next child to visit and the row its Argument leaves receive. */
+/* A node on the walk: its next child to visit, and the row its Argument leaves receive. */
 struct frame {
     plan_ref ref;
     plan_ref arg;
     uint64_t next;
 };
 
-/* Children before parents, on an explicit stack; a node that already has columns keeps them. */
+/* Children come before their parents, on an explicit stack. A node that already has columns keeps them. */
 static cn_status walk(struct cols *row, struct run_ctx *run, struct pc_stack *stack, plan_ref root)
 {
     struct frame top = {.ref = root};
@@ -615,6 +604,7 @@ cn_status lang_columns(struct plan_arena *arena, struct run_ctx *run, plan_ref r
                        .err = run->error,
                        .flags =
                            PLAN_TYPE_NULLABLE | (sem.missing == PLAN_MISSING_UNBOUND ? PLAN_TYPE_MAY_BE_UNBOUND : 0),
+                       .pad_flags = sem.missing >= PLAN_MISSING_UNBOUND ? PLAN_TYPE_MAY_BE_UNBOUND : 0,
                        .quads = sem.cmp_mode == VAL_CMP_SPARQL_TERM || sem.cmp_mode == VAL_CMP_SPARQL_VALUE};
     struct pc_stack stack = {0};
     CN_TRY(pc_array_open(&row.out, run, sizeof(plan_ref), 0));

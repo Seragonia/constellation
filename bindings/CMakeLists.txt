@@ -1,14 +1,9 @@
-# Java and Python bindings. Each native library links the engine statically: src/api with CN_BINDINGS_ON_API, else the
-# test stub, whose statements the binding tests use.
-option(CN_BINDINGS_ON_API "Link the bindings with src/api instead of the binding test stub" OFF)
+# Java and Python bindings. Each native library links the engine statically. The binding tests also run each suite
+# against the test stub, whose markers reach paths the engine cannot (a lost commit outcome, a slow commit), through
+# separately named libraries in test-only directories that no package takes.
 set(CN_BIND_COMMON ${CMAKE_CURRENT_SOURCE_DIR}/common)
-if(CN_BINDINGS_ON_API)
-  set(CN_ENGINE api)
-else()
-  add_library(cn_stub STATIC ${CMAKE_SOURCE_DIR}/tests/bindings/stub/cn_stub.c)
-  target_include_directories(cn_stub PUBLIC ${CMAKE_SOURCE_DIR}/include ${CN_BIND_COMMON})
-  set(CN_ENGINE cn_stub)
-endif()
+add_library(cn_stub STATIC ${CMAKE_SOURCE_DIR}/tests/bindings/stub/cn_stub.c)
+target_include_directories(cn_stub PUBLIC ${CMAKE_SOURCE_DIR}/include ${CN_BIND_COMMON})
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
   set(CN_ARCH x64)
 else()
@@ -30,7 +25,7 @@ if(Python_Interpreter_FOUND)
 endif()
 
 find_package(Java 11 COMPONENTS Development)
-find_package(JNI)
+find_package(JNI COMPONENTS JVM)
 if(Java_FOUND AND JNI_FOUND)
   add_subdirectory(java)
 endif()

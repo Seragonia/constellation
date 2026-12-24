@@ -1,4 +1,4 @@
-/* Equality, relational outcome and total order in one lockstep walk of both values, by the mode's rules. */
+/* Equality, relational outcome and total order in one lockstep walk of both values, following the mode's rules. */
 #include "val_internal.h"
 
 enum : uint8_t { EQ_TRUE, EQ_FALSE, EQ_NULL };
@@ -13,9 +13,9 @@ struct outcome {
     uint8_t ord : 2;
 };
 
-/* The outcome so far over both walks, depth the containers open on both sides. rel_depth counts the open containers
- * that hold the pair which decided the relation; null_depth is the outermost open container whose relation ends null
- * (a Cypher map with a null entry, any Gremlin collection), UINT64_MAX for none. */
+/* The outcome so far over both walks. depth is the number of containers open on both sides. rel_depth counts the open
+ * containers that hold the pair which decided the relation. null_depth is the outermost open container whose relation
+ * ends null (a Cypher map with a null entry, any Gremlin collection), or UINT64_MAX for none. */
 struct val_cmp {
     struct val_walk left;
     struct val_walk right;
@@ -54,7 +54,7 @@ static struct outcome outcome_of(uint8_t equal, uint8_t rel, int order)
     return (struct outcome){equal, rel, ord_of(order)};
 }
 
-/* The order of the two values' keys for temporals of one tag (and SPARQL's zoned or local pairs, see below). */
+/* The order of the two values' keys, for temporals of one tag (and for SPARQL's zoned or local pairs, see below). */
 static int temporal_order(uint8_t mode, uint8_t tag, const uint8_t *left, const uint8_t *right)
 {
     int order = val_sign(val_rd_i64(left), val_rd_i64(right));
@@ -95,8 +95,8 @@ static struct time_point time_point_of(uint8_t tag, const uint8_t *raw)
     }
 }
 
-/* XSD's partial order: a value without a zone stands for every zone within 14 hours, so a zoned value closer than
- * that is indeterminate, an error. */
+/* XSD's partial order: a value without a zone stands for every zone within 14 hours, so its comparison with a zoned
+ * value closer than that is indeterminate, which is an error. */
 static struct outcome sparql_time_pair(const val_ref *left, const val_ref *right)
 {
     struct time_point first = time_point_of(left->tag, left->u.raw);
@@ -118,7 +118,8 @@ static struct outcome sparql_time_pair(const val_ref *left, const val_ref *right
     return outcome_of(EQ_FALSE, rel_of(first.local ? -zoned_side : zoned_side), order);
 }
 
-/* Cypher and Gremlin durations are equal by their four parts and never comparable; they order by length, then parts. */
+/* Cypher and Gremlin durations are equal by their four parts and never comparable. They are ordered by length, then by
+ * parts. */
 static struct outcome duration_pair(const uint8_t *left, const uint8_t *right)
 {
     struct val_num left_length;
@@ -132,8 +133,8 @@ static struct outcome duration_pair(const uint8_t *left, const uint8_t *right)
     return unordered(order);
 }
 
-/* SQL intervals and XPath durations: equal by months and day-time length; ordered only year-month against year-month
- * and day-time against day-time. SQL has no other interval type, so another pair is a type error there. */
+/* SQL intervals and XPath durations are equal by months and day-time length. They are ordered only year-month against
+ * year-month and day-time against day-time. SQL has no other interval type, so any other pair is a type error there. */
 static cn_status interval_pair(uint8_t mode, const uint8_t *left, const uint8_t *right, struct outcome *out)
 {
     struct val_interval first;
@@ -163,7 +164,7 @@ static int ids_order(const uint8_t *left, const uint8_t *right, uint64_t count)
     return order;
 }
 
-/* A relationship's identity is its graph, then its rel_id, as in its key. */
+/* The identity of a relationship is its graph, then its rel_id, as in its key. */
 static int relationship_order(const uint8_t *left, const uint8_t *right)
 {
     int order = ids_order(left, right, 1);
@@ -193,7 +194,7 @@ static int literal_order(const struct val_span *left, const struct val_span *rig
     return order != 0 ? order : val_sign(first.direction, second.direction);
 }
 
-/* An item's bytes, or its large value's (large not null). */
+/* The bytes of an item, or of its large value (large not null). */
 static struct val_span span_of(const val_ref *value, const struct val_span *large)
 {
     if (large != nullptr) return *large;
@@ -217,8 +218,8 @@ static bool num_of(const val_ref *value, const struct val_span *large, struct va
     return true;
 }
 
-/* NaN: Cypher and SPARQL make it equal to nothing and every relational test false, Gremlin too, while SQL makes it
- * equal to itself and above every number. Gremlin orders equal numbers of different types by type, a term -0.0 first.
+/* NaN: Cypher, SPARQL and Gremlin make it equal to nothing and every relational test false, while SQL makes it equal to
+ * itself and above every number. Gremlin orders equal numbers of different types by type, and a term -0.0 comes first.
  * A large decimal that cannot be read leaves its error in its status. */
 static struct outcome number_pair(uint8_t mode, const val_ref *left, const val_ref *right,
                                   const struct val_span *large_left, const struct val_span *large_right)
@@ -235,7 +236,8 @@ static struct outcome number_pair(uint8_t mode, const val_ref *left, const val_r
         tie = val_sign(left_num.scale, right_num.scale);
     if (mode == VAL_CMP_SQL || mode == VAL_CMP_SPARQL_TERM) return ordered(order != 0 ? order : tie);
     if (nan) return outcome_of(EQ_FALSE, VAL_REL_UNORDERED, order);
-    // XPath's op:numeric-equal and op:numeric-less-than promote an integer or decimal to double against a double.
+    // XPath's op:numeric-equal and op:numeric-less-than promote an integer or decimal to double when the other operand
+    // is a double.
     if (mode == VAL_CMP_SPARQL_VALUE && (left->tag == FMT_TAG_FLOAT) != (right->tag == FMT_TAG_FLOAT)) {
         double first = left->tag == FMT_TAG_FLOAT ? left->u.f : val_num_to_double(&left_num);
         double second = right->tag == FMT_TAG_FLOAT ? right->u.f : val_num_to_double(&right_num);
@@ -258,7 +260,7 @@ static cn_status rank_mismatch(uint8_t mode, const val_ref *left, const val_ref 
         if (!null) return CN_ERR_TYPE;
         break;
     case VAL_CMP_GREMLIN: null = false; break;
-    // RDFterm-equal: two literals that are not the same term are a type error, other different terms are unequal.
+    // RDFterm-equal: two literals that are not the same term are a type error, and other different terms are unequal.
     case VAL_CMP_SPARQL_VALUE:
         null = unbound || (val_rank(mode, left->tag) >= literal_rank && val_rank(mode, right->tag) >= literal_rank);
         break;
@@ -271,7 +273,8 @@ static cn_status rank_mismatch(uint8_t mode, const val_ref *left, const val_ref 
     return CN_OK;
 }
 
-/* Two values of one rank that are not both containers; a large one stands as its inner tag with its bytes in a span. */
+/* Two values of one rank that are not both containers. A large value stands as its inner tag, with its bytes in a
+ * span. */
 static cn_status rank_pair(uint8_t mode, const val_ref *left, const val_ref *right, const struct val_span *large_left,
                            const struct val_span *large_right, struct outcome *out)
 {
@@ -324,8 +327,8 @@ static cn_status rank_pair(uint8_t mode, const val_ref *left, const val_ref *rig
     return CN_OK;
 }
 
-/* Items that are not both containers of one kind: values of one rank compare, others order by rank. An item longer
- * than an inline value stands as its tag with its bytes in its span. */
+/* Items that are not both containers of one kind: values of one rank are compared, others are ordered by rank. An item
+ * longer than an inline value stands as its tag, with its bytes in its span. */
 static cn_status pair_outcome(uint8_t mode, const struct val_item *left, const struct val_item *right,
                               struct outcome *out)
 {
@@ -336,9 +339,9 @@ static cn_status pair_outcome(uint8_t mode, const struct val_item *left, const s
     return rank_pair(mode, &left->v, &right->v, left_span, right_span, out);
 }
 
-/* Folds one pair's outcome, or a container's length difference, into the total: equality is a conjunction where false
- * wins over null, and the first pair that is not equal in walk order decides the relation and the order. A relation
- * decided inside a container whose relation ends null is null. */
+/* Folds the outcome of one pair, or the length difference of a container, into the total. Equality is a conjunction
+ * where false wins over null, and the first pair in walk order that is not equal decides the relation and the order. A
+ * relation decided inside a container whose relation ends null is null. */
 static void fold(struct val_cmp *cmp, struct outcome item)
 {
     struct outcome *total = &cmp->total;
@@ -349,15 +352,15 @@ static void fold(struct val_cmp *cmp, struct outcome item)
     cmp->rel_depth = cmp->depth;
 }
 
-/* The innermost open container's relation ends null, and so does a relation decided inside it. */
+/* The relation of the innermost open container ends null, and so does a relation decided inside it. */
 static void null_here(struct val_cmp *cmp)
 {
     if (cmp->null_depth > cmp->depth) cmp->null_depth = cmp->depth;
     if (cmp->total.rel != REL_OPEN && cmp->rel_depth >= cmp->depth) cmp->total.rel = VAL_REL_NULL;
 }
 
-/* Closes the innermost container, whose left side has fewer (-1), as many (0) or more (1) items; missing items sort
- * first. A container ending null with nothing decided yet decides null. */
+/* Closes the innermost container, whose left side has fewer (-1), as many (0) or more (1) items. Missing items sort
+ * first. A container that ends null with nothing decided yet decides null. */
 static void close_level(struct val_cmp *cmp, int length_order)
 {
     if (length_order != 0) fold(cmp, ordered(length_order));
@@ -377,7 +380,7 @@ static cn_status next_both(struct val_cmp *cmp, struct val_item *left, struct va
     return CN_OK;
 }
 
-/* Skips a container one side just began, so the pair counts as one item. */
+/* Skips a container that only one side just began, so the pair counts as one item. */
 static cn_status skip_begun(struct val_walk *walk, const struct val_item *item)
 {
     bool map_null = false;
@@ -387,7 +390,7 @@ static cn_status skip_begun(struct val_walk *walk, const struct val_item *item)
     return end.ev == VAL_EV_END ? CN_OK : CN_ERR_INTERNAL;
 }
 
-/* One side ended its container first: the other side's rest is skipped, noting a null map entry. */
+/* One side ended its container first. The rest of the other side is skipped, noting a null map entry. */
 static cn_status close_uneven(struct val_cmp *cmp, struct val_item *left, struct val_item *right)
 {
     bool left_ended = left->ev == VAL_EV_END;
@@ -433,7 +436,8 @@ static cn_status pair_step(struct val_cmp *cmp, const struct val_item *left, con
     return CN_OK;
 }
 
-/* Every item must have a rank, also in parts the comparison skips, so equality fails exactly where val_key does. */
+/* Every item must have a rank, also in the parts that the comparison skips, so equality fails exactly where val_key
+ * does. */
 static cn_status ranked(uint8_t mode, const val_ref *value, struct val_large *large)
 {
     struct val_walk walk;
@@ -508,9 +512,10 @@ cn_status val_compare(const val_ref *left, const val_ref *right, uint8_t mode, s
     return CN_OK;
 }
 
-/* Tag pairs whose equality is not key equivalence, null, unbound and NaN at the top left out: numbers of two tags in
- * Gremlin and, against a double, in SPARQL values; and two containers of one kind whose null or NaN items make equality
- * null or false while the keys match. Literals of other datatypes are equal only when identical, as their keys are. */
+/* Finds the tag pairs whose equality is not key equivalence, leaving out null, unbound and NaN at the top. These are
+ * numbers of two tags in Gremlin and, against a double, in SPARQL values, and two containers of one kind whose null or
+ * NaN items make equality null or false while the keys match. Literals of other datatypes are equal only when
+ * identical, as their keys are. */
 static bool pair_is_key(uint8_t mode, uint8_t left, uint8_t right)
 {
     static const uint32_t holding[] = {
@@ -527,7 +532,8 @@ static bool pair_is_key(uint8_t mode, uint8_t left, uint8_t right)
                   (mode == VAL_CMP_SPARQL_VALUE && (left == FMT_TAG_FLOAT || right == FMT_TAG_FLOAT)));
     if (mode == VAL_CMP_GREMLIN && val_rank(mode, left) == val_rank(mode, right) &&
         ((left >= FMT_TAG_VALUE_MAP && left <= FMT_TAG_OBJECT_PATH) ||
-         (right >= FMT_TAG_VALUE_MAP && right <= FMT_TAG_OBJECT_PATH))) return false;
+         (right >= FMT_TAG_VALUE_MAP && right <= FMT_TAG_OBJECT_PATH)))
+        return false;
     return !mixed && !(left == right && (holding[mode] >> left & 1));
 }
 

@@ -1,10 +1,10 @@
-/* Bulk builds of base trees from sorted rows (06-model.md), published with the transaction's commit. */
+/* Bulk builds of base trees from sorted rows (06-model.md), published with the commit of the transaction. */
 #include <string.h>
 
 #include "store_internal.h"
 #include "store_rebuild.h"
 
-/* A packed keyspace's rows gather in a block whose value bytes follow it in the slab. */
+/* The rows of a packed keyspace gather in a block, whose value bytes follow it in the slab. */
 struct build {
     struct bt_builder bld;
     struct txn *txn;
@@ -18,11 +18,8 @@ struct build {
     bool packed, open;
 };
 static_assert(sizeof(struct build) <= STORE_BUILD_BYTES);
-/* The slab: the block, then the value bytes. */
-enum : uint32_t {
-    BLOCK_BYTES = sizeof(struct fmt_block),
-    VALUE_ROOM = MEM_SLAB_BYTES - BLOCK_BYTES
-};
+/* The slab: block, followed by value bytes. */
+enum : uint32_t { BLOCK_BYTES = sizeof(struct fmt_block), VALUE_ROOM = MEM_SLAB_BYTES - BLOCK_BYTES };
 static_assert(VALUE_ROOM >= STORE_DVAL_MAX);
 
 void store_tree_emit(struct store_tree_build *builder, void (*emit)(void *, const struct fmt_inner_cell *), void *ctx)
@@ -49,8 +46,8 @@ cn_status store_tree_child(struct store_tree_build *builder, struct sch_wait_des
     return wait_of(build, bt_build_child(&build->bld, cell), wait);
 }
 
-/* For like scalars, the key order is the signed, float or binary text order. Construct the
- * canonical numeric keys only for the two endpoints. NaNs and other types use single rows. */
+/* For like scalars, the key order is the signed, float or binary text order, so canonical numeric keys are built only
+ * for the two endpoints. NaNs and other types use single rows. */
 cn_status store_bounds(const void *ctx, const struct fmt_value_ref *v, uint32_t *n, struct fmt_summary *out)
 {
     uint32_t lo = 0, hi = 0, used = 0;
@@ -62,22 +59,41 @@ cn_status store_bounds(const void *ctx, const struct fmt_value_ref *v, uint32_t 
         if (v->tag == FMT_TAG_INTEGER && body.len == 8) {
             int64_t i;
             memcpy(&i, body.ptr, 8);
-            if (!used || i < imin) { imin = i; lo = used; }
-            if (!used || i > imax) { imax = i; hi = used; }
+            if (!used || i < imin) {
+                imin = i;
+                lo = used;
+            }
+            if (!used || i > imax) {
+                imax = i;
+                hi = used;
+            }
         } else if (v->tag == FMT_TAG_FLOAT && body.len == 8) {
             double f;
             memcpy(&f, body.ptr, 8);
             if (f != f) break;
-            if (!used || f < fmin) { fmin = f; lo = used; }
-            if (!used || f > fmax) { fmax = f; hi = used; }
+            if (!used || f < fmin) {
+                fmin = f;
+                lo = used;
+            }
+            if (!used || f > fmax) {
+                fmax = f;
+                hi = used;
+            }
         } else if (v->tag == FMT_TAG_STRING) {
             base_cursor cur = {body.ptr, body.ptr + body.len};
             uint64_t len;
             if (!base_rd_leb128(&cur, &len) || len != (uint64_t)(cur.end - cur.p)) return CN_ERR_CORRUPT_PAGE;
             cn_slice text = {cur.p, len};
-            if (!used || store_key_cmp(text, smin) < 0) { smin = text; lo = used; }
-            if (!used || store_key_cmp(text, smax) > 0) { smax = text; hi = used; }
-        } else break;
+            if (!used || store_key_cmp(text, smin) < 0) {
+                smin = text;
+                lo = used;
+            }
+            if (!used || store_key_cmp(text, smax) > 0) {
+                smax = text;
+                hi = used;
+            }
+        } else
+            break;
     }
     *n = used ? used : 1;
     CN_TRY(store_row_summary(ctx, &v[lo], out));
@@ -179,24 +195,21 @@ cn_status store_build_begin(struct txn *txn, const struct run_ctx *ctx, uint16_t
         build_release(build);
         return status;
     }
-    // A build of its own under the owner, so an abort frees its runs and leaves the transaction's other trees.
+    // A build of its own under the owner, so an abort frees its runs and leaves the other trees of the transaction.
     build->owner = owner;
     build->number = build->bld.build = number;
     return CN_OK;
 }
 
-/* The key's base prefix must be the build's tag, graph and index. */
+/* The base prefix of the key must be the tag, graph and index of the build. */
 static bool prefix_ok(const struct build *build, cn_slice key)
 {
     struct store_key want;
-    store_key_tag(&want, build->keyspace);
-    const uint32_t prefix = store_base_prefix(build->keyspace);
-    if (prefix >= 10) store_key_u64(&want, build->graph);
-    if (prefix == 18) store_key_u64(&want, build->sub_id);
-    return key.len > prefix && memcmp(key.ptr, want.b, prefix) == 0;
+    store_key_prefix(&want, build->keyspace, build->graph, build->sub_id);
+    return key.len > want.len && memcmp(key.ptr, want.b, want.len) == 0;
 }
 
-/* One packed row into the block: its key columns, then its other columns and value, as store_iter_next_rows gives
+/* Puts one packed row into the block: its key columns, then its other columns and value, as store_iter_next_rows gives
  * them. */
 static cn_status block_row(struct build *build, cn_slice rest, cn_slice value, bool value_is_lob)
 {
@@ -214,11 +227,8 @@ static cn_status block_row(struct build *build, cn_slice rest, cn_slice value, b
     }
     if (pos != rest.len || value.len < extra || (info->has_value ? value.len == extra : value.len != extra))
         return CN_ERR_ARGUMENT;
-    for (uint32_t col = info->key_cols; col < info->arity; col++) {
-        uint64_t val = 0;
-        val |= base_le64(value.ptr + (col - info->key_cols) * 8);
-        block->columns[col][row] = val;
-    }
+    for (uint32_t col = info->key_cols; col < info->arity; col++)
+        block->columns[col][row] = base_le64(value.ptr + (col - info->key_cols) * 8);
     if (info->has_value) {
         uint8_t *bytes = (uint8_t *)build->slab.ptr + BLOCK_BYTES + build->used;
         const uint32_t len = (uint32_t)value.len - extra;
@@ -231,7 +241,7 @@ static cn_status block_row(struct build *build, cn_slice rest, cn_slice value, b
     return CN_OK;
 }
 
-/* The temp large value at src copied into the database under the build, resumed after a wait. */
+/* Copies the temp large value at src into the database under the build, and resumes after a wait. */
 static cn_status lob_copy(struct build *build, const lob_loc *src, struct sch_wait_desc *wait)
 {
     const struct txn_env *env = txn_env(build->txn);
@@ -265,7 +275,7 @@ static cn_status row_add(struct build *build, struct sch_wait_desc *wait, cn_sli
         const uint32_t len = store_base_key(build->keyspace, false, rest, base);
         return wait_of(build, bt_build_add(&build->bld, (cn_slice){base, len}, value, value_is_lob), wait);
     }
-    // A full block goes to the builder first, so a wait there leaves this row to the call made again.
+    // A full block goes to the builder first, so after a wait there this row is left to the repeated call.
     if (block_of(build)->n_rows == FMT_BLOCK_ROWS_MAX || value.len > VALUE_ROOM - build->used)
         CN_TRY(block_flush(build, wait));
     return block_row(build, rest, value, value_is_lob);
@@ -296,7 +306,7 @@ cn_status store_tree_build_add(struct store_tree_build *builder, struct sch_wait
     memcpy(row, value.ptr, extra);
     if (!fmt_lob_encode(&build->lob.loc.lob, &out)) return CN_ERR_ARGUMENT;
     const cn_status status = row_add(build, wait, key, (cn_slice){row, (uint64_t)(out.p - row)}, true);
-    // The copy is kept for the call made again after a wait, and belongs to the tree once the row is in.
+    // The copy is kept for the call that is repeated after a wait, and belongs to the tree once the row is in.
     if (status != CN_WAIT) build->lob = (struct store_dict_lob){0};
     return status;
 }
@@ -317,7 +327,6 @@ cn_status store_tree_build_end(struct store_tree_build *builder, struct sch_wait
     return CN_OK;
 }
 
-// cppcheck-suppress constParameterCallback ; the txn_publish_set callback signature
 static cn_status publish_tree(void *ctx, uint64_t nth, uint16_t *tag, uint64_t *graph, uint64_t *index,
                               struct fmt_tree_ref *ref)
 {
@@ -335,7 +344,7 @@ cn_status store_tree_publish(struct txn *txn, const struct store_tree_ref *refs,
     txn_tree_fn *tree_fn = nullptr;
     void *tree_ctx = nullptr;
     txn_publish_get(txn, &owner, &n_trees, &tree_fn, &tree_ctx);
-    // Only trees this transaction built are published, under its owner.
+    // Only trees that this transaction built are published, under its owner.
     if (n == 0 || refs == nullptr || owner == 0) return CN_ERR_ARGUMENT;
     return txn_publish_set(txn, owner, n, publish_tree, (void *)refs);
 }

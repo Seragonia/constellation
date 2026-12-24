@@ -1,5 +1,5 @@
-/* Drain, trim and purge (05-tree.md): background steps that fold committed delta versions into base trees, delete from
- * the delta what the base now covers, and free what no snapshot of a dropped graph instance can reach. */
+/* Drain, trim, purge (05-tree.md): steps that move delta versions of committed deltas into base trees, delete from
+ * delta what base now includes, and free what no snapshot of a dropped graph instance or index can reach. */
 #include <string.h>
 
 #include "store_internal.h"
@@ -11,16 +11,16 @@ enum : uint32_t {
     IN_LEAVES_MAX = 256,
     SKIP_MAX = 16,
     PROBE_MAX = 64,
-    /* bt_splice's room: half an inner page past its 32-byte head; a cell costs 28 fixed bytes and a 3-byte slot. */
-    SPLICE_ROOM = BT_SPLICE_ROOM,
+    /* 28 fixed bytes for a cell plus a 3-byte slot. */
     CELL_FIXED = 31,
-    /* A KS_DRAIN key before its range start: its tag, then the tree's tag, graph and index. */
+    /* The part of a KS_DRAIN key before the start of its range: its own tag, then the tag, graph and index of the
+     * tree. */
     DRAIN_HEAD = 20,
     MIB4 = 4u << 20,
 };
 
 enum : uint8_t { KIND_NONE, KIND_DRAIN, KIND_TRIM, KIND_PURGE };
-/* Trim's phases come first: a drain step trims before it drains. */
+/* The phases of trim come first, because a drain step trims before it drains. */
 enum : uint8_t { T_FIND, T_EDIT, D_BEGIN, D_SCAN, D_FREEZE, D_FOLD, D_END, D_SPLICE, D_RECLAIM };
 enum : uint8_t { U_DELTA, U_TREE };
 enum : uint8_t { G_TREE, G_ROWS, G_INSTANCE };
@@ -28,7 +28,7 @@ enum : uint8_t { GATE_CLEAR, GATE_WAIT, GATE_FULL };
 
 cn_status store_drain_test_fail = CN_OK;
 
-/* A row as the delta holds it: a logical key and the value without its flag byte. */
+/* A row as the delta holds it: a logical key, and the value without its flag byte. */
 struct row {
     uint16_t key_len, val_len;
     bool lob;
@@ -49,7 +49,7 @@ struct skip {
     uint64_t graph, index;
 };
 
-/* A step's working state, in the first slab of the task's grant while the step runs. */
+/* The working state of a step, in the first slab of the task's grant while the step runs. */
 struct work {
     struct store *store;
     const struct txn_env *env;
@@ -63,6 +63,7 @@ struct work {
     uint64_t cached_writer;
     struct txn_status cached;
     uint8_t phase;
+    bool undecided; /* index purge: a catalog version's writer has not ended */
     bool claimed, folded_any, out_pending, out_copy, lob_open, bld_open, has_base, packed, sum;
     bool b_has, b_eof, b_next, d_has, d_eof, rest, last_child, starts_parent, empty_tree, range_end, resume_set;
     uint32_t slot;
@@ -92,7 +93,7 @@ struct work {
     struct fmt_summary *out_sums;
     uint8_t *out_vals;
     uint32_t out_used;
-    /* Deletions: each candidate is its length u16, its leaf u64 and its delta key, in the list slab. */
+    /* Deletions: each candidate is its length as u16, its leaf as u64 and its delta key, in the list slab. */
     uint8_t *list;
     uint32_t list_used, list_done;
     struct row brow, out;
@@ -107,13 +108,15 @@ struct work {
 };
 static_assert(sizeof(struct work) <= MEM_SLAB_BYTES);
 
-/* The task between steps: the drain sweep's position, the trim row and the purge's instance in progress. */
+/* The task between steps: the position of the drain sweep, the trim row, and the instance that the purge is working
+ * on. */
 struct task {
     struct work *w;
     const struct run_ctx *ctx;
     mem_slab slabs[4];
     uint8_t n_slabs, kind, n_skip, action, p_stage;
     bool pass_folded, pass_busy, trimming, del_set, purging, dropped_in_delta;
+    bool by_index; /* the pass is past the instances: purge_inst, p_tag and p_index are its place in KS_TREEDIR */
     uint16_t pos_len, ta_len, del_len, t_tag, p_tag;
     uint64_t t_graph, t_index, purge_next, purge_inst, p_index;
     struct skip skip[SKIP_MAX];
@@ -122,13 +125,6 @@ struct task {
     uint8_t del[STORE_DKEY_MAX];
 };
 static_assert(sizeof(struct task) <= STORE_MAINT_BYTES && alignof(struct task) <= 8);
-
-static uint64_t rd64(const uint8_t *src)
-{
-    uint64_t val = 0;
-    for (uint32_t i = 0; i < 8; i++) val = val << 8 | src[i];
-    return val;
-}
 
 static uint16_t rd16(const uint8_t *src)
 {
@@ -141,15 +137,7 @@ static void key_set(struct store_key *key, cn_slice bytes)
     key->len = (uint16_t)bytes.len;
 }
 
-static void key_tree(struct store_key *key, uint16_t tag, uint64_t graph, uint64_t index)
-{
-    store_key_tag(key, tag);
-    const uint32_t plen = store_base_prefix(tag);
-    if (plen >= 10) store_key_u64(key, graph);
-    if (plen == 18) store_key_u64(key, index);
-}
-
-/* The prefix's successor as a big-endian number of its length: every key with the prefix sorts below it. */
+/* The successor of the prefix as a big-endian number of the same length: every key with the prefix sorts below it. */
 static void key_succ(struct store_key *key)
 {
     for (uint32_t i = key->len; i-- > 0;)
@@ -169,7 +157,7 @@ static bool has_prefix(cn_slice key, const struct store_key *prefix)
     return key.len >= prefix->len && memcmp(key.ptr, prefix->b, prefix->len) == 0;
 }
 
-/* The base tree a delta key belongs to; false for a keyspace with no base trees. */
+/* The base tree to which a delta key belongs; false for a keyspace with no base trees. */
 static bool tree_of(cn_slice key, uint16_t *tag, uint64_t *graph, uint64_t *index)
 {
     if (key.len < 2) return false;
@@ -178,8 +166,8 @@ static bool tree_of(cn_slice key, uint16_t *tag, uint64_t *graph, uint64_t *inde
     if (info == nullptr || info->ks_class == FMT_KS_CLASS_M) return false;
     const uint32_t plen = store_base_prefix(*tag);
     if (key.len < plen) return false;
-    *graph = plen >= 10 ? rd64(key.ptr + 2) : 0;
-    *index = plen == 18 ? rd64(key.ptr + 10) : 0;
+    *graph = plen >= 10 ? base_be64(key.ptr + 2) : 0;
+    *index = plen == 18 ? base_be64(key.ptr + 10) : 0;
     return true;
 }
 
@@ -188,7 +176,7 @@ static struct task *task_of(struct store_maint *maint)
     return (struct task *)(void *)maint->opaque;
 }
 
-/* The class bit of a value tag, for a summary's type_mask. */
+/* The class bit of a value tag, for the type_mask of a summary. */
 static uint16_t value_class(uint8_t tag)
 {
     switch (tag) {
@@ -233,7 +221,6 @@ static cn_status head_write(struct val_sink *sink, const uint8_t *bytes, uint32_
 cn_status store_row_summary(const struct txn_env *env, const struct fmt_value_ref *ref, struct fmt_summary *out)
 {
     val_ref value = {.tag = FMT_TAG_LOB_REF};
-    // cppcheck-suppress variableScope ; value borrows from enc after the if
     uint8_t enc[STORE_DVAL_MAX];
     if (ref->tag == FMT_TAG_LOB_REF) {
         lob_loc loc = {0};
@@ -263,7 +250,7 @@ cn_status store_row_summary(const struct txn_env *env, const struct fmt_value_re
     return CN_OK;
 }
 
-/* ---- the step's memory, transaction and claim ---- */
+/* ---- the step's memory, transaction, and claim ---- */
 
 static cn_status work_open(struct task *task, struct store *store, const struct run_ctx *ctx, uint8_t kind)
 {
@@ -338,7 +325,7 @@ static void ro_end(struct work *work)
     work->ro = nullptr;
 }
 
-/* A read-only transaction on the current view, whose delta is the live one. */
+/* Begins a read-only transaction on the current view, whose delta is the live one. */
 static cn_status begin_current(struct work *work, struct sch_wait_desc *wait)
 {
     for (;;) {
@@ -350,11 +337,15 @@ static cn_status begin_current(struct work *work, struct sch_wait_desc *wait)
         sch_gate_release(work->env->gate);
         if (!frozen) return CN_OK;
         ro_end(work);
+        // A halt in a rebuild's installation leaves a frozen view current.
+        struct buf_file_stats file;
+        buf_file_stats(work->env->pool, sm_slot(work->env->sm), &file);
+        CN_TRY(file.halted);
     }
 }
 
-/* Drain step 1: under the exclusive gate the current view freezes where it stands, and M is read. The transaction must
- * stand on the view being frozen, so one that a freeze passed meanwhile begins again. */
+/* Drain step 1: under the exclusive gate, the current view freezes where it stands and M is read. The transaction must
+ * stand on the view being frozen, so one that another freeze has passed meanwhile begins again. */
 static cn_status freeze(struct work *work, struct sch_wait_desc *wait)
 {
     for (;;) {
@@ -363,8 +354,8 @@ static cn_status freeze(struct work *work, struct sch_wait_desc *wait)
         if (!txn_view(work->ro)->frozen) {
             const uint8_t slot = sm_slot(work->env->sm);
             buf_epoch_advance(work->env->pool, slot);
-            // M first: a transaction that begins on the new view, read-only ones included, has a snapshot at or above
-            // it, whatever commits publish between the two holds.
+            // M is read first. A transaction that begins on the new view, including a read-only one, then has a
+            // snapshot at or above it, whatever commits publish between the two holds.
             work->horizon = txn_merge_horizon(work->store->mgr);
             txn_view_publish(work->store->mgr, buf_epoch(work->env->pool, slot));
             work->view = txn_view(work->ro);
@@ -395,7 +386,8 @@ static cn_status foldable(struct work *work, uint64_t writer, uint64_t horizon, 
     return CN_OK;
 }
 
-/* The first meta entry at or above key, copied; *found false past the end or when it lacks key's first prefix bytes. */
+/* The first meta entry at or above key, copied; *found is false past the end or when it lacks the first prefix bytes of
+ * key. */
 static cn_status meta_seek(struct work *work, const bt_tree *meta, cn_slice key, uint32_t prefix, struct store_key *out,
                            uint8_t *val, uint32_t cap, uint32_t *len, bool *found)
 {
@@ -440,7 +432,7 @@ static void tree_set(struct work *work, uint16_t tag, uint64_t graph, uint64_t i
     work->sum = work->info->merge_sum;
 }
 
-/* The tree's KS_TREEDIR reference in meta, or an empty one of its keyspace's shape. */
+/* The KS_TREEDIR reference of the tree in meta, or an empty one with the shape of its keyspace. */
 static cn_status tree_ref(struct work *work, const bt_tree *meta, struct fmt_tree_ref *ref, bool *found)
 {
     struct store_key dir;
@@ -455,8 +447,10 @@ static cn_status tree_ref(struct work *work, const bt_tree *meta, struct fmt_tre
         ref->key_cols = work->info->key_cols;
     }
     if (!*found) return CN_OK;
+    struct fmt_tree_ref row;
     base_cursor cur = {val, val + len};
-    if (!fmt_tree_ref_decode(&cur, ref) || cur.p != cur.end) return CN_ERR_CORRUPT_PAGE;
+    if (!fmt_tree_ref_decode(&cur, &row) || cur.p != cur.end) return CN_ERR_CORRUPT_PAGE;
+    if (row.root.page_id != 0) *ref = row;
     return CN_OK;
 }
 
@@ -473,7 +467,7 @@ static cn_status flush_if(struct work *work)
     return bt_meta_flush_frees(work->env->meta, work->env->sm, &work->edit);
 }
 
-/* One free into the pending buffer, flushed first when it could not take it. */
+/* Puts one free into the pending buffer, which is flushed first when it could not take it. */
 static cn_status free_one(struct work *work, const fmt_pref *page, const struct fmt_lob *lob)
 {
     if (sm_pending_count(&work->edit) + 1 >= SM_PENDING_MAX)
@@ -494,7 +488,7 @@ static cn_status edit_begin(struct work *work, uint32_t pages, struct sch_wait_d
     return status;
 }
 
-/* The last flush, then the reservation and the edit end; a failure after the first change halts writes. */
+/* The last flush, then the reservation and the edit end. A failure after the first change halts writes. */
 static cn_status edit_end(struct work *work, cn_status status)
 {
     if (status == CN_OK || status == CN_MISS) {
@@ -513,7 +507,7 @@ static cn_status meta_put(struct work *work, cn_slice key, cn_slice val)
     CN_TRY(flush_if(work));
     bt_tree *meta = &work->env->meta->tree;
     cn_status status = bt_put(work->env->pool, work->env->sm, &work->edit, meta, key, val, BT_PUT_UPSERT, nullptr);
-    // A read error inside an edit is retried once: a write changes its entry only at its end.
+    // A read error inside an edit is retried once, because a write changes its entry only at its end.
     if (status == CN_ERR_IO)
         status = bt_put(work->env->pool, work->env->sm, &work->edit, meta, key, val, BT_PUT_UPSERT, nullptr);
     return status;
@@ -528,7 +522,7 @@ static cn_status meta_del(struct work *work, cn_slice key)
     return status == CN_EOF ? CN_OK : status;
 }
 
-/* KS_TREEDIR of the tree in work->base, or no row once it is empty. */
+/* Writes the KS_TREEDIR row of the tree in work->base, or removes it once the tree is empty. */
 static cn_status treedir_write(struct work *work)
 {
     struct store_key dir;
@@ -552,7 +546,7 @@ static void drain_key(struct store_key *key, uint16_t tag, uint64_t graph, uint6
     store_key_bytes(key, start);
 }
 
-/* ---- deletions: trim, and the purge's delta ranges ---- */
+/* ---- deletions: trim, and the delta ranges of the purge ---- */
 
 static void bytes_reverse(uint8_t *p, uint32_t n)
 {
@@ -563,7 +557,7 @@ static void bytes_reverse(uint8_t *p, uint32_t n)
     }
 }
 
-/* The list's record at off moves behind the records after it. */
+/* The record at off in the list moves behind the records after it. */
 static void rec_to_end(struct work *work, uint32_t off)
 {
     const uint32_t size = 10 + (uint32_t)(work->list[off] << 8 | work->list[off + 1]), all = work->list_used - off;
@@ -572,10 +566,10 @@ static void rec_to_end(struct work *work, uint32_t off)
     bytes_reverse(work->list + off, all);
 }
 
-/* Up to 64 leaves of [lo, hi) from the task's position: the entries a trim may remove (aborted, or committed at or
- * below the horizon), or every entry for a purge. The position moves only once their edits are done. A reader of the
- * live delta takes a key's newest visible version, so a key's newest committed candidate is deleted after its older
- * ones; a step that stops inside the key keeps it, and the next step starts at it. */
+/* Reads up to 64 leaves of [lo, hi) from the position of the task: the entries that a trim may remove (aborted, or
+ * committed at or below the horizon), or every entry for a purge. The position moves only once their edits are done. A
+ * reader of the live delta takes the newest visible version of a key, so the newest committed candidate of a key is
+ * deleted after its older ones. A step that stops inside the key keeps it, and the next step starts at it. */
 static cn_status delete_read(struct task *task, bool trim)
 {
     struct work *work = task->w;
@@ -672,8 +666,8 @@ static cn_slice cand_key(const struct work *work, uint32_t off, uint64_t *leaf)
     return (cn_slice){rec + 10, (size_t)(rec[0] << 8 | rec[1])};
 }
 
-/* The candidates in edits as large as the reservation bound allows, each delete under its key guard, then a
- * rebalance on each touched leaf; the edit that ends a range also deletes final, when given. */
+/* Deletes the candidates in edits as large as the reservation bound allows, each delete under its key guard, then
+ * rebalances each touched leaf. The edit that ends a range also deletes final, when given. */
 static cn_status delete_edits(struct work *work, cn_slice final, struct sch_wait_desc *wait)
 {
     const uint32_t op_d = bt_op_pages(work->live, work->env->sm), flush = flush_pages(work),
@@ -684,7 +678,7 @@ static cn_status delete_edits(struct work *work, cn_slice final, struct sch_wait
         const bool last = work->range_end && final.len != 0;
         if (work->list_done == work->list_used && !last) return CN_OK;
         CN_TRY(edit_begin(work, per_edit * 2 * (op_d + flush) + op_m + 3 * flush, wait));
-        // Readers of the current view re-seek when this moves.
+        // Readers of the current view seek again when this moves.
         atomic_fetch_add_explicit(work->env->fold_gen, 1, memory_order_release);
         cn_status status = CN_OK;
         const uint32_t first = work->list_done;
@@ -747,8 +741,8 @@ static cn_status delete_edits(struct work *work, cn_slice final, struct sch_wait
     }
 }
 
-/* No other writer can commit between the merge snapshot and this cut. Leave later
- * statements of the rebuilding transaction above the replacement base. */
+/* No other writer can commit between the merge snapshot and this cut. Leave later statements of the rebuilding
+ * transaction above the replacement base. */
 cn_status store_rebuild_trim(struct txn *txn)
 {
     const struct txn_rebuild *r = txn_rebuild_get(txn);
@@ -767,7 +761,7 @@ cn_status store_rebuild_trim(struct txn *txn)
         if (status == CN_OK) status = edit_end(w, free_one(w, nullptr, &r->lobs[i]));
     }
     for (uint32_t i = 0; status == CN_OK && i < r->n_trees; i++) {
-        key_tree(&w->lo, r->trees[i].tag, r->trees[i].graph, r->trees[i].index);
+        store_key_prefix(&w->lo, r->trees[i].tag, r->trees[i].graph, r->trees[i].index);
         if (r->prop) store_key_u64(&w->lo, r->prop);
         w->hi = w->lo;
         key_succ(&w->hi);
@@ -784,8 +778,8 @@ cn_status store_rebuild_trim(struct txn *txn)
 
 /* ---- trim ---- */
 
-/* The first KS_DRAIN row of the current meta whose tree the step can claim becomes the task's trim row; CN_EOF when
- * there is none, CN_ERR_BUSY when other steps hold every tree of the first 64. */
+/* The first KS_DRAIN row of the current meta whose tree the step can claim becomes the trim row of the task. CN_EOF
+ * when there is none, CN_ERR_BUSY when other steps hold every tree of the first 64. */
 static cn_status first_row(struct task *task)
 {
     struct work *work = task->w;
@@ -799,7 +793,7 @@ static cn_status first_row(struct task *task)
             meta_seek(work, txn_view(work->ro)->meta, store_key_slice(&from), 2, &got, val, sizeof val, &len, &found));
         if (!found) return probe == 0 ? CN_EOF : CN_ERR_BUSY;
         if (got.len < DRAIN_HEAD || fmt_keyspace(rd16(got.b + 2)) == nullptr) return CN_ERR_CORRUPT_PAGE;
-        tree_set(work, rd16(got.b + 2), rd64(got.b + 4), rd64(got.b + 12));
+        tree_set(work, rd16(got.b + 2), base_be64(got.b + 4), base_be64(got.b + 12));
         if (claim_take(work)) {
             task->t_tag = work->tag;
             task->t_graph = work->graph;
@@ -816,7 +810,7 @@ static cn_status first_row(struct task *task)
     return CN_ERR_BUSY;
 }
 
-/* The task's trim row, read again each step: [lo, hi) and the horizon; *found false once it is gone. */
+/* The trim row of the task, read again at each step: [lo, hi) and the horizon; *found is false once it is gone. */
 static cn_status trim_row(struct task *task, bool *found)
 {
     struct work *work = task->w;
@@ -831,7 +825,7 @@ static cn_status trim_row(struct task *task, bool *found)
     base_cursor cur = {val, val + len};
     if (!fmt_drain_row_decode(&cur, &row) || cur.p != cur.end) return CN_ERR_CORRUPT_PAGE;
     work->horizon = row.horizon;
-    key_tree(&work->lo, work->tag, work->graph, work->index);
+    store_key_prefix(&work->lo, work->tag, work->graph, work->index);
     work->hi = work->lo;
     if (row.range_end.len == 0)
         key_succ(&work->hi);
@@ -887,14 +881,14 @@ static bool below_upper(const struct work *work, cn_slice logical, cn_slice uppe
     return store_key_cmp((cn_slice){bkey, base_key(work, logical, bkey)}, upper) < 0;
 }
 
-/* The key of the entry cur stands on: a slotted entry's, or a packed block's first row's key columns. */
+/* The key of the entry at which cur stands: that of a slotted entry, or the key columns of the first row of a packed
+ * block. */
 static cn_status entry_key(struct work *work, bt_cursor *cur, uint8_t *out, uint32_t *len)
 {
     if (work->packed) {
         CN_TRY(bt_block(cur, &work->in));
-        *len = 0;
-        for (uint32_t col = 0; col < work->in.key_cols; col++)
-            for (uint32_t i = 0; i < 8; i++) out[(*len)++] = (uint8_t)(work->in.columns[col][0] >> (56 - 8 * i));
+        *len = work->in.key_cols * 8u;
+        for (uint32_t col = 0; col < work->in.key_cols; col++) base_put_be64(out + 8 * col, work->in.columns[col][0]);
         return CN_OK;
     }
     cn_slice key, val;
@@ -905,12 +899,12 @@ static cn_status entry_key(struct work *work, bt_cursor *cur, uint8_t *out, uint
     return CN_OK;
 }
 
-/* The base row the base cursor stands on, as a logical key and the value form the delta holds. */
+/* Decodes the base row at which the base cursor stands, as a logical key and in the value form that the delta holds. */
 static cn_status in_decode(struct work *work)
 {
     struct row *row = &work->brow;
     struct store_key prefix;
-    key_tree(&prefix, work->tag, work->graph, work->index);
+    store_key_prefix(&prefix, work->tag, work->graph, work->index);
     memcpy(row->key, prefix.b, prefix.len);
     uint32_t key_len = prefix.len, val_len = 0;
     row->lob = false;
@@ -935,7 +929,7 @@ static cn_status in_decode(struct work *work)
             row->key[key_len++] = (uint8_t)(blk->columns[col][idx] >> (8 * (width - 1 - i)));
     }
     for (uint32_t col = blk->key_cols; col < blk->arity; col++, val_len += 8)
-        for (uint32_t i = 0; i < 8; i++) row->val[val_len + i] = (uint8_t)(blk->columns[col][idx] >> (8 * i));
+        base_put_le64(row->val + val_len, blk->columns[col][idx]);
     if (blk->has_value) {
         const struct fmt_value_ref *val = &blk->values[idx];
         row->lob = val->tag == FMT_TAG_LOB_REF;
@@ -945,7 +939,8 @@ static cn_status in_decode(struct work *work)
             memcpy(row->val + val_len, val->body.ptr, val->body.len);
             val_len += (uint32_t)val->body.len;
         } else if (val->tag == FMT_TAG_INTEGER || val->tag == FMT_TAG_FLOAT) {
-            for (uint32_t i = 0; i < 8; i++) row->val[val_len++] = (uint8_t)(val->scalar >> (8 * i));
+            base_put_le64(row->val + val_len, val->scalar);
+            val_len += 8;
         }
     }
     row->key_len = (uint16_t)key_len;
@@ -953,7 +948,7 @@ static cn_status in_decode(struct work *work)
     return CN_OK;
 }
 
-/* The base cursor moved to a new entry: its first row, and whether it opens the next leaf. */
+/* The base cursor has moved to a new entry: takes its first row, and whether it opens the next leaf. */
 static cn_status in_take(struct work *work, cn_status status)
 {
     work->b_has = work->b_next = false;
@@ -978,7 +973,7 @@ static cn_status in_next(struct work *work)
     return in_take(work, bt_next(&work->bc));
 }
 
-/* Enters the leaf the base cursor stands on: its span, its place in the step, and its longest key. */
+/* Enters the leaf in which the base cursor stands: its span, its place in the step, and its longest key. */
 static cn_status leaf_enter(struct work *work)
 {
     cn_slice upper;
@@ -1059,7 +1054,7 @@ static cn_status locate(struct work *work, cn_slice key)
     return bt_seek(&work->bc, pool, map, &work->base, (cn_slice){first, first_len}, BT_GE);
 }
 
-/* The delta cursor's entry as the next group, or the end of the tree's range. */
+/* Takes the entry of the delta cursor as the next group, or notes the end of the tree's range. */
 static cn_status delta_take(struct work *work, cn_status status)
 {
     work->d_has = false;
@@ -1075,7 +1070,7 @@ static cn_status delta_take(struct work *work, cn_status status)
     CN_TRY(bt_entry(&work->dc, &key, &val, &lob));
     if (!store_suffix_split(key, &logical, &writer, &stmt)) return CN_ERR_CORRUPT_PAGE;
     struct store_key prefix;
-    key_tree(&prefix, work->tag, work->graph, work->index);
+    store_key_prefix(&prefix, work->tag, work->graph, work->index);
     if (!has_prefix(logical, &prefix)) {
         work->d_eof = true;
         return CN_OK;
@@ -1111,7 +1106,7 @@ static cn_status wait_of(const struct work *work, cn_status status, struct sch_w
     return status;
 }
 
-/* The gathered packed rows to the builder; the block stays until it is taken whole. */
+/* Gives the gathered packed rows to the builder. The block stays until it is taken whole. */
 static cn_status block_flush(struct work *work, struct sch_wait_desc *wait)
 {
     struct fmt_block *block = work->out_block;
@@ -1125,7 +1120,7 @@ static cn_status block_flush(struct work *work, struct sch_wait_desc *wait)
     return cells_take(work);
 }
 
-/* One row into the packed block: its key columns, then its other columns and value. */
+/* Puts one row into the packed block: its key columns, then its other columns and value. */
 static cn_status block_row(struct work *work, const struct row *row)
 {
     struct fmt_block *block = work->out_block;
@@ -1139,17 +1134,14 @@ static cn_status block_row(struct work *work, const struct row *row)
         block->columns[col][idx] = val;
         pos += width;
     }
-    // A keyspace without a value holds a null in the delta, since a log PUT carries at least one byte: the base
-    // row has none.
+    // A keyspace without a value holds a null in the delta, because a log PUT carries at least one byte. The base row
+    // has none.
     const bool null_only = !work->info->has_value && row->val_len == extra + 1 && row->val[extra] == FMT_TAG_NULL;
     const uint32_t val_len = null_only ? extra : row->val_len;
     if (pos != row->key_len || val_len < extra || (work->info->has_value ? val_len == extra : val_len != extra))
         return CN_ERR_CORRUPT_PAGE;
-    for (uint32_t col = work->info->key_cols; col < work->info->arity; col++) {
-        uint64_t val = 0;
-        val |= base_le64(row->val + (col - work->info->key_cols) * 8);
-        block->columns[col][idx] = val;
-    }
+    for (uint32_t col = work->info->key_cols; col < work->info->arity; col++)
+        block->columns[col][idx] = base_le64(row->val + (col - work->info->key_cols) * 8);
     if (work->info->has_value) {
         uint8_t *bytes = work->out_vals + work->out_used;
         const uint32_t len = row->val_len - extra;
@@ -1162,7 +1154,7 @@ static cn_status block_row(struct work *work, const struct row *row)
     return CN_OK;
 }
 
-/* The large value of a folded delta version, copied page by page into new pages of the step's owner. */
+/* Copies the large value of a folded delta version page by page into new pages of the step's owner. */
 static cn_status lob_copy(struct work *work, struct sch_wait_desc *wait)
 {
     struct row *row = &work->out;
@@ -1208,7 +1200,7 @@ static cn_status lob_copy(struct work *work, struct sch_wait_desc *wait)
     return CN_OK;
 }
 
-/* work->out to the builder; out_pending stays set until it is taken, so a step that waits gives it again. */
+/* Gives work->out to the builder. out_pending stays set until it is taken, so a step that waits gives it again. */
 static cn_status emit(struct work *work, struct sch_wait_desc *wait)
 {
     struct row *row = &work->out;
@@ -1231,9 +1223,9 @@ static cn_status emit(struct work *work, struct sch_wait_desc *wait)
     return CN_OK;
 }
 
-/* Pages of the splice edit: the splice twice over, or a new root and one operation; the KS_TREEDIR and KS_DRAIN writes
- * and the publication, one operation each; a flush before each of the four and two at the end; and the flushes of the
- * frees, 79 per flush. */
+/* The pages of the splice edit. They cover the splice twice over, or a new root and one operation, and the KS_TREEDIR
+ * write, the KS_DRAIN write and the publication, one operation each. They also cover a flush before each of the four
+ * and two at the end, and the flushes of the frees, 79 per flush. */
 static uint32_t splice_pages(const struct work *work, uint32_t n_in, uint32_t n_lobs, uint32_t margin)
 {
     const uint32_t op_b = bt_op_pages(&work->base, work->env->sm) + margin,
@@ -1254,17 +1246,17 @@ static uint32_t pending_leaves(const struct work *work)
     return rows == 0 ? 0 : 1 + (rows * row + work->out_used + head + half - 1) / half;
 }
 
-/* Whether the step may take one more item: after it, a stop that copies the rest of the input leaf into two more
- * leaves still keeps every bound. The leaves the waiting packed rows may seal count as taken; when they do not fit,
- * the rows go to the builder first. */
+/* Whether the step may take one more item: after it, a stop that copies the rest of the input leaf into two more leaves
+ * still keeps every bound. The leaves that the waiting packed rows may seal count as taken. When they do not fit, the
+ * rows go to the builder first. */
 static cn_status room(struct work *work, struct sch_wait_desc *wait, bool *allowed)
 {
     const uint32_t cell_max = CELL_FIXED + work->key_hi + (work->info->summary != 0 ? FMT_INNER_SUMMARY_MAX : 0);
     const uint32_t pending = pending_leaves(work);
-    bool fits = work->cell_bytes + (pending + 3) * cell_max <= SPLICE_ROOM && work->n_cells + pending + 3 <= OUT_MAX;
+    bool fits = work->cell_bytes + (pending + 3) * cell_max <= BT_SPLICE_ROOM && work->n_cells + pending + 3 <= OUT_MAX;
     if (!fits && pending != 0) {
         CN_TRY(block_flush(work, wait));
-        fits = work->cell_bytes + 3 * cell_max <= SPLICE_ROOM && work->n_cells + 3 <= OUT_MAX;
+        fits = work->cell_bytes + 3 * cell_max <= BT_SPLICE_ROOM && work->n_cells + 3 <= OUT_MAX;
     }
     *allowed = fits && work->lob_pages < LOB_PAGES_MAX && work->n_lobs < work->lob_max &&
                splice_pages(work, work->n_in + 1, work->n_lobs + 1, 2) <= SM_RESERVE_MAX;
@@ -1274,25 +1266,21 @@ static cn_status room(struct work *work, struct sch_wait_desc *wait, bool *allow
 static cn_status sum_of(const struct row *row, int64_t *sum, uint64_t *folded)
 {
     if (row->lob || row->val_len != 17 || row->val[0] != FMT_TAG_MERGE_SUM) return CN_ERR_CORRUPT_PAGE;
-    base_cursor cur = {row->val + 1, row->val + 17};
-    uint64_t total = 0;
-    if (!base_rd_u64le(&cur, &total) || !base_rd_u64le(&cur, folded)) return CN_ERR_CORRUPT_PAGE;
-    *sum = (int64_t)total;
+    *sum = (int64_t)base_le64(row->val + 1);
+    *folded = base_le64(row->val + 9);
     return CN_OK;
 }
 
 static void sum_row(struct row *row, int64_t sum, uint64_t folded)
 {
     row->val[0] = FMT_TAG_MERGE_SUM;
-    for (uint32_t i = 0; i < 8; i++) {
-        row->val[1 + i] = (uint8_t)((uint64_t)sum >> (8 * i));
-        row->val[9 + i] = (uint8_t)(folded >> (8 * i));
-    }
+    base_put_le64(row->val + 1, (uint64_t)sum);
+    base_put_le64(row->val + 9, folded);
     row->val_len = 17;
     row->lob = false;
 }
 
-/* A base row the step replaces or deletes gives its large value to the splice edit. */
+/* A base row that the step replaces or deletes gives its large value to the splice edit. */
 static cn_status list_lob(struct work *work, const struct row *row)
 {
     if (!row->lob) return CN_OK;
@@ -1303,7 +1291,7 @@ static cn_status list_lob(struct work *work, const struct row *row)
     return CN_OK;
 }
 
-/* One logical key: its delta group folded at M over its base row, the result in work->out when a row remains. */
+/* One logical key: its delta group folded at M over its base row, with the result in work->out when a row remains. */
 static cn_status item(struct work *work, bool base_part, bool delta_part)
 {
     struct row *out = &work->out;
@@ -1330,9 +1318,8 @@ static cn_status item(struct work *work, bool base_part, bool delta_part)
         CN_TRY(foldable(work, writer, work->horizon, &yes, &csn));
         if (yes && work->sum) {
             if (copy[0] != FMT_DELTA_INCREMENT || len != 9 || lob) return CN_ERR_CORRUPT_PAGE;
-            int64_t add = 0;
-            for (uint32_t i = 0; i < 8; i++) add |= (int64_t)((uint64_t)copy[1 + i] << (8 * i));
-            // Increments at or below the base's folded csn are in its sum already.
+            const int64_t add = (int64_t)base_le64(copy + 1);
+            // Increments at or below the folded csn of the base are already in its sum.
             if (csn > base_folded && ckd_add(&sum, sum, add)) return CN_ERR_CORRUPT_PAGE;
             folded = true;
         } else if (yes && !chosen) {
@@ -1372,9 +1359,10 @@ static bool skipped(const struct task *task, uint16_t tag, uint64_t graph, uint6
     return false;
 }
 
-/* From the sweep's position, at most 64 delta leaves: the first version committed at or below the horizon of a tree
- * the step can claim. Claimed before the freeze, so a purge that freed the tree meanwhile shows in the frozen meta. It
- * sets the tree and its range start a, the shortest key above the delta key before it. */
+/* Reads at most 64 delta leaves from the position of the sweep, to find the first version committed at or below the
+ * horizon in a tree that the step can claim. The tree is claimed before the freeze, so a purge that freed it meanwhile
+ * shows in the frozen meta. This sets the tree and the start of its range, a, which is the shortest key above the delta
+ * key before it. */
 static cn_status scan(struct task *task, bool *found, bool *at_end)
 {
     struct work *work = task->w;
@@ -1422,7 +1410,7 @@ static cn_status scan(struct task *task, bool *found, bool *at_end)
         }
         if (skip || yes) {
             struct store_key next;
-            key_tree(&next, tag, graph, index);
+            store_key_prefix(&next, tag, graph, index);
             key_succ(&next);
             key_set(&work->last, logical);
             status = bt_seek(&work->dc, work->env->pool, work->env->sm, work->live, store_key_slice(&next), BT_GE);
@@ -1473,7 +1461,8 @@ static cn_status prep(struct work *work)
     return leaf_enter(work);
 }
 
-/* The range end b: the shortest key above the last one taken and at or below the next one the step leaves. */
+/* The end of the range, b: the shortest key above the last one taken and at or below the next one that the step
+ * leaves. */
 static void set_b(struct work *work, bool base_next, bool delta_next)
 {
     cn_slice next = {0};
@@ -1492,8 +1481,8 @@ static void set_b(struct work *work, bool base_next, bool delta_next)
         work->b.len = 0;
 }
 
-/* Items until the step stops: inside a leaf when a bound would break, or at a leaf's end at its parent's end, after
- * 256 leaves, or before a leaf with no delta key. */
+/* Takes items until the step stops: inside a leaf when a bound would break, or at the end of a leaf when that is also
+ * the end of its parent, after 256 leaves, or before a leaf with no delta key. */
 static cn_status fold(struct work *work, struct sch_wait_desc *wait)
 {
     for (;;) {
@@ -1546,7 +1535,7 @@ static cn_status fold(struct work *work, struct sch_wait_desc *wait)
 /* Step 3: the new leaves replace the input leaves in their parent, or become the tree. */
 static cn_status splice(struct work *work)
 {
-    // The tree must still be the one the step read: no other step holds it, but a bulk build may publish one.
+    // The tree must still be the one that the step read. No other step holds it, but a bulk build may publish one.
     struct fmt_tree_ref now;
     bool found = false;
     CN_TRY(tree_ref(work, &work->env->meta->tree, &now, &found));
@@ -1587,8 +1576,8 @@ static cn_status splice(struct work *work)
     return bt_meta_publish(work->env->meta, work->env->sm, &work->edit, work->owner);
 }
 
-/* Ends a step before its edit: the builder and the large-value writer stop, and the owner's staged pages are
- * reclaimed. A corrupt page stops drains of that tree for the task's life. */
+/* Ends a step before its edit: the builder and the large-value writer stop, and the staged pages of the owner are
+ * reclaimed. A corrupt page stops drains of that tree for the life of the task. */
 static void abandon(struct task *task, cn_status status)
 {
     struct work *work = task->w;
@@ -1658,7 +1647,7 @@ static cn_status drain_run(struct task *task, struct sch_wait_desc *wait)
                 abandon(task, CN_OK);
                 pos_set(task);
             } else {
-                // Emptying the level-1 root empties the tree; bt_splice removes an emptied level-1 parent below the
+                // Emptying the level-1 root empties the tree. bt_splice removes an emptied level-1 parent below the
                 // root.
                 work->empty_tree = work->n_cells == 0 && (!work->has_base || work->base_ref.height <= 1 ||
                                                           (whole && work->base_ref.height == 2));
@@ -1698,15 +1687,18 @@ void store_delta_size(struct store *store, uint64_t *bytes, uint64_t *cap)
 }
 
 /* A failed step ends its task even between the two thresholds. Wake waiting writers with the disk error or let
- * them begin so the next commit can start a new drain. */
+ * them begin so the next commit can start a new drain; a writer the disk error refuses starts one itself
+ * (api_engine_begin), which needs the delta above its cap, so at or below it the gate is open. */
 static void gate_update(struct store *store, cn_status status)
 {
     uint64_t bytes = 0, cap = 0;
     store_delta_size(store, &bytes, &cap);
     uint8_t want = atomic_load_explicit(&store->delta_gate, memory_order_relaxed);
-    if (status == CN_ERR_DISK_FULL && (want != GATE_CLEAR || bytes > 2 * cap))
+    if (bytes <= cap)
+        want = GATE_CLEAR;
+    else if (status == CN_ERR_DISK_FULL && (want != GATE_CLEAR || bytes > 2 * cap))
         want = GATE_FULL;
-    else if (status != CN_OK || bytes < cap)
+    else if (status != CN_OK)
         want = GATE_CLEAR;
     else if (want == GATE_FULL || bytes > 2 * cap)
         want = GATE_WAIT;
@@ -1731,7 +1723,7 @@ static cn_status vis_before(void *ctx, uint64_t writer, uint32_t stmt, bool *vis
 static cn_status next_instance(struct work *work, uint64_t from, uint64_t *inst, bool *any)
 {
     struct store_key low, got;
-    key_tree(&low, FMT_KS_GRAPHS, from, 0);
+    store_key_prefix(&low, FMT_KS_GRAPHS, from, 0);
     *any = false;
     cn_status status =
         bt_seek(&work->xc, work->env->pool, work->env->sm, work->view->delta, store_key_slice(&low), BT_GE);
@@ -1740,7 +1732,7 @@ static cn_status next_instance(struct work *work, uint64_t from, uint64_t *inst,
         bool lob = false;
         status = bt_entry(&work->xc, &key, &val, &lob);
         if (status == CN_OK && key.len >= 10 && rd16(key.ptr) == FMT_KS_GRAPHS) {
-            *inst = rd64(key.ptr + 2);
+            *inst = base_be64(key.ptr + 2);
             *any = true;
         }
     }
@@ -1751,8 +1743,8 @@ static cn_status next_instance(struct work *work, uint64_t from, uint64_t *inst,
     uint32_t len = 0;
     bool found = false;
     CN_TRY(meta_seek(work, work->view->meta, store_key_slice(&low), 4, &got, val, sizeof val, &len, &found));
-    if (found && got.len >= 12 && (!*any || rd64(got.b + 4) < *inst)) {
-        *inst = rd64(got.b + 4);
+    if (found && got.len >= 12 && (!*any || base_be64(got.b + 4) < *inst)) {
+        *inst = base_be64(got.b + 4);
         *any = true;
     }
     return CN_OK;
@@ -1789,40 +1781,153 @@ static cn_status instance_dropped(struct work *work, uint64_t inst, bool *droppe
     return status == CN_EOF ? CN_OK : status;
 }
 
-/* Up to 64 instances from the task's position, on a view frozen as drain step 1 freezes it. */
+/* A tree of one index, and whether a catalog entry names the index. */
+struct index_tree {
+    uint64_t graph, index;
+    uint16_t tag;
+    bool named;
+};
+enum : uint32_t { INDEX_TREES_MAX = MEM_SLAB_BYTES / sizeof(struct index_tree) };
+
+static cn_status vis_index(void *ctx, uint64_t writer, uint32_t stmt, bool *visible, uint64_t *csn)
+{
+    struct work *work = ctx;
+    CN_TRY(vis_before(ctx, writer, stmt, visible, csn));
+    if (work->cached.state == TXN_ACTIVE || work->cached.state == TXN_COMMITTING) work->undecided = true;
+    return CN_OK;
+}
+
+/* The index trees among the next INDEX_TREES_MAX rows of KS_TREEDIR from the task's place, which moves past them. */
+static cn_status index_trees(struct task *task, struct index_tree *trees, uint32_t *n, bool *last)
+{
+    struct work *work = task->w;
+    struct store_key low;
+    store_key_treedir(&low, task->p_tag, task->purge_inst, task->p_index);
+    *n = 0;
+    *last = false;
+    cn_status status =
+        bt_seek(&work->xc, work->env->pool, work->env->sm, work->view->meta, store_key_slice(&low), BT_GE);
+    for (uint32_t i = 0; status == CN_OK && i < INDEX_TREES_MAX; i++) {
+        cn_slice key, val;
+        bool lob = false;
+        status = bt_entry(&work->xc, &key, &val, &lob);
+        if (status != CN_OK) break;
+        if (key.len < 2 || rd16(key.ptr) != FMT_KS_TREEDIR) {
+            status = CN_EOF;
+            break;
+        }
+        if (key.len != 20) {
+            status = CN_ERR_CORRUPT_PAGE;
+            break;
+        }
+        const struct index_tree tree = {
+            .graph = base_be64(key.ptr + 4), .index = base_be64(key.ptr + 12), .tag = rd16(key.ptr + 2)};
+        task->p_tag = tree.tag;
+        task->purge_inst = tree.graph;
+        task->p_index = tree.index + 1;
+        if (store_base_prefix(tree.tag) == 18) trees[(*n)++] = tree;
+        status = bt_next(&work->xc);
+    }
+    bt_cursor_close(&work->xc);
+    *last = status == CN_EOF;
+    return status == CN_EOF ? CN_OK : status;
+}
+
+/* Marks the trees whose index a catalog entry below M names. A build writes its graph's entry before its first row, so
+ * the writer of an entry that has not ended may be building one of them: undecided. */
+static cn_status index_names(struct work *work, struct index_tree *trees, uint32_t n)
+{
+    tree_set(work, FMT_KS_CATALOG, 0, 0);
+    bool has = false;
+    CN_TRY(tree_ref(work, work->view->meta, &work->base_ref, &has));
+    bt_tree_init(&work->base, &work->base_ref, work->tree_id, work->tag);
+    struct store_key low, high;
+    store_key_tag(&low, FMT_KS_CATALOG);
+    store_key_tag(&high, FMT_KS_CATALOG);
+    store_key_u8(&high, CAT_VEC_INDEX + 1);
+    work->undecided = false;
+    CN_TRY(store_merge_open(&work->merge, work->env->pool, work->env->sm, work->view->delta, &work->base, nullptr,
+                            store_key_slice(&low), store_key_slice(&high), false, nullptr, vis_index, work, nullptr,
+                            nullptr, nullptr));
+    cn_slice key, value;
+    bool lob = false;
+    cn_status status;
+    while ((status = store_merge_next(&work->merge, &key, &value, &lob)) == CN_OK) {
+        if (key.len < 3 || key.ptr[2] < CAT_CONSTRAINT) continue;
+        struct cat_entry entry;
+        uint64_t index = 0;
+        status = lob ? CN_ERR_CORRUPT_PAGE : store_cat_value(key.ptr[2], 0, 0, value.ptr, (uint32_t)value.len, &entry);
+        if (status == CN_OK) status = store_cat_key_index(&entry, &index);
+        if (status != CN_OK) break;
+        for (uint32_t i = 0; i < n; i++) trees[i].named = trees[i].named || trees[i].index == index;
+    }
+    store_merge_close(&work->merge);
+    // A writer that ended after the freeze: the frozen view may lack its status.
+    if (txn_catalog_current(work->store->mgr) >= work->horizon) work->undecided = true;
+    return status == CN_EOF ? CN_OK : status;
+}
+
+static void purge_start(struct task *task, uint64_t inst, uint16_t tag, uint64_t index)
+{
+    task->purging = true;
+    task->purge_inst = inst;
+    task->p_tag = tag;
+    task->p_index = index;
+    task->p_stage = 0;
+    task->action = U_DELTA;
+    task->del_set = false;
+}
+
+/* The next tree of an index that no catalog entry names, on the view the step froze. */
+static cn_status index_find(struct task *task)
+{
+    struct work *work = task->w;
+    struct index_tree *trees = (struct index_tree *)(void *)work->list;
+    uint32_t n = 0;
+    bool last = false;
+    CN_TRY(index_trees(task, trees, &n, &last));
+    if (n != 0) CN_TRY(index_names(work, trees, n));
+    for (uint32_t i = 0; i < n && !work->undecided; i++) {
+        if (trees[i].named) continue;
+        purge_start(task, trees[i].graph, trees[i].tag, trees[i].index);
+        return CN_OK;
+    }
+    if (!last && !work->undecided) return CN_OK;
+    task->by_index = false;
+    return CN_EOF;
+}
+
+/* At most 64 instances from the task's position on, on a view frozen as in the first drain step; after the last one,
+ * the indexes. */
 static cn_status purge_find(struct task *task, struct sch_wait_desc *wait)
 {
     struct work *work = task->w;
     CN_TRY(freeze(work, wait));
+    if (task->by_index) return index_find(task);
     uint64_t from = task->purge_next;
     for (uint32_t probe = 0; probe < PROBE_MAX; probe++) {
         uint64_t inst = 0;
         bool any = false, dropped = false, in_delta = false;
         CN_TRY(next_instance(work, from, &inst, &any));
-        if (!any) {
-            task->purge_next = 0;
-            return CN_EOF;
-        }
+        if (!any) break;
         CN_TRY(instance_dropped(work, inst, &dropped, &in_delta));
         if (dropped) {
-            task->purging = true;
-            task->purge_inst = inst;
             task->dropped_in_delta = in_delta;
-            task->p_tag = 0x0100;
-            task->p_index = 0;
-            task->p_stage = 0;
-            task->action = U_DELTA;
-            task->del_set = false;
+            purge_start(task, inst, 0x0100, 0);
             return CN_OK;
         }
-        if (inst == UINT64_MAX) {
-            task->purge_next = 0;
-            return CN_EOF;
-        }
         from = inst + 1;
+        if (from == 0) break;
+        if (probe + 1 == PROBE_MAX) {
+            task->purge_next = from;
+            return CN_OK;
+        }
     }
-    task->purge_next = from;
-    return CN_OK;
+    task->purge_next = 0;
+    task->by_index = true;
+    task->purge_inst = task->p_index = 0;
+    task->p_tag = 0;
+    return index_find(task);
 }
 
 /* The smallest index at or above from of a tree (tag, instance, index) with delta entries or a KS_TREEDIR row. */
@@ -1830,9 +1935,9 @@ static cn_status unit_probe(struct work *work, uint16_t tag, uint64_t inst, uint
 {
     const uint32_t plen = store_base_prefix(tag);
     struct store_key low, got, head;
-    key_tree(&head, tag, inst, 0);
+    store_key_prefix(&head, tag, inst, 0);
     head.len = 10;
-    key_tree(&low, tag, inst, from);
+    store_key_prefix(&low, tag, inst, from);
     *found = false;
     cn_status status = bt_seek(&work->xc, work->env->pool, work->env->sm, work->live, store_key_slice(&low), BT_GE);
     if (status == CN_OK) {
@@ -1840,7 +1945,7 @@ static cn_status unit_probe(struct work *work, uint16_t tag, uint64_t inst, uint
         bool lob = false;
         status = bt_entry(&work->xc, &key, &val, &lob);
         if (status == CN_OK && has_prefix(key, &head) && key.len >= plen) {
-            *index = plen == 18 ? rd64(key.ptr + 10) : 0;
+            *index = plen == 18 ? base_be64(key.ptr + 10) : 0;
             *found = true;
         }
     }
@@ -1851,8 +1956,8 @@ static cn_status unit_probe(struct work *work, uint16_t tag, uint64_t inst, uint
     uint32_t len = 0;
     bool row = false;
     CN_TRY(meta_seek(work, &work->env->meta->tree, store_key_slice(&low), 12, &got, val, sizeof val, &len, &row));
-    if (row && got.len >= 20 && (!*found || rd64(got.b + 12) < *index)) {
-        *index = rd64(got.b + 12);
+    if (row && got.len >= 20 && (!*found || base_be64(got.b + 12) < *index)) {
+        *index = base_be64(got.b + 12);
         *found = true;
     }
     return CN_OK;
@@ -1883,7 +1988,7 @@ static cn_status next_unit(struct task *task, bool *any)
     return CN_OK;
 }
 
-/* One step of a delta range [lo, hi): 64 leaves read, then deleted. */
+/* One step of a delta range [lo, hi): 64 leaves are read, then deleted. */
 static cn_status delta_step(struct task *task, struct sch_wait_desc *wait, bool *done)
 {
     struct work *work = task->w;
@@ -1932,8 +2037,9 @@ static cn_status free_step(struct task *task, struct sch_wait_desc *wait, bool *
     return CN_OK;
 }
 
-/* One bounded piece of the instance's purge: a step of one tree's delta range or pages, then KS_GRAPHS, whose
- * DROPPED row goes last wherever it is, so a restart finds the instance again. */
+/* One bounded piece of a purge. An index: one step of the delta range or pages of one tree, whose KS_TREEDIR row goes
+ * last, so a restart finds the tree again. An instance: the same, then KS_GRAPHS, whose DROPPED row is the last
+ * regardless of where it is, so a restart finds the instance again. */
 static cn_status purge_run(struct task *task, struct sch_wait_desc *wait)
 {
     struct work *work = task->w;
@@ -1942,8 +2048,8 @@ static cn_status purge_run(struct task *task, struct sch_wait_desc *wait)
     const uint64_t inst = task->purge_inst;
     bool done = false;
     if (task->p_stage == 0) {
-        bool any = false;
-        CN_TRY(next_unit(task, &any));
+        bool any = task->by_index;
+        if (!any) CN_TRY(next_unit(task, &any));
         if (!any) {
             task->p_stage = 1;
             return CN_OK;
@@ -1951,7 +2057,7 @@ static cn_status purge_run(struct task *task, struct sch_wait_desc *wait)
         tree_set(work, task->p_tag, inst, task->p_index);
         if (!claim_take(work)) return CN_ERR_BUSY;
         if (task->action == U_DELTA) {
-            key_tree(&work->lo, work->tag, inst, task->p_index);
+            store_key_prefix(&work->lo, work->tag, inst, task->p_index);
             work->hi = work->lo;
             key_succ(&work->hi);
             CN_TRY(delta_step(task, wait, &done));
@@ -1967,6 +2073,7 @@ static cn_status purge_run(struct task *task, struct sch_wait_desc *wait)
                 task->p_index = 0;
             }
             task->action = U_DELTA;
+            if (task->by_index) task->purging = false;
         }
         return CN_OK;
     }
@@ -1979,7 +2086,7 @@ static cn_status purge_run(struct task *task, struct sch_wait_desc *wait)
     } else {
         store_key_ids(&work->lo, FMT_KS_GRAPHS, (const uint64_t[]){inst, stage == G_ROWS ? 1 : 0}, 2);
         if (stage == G_ROWS) {
-            key_tree(&work->hi, FMT_KS_GRAPHS, inst, 0);
+            store_key_prefix(&work->hi, FMT_KS_GRAPHS, inst, 0);
             key_succ(&work->hi);
         } else {
             store_key_ids(&work->hi, FMT_KS_GRAPHS, (const uint64_t[]){inst, 1}, 2);
@@ -2017,8 +2124,8 @@ cn_status store_drain_step(struct store *store, const struct run_ctx *ctx, struc
     }
     struct work *work = task->w;
     status = CN_EOF;
-    // KS_DRAIN rows are trimmed before more is drained, so a row is never overwritten; one whose tree another step
-    // holds waits for that step, and the drain passes that tree.
+    // KS_DRAIN rows are trimmed before more is drained, so a row is never overwritten. A row whose tree another step
+    // holds waits for that step, and the drain passes over that tree.
     if (work->phase < D_BEGIN) status = trim_run(task, wait);
     if (status == CN_EOF || status == CN_ERR_BUSY) {
         claim_drop(work);

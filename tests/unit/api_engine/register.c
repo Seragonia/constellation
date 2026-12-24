@@ -1,6 +1,6 @@
-/* Host registrations of every kind on the real engine: a scalar function reading its list argument, a fixed-state
+/* Host registrations of every kind on the real engine: a scalar function that reads its list argument, a fixed-state
  * aggregate through a spilling grouping, collecting aggregates over a group larger than the memory limit and over
- * argument pairs, a table function and a table procedure; and the refusals of cn_register_aggregate. */
+ * argument pairs, a table function and a table procedure. Also the refusals of cn_register_aggregate. */
 #include "engine_test.h"
 
 #include <stdint.h>
@@ -270,13 +270,17 @@ static cn_status pairs_finalize(cn_fn_ctx *fn, void *state, cn_value *out)
             if (depth == 2) width = 0;
         } else if (event == CN_VE_LIST_END) {
             if (depth == 2) {
-                if (width != 2) bad = true;
-                else sum += vals[0] * vals[1];
+                if (width != 2)
+                    bad = true;
+                else
+                    sum += vals[0] * vals[1];
             }
             depth--;
         } else if (depth == 2 && event == CN_VE_SCALAR) {
-            if (scalar.type != CN_TYPE_INT64 || width >= 2) bad = true;
-            else vals[width] = scalar.u.i64;
+            if (scalar.type != CN_TYPE_INT64 || width >= 2)
+                bad = true;
+            else
+                vals[width] = scalar.u.i64;
             width++;
         } else {
             bad = true;
@@ -405,11 +409,11 @@ CN_TEST(u_api_register_property)
 
 static char pad_text[901];
 
-/* ns.len, ns.fsum (spilling), ns.cnt (a 45 MB group), ns.pairs, ns.gen and ns.city from openCypher; ns.inc also
- * from SPARQL. */
+/* ns.len, ns.fsum (spilling), ns.cnt (a 45 MB group), ns.pairs, ns.gen and ns.city from openCypher. ns.inc also from
+ * SPARQL. */
 CN_TEST(u_api_register)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     char out[512];
@@ -418,7 +422,10 @@ CN_TEST(u_api_register)
     cn_error err;
     scratch_path(path, sizeof path, "register");
     cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
-                               .struct_size = sizeof options, .memory_limit = 32ull << 20, .threads = 2};
+                               .struct_size = sizeof options,
+                               .busy_timeout_ms = UINT32_MAX,
+                               .memory_limit = 32ull << 20,
+                               .threads = 2};
     CN_CHECK(cn_open(path, strlen(path), &options, &database, nullptr) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
 
@@ -449,8 +456,8 @@ CN_TEST(u_api_register)
 
     CN_CHECK(rows_text(conn, CN_LANG_OPENCYPHER, "RETURN ns.len([1, 2, 3]) AS n", out, sizeof out) == CN_OK &&
              strcmp(out, "3;") == 0);
-    CN_CHECK(rows_text(conn, CN_LANG_OPENCYPHER, "RETURN ns.len([]) AS e, ns.len([[1, 2], 3]) AS m", out,
-                       sizeof out) == CN_OK &&
+    CN_CHECK(rows_text(conn, CN_LANG_OPENCYPHER, "RETURN ns.len([]) AS e, ns.len([[1, 2], 3]) AS m", out, sizeof out) ==
+                 CN_OK &&
              strcmp(out, "0|2;") == 0);
     CN_CHECK(rows_text(conn, CN_LANG_OPENCYPHER, "RETURN ns.inc(41) AS v", out, sizeof out) == CN_OK &&
              strcmp(out, "42;") == 0);
@@ -464,8 +471,8 @@ CN_TEST(u_api_register)
     CN_CHECK(rows_text(conn, CN_LANG_OPENCYPHER, "UNWIND [] AS i RETURN ns.fsum(i) AS s", out, sizeof out) == CN_OK &&
              strcmp(out, "0;") == 0);
     CN_CHECK(rows_text(conn, CN_LANG_OPENCYPHER,
-                       "UNWIND range(1, 10) AS i RETURN i % 3 AS g, ns.fsum(i) AS s ORDER BY g", out, sizeof out) ==
-                 CN_OK &&
+                       "UNWIND range(1, 10) AS i RETURN i % 3 AS g, ns.fsum(i) AS s ORDER BY g", out,
+                       sizeof out) == CN_OK &&
              strcmp(out, "0|18;1|22;2|15;") == 0);
 
     uint32_t spills = 0;
@@ -491,8 +498,9 @@ CN_TEST(u_api_register)
     }
     snprintf(want, sizeof want, "%llu;", (unsigned long long)(50001ull * 1000000ull + bytes % 1000000ull));
     cn_stmt stmt;
-    const char *cnt_text = "UNWIND (range(1, 50000) + [null]) AS i RETURN ns.cnt(CASE WHEN i IS NULL THEN null ELSE $pad "
-                           "+ toString(i) END) AS c";
+    const char *cnt_text =
+        "UNWIND (range(1, 50000) + [null]) AS i RETURN ns.cnt(CASE WHEN i IS NULL THEN null ELSE $pad "
+        "+ toString(i) END) AS c";
     CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, cnt_text, strlen(cnt_text), 0, &stmt, nullptr) == CN_OK);
     const cn_value pad = text_cell(pad_text);
     CN_CHECK(cn_bind_value(stmt, "pad", 3, &pad) == CN_OK);
@@ -518,8 +526,7 @@ CN_TEST(u_api_register)
              strcmp(out, "3;") == 0);
     CN_CHECK(rows_text(conn, CN_LANG_GQL, "FOR i IN [1, null, 2] RETURN ns.fsum(i) AS s", out, sizeof out) == CN_OK &&
              strcmp(out, "3;") == 0);
-    CN_CHECK(rows_text(conn, CN_LANG_GQL, "FOR i IN [1, 2, 3] RETURN ns.pairs(i, i) AS p", out, sizeof out) ==
-                 CN_OK &&
+    CN_CHECK(rows_text(conn, CN_LANG_GQL, "FOR i IN [1, 2, 3] RETURN ns.pairs(i, i) AS p", out, sizeof out) == CN_OK &&
              strcmp(out, "14;") == 0);
     CN_CHECK(rows_text(conn, CN_LANG_GQL, "CALL ns.gen(2) YIELD i RETURN i", out, sizeof out) == CN_OK &&
              strcmp(out, "0;1;") == 0);
@@ -527,7 +534,7 @@ CN_TEST(u_api_register)
                  CN_OK &&
              strcmp(out, "London;") == 0);
 
-    // SPARQL calls a host aggregate by its IRI, grouped, with DISTINCT, and with two arguments.
+    // SPARQL calls a host aggregate by its IRI: grouped, with DISTINCT, and with two arguments.
     CN_CHECK(rows_text(conn, CN_LANG_SPARQL, "SELECT (<ns.fsum>(?i) AS ?s) WHERE { VALUES ?i { 1 2 } }", out,
                        sizeof out) == CN_OK &&
              strcmp(out, "3;") == 0);
@@ -536,8 +543,8 @@ CN_TEST(u_api_register)
                        "ORDER BY ?g",
                        out, sizeof out) == CN_OK &&
              strcmp(out, "1|3;2|5;") == 0);
-    CN_CHECK(rows_text(conn, CN_LANG_SPARQL, "SELECT (<ns.fsum>(DISTINCT ?i) AS ?s) WHERE { VALUES ?i { 1 1 2 } }",
-                       out, sizeof out) == CN_OK &&
+    CN_CHECK(rows_text(conn, CN_LANG_SPARQL, "SELECT (<ns.fsum>(DISTINCT ?i) AS ?s) WHERE { VALUES ?i { 1 1 2 } }", out,
+                       sizeof out) == CN_OK &&
              strcmp(out, "3;") == 0);
     CN_CHECK(rows_text(conn, CN_LANG_SPARQL, "SELECT (<ns.pairs>(?i, ?i) AS ?p) WHERE { VALUES ?i { 1 2 3 } }", out,
                        sizeof out) == CN_OK &&
@@ -557,7 +564,7 @@ CN_TEST(u_api_register)
                        out, sizeof out) == CN_OK &&
              strcmp(out, "London;") == 0);
 
-    // A procedure yields a node and a relationship a batch lent, the elements of the current graph.
+    // A procedure yields a node and a relationship that a batch lent, which are elements of the current graph.
     CN_CHECK(rows_text(conn, CN_LANG_OPENCYPHER, "CREATE (:O {k: 7})-[:R {w: 3}]->(:O {k: 8})", out, sizeof out) ==
              CN_OK);
     const char *pair_text = "MATCH (a:O {k: 7})-[r:R]->() RETURN a, r";
@@ -573,15 +580,15 @@ CN_TEST(u_api_register)
     CN_CHECK(cn_batch_release(pair_batch) == CN_OK && cn_result_close(pair_result) == CN_OK &&
              cn_stmt_close(pair_stmt) == CN_OK);
     CN_CHECK(add_procedure(database, "ns.owner(key :: STRING?) :: (element :: ANY)", owners, 2, &err) == CN_OK);
-    CN_CHECK(rows_text(conn, CN_LANG_OPENCYPHER, "CALL ns.owner('a') YIELD element RETURN element.k", out, sizeof out) ==
-                 CN_OK &&
+    CN_CHECK(rows_text(conn, CN_LANG_OPENCYPHER, "CALL ns.owner('a') YIELD element RETURN element.k", out,
+                       sizeof out) == CN_OK &&
              strcmp(out, "7;") == 0);
     CN_CHECK(rows_text(conn, CN_LANG_GREMLIN, "g.call('ns.owner').with('key', 'r').element().values('w')", out,
                        sizeof out) == CN_OK &&
              strcmp(out, "3;") == 0);
 
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }
 
 static cn_status probe_append = CN_OK, probe_writer = CN_OK;
@@ -618,10 +625,10 @@ static cn_status boom_step(cn_fn_ctx *fn, void *state, const cn_value *args, uin
     return cn_fn_error(fn, CN_ERR_ARGUMENT, "bad", 3);
 }
 
-/* Each refused registration returns CN_ERR_ARGUMENT; a step's misuse and a step error reach the statement. */
+/* Each refused registration returns CN_ERR_ARGUMENT. A step's misuse and a step error reach the statement. */
 CN_TEST(u_api_register_refusals)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_error err;
@@ -637,27 +644,27 @@ CN_TEST(u_api_register_refusals)
     CN_CHECK(cn_register_aggregate(database, nullptr, &err) == CN_ERR_ARGUMENT);
     CN_CHECK(reg_aggregate(database, "ns.r1(x :: INTEGER?) :: INTEGER?", CN_AGG_COLLECTING, 8, nullptr, nullptr,
                            zero_finalize, &err) == CN_ERR_ARGUMENT);
-    CN_CHECK(reg_aggregate(database, "ns.r2(x :: INTEGER?) :: INTEGER?", CN_FN_DETERMINISTIC, 0, probe_step,
-                           nop_merge, zero_finalize, &err) == CN_ERR_ARGUMENT);
-    CN_CHECK(reg_aggregate(database, "ns.r3(x :: INTEGER?) :: INTEGER?", 0, 4097, probe_step, nop_merge,
+    CN_CHECK(reg_aggregate(database, "ns.r2(x :: INTEGER?) :: INTEGER?", CN_FN_DETERMINISTIC, 0, probe_step, nop_merge,
                            zero_finalize, &err) == CN_ERR_ARGUMENT);
+    CN_CHECK(reg_aggregate(database, "ns.r3(x :: INTEGER?) :: INTEGER?", 0, 4097, probe_step, nop_merge, zero_finalize,
+                           &err) == CN_ERR_ARGUMENT);
     CN_CHECK(reg_aggregate(database, "ns.r4(x :: INTEGER?) :: INTEGER?", 0, 8, probe_step, nullptr, zero_finalize,
                            &err) == CN_ERR_ARGUMENT);
-    CN_CHECK(reg_aggregate(database, "ns.r5(x :: INTEGER?) :: INTEGER?", 0, 8, probe_step, nop_merge, nullptr,
-                           &err) == CN_ERR_ARGUMENT);
+    CN_CHECK(reg_aggregate(database, "ns.r5(x :: INTEGER?) :: INTEGER?", 0, 8, probe_step, nop_merge, nullptr, &err) ==
+             CN_ERR_ARGUMENT);
     CN_CHECK(reg_aggregate(database, "ns.r6(x :: INTEGER?) :: INTEGER?", 4, 8, probe_step, nop_merge, zero_finalize,
                            &err) == CN_ERR_ARGUMENT);
     CN_CHECK(reg_aggregate(database, "ns.r7(x :: INTEGER?)", 0, 8, probe_step, nop_merge, zero_finalize, &err) ==
              CN_ERR_SYNTAX);
-    CN_CHECK(reg_aggregate(database, "ns.r8(x :: INTEGER?) :: VOID", 0, 8, probe_step, nop_merge, zero_finalize, &err) ==
-             CN_ERR_ARGUMENT);
+    CN_CHECK(reg_aggregate(database, "ns.r8(x :: INTEGER?) :: VOID", 0, 8, probe_step, nop_merge, zero_finalize,
+                           &err) == CN_ERR_ARGUMENT);
 
-    CN_CHECK(reg_aggregate(database, "ns.probe(x :: INTEGER?) :: INTEGER?", 0, 8, probe_step, nop_merge,
-                           zero_finalize, &err) == CN_OK);
-    CN_CHECK(reg_aggregate(database, "ns.probe(x :: INTEGER?) :: INTEGER?", 0, 8, probe_step, nop_merge,
-                           zero_finalize, &err) == CN_ERR_ARGUMENT);
-    CN_CHECK(reg_aggregate(database, "ns.boom(x :: INTEGER?) :: INTEGER?", 0, 8, boom_step, nop_merge,
-                           zero_finalize, &err) == CN_OK);
+    CN_CHECK(reg_aggregate(database, "ns.probe(x :: INTEGER?) :: INTEGER?", 0, 8, probe_step, nop_merge, zero_finalize,
+                           &err) == CN_OK);
+    CN_CHECK(reg_aggregate(database, "ns.probe(x :: INTEGER?) :: INTEGER?", 0, 8, probe_step, nop_merge, zero_finalize,
+                           &err) == CN_ERR_ARGUMENT);
+    CN_CHECK(reg_aggregate(database, "ns.boom(x :: INTEGER?) :: INTEGER?", 0, 8, boom_step, nop_merge, zero_finalize,
+                           &err) == CN_OK);
 
     CN_CHECK(run_error(conn, "UNWIND [1] AS i RETURN ns.probe(i) AS p", &err) == CN_OK);
     CN_CHECK(probe_append == CN_ERR_MISUSE && probe_writer == CN_ERR_MISUSE);
@@ -666,5 +673,5 @@ CN_TEST(u_api_register_refusals)
     CN_CHECK(strcmp(cn_error_message(&err), "bad") == 0);
 
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }

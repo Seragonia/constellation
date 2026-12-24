@@ -55,7 +55,7 @@ cn_status search_rows(cn_conn conn, const char *text, const cn_value *param, cha
     return status;
 }
 
-// The buffer is static so the frame stays small.
+// The buffer is static so that the frame stays small.
 bool search_rows_are(cn_conn conn, const char *text, const cn_value *param, const char *expected)
 {
     static char got[1 << 16];
@@ -70,7 +70,7 @@ static bool rows_are(cn_conn conn, const char *text, const char *expected)
     return search_rows_are(conn, text, nullptr, expected);
 }
 
-/* Whether a statement fails with status and a message holding part, naming name, with no suggestion. */
+/* Whether a statement fails with the status want and a message that holds part, naming name, with no suggestion. */
 static bool fails_with(cn_conn conn, const char *text, cn_status want, const char *part, const char *name)
 {
     cn_stmt stmt;
@@ -107,11 +107,11 @@ cn_status search_reopen(const char *path, cn_db *database, cn_conn *conn)
 
 static const char ranked[] = "CALL fts.search('docs', 'quick fox', 10) YIELD node, score RETURN node.k, score > 0";
 
-/* A full-text index created over existing nodes, then kept by writes, ranked by BM25, kept across a reopen, dropped
- * and created again under its name with another analyzer, which starts from the data alone. */
+/* A full-text index created over existing nodes, kept up to date by writes, ranked by BM25 and kept across a reopen. It
+ * is then dropped and created again under its name with another analyzer, which starts from the data alone. */
 CN_TEST(u_api_engine_search_fulltext)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     scratch_path(path, sizeof path, "search_fulltext");
@@ -131,7 +131,7 @@ CN_TEST(u_api_engine_search_fulltext)
     CN_CHECK(rows_are(conn, "CALL fts.search('docs', 'quick fox', 1) YIELD node RETURN node.k", "3;"));
     CN_CHECK(cn_commit(conn, nullptr, nullptr) == CN_OK);
 
-    // Writes keep it: a new node, a changed text, a removed node, a label taken away.
+    // Writes keep it up to date: a new node, a changed text, a removed node, and a label taken away.
     CN_CHECK(exec_text(conn, "CREATE (:Doc {k: 5, t: 'fox fox fox'})") == CN_OK);
     CN_CHECK(exec_text(conn, "MATCH (n:Doc {k: 1}) SET n.t = 'a brown bear'") == CN_OK);
     CN_CHECK(exec_text(conn, "MATCH (n:Doc {k: 3}) DETACH DELETE n") == CN_OK);
@@ -139,7 +139,7 @@ CN_TEST(u_api_engine_search_fulltext)
     CN_CHECK(rows_are(conn, "CALL fts.search('docs', 'bear', 10) YIELD node RETURN node.k", "1;"));
     CN_CHECK(exec_text(conn, "MATCH (n:Doc {k: 5}) REMOVE n:Doc") == CN_OK);
     CN_CHECK(rows_are(conn, "CALL fts.search('docs', 'fox', 10) YIELD node RETURN node.k", ""));
-    // A search after a write in the same statement sees it.
+    // A search after a write in the same statement sees the write.
     CN_CHECK(rows_are(conn,
                       "CREATE (:Doc {k: 6, t: 'red fox'}) WITH 1 AS one "
                       "CALL fts.search('docs', 'fox', 10) YIELD node RETURN node.k",
@@ -159,13 +159,13 @@ CN_TEST(u_api_engine_search_fulltext)
     CN_CHECK(rows_are(conn, "CALL fts.count('docs', 'fox OR dog OR bear') YIELD count AS c RETURN c", "4;"));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* A full-text index on relationships, on two properties, and one on a label with no element yet. */
+/* A full-text index on relationships, one on two properties, and one on a label that has no element yet. */
 CN_TEST(u_api_engine_search_fulltext_shapes)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     scratch_path(path, sizeof path, "search_shapes");
@@ -183,14 +183,89 @@ CN_TEST(u_api_engine_search_fulltext_shapes)
     CN_CHECK(rows_are(conn, "CALL fts.count('notes','blue') YIELD count AS c RETURN c", "1;"));
     CN_CHECK(exec_text(conn, "CREATE (:Article {a:'blue', b:'red'})") == CN_OK);
     CN_CHECK(exec_text(conn, "CREATE FULLTEXT INDEX articles FOR (n:Article) ON EACH [n.a, n.b]") == CN_OK);
-    CN_CHECK(rows_are(conn, "CALL fts.search('articles','blue',1) YIELD score AS s "
-                            "CALL fts.search('articles','blue red',10) YIELD score RETURN score = 2*s", "true;"));
+    CN_CHECK(rows_are(conn,
+                      "CALL fts.search('articles','blue',1) YIELD score AS s "
+                      "CALL fts.search('articles','blue red',10) YIELD score RETURN score = 2*s",
+                      "true;"));
     CN_CHECK(exec_text(conn, "CREATE (:Empty {t: 'Constellation'})") == CN_OK);
     CN_CHECK(
         rows_are(conn, "CALL fts.search('fulltext_Empty_t', 'tell', 10) YIELD node RETURN node.t", "Constellation;"));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
+}
+
+struct text_source {
+    const char *text;
+    size_t len, pos;
+};
+
+static cn_status text_read(void *ctx, uint8_t *dst, uint32_t cap, uint32_t *n)
+{
+    struct text_source *src = ctx;
+    const size_t left = src->len - src->pos;
+    *n = left < cap ? (uint32_t)left : cap;
+    memcpy(dst, src->text + src->pos, *n);
+    src->pos += *n;
+    return CN_OK;
+}
+
+static cn_status copy_text(cn_conn conn, const char *text, const char *csv)
+{
+    struct text_source src = {.text = csv, .len = strlen(csv)};
+    const cn_source source = {.struct_size = sizeof source, .read = text_read, .ctx = &src};
+    cn_stmt stmt;
+    cn_result result;
+    cn_batch batch;
+    cn_status status = cn_prepare(conn, CN_LANG_OPENCYPHER, text, strlen(text), 0, &stmt, nullptr);
+    if (status != CN_OK) return status;
+    status = cn_bind_source(stmt, "rows", 4, &source);
+    if (status == CN_OK) status = cn_execute(stmt, &result, nullptr);
+    if (status == CN_OK) {
+        while ((status = cn_result_next(result, &batch, nullptr)) == CN_OK) cn_batch_release(batch);
+        (void)cn_result_close(result);
+    }
+    (void)cn_stmt_close(stmt);
+    return status == CN_EOF ? CN_OK : status;
+}
+
+/* Writers without a plan keep the search indexes: COPY in one transaction and in batches, on nodes and relationships,
+ * and a job that puts its values over an indexed text. */
+CN_TEST(u_api_engine_search_loads)
+{
+    char path[CN_TEST_PATH], state[64] = {0};
+    cn_db database;
+    cn_conn conn;
+    scratch_path(path, sizeof path, "search_loads");
+    CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    // Relationship rows match their ends in the graph by a declared key.
+    CN_CHECK(exec_text(conn, "CREATE CONSTRAINT doc_key FOR (n:Doc) REQUIRE n.k IS KEY") == CN_OK);
+    CN_CHECK(exec_text(conn, "CREATE FULLTEXT INDEX docs FOR (n:Doc) ON EACH [n.t]") == CN_OK);
+    CN_CHECK(exec_text(conn, "CREATE FULLTEXT INDEX notes FOR ()-[r:R]-() ON EACH [r.t]") == CN_OK);
+    CN_CHECK(copy_text(conn, "COPY Doc FROM $rows {key: 'k', header: true}", "k,t\n1,red fox\n2,dog\n") == CN_OK);
+    CN_CHECK(copy_text(conn, "COPY Doc FROM $rows {key: 'k', header: true} OPTIONS {batch_rows: 1}",
+                       "k,t\n3,grey fox\n4,brown bear\n5,wolf\n") == CN_OK);
+    CN_CHECK(copy_text(conn, "COPY R FROM $rows {from: 'a', to: 'b', from_label: 'Doc', to_label: 'Doc', header: true}",
+                       "a,b,t\n1,2,first note\n") == CN_OK);
+    static const char fox[] = "CALL fts.query('docs', 'fox', 10) YIELD node RETURN node.k ORDER BY node.k";
+    CN_CHECK(rows_are(conn, fox, "1;3;"));
+    CN_CHECK(rows_are(conn, "CALL fts.count('docs', 'fox OR dog OR bear OR wolf') YIELD count AS c RETURN c", "5;"));
+    CN_CHECK(rows_are(conn, "CALL fts.count('notes', 'note') YIELD count AS c RETURN c", "1;"));
+    CN_CHECK(exec_text(conn, "MATCH (n:Doc {k: 3}) SET n.t = 'hare'") == CN_OK && rows_are(conn, fox, "1;"));
+    CN_CHECK(search_reopen(path, &database, &conn) == CN_OK && rows_are(conn, fox, "1;"));
+
+    char job[64], text[128];
+    CN_CHECK(search_rows(conn, "CALL algo.submit('wcc', {}, {output: 'PROPERTY', property: 't'}) YIELD job RETURN job",
+                         nullptr, job, sizeof job) == CN_OK);
+    snprintf(text, sizeof text, "CALL algo.status(%.*s) YIELD state RETURN state", (int)strcspn(job, ";"), job);
+    do CN_CHECK(search_rows(conn, text, nullptr, state, sizeof state) == CN_OK);
+    while (strcmp(state, "RUNNING;") == 0);
+    CN_CHECK(strcmp(state, "DONE;") == 0);
+    CN_CHECK(rows_are(conn, "MATCH (n:Doc) WHERE n.t IS :: STRING RETURN count(*)", "0;"));
+    CN_CHECK(
+        rows_are(conn, "CALL fts.count('docs', 'fox OR dog OR bear OR wolf OR hare') YIELD count AS c RETURN c", "0;"));
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK && cn_test_remove(path));
 }
 
 static const char nearest[] = "CALL vector.search_approx('vecs', [1.0, 0.0], 10) YIELD node, distance "
@@ -200,7 +275,7 @@ static const char nearest[] = "CALL vector.search_approx('vecs', [1.0, 0.0], 10)
  * name, kept across a reopen and dropped. */
 CN_TEST(u_api_engine_search_vector)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     scratch_path(path, sizeof path, "search_vector");
@@ -218,12 +293,19 @@ CN_TEST(u_api_engine_search_vector)
     CN_CHECK(fails_with(conn, "CALL vector.search_approx('vecs', [1.0, 2.0, 3.0], 1) YIELD node RETURN node",
                         CN_ERR_ARGUMENT, "the query has 3 dimensions, the index 2", nullptr));
     CN_CHECK(exec_text(conn, "CREATE (:V {v: [0.0/0.0, 1.0]})") == CN_ERR_ARGUMENT);
+    // A refused row, metric or query says why.
+    CN_CHECK(fails_with(conn, "CALL vector.search_exact('V', 'v', [1.0, 2.0, 3.0], 1, 'l2') YIELD node RETURN node",
+                        CN_ERR_ARGUMENT, ": 2 dimensions, the query has 3", nullptr));
+    CN_CHECK(fails_with(conn, "CALL vector.search_exact('V', 'v', [1.0, 2.0], 1, 'dot') YIELD node RETURN node",
+                        CN_ERR_ARGUMENT, "metric is 'l2', 'cosine', 'ip' or 'l1', not 'dot'", nullptr));
+    CN_CHECK(fails_with(conn, "CALL vector.search_exact('V', 'v', [0.0, 0.0], 1, 'cosine') YIELD node RETURN node",
+                        CN_ERR_ARGUMENT, "the query is a zero vector", nullptr));
     CN_CHECK(rows_are(conn, "CALL vector.search_approx('vecs', [1.0, 0.0], 2, {nprobe: 4}) YIELD node RETURN node.k",
                       "1;3;"));
     CN_CHECK(
         rows_are(conn, "CALL vector.search_exact('V', 'v', [0.0, 1.0], 1, 'cosine') YIELD node RETURN node.k", "2;"));
 
-    // Every write is checked against the index: another dimension fails, a good vector enters.
+    // Every write is checked against the index: another dimension fails, and a good vector enters.
     CN_CHECK(fails_with(conn, "CREATE (:V {k: 6, v: vector([1.0, 0.0, 0.0])})", CN_ERR_ARGUMENT,
                         ": 3 dimensions, the index has 2", nullptr));
     CN_CHECK(fails_with(conn, "MATCH (n:V {k: 2}) SET n.v = vector([1.0, 0.0, 0.0])", CN_ERR_ARGUMENT,
@@ -239,7 +321,7 @@ CN_TEST(u_api_engine_search_vector)
     CN_CHECK(exec_text(conn, "CALL vector.search_approx('vecs', [1.0, 0.0, 0.0], 1) YIELD node RETURN node") ==
              CN_ERR_ARGUMENT);
 
-    // A creation over a vector the index refuses fails and leaves no entry.
+    // Creating an index over a vector that it refuses fails and leaves no entry.
     CN_CHECK(exec_text(conn, "CREATE VECTOR INDEX wide FOR (n:V) ON (n.v) "
                              "OPTIONS {indexConfig: {`vector.dimensions`: 3}}") == CN_ERR_ARGUMENT);
     CN_CHECK(exec_text(conn, "CALL vector.search_approx('wide', [1.0, 0.0, 0.0], 1) YIELD node RETURN node") ==
@@ -250,10 +332,10 @@ CN_TEST(u_api_engine_search_vector)
              CN_ERR_ARGUMENT);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* Whether the approximate search equals the exact one for the query vector text. */
+/* Whether the approximate search equals the exact one for the query vector given as text. */
 static bool approx_is_exact(cn_conn conn, const char *index, const char *query, uint32_t k, uint32_t nprobe)
 {
     static char text[512], approx[2048], exact[2048];
@@ -274,7 +356,7 @@ static bool approx_is_exact(cn_conn conn, const char *index, const char *query, 
  * its first vector; identical vectors end as one leaf; a cosine one and bad nprobe values are refused. */
 CN_TEST(u_api_engine_search_approx)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     scratch_path(path, sizeof path, "search_approx");
@@ -313,8 +395,10 @@ CN_TEST(u_api_engine_search_approx)
     CN_CHECK(exec_text(conn, "MATCH (n:B {k: 6}) SET n.v = vector([9.0, 0.0])") == CN_OK);
     CN_CHECK(rows_are(conn, "CALL vector.search_approx('grown', [9.0, 0.0], 1) YIELD node RETURN node.k", "6;"));
     CN_CHECK(exec_text(conn, "MATCH (n:B {k: 1}) SET n.v = null SET n.v = [1.0, 0.0]") == CN_OK);
-    CN_CHECK(rows_are(conn, "CALL vector.search_approx('grown', [1.0, 0.0], 6) YIELD node "
-                            "WITH node WHERE node.k = 1 RETURN count(*)", "1;"));
+    CN_CHECK(rows_are(conn,
+                      "CALL vector.search_approx('grown', [1.0, 0.0], 6) YIELD node "
+                      "WITH node WHERE node.k = 1 RETURN count(*)",
+                      "1;"));
     CN_CHECK(exec_text(conn, "DROP INDEX grown") == CN_OK);
     CN_CHECK(exec_text(conn, "CREATE VECTOR INDEX dotidx FOR (n:B) ON n.v OPTIONS {indexConfig: {`vector.dimensions`: "
                              "2, `vector.similarity_function`: 'ip', `vector.approximate`: true}}") == CN_OK);
@@ -344,7 +428,7 @@ CN_TEST(u_api_engine_search_approx)
              CN_ERR_ARGUMENT);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
 /* Whether the rows of text hold part. */
@@ -358,10 +442,10 @@ static bool rows_hold(cn_conn conn, const char *text, const cn_value *param, con
 }
 
 /* EXPLAIN and PROFILE end each row with a detail: vector.search_approx names the approximate index and its nprobe, or
- * the exact scan of a plain index; an index unknown before the run leaves it null. */
+ * the exact scan of a plain index. An index that is unknown before the run leaves the detail null. */
 CN_TEST(u_api_engine_search_explain)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     scratch_path(path, sizeof path, "search_explain");
@@ -388,7 +472,7 @@ CN_TEST(u_api_engine_search_explain)
     CN_CHECK(strstr(got, "|ProcedureCall|") != nullptr && strstr(got, "index none") == nullptr);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
 enum : uint32_t { RECALL_N = 20000, RECALL_N_FULL = 100000, RECALL_DIMS = 16, RECALL_QUERIES = 40, RECALL_K = 10 };
@@ -405,7 +489,7 @@ struct recall_hit {
     uint32_t k;
 };
 
-/* The exact top RECALL_K of the query vector q over the generated vectors, by squared L2 then k. */
+/* The exact top RECALL_K of the query vector q over the generated vectors, by squared L2 and then by k. */
 static void recall_truth(const float *q, const float *data, uint32_t n_data, uint32_t *out)
 {
     static struct recall_hit best[RECALL_K + 1];
@@ -428,12 +512,12 @@ static void recall_truth(const float *q, const float *data, uint32_t n_data, uin
 }
 
 /* recall@10 of vector.search_approx against the exact top 10 over 20,000 random 16-dimension vectors, or 100,000 with
- * CN_VEC_RECALL_FULL set (the nightly form), reported per nprobe; at the default nprobe of 32 it is at least 0.95, and
- * with every list probed it is 1. A search asking for more rows than its lists hold reads more lists, so it returns k
- * rows whenever k exist. */
+ * CN_VEC_RECALL_FULL set (the nightly form), reported per nprobe; at the default nprobe of 32 it is at least 0.95, it
+ * never falls as nprobe grows, for any query, and with every list probed it is 1. A search asking for more rows than
+ * its lists hold reads more lists, so it returns k rows whenever k exist. */
 CN_TEST(x_vec_recall)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     scratch_path(path, sizeof path, "vec_recall");
@@ -458,13 +542,15 @@ CN_TEST(x_vec_recall)
     static uint32_t truth[RECALL_QUERIES][RECALL_K];
     static float queries[RECALL_QUERIES][RECALL_DIMS];
     for (uint32_t q = 0; q < RECALL_QUERIES; q++) {
-        // Queries off the data: coordinates of vectors past the generated ones.
+        // Queries that are not in the data: they use the coordinates of vectors past the generated ones.
         for (uint32_t j = 0; j < RECALL_DIMS; j++) queries[q][j] = recall_coord(RECALL_N_FULL + 1 + q, j);
         recall_truth(queries[q], data, n, truth[q]);
     }
+    uint32_t before[RECALL_QUERIES] = {0};
     for (uint32_t p = 0; p < sizeof probes / sizeof probes[0]; p++) {
         uint32_t found = 0;
         for (uint32_t q = 0; q < RECALL_QUERIES; q++) {
+            uint32_t own = 0;
             int used = snprintf(text, sizeof text, "CALL vector.search_approx('recall', [");
             for (uint32_t j = 0; j < RECALL_DIMS; j++)
                 used += snprintf(text + used, sizeof text - (size_t)used, "%s%.9g", j ? ", " : "", queries[q][j]);
@@ -473,8 +559,11 @@ CN_TEST(x_vec_recall)
             CN_CHECK(search_rows(conn, text, nullptr, got, sizeof got) == CN_OK);
             for (const char *row = got; *row != 0; row = strchr(row, ';') + 1) {
                 const uint32_t k = (uint32_t)strtoul(row, nullptr, 10);
-                for (uint32_t i = 0; i < RECALL_K; i++) found += truth[q][i] == k;
+                for (uint32_t i = 0; i < RECALL_K; i++) own += truth[q][i] == k;
             }
+            CN_CHECK(own >= before[q]);
+            before[q] = own;
+            found += own;
         }
         const double recall = (double)found / (RECALL_QUERIES * RECALL_K);
         fprintf(stderr, "x_vec_recall: nprobe %u recall@10 %.3f\n", probes[p], recall);
@@ -487,14 +576,15 @@ CN_TEST(x_vec_recall)
                       "2000;"));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* Searches inside an explicit transaction see its writes and a rollback takes them away; a filter after YIELD; every
- * element type in one vector index; the exact metrics; EXPLAIN of a search and of a write behind an Eager stage. */
+/* Searches inside an explicit transaction see its writes, and a rollback takes them away. Also a filter after YIELD,
+ * every element type in one vector index, the exact metrics, and EXPLAIN of a search and of a write behind an Eager
+ * stage. */
 CN_TEST(u_api_engine_search_in_transaction)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     scratch_path(path, sizeof path, "search_txn");
@@ -523,8 +613,15 @@ CN_TEST(u_api_engine_search_in_transaction)
                        "(:V {k: 2, v: vector([2, 0], 'i8')}), (:V {k: 3, v: vector([0.0, 1.0], 'f64')})") == CN_OK);
     CN_CHECK(cn_commit(conn, nullptr, nullptr) == CN_OK);
     CN_CHECK(rows_are(conn, "CALL fts.search('docs', 'fox', 10) YIELD node RETURN node.k", "3;1;"));
-    // A filter after YIELD keeps the rows of the cut that pass it.
+    // A filter after YIELD keeps the rows of the cut that pass it: the cut is the call's top k, before the filter.
     CN_CHECK(rows_are(conn, "CALL fts.search('docs', 'fox', 10) YIELD node WHERE node.k < 3 RETURN node.k", "1;"));
+    CN_CHECK(rows_are(conn, "CALL fts.search('docs', 'fox', 1) YIELD node WHERE node.k < 3 RETURN node.k", ""));
+    CN_CHECK(rows_are(conn, "CALL fts.search('docs', 'fox', 2) YIELD node WHERE node.k < 3 RETURN node.k", "1;"));
+    CN_CHECK(rows_are(conn, "CALL fts.query('docs', 'fox', 1) YIELD node WHERE node.k < 3 RETURN node.k", ""));
+    CN_CHECK(rows_are(conn,
+                      "CALL vector.search_exact('V', 'v', [1.0, 0.0], 1, 'l2') YIELD node WHERE node.k > 1 "
+                      "RETURN node.k",
+                      ""));
     CN_CHECK(rows_are(conn,
                       "CALL vector.search_approx('vecs', [1.0, 0.0], 5) YIELD node, distance "
                       "RETURN node.k, distance",
@@ -547,13 +644,13 @@ CN_TEST(u_api_engine_search_in_transaction)
     CN_CHECK(strstr(plan, "|SetProperty|") != nullptr && strstr(plan, "|Eager|") != nullptr);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* The refusals of the declarations, each leaving the catalog as it was. */
+/* The refusals of the declarations, each of which leaves the catalog as it was. */
 CN_TEST(u_api_engine_search_refusals)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     scratch_path(path, sizeof path, "search_refusals");
@@ -595,14 +692,14 @@ CN_TEST(u_api_engine_search_refusals)
     CN_CHECK(exec_text(conn, "DROP INDEX missing") == CN_ERR_ENTITY_NOT_FOUND);
     CN_CHECK(exec_text(conn, "DROP INDEX missing IF EXISTS") == CN_OK);
     CN_CHECK(exec_text(conn, "DROP CONSTRAINT docs") == CN_ERR_ENTITY_NOT_FOUND);
-    // A setting from a parameter is read when the command runs.
+    // A setting that comes from a parameter is read when the command runs.
     const cn_value dims = {.type = CN_TYPE_INT64, .u.i64 = 3};
     char got[256];
     CN_CHECK(search_rows(conn,
                          "CREATE VECTOR INDEX v FOR (n:Doc) ON n.v OPTIONS {indexConfig: {`vector.dimensions`: $p}}",
                          &dims, got, sizeof got) == CN_OK);
     CN_CHECK(rows_are(conn, "CALL db.indexes() YIELD name, type RETURN name, type", "docs|FULLTEXT;v|VECTOR;"));
-    // Tokenizer options fill the catalog entry's body; ones past it are refused.
+    // Tokenizer options fill the body of the catalog entry. Options that exceed it are refused.
     static char text[2400], chars[2001];
     memset(chars, '-', sizeof chars - 1);
     chars[900] = '\0';
@@ -622,13 +719,13 @@ CN_TEST(u_api_engine_search_refusals)
     CN_CHECK(exec_text(conn, text) == CN_ERR_ARGUMENT);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
 /* db.indexes: every kind with its element, names and settings. */
 CN_TEST(u_api_engine_search_list)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     scratch_path(path, sizeof path, "search_list");
@@ -657,5 +754,5 @@ CN_TEST(u_api_engine_search_list)
     CN_CHECK(rows_are(conn, "CALL db.indexes() YIELD name RETURN name", "index_Doc_a_b;vecs;"));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }

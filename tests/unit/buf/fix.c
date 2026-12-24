@@ -38,7 +38,7 @@ static void fix_miss_hit_body(void *arg, uint32_t, int *failed)
     CN_CHECK(!buf_try_fix_resident(test->pool, run->db.slot, (fmt_pref){2, 3}, BUF_SHARED, &frame));
     CN_CHECK(buf_test_stats(test).pages_read == 1);
 
-    // A page no file can hold is refused before any read.
+    // A page that no file can hold is refused before any read.
     CN_CHECK(buf_test_fix(test, &run->db, UINT64_MAX / 1024, 3, BUF_SHARED, &frame) == CN_ERR_CORRUPT_PAGE);
     CN_CHECK(buf_test_fix(test, &run->db, 2, 3, BUF_PIN, &frame) == CN_OK);
     CN_CHECK(buf_data(frame)[BUF_TEST_FILL_AT] == 2);
@@ -105,7 +105,7 @@ static void verify_body(void *arg, uint32_t, int *failed)
     buf_unfix(test->pool, frame, BUF_SHARED);
     CN_CHECK(buf_test_stats(test).pages_read == 2);
 
-    // Temp pages check the checksum and the page id only; the type and tree come from the page.
+    // Temp pages check only the checksum and the page id. The type and the tree come from the page.
     for (uint32_t rule = VERIFY_GOOD; rule < VERIFY_RULES; rule++) {
         CN_CHECK(verify_put(test, &run->temp, rule, rule) == CN_OK);
         cn_status status =
@@ -156,7 +156,7 @@ static void cow_body(void *arg, uint32_t, int *failed)
                     FMT_PAGE_SIZE - FMT_PAGE_HDR_BYTES) == 0);
     buf_unfix(test->pool, copy, BUF_EXCLUSIVE);
     buf_unfix(test->pool, old, BUF_EXCLUSIVE);
-    // A copy may not reuse the id it copies.
+    // copy may not reuse id it copies.
     CN_CHECK(buf_test_stats(test).frames_dirty == 2);
     buf_discard_file(test->pool, run->db.slot);
 }
@@ -189,7 +189,7 @@ static void detach_body(void *arg, uint32_t, int *failed)
     CN_CHECK(!buf_pages_detach(test->pool, run->db.slot, 0, UINT64_MAX / 2));
     CN_CHECK(buf_test_stats(test).frames_resident == 4);
     buf_unfix(test->pool, held, BUF_EXCLUSIVE);
-    // A caller holding a pin of its own, with no latch, could wait for itself forever.
+    // A caller that holds a pin of its own, with no latch, could wait for itself forever.
     if (strcmp(buf_test_mode(), "own_pin") == 0 && buf_test_fix(test, &run->db, 22, 0, BUF_PIN, &frame) == CN_OK)
         buf_pages_detach_wait(test->pool, run->db.slot, 20, 4); // traps
     CN_CHECK(buf_pages_detach(test->pool, run->db.slot, 21, 2));
@@ -198,15 +198,15 @@ static void detach_body(void *arg, uint32_t, int *failed)
     CN_CHECK(buf_pages_detach(test->pool, run->db.slot, 0, UINT64_MAX / 2));
     stats = buf_test_stats(test);
     CN_CHECK(stats.frames_resident == 0 && stats.frames_dirty == 0 && stats.pages_written == 0);
-    // A detached id is new again; a stale frame of a new id is dropped, never linked twice.
+    // A detached id is new again. A stale frame of a new id is dropped, never linked twice.
     CN_CHECK(buf_test_new(test, &run->db, 21, 9, &frame) == CN_OK);
     buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
     CN_CHECK(buf_test_new(test, &run->db, 21, 10, &frame) == CN_OK);
     buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
     stats = buf_test_stats(test);
     CN_CHECK(stats.frames_resident == 1 && stats.frames_dirty == 1);
-    // A run with a write or a read in flight is refused too; the waiting detach waits for it and unlinks the run.
-    CN_CHECK(buf_clean_step(test->pool, BUF_BATCH) == CN_OK);
+    // A run with a write or a read in flight is refused too. The waiting detach waits for it and unlinks the run.
+    buf_clean_step(test->pool, BUF_BATCH);
     CN_CHECK(!buf_pages_detach(test->pool, run->db.slot, 21, 1));
     buf_pages_detach_wait(test->pool, run->db.slot, 21, 1);
     stats = buf_test_stats(test);
@@ -230,7 +230,7 @@ CN_TEST(u_buf_pages_detach)
     buf_test_stop(&run.test);
 }
 
-/* The owner's layout mark lasts over unfix and fix of the resident frame and is gone once the frame holds bytes read
+/* The owner's layout mark lasts over unfix and fix of the resident frame. It is gone once the frame holds bytes read
  * again from disk or a page made new. */
 static void shape_mark_body(void *arg, uint32_t, int *failed)
 {

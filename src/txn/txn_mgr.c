@@ -1,4 +1,4 @@
-/* The manager: fixed tables, begin and end, the begin gate, views, counters, key guards, index gates and the system
+/* The manager: its fixed tables, begin and end, the begin gate, views, counters, key guards and the system
  * transaction. */
 #include "txn_internal.h"
 
@@ -24,7 +24,7 @@ static uint32_t index_slots_of(uint32_t txn_max)
     return n;
 }
 
-/* Pools keep a 64-byte header per slab and 16-byte strides; arrays neither, so this bound covers both. */
+/* Pools keep a 64-byte header per slab and use 16-byte strides. Arrays do neither, so this bound covers both. */
 static uint32_t slabs_for(uint32_t size, uint32_t count)
 {
     uint32_t per = (MEM_SLAB_BYTES - 64) / ((size + 15) & ~15u);
@@ -110,6 +110,8 @@ cn_status txn_mgr_open(const struct txn_config *config, struct txn_mgr **out)
     atomic_init(&mgr->catalog_version, config->catalog_version);
     mgr->data_csn = config->published_csn;
     atomic_init(&mgr->published_csn, config->published_csn);
+    atomic_init(&mgr->write_csn, config->published_csn);
+    mgr->require_serializable = config->require_serializable;
     atomic_init(&mgr->last_abort, 0);
     atomic_init(&mgr->registration, 0);
     bt_tree_init(&mgr->delta, &config->delta, BT_TREE_ID_DELTA, 0);
@@ -139,7 +141,7 @@ const struct txn_env *txn_mgr_env(const struct txn_mgr *mgr)
     return mgr->env;
 }
 
-void txn_wake_all(struct txn_mgr *mgr)
+static void txn_wake_all(struct txn_mgr *mgr)
 {
     atomic_fetch_add_explicit(&mgr->wake_word, 1, memory_order_seq_cst);
     sch_wake(mgr->env->sch, &mgr->wake_word);
@@ -175,7 +177,7 @@ static uint32_t view_index(const struct txn_mgr *mgr, const struct view *view)
     }
 }
 
-/* A frozen view goes back to the free list with its last reference; refs then links the list. */
+/* A frozen view goes back to the free list with its last reference. refs then links the list. */
 static void view_unpin(struct txn_mgr *mgr, struct view *view)
 {
     CN_ASSERT(view->refs > 0);
@@ -186,7 +188,8 @@ static void view_unpin(struct txn_mgr *mgr, struct view *view)
     mgr->free_view = index + 1;
 }
 
-/* Under the mutex: a transaction's reference, taken at now (read before the mutex: a clock read may switch threads). */
+/* Under the mutex: takes a transaction's reference at time now, which was read before the mutex because a clock read
+ * may switch threads. */
 static void view_take(struct txn_mgr *mgr, struct view *view, uint64_t now)
 {
     if (view->refs++ == (view->pin ? 1u : 0u)) {
@@ -216,7 +219,7 @@ static void head_init(struct txn_mgr *mgr, struct txn *txn, struct txn_rw *part,
     heads_add(mgr, txn);
 }
 
-/* Under the mutex: an entry, or nullptr when the table is full. */
+/* Under the mutex: returns an entry, or nullptr when the table is full. */
 static struct txn *take_entry(struct txn_mgr *mgr, uint32_t flags, mem_account account, uint64_t now)
 {
     bool read_only = (flags & TXN_READ_ONLY) != 0;
@@ -239,7 +242,7 @@ static struct txn *take_entry(struct txn_mgr *mgr, uint32_t flags, mem_account a
     return txn;
 }
 
-/* CN_OK when no bit holds a new writer, CN_WAIT while one does, or the status a bit carries. */
+/* CN_OK when no bit holds back a new writer, CN_WAIT while one does, or the status that a bit carries. */
 static cn_status gate_state(struct txn_mgr *mgr)
 {
     uint32_t bits = atomic_load_explicit(&mgr->gate_bits, memory_order_acquire);
@@ -248,29 +251,57 @@ static cn_status gate_state(struct txn_mgr *mgr)
     return bits != 0 ? CN_WAIT : CN_OK;
 }
 
-/* txn_begin_task with the begin time the caller read: a clock read may switch threads, so it is read once per begin. */
+/* The slab for the read ranges of a serializable transaction just begun; on failure the transaction is gone. */
+static cn_status ranges_open(struct txn **txn)
+{
+    struct txn_rw *part = (*txn)->rw;
+    mem_slab slab;
+    const cn_status status = mem_slab_get((*txn)->mgr->runtime, part->account, &slab);
+    if (status != CN_OK) {
+        txn_rollback(*txn);
+        *txn = nullptr;
+        return status;
+    }
+    part->ranges = slab.ptr;
+    os_mutex_init(&part->ranges->mutex, OS_RANK_TXN_TABLES);
+    part->ranges->n = 0;
+    part->ranges->all = false;
+    return CN_OK;
+}
+
+/* txn_begin_task with the begin time that the caller read. A clock read may switch threads, so the time is read once
+ * per begin. */
 static cn_status begin_at(struct txn_mgr *mgr, uint32_t flags, mem_account account, const _Atomic uint32_t *cancel,
                           struct sch_wait_desc *wait, struct txn **out, uint64_t now)
 {
     *out = nullptr;
     if (cancel != nullptr && atomic_load_explicit(cancel, memory_order_acquire) != 0) return CN_ERR_CANCELLED;
-    // Read before the checks: an end or a gate clear after them changes the word, so the armed wait never misses it.
+    // Read before the checks: an end or a gate clear that comes after them changes the word, so the armed wait never
+    // misses it.
     uint32_t seen = atomic_load_explicit(&mgr->wake_word, memory_order_seq_cst);
-    cn_status status = (flags & TXN_READ_ONLY) != 0 ? CN_OK : gate_state(mgr);
+    cn_status status = (flags & (TXN_READ_ONLY | TXN_CONTINUES)) != 0 ? CN_OK : gate_state(mgr);
     if (status == CN_OK) {
         os_mutex_lock(&mgr->mutex);
         *out = take_entry(mgr, flags, account, now);
         os_mutex_unlock(&mgr->mutex);
-        if (*out != nullptr) return CN_OK;
+        if (*out != nullptr) return (*out)->rw != nullptr && (flags & TXN_SERIALIZABLE) != 0 ? ranges_open(out) : CN_OK;
         status = CN_WAIT;
     }
     if (status == CN_WAIT) sch_wait_arm(wait, &mgr->wake_word, seen);
     return status;
 }
 
+/* The flags with the isolation the database requires. */
+static uint32_t isolation(const struct txn_mgr *mgr, uint32_t flags)
+{
+    const bool raised = mgr->require_serializable && (flags & (TXN_READ_ONLY | TXN_SNAPSHOT)) == 0;
+    return raised ? flags | TXN_SERIALIZABLE : flags;
+}
+
 cn_status txn_begin_task(struct txn_mgr *mgr, uint32_t flags, mem_account account, const _Atomic uint32_t *cancel,
                          struct sch_wait_desc *wait, struct txn **out)
 {
+    flags = isolation(mgr, flags);
     return begin_at(mgr, flags, account, cancel, wait, out, os_now_monotonic_ns());
 }
 
@@ -278,7 +309,8 @@ cn_status txn_begin(struct txn_mgr *mgr, uint32_t flags, const _Atomic uint32_t 
                     struct txn **out)
 {
     *out = nullptr;
-    bool read_only = (flags & TXN_READ_ONLY) != 0;
+    flags = isolation(mgr, flags);
+    bool read_only = (flags & TXN_READ_ONLY) != 0, gated = (flags & (TXN_READ_ONLY | TXN_CONTINUES)) == 0;
     uint32_t slabs = (flags & TXN_SERIALIZABLE) != 0 ? TXN_RW_SLABS_SERIALIZABLE : TXN_RW_SLABS;
     uint64_t timeout_ms = busy_timeout_ms == 0 ? TXN_BUSY_DEFAULT_MS : busy_timeout_ms;
     const uint64_t start = os_now_monotonic_ns();
@@ -292,7 +324,8 @@ cn_status txn_begin(struct txn_mgr *mgr, uint32_t flags, const _Atomic uint32_t 
         uint32_t seen = atomic_load_explicit(&mgr->wake_word, memory_order_seq_cst);
         // The API keeps its running bit and call sequence above the cancellation bit.
         status = cancel && (atomic_load_explicit(cancel, memory_order_acquire) & 1u) ? CN_ERR_CANCELLED
-                 : admitted ? CN_OK : gate_state(mgr);
+                 : admitted || !gated                                                ? CN_OK
+                                                                                     : gate_state(mgr);
         // A writer held by a gate holds no memory: it is admitted only once the gates are open.
         if (status == CN_WAIT) sch_wait_arm(&wait, &mgr->wake_word, seen);
         if (status == CN_OK && !admitted) {
@@ -306,11 +339,21 @@ cn_status txn_begin(struct txn_mgr *mgr, uint32_t flags, const _Atomic uint32_t 
             return CN_OK;
         }
         if (status != CN_WAIT) break;
-        if (os_now_monotonic_ns() >= deadline) {
+        // A gate holds writers only while the drain or the checkpoint's cleaner works, and both end on their own: the
+        // busy timeout counts only the time other transactions keep this one waiting.
+        const bool held = gated && gate_state(mgr) == CN_WAIT;
+        const uint64_t now = os_now_monotonic_ns();
+        if (!held && now >= deadline) {
             status = CN_ERR_BUSY;
             break;
         }
+        // A gate shut after the admission: the wait it starts has no bound, so it holds no memory.
+        if (held && admitted) {
+            mem_account_close(mgr->runtime, account);
+            admitted = false;
+        }
         os_park(wait.word, wait.value, 1);
+        if (held && deadline != UINT64_MAX) deadline += os_now_monotonic_ns() - now;
     }
     mem_admit_cancel(mgr->runtime, &queue);
     if (admitted && !read_only) mem_account_close(mgr->runtime, account);
@@ -328,7 +371,7 @@ void txn_begin_gate_set(struct txn_mgr *mgr, uint32_t bit, bool set, cn_status s
     txn_wake_all(mgr);
 }
 
-/* Ends a transaction that is no longer in the index: the entry, its view or its streams and account. */
+/* Ends a transaction that is no longer in the index: frees the entry, and its view or its streams and account. */
 static void entry_free(struct txn *txn)
 {
     struct txn_mgr *mgr = txn->mgr;
@@ -338,19 +381,14 @@ static void entry_free(struct txn *txn)
         struct txn_rebuild *build = part->rebuild;
         const mem_account account = build->account;
         build->release(mgr->env->store, build->claim);
-        if (txn->state == TXN_ABORTED && !part->csn && part->publish_owner) {
-            // A freeze or a failed reclaim leaves the unpublished runs for recovery.
-            struct sch_wait_desc wait = {0};
-            struct sm_edit *edit = (void *)build;
-            for (bool done = false; !done;) {
-                if (bt_meta_reclaim_step(mgr->env->meta, mgr->env->sm, edit, part->publish_owner, BT_STEP_ROWS,
-                                         &wait, &done) != CN_OK) break;
-            }
-        }
         mem_slab_put(mgr->runtime, account, (mem_slab){build});
         mem_account_close(mgr->runtime, account);
     }
-    if (part != nullptr) txn_rw_release(mgr, part);
+    if (part != nullptr) {
+        // Once given a csn, only recovery decides whether the trees are published.
+        if (txn->state != TXN_ABORTED || part->csn != 0) part->publish_owner = 0;
+        txn_rw_release(mgr, part);
+    }
     os_mutex_lock(&mgr->mutex);
     if (txn->view) view_unpin(mgr, txn->view);
     if (system) {
@@ -386,9 +424,11 @@ static void leave(struct txn *txn, uint8_t from)
         txn->state = TXN_ABORTED;
         if (mgr->bulk_writer == txn) mgr->bulk_writer = nullptr;
         if (txn->rw->rebuild && mgr->switching) {
-            // Installation started and the checkpoint halted. Recovery owns the staging rows.
+            // Installation started and checkpoint halted; recovery owns staging rows, and every later reader takes the
+            // view before the installation: the live trees may hold a part of it.
             txn->rw->publish_owner = 0;
-            mgr->switching = false;
+            mgr->current_view = view_index(mgr, mgr->switching);
+            mgr->switching = nullptr;
         }
         if (from == TXN_ACTIVE && txn->rw->id)
             atomic_store_explicit(&mgr->last_abort, txn->rw->id, memory_order_release);
@@ -428,12 +468,16 @@ void txn_publish(struct txn_mgr *mgr, struct txn *const *group, uint32_t n)
         CN_ASSERT(txn->state == TXN_COMMITTING);
         txn->state = TXN_COMMITTED;
         if (!part->system) mgr->data_csn = part->csn;
-        if (part->rebuild) mgr->switching = false;
+        if (part->rebuild) {
+            view_unpin(mgr, mgr->switching);
+            mgr->switching = nullptr;
+        }
         if (mgr->bulk_writer == txn) mgr->bulk_writer = nullptr;
-        txn_cache_put(mgr, part->id, part->csn, part->nonce, 0);
+        txn_cache_put(mgr, part->id, part->csn);
         txn_index_remove(mgr, part->id);
         heads_remove(mgr, txn);
-        // Under the hold that publishes the csn, so a transaction sees the new catalog exactly when its version moves.
+        // Done under the hold that publishes the csn, so a transaction sees the new catalog exactly when its version
+        // moves.
         if (part->catalog_changed) atomic_store_explicit(&mgr->catalog_version, part->csn, memory_order_release);
     }
     atomic_store_explicit(&mgr->published_csn, group[n - 1]->rw->csn, memory_order_release);
@@ -446,6 +490,8 @@ void txn_committing(struct txn *txn, uint64_t csn)
     os_mutex_lock(&txn->mgr->mutex);
     txn->rw->csn = csn;
     txn->state = TXN_COMMITTING;
+    // System transactions only intern names, which change no answer a reader got.
+    if (!txn->rw->system) atomic_store_explicit(&txn->mgr->write_csn, csn, memory_order_release);
     os_mutex_unlock(&txn->mgr->mutex);
 }
 
@@ -545,7 +591,7 @@ void txn_view_publish(struct txn_mgr *mgr, uint64_t epoch)
     if (cur->refs == 0) {
         cur->epoch = epoch;
     } else {
-        // Slots number every snapshot plus two, so a free one always exists.
+        // There are two more slots than snapshots, so a free one always exists.
         CN_ASSERT(mgr->free_view != 0);
         uint32_t next = mgr->free_view - 1;
         struct view *fresh = view_at(mgr, next);
@@ -594,14 +640,6 @@ cn_status txn_begin_view_task(struct txn_mgr *mgr, struct view *view, uint64_t s
                               struct sch_wait_desc *wait, struct txn **out)
 {
     CN_TRY(txn_begin_task(mgr, TXN_READ_ONLY, 0, cancel, wait, out));
-    view_attach(mgr, *out, view, snapshot);
-    return CN_OK;
-}
-
-cn_status txn_begin_view(struct txn_mgr *mgr, struct view *view, uint64_t snapshot, const _Atomic uint32_t *cancel,
-                         uint32_t busy_timeout_ms, struct txn **out)
-{
-    CN_TRY(txn_begin(mgr, TXN_READ_ONLY, cancel, busy_timeout_ms, out));
     view_attach(mgr, *out, view, snapshot);
     return CN_OK;
 }
@@ -702,16 +740,6 @@ uint64_t txn_counter_next(struct txn_mgr *mgr, uint16_t counter)
     return id;
 }
 
-void txn_counter_raise(struct txn_mgr *mgr, uint16_t counter, uint64_t next)
-{
-    CN_ASSERT(counter == FMT_SEQ_TXN || counter == FMT_SEQ_STAGING_OWNER);
-    _Atomic uint64_t *word = counter == FMT_SEQ_TXN ? &mgr->next_txn_id : &mgr->next_owner;
-    uint64_t cur = atomic_load_explicit(word, memory_order_relaxed);
-    while (cur < next &&
-           !atomic_compare_exchange_weak_explicit(word, &cur, next, memory_order_relaxed, memory_order_relaxed)) {
-    }
-}
-
 static bool endpoint_guard(const uint8_t *key_bytes, uint64_t len, uint8_t pair[16])
 {
     uint16_t tag = (uint16_t)(len >= 2 ? key_bytes[0] << 8 | key_bytes[1] : 0);
@@ -757,8 +785,10 @@ bool txn_guard_solo(struct txn *txn, uint64_t *aborted)
         if (other != txn && other->rw->id) solo = false;
     }
     os_mutex_unlock(&mgr->mutex);
-    if (!solo) txn_unguard_solo(mgr);
-    else *aborted = atomic_load_explicit(&mgr->last_abort, memory_order_acquire);
+    if (!solo)
+        txn_unguard_solo(mgr);
+    else
+        *aborted = atomic_load_explicit(&mgr->last_abort, memory_order_acquire);
     return solo;
 }
 
@@ -781,77 +811,6 @@ void txn_key_unguard_n(struct txn_mgr *mgr, const uint32_t *indexes, uint32_t n)
         if (i == 0 || indexes[i] != indexes[i - 1]) sch_latch_release_excl(&mgr->guards[indexes[i]], OS_RANK_KEY_GUARD);
 }
 
-static struct txn_gate *gate_find(struct txn_mgr *mgr, uint64_t index_id)
-{
-    for (uint32_t i = 0; i < TXN_GATES; i++)
-        if (mgr->gates[i].used && mgr->gates[i].index_id == index_id) return &mgr->gates[i];
-    return nullptr;
-}
-
-cn_status txn_index_gate_add(struct txn_mgr *mgr, uint64_t graph, uint64_t index_id, struct sch_wait_desc *wait,
-                             uint64_t *gate_reg)
-{
-    uint32_t seen = atomic_load_explicit(&mgr->wake_word, memory_order_seq_cst);
-    cn_status status = CN_WAIT;
-    os_mutex_lock(&mgr->mutex);
-    if (gate_find(mgr, index_id) != nullptr) {
-        status = CN_ERR_BUSY;
-    } else {
-        for (uint32_t i = 0; i < TXN_GATES && status == CN_WAIT; i++) {
-            struct txn_gate *gate = &mgr->gates[i];
-            if (gate->used) continue;
-            *gate_reg = ++mgr->reg_counter;
-            gate->graph = graph;
-            gate->index_id = index_id;
-            gate->g = *gate_reg;
-            gate->used = true;
-            status = CN_OK;
-        }
-    }
-    os_mutex_unlock(&mgr->mutex);
-    if (status == CN_WAIT) sch_wait_arm(wait, &mgr->wake_word, seen);
-    return status;
-}
-
-void txn_index_gate_remove(struct txn_mgr *mgr, uint64_t index_id)
-{
-    os_mutex_lock(&mgr->mutex);
-    struct txn_gate *gate = gate_find(mgr, index_id);
-    CN_ASSERT(gate != nullptr);
-    gate->used = false;
-    atomic_fetch_add_explicit(&gate->word, 1, memory_order_seq_cst);
-    os_mutex_unlock(&mgr->mutex);
-    sch_wake(mgr->env->sch, &gate->word);
-    txn_wake_all(mgr);
-}
-
-cn_status txn_index_gate_drained(struct txn_mgr *mgr, uint64_t gate_reg, struct sch_wait_desc *wait)
-{
-    uint32_t seen = atomic_load_explicit(&mgr->wake_word, memory_order_seq_cst);
-    bool older = false;
-    os_mutex_lock(&mgr->mutex);
-    for (uint32_t i = 0; i < mgr->n_heads && !older; i++) older = (*heads_slot(mgr, i))->rw->reg < gate_reg;
-    os_mutex_unlock(&mgr->mutex);
-    if (!older) return CN_OK;
-    sch_wait_arm(wait, &mgr->wake_word, seen);
-    return CN_WAIT;
-}
-
-cn_status txn_index_gate_check(struct txn *txn, uint64_t index_id, struct sch_wait_desc *wait)
-{
-    if (txn->rw == nullptr) return CN_OK;
-    struct txn_mgr *mgr = txn->mgr;
-    cn_status status = CN_OK;
-    os_mutex_lock(&mgr->mutex);
-    struct txn_gate *gate = gate_find(mgr, index_id);
-    if (gate != nullptr && txn->rw->reg >= gate->g) {
-        sch_wait_arm(wait, &gate->word, atomic_load_explicit(&gate->word, memory_order_relaxed));
-        status = CN_WAIT;
-    }
-    os_mutex_unlock(&mgr->mutex);
-    return status;
-}
-
 cn_status txn_build_settle(struct txn *txn, uint64_t *mark, struct sch_wait_desc *wait)
 {
     struct txn_mgr *mgr = txn->mgr;
@@ -864,7 +823,7 @@ cn_status txn_build_settle(struct txn *txn, uint64_t *mark, struct sch_wait_desc
         const struct txn *other = *heads_slot(mgr, i);
         older = other != txn && other->rw->reg < *mark;
     }
-    // Every write the build must see is published now, and later writers of the graph conflict on its entry.
+    // Every write that the build must see is published now, and later writers of the graph conflict on its entry.
     if (!older) {
         txn->snapshot = atomic_load_explicit(&mgr->published_csn, memory_order_relaxed);
         txn->catalog_version = atomic_load_explicit(&mgr->catalog_version, memory_order_acquire);
@@ -903,36 +862,10 @@ void txn_system_end(struct txn *txn)
         txn_rollback(txn);
 }
 
-cn_status txn_begin_load(struct txn_mgr *mgr, uint64_t graph, mem_account account, const _Atomic uint32_t *cancel,
-                         struct sch_wait_desc *wait, struct txn **out)
-{
-    *out = nullptr;
-    if (cancel != nullptr && atomic_load_explicit(cancel, memory_order_acquire) != 0) return CN_ERR_CANCELLED;
-    cn_status status = CN_ERR_BUSY;
-    const uint64_t now = os_now_monotonic_ns();
-    os_mutex_lock(&mgr->mutex);
-    if (mgr->bulk_writer) {
-        sch_wait_arm(wait, &mgr->wake_word, atomic_load(&mgr->wake_word));
-        status = CN_WAIT;
-    }
-    for (uint32_t i = 0; i < TXN_GATES && status == CN_ERR_BUSY; i++) {
-        struct txn_gate *gate = &mgr->gates[i];
-        if (!gate->used || gate->graph != graph) continue;
-        sch_wait_arm(wait, &gate->word, atomic_load_explicit(&gate->word, memory_order_relaxed));
-        status = CN_WAIT;
-    }
-    if (status != CN_WAIT) {
-        *out = take_entry(mgr, 0, account, now);
-        if (*out != nullptr) status = CN_OK;
-    }
-    os_mutex_unlock(&mgr->mutex);
-    return status;
-}
-
 void txn_publish_drop(struct txn_rw *part)
 {
     struct tmp_stream stream;
-    // A load refuses only bytes tmp_stream_save does not write.
+    // A load refuses only bytes that tmp_stream_save does not write.
     if (part->publish_spilled && tmp_stream_load(&part->ctx, part->publish_saved, &stream) == CN_OK)
         tmp_stream_drop(&stream);
     part->publish_spilled = false;
@@ -966,7 +899,8 @@ cn_status txn_rebuild_fence(struct txn *txn, bool install)
     }
     if (alone && !install && (txn->flags & TXN_AUTOCOMMIT)) mgr->bulk_writer = txn;
     if (alone && install) {
-        mgr->switching = true;
+        mgr->switching = view_at(mgr, mgr->current_view);
+        view_take(mgr, mgr->switching, now);
         // The replacement has no delta versions from which an older snapshot could recover the old rows.
         for (uint32_t i = 0; i < mgr->n_heads; i++) {
             struct txn *other = *heads_slot(mgr, i);
@@ -994,7 +928,7 @@ cn_status txn_publish_set(struct txn *txn, uint64_t owner, uint64_t n_trees, txn
     struct txn_rw *part = txn->rw;
     if (part == nullptr || (n_trees != 0 && tree == nullptr)) return CN_ERR_ARGUMENT;
     txn_publish_drop(part);
-    // Copied now: the commit runs after the statement that built the trees has freed its memory.
+    // Copied now, because the commit runs after the statement that built the trees has freed its memory.
     struct tmp_stream stream = {0};
     cn_status status = CN_OK;
     for (uint64_t nth = 0; nth < n_trees && status == CN_OK; nth++) {

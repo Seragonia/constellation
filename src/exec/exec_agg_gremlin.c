@@ -9,11 +9,6 @@
 
 enum : uint32_t { LANG_GREMLIN = 4 };
 
-static void item_drop(struct exec_ctx *ctx, const val_ref *item)
-{
-    if (item->tag == FMT_TAG_LOB_REF) exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)item->u.raw);
-}
-
 static cn_status empty_list(struct exec_ctx *, val_ref *out)
 {
     static const uint8_t body[2] = {0, 0};
@@ -21,15 +16,18 @@ static cn_status empty_list(struct exec_ctx *, val_ref *out)
     return CN_OK;
 }
 
-/* sample(value, n[, weight]): Efraimidis and Spirakis's weighted sampling without replacement. Each value draws the key
- * log(u) / weight as it comes, and the n largest keys win, so a weight of zero or less is never drawn.
- * sample(value, n, weight, seed, number) under SeedStrategy keeps the weight as the key and draws at the end as
- * TinkerPop's SampleGlobalStep does, from the step's seeded stream. */
+/* sample(value, n[, weight]): Efraimidis and Spirakis's weighted sampling without replacement. For each value, sample
+ * draws key log(u) / weight as it is encountered, and the n largest keys win; a weight of zero or less comes after all
+ * the others, and as in TinkerPop a null one is an error only when there are more than n values. sample(value, n,
+ * weight, seed, number) under SeedStrategy stores the weight as the key, and draws it at the end, as TinkerPop's
+ * SampleGlobalStep does, from the step's seeded stream. */
 struct sample_state {
     struct fn_out pairs; /* key, value, key, value, ... */
     struct fn_out result;
     int64_t want;
-    int64_t seed, number; /* number < 0: not seeded */
+    int64_t seed;
+    int32_t number; /* < 0: not seeded */
+    bool null_weight;
 };
 static_assert(sizeof(struct sample_state) <= SORT_COMBINE_MAX);
 
@@ -46,23 +44,29 @@ static cn_status sample_step(struct exec_ctx *ctx, uint8_t *state, const val_ref
     if (args[1].u.i < 0) return fn_value_error(ctx);
     sample->want = args[1].u.i;
     double weight = 1;
-    if (n > 2 && fn_is_null(&args[2])) return CN_OK; // no weight: never drawn
-    if (n > 2 && !fn_number(&args[2], &weight)) return fn_type_error(ctx);
-    if (!(weight > 0)) return CN_OK;
+    if (n > 2 && args[2].tag == FMT_TAG_UNBOUND) return CN_OK; // the by() gave nothing: the traverser is dropped
+    const bool no_weight = n > 2 && fn_is_null(&args[2]);
+    sample->null_weight = sample->null_weight || no_weight;
+    if (n > 2 && !no_weight && !fn_number(&args[2], &weight)) return fn_type_error(ctx);
+    if (no_weight || !(weight > 0)) weight = 0;
     if (n == 4 || (n == 5 && (args[3].tag != FMT_TAG_INTEGER || args[4].tag != FMT_TAG_INTEGER)))
         return fn_type_error(ctx);
     if (n == 5) {
         sample->seed = args[3].u.i;
-        sample->number = args[4].u.i;
+        sample->number = (int32_t)args[4].u.i;
     }
     val_ref key = {.tag = FMT_TAG_FLOAT, .u.f = weight};
-    if (n < 5) key.u.f = log((double)((fn_rand_u64(ctx) >> 11) + 1) * 0x1p-53) / weight; // a draw in (0, 1]
+    if (n < 5 && weight == 0)
+        key.u.f = -INFINITY;
+    else if (n < 5)
+        key.u.f = log((double)((fn_rand_u64(ctx) >> 11) + 1) * 0x1p-53) / weight; // a draw in (0, 1]
     if (sample->pairs.ctx == nullptr) fn_out_init(&sample->pairs, ctx, FMT_TAG_LIST);
     CN_TRY(fn_out_item(&sample->pairs, &key));
     return fn_out_item(&sample->pairs, &args[0]);
 }
 
-/* The pair after (key, index) in descending key order, ties in input order; *found false past the last. */
+/* The pair following (key, index) in descending key order, with ties in input order; *found is false past the last
+ * pair. */
 static cn_status sample_next(struct exec_ctx *ctx, const val_ref *pairs, double key, uint64_t index, double *best_key,
                              uint64_t *best, bool *found)
 {
@@ -73,7 +77,7 @@ static cn_status sample_next(struct exec_ctx *ctx, const val_ref *pairs, double 
     cn_status status = CN_OK;
     for (uint64_t i = 0; status == CN_OK && (status = fn_iter_next(&iter, &unused, &item)) == CN_OK; i++) {
         if (i % 2 == 1) {
-            item_drop(ctx, &item);
+            fn_item_drop(ctx, &item);
             continue;
         }
         double k = item.u.f;
@@ -97,18 +101,19 @@ static cn_status sample_take(struct exec_ctx *ctx, const val_ref *pairs, uint64_
     cn_status status = CN_OK;
     for (uint64_t i = 0; status == CN_OK && (status = fn_iter_next(&iter, &unused, &item)) == CN_OK; i++) {
         if (i == 2 * index + 1) status = fn_out_item(out, &item);
-        item_drop(ctx, &item);
+        fn_item_drop(ctx, &item);
         if (i == 2 * index + 1) break;
     }
     fn_iter_close(&iter);
     return status == CN_EOF ? CN_ERR_INTERNAL : status;
 }
 
-/* One pass of SampleGlobalStep's draws over the values not taken yet, in order: the first whose weight over the
- * weight left beats nextDouble() is taken and its weight nulled in *pairs. The weight left starts each pass at the
- * whole weight, taken values included, as TinkerPop counts it. */
-static cn_status sample_pass(struct exec_ctx *ctx, struct sample_state *sample, double total, val_ref *pairs,
-                             bool *drew)
+/* One pass through SampleGlobalStep's draws over the values that have not yet been taken, in order. The first one whose
+ * weight over the weight left is bigger than nextDouble() will be taken and its weight will be nulled in *pairs. The
+ * weight left begins at the whole weight, taken values included, as TinkerPop counts it. Once no value with a weight is
+ * left (TinkerPop would draw forever), the first of the others is taken. */
+static cn_status sample_pass(struct exec_ctx *ctx, struct sample_state *sample, double total, uint64_t *weighted,
+                             val_ref *pairs, bool *drew)
 {
     const val_ref seed = {.tag = FMT_TAG_INTEGER, .u.i = sample->seed};
     const val_ref number = {.tag = FMT_TAG_INTEGER, .u.i = sample->number};
@@ -128,53 +133,59 @@ static cn_status sample_pass(struct exec_ctx *ctx, struct sample_state *sample, 
         if (!*drew && weight.tag == FMT_TAG_FLOAT) {
             double u = 0;
             status = fn_seeded_double(ctx, &seed, &number, &u);
-            *drew = status == CN_OK && u <= weight.u.f / left;
+            *drew = status == CN_OK && (*weighted == 0 || u <= weight.u.f / left);
             left -= weight.u.f;
             if (*drew) {
+                *weighted -= weight.u.f > 0;
                 status = fn_out_item(&sample->result, &item);
                 weight = (val_ref){.tag = FMT_TAG_NULL};
             }
         }
         if (status == CN_OK) status = fn_out_item(&next, &weight);
         if (status == CN_OK) status = fn_out_item(&next, &item);
-        item_drop(ctx, &item);
+        fn_item_drop(ctx, &item);
     }
     fn_iter_close(&iter);
     if (status != CN_EOF) {
         fn_out_close(&next);
         return status;
     }
-    item_drop(ctx, pairs);
+    fn_item_drop(ctx, pairs);
     *pairs = (val_ref){.tag = FMT_TAG_NULL};
     CN_TRY(fn_out_keep(&next, pairs));
     if (pairs->tag == FMT_TAG_LIST) {
-        // The next draw outlives the inline buffer in next.
+        // The bytes must outlive the inline buffer in next, because the following draw reads them.
         memcpy(sample->pairs.buf, pairs->u.s.ptr, pairs->u.s.len);
         pairs->u.s.ptr = sample->pairs.buf;
     }
     return CN_OK;
 }
 
-/* SampleGlobalStep's draws: no more values than wanted are all kept in order, else passes run until enough are taken,
- * in the order drawn. */
+/* SampleGlobalStep's draws: when there are no more values than wanted, all are kept in order; otherwise passes run
+ * until enough are taken, in the order drawn. */
 static cn_status sample_seeded(struct exec_ctx *ctx, struct sample_state *sample, val_ref *pairs)
 {
     struct fn_iter iter = {0};
     val_ref unused, item;
     double total = 0;
+    uint64_t weighted = 0;
     CN_TRY(fn_iter_open(&iter, ctx, pairs));
     bool all = iter.count / 2 <= (uint64_t)sample->want;
     cn_status status = CN_OK;
     for (uint64_t i = 0; status == CN_OK && (status = fn_iter_next(&iter, &unused, &item)) == CN_OK; i++) {
-        if (i % 2 == 0) total += item.u.f;
-        else if (all) status = fn_out_item(&sample->result, &item);
-        item_drop(ctx, &item);
+        if (i % 2 == 0) {
+            total += item.u.f;
+            weighted += item.u.f > 0;
+        } else if (all) {
+            status = fn_out_item(&sample->result, &item);
+        }
+        fn_item_drop(ctx, &item);
     }
     fn_iter_close(&iter);
     if (status != CN_EOF) return status;
     for (int64_t taken = 0; !all && taken < sample->want;) {
         bool drew = false;
-        CN_TRY(sample_pass(ctx, sample, total, pairs, &drew));
+        CN_TRY(sample_pass(ctx, sample, total, &weighted, pairs, &drew));
         taken += drew;
     }
     return CN_OK;
@@ -183,12 +194,13 @@ static cn_status sample_seeded(struct exec_ctx *ctx, struct sample_state *sample
 static cn_status sample_finalize(struct exec_ctx *ctx, const uint8_t *state, val_ref *out)
 {
     struct sample_state *sample = (struct sample_state *)(void *)(uint8_t *)state;
+    if (sample->null_weight && sample->pairs.count / 2 > (uint64_t)sample->want) return fn_type_error(ctx);
     if (sample->pairs.ctx == nullptr) fn_out_init(&sample->pairs, ctx, FMT_TAG_LIST);
     fn_out_init(&sample->result, ctx, FMT_TAG_LIST);
     val_ref pairs = {.tag = FMT_TAG_NULL};
     cn_status status = fn_out_keep(&sample->pairs, &pairs);
     if (status == CN_OK && sample->number >= 0) status = sample_seeded(ctx, sample, &pairs);
-    double key = INFINITY; // every key is finite and at most 0
+    double key = INFINITY; // every key is at most 0
     uint64_t index = 0;
     bool found = true;
     for (int64_t taken = 0; status == CN_OK && sample->number < 0 && taken < sample->want; taken++) {
@@ -200,7 +212,7 @@ static cn_status sample_finalize(struct exec_ctx *ctx, const uint8_t *state, val
         key = best_key;
         index = best;
     }
-    item_drop(ctx, &pairs);
+    fn_item_drop(ctx, &pairs);
     if (status != CN_OK) {
         fn_out_close(&sample->result);
         return status;
@@ -226,8 +238,8 @@ static const struct exec_agg_vtab sample_vt = {sizeof(struct sample_state),
                                                nullptr,
                                                nullptr};
 
-/* fold(value, seed, operator): the seed reduced through the operator with each value. addAll on a list seed appends
- * the values' items, on a map seed merges the maps, later keys winning, through the group aggregate; any other
+/* fold(value, seed, operator): reduces the seed through the operator with each value. With a list seed, addAll appends
+ * the values' items; with a map seed, it merges the maps through the group aggregate, and later keys win. Any other
  * operator keeps a number or boolean and runs the registry's operator. */
 enum : uint8_t { FOLD_START, FOLD_SCALAR, FOLD_LIST, FOLD_MAP };
 
@@ -256,7 +268,7 @@ static void fold_init(struct exec_ctx *, uint8_t *state)
     memset(state, 0, sizeof(struct fold_state));
 }
 
-/* A list's items into the list, or a map's entries into the group state. */
+/* Adds a list's items to the list, or a map's entries to the group state. */
 static cn_status fold_add(struct exec_ctx *ctx, struct fold_state *fold, const val_ref *value)
 {
     uint8_t tag = fn_tag(value);
@@ -273,9 +285,9 @@ static cn_status fold_add(struct exec_ctx *ctx, struct fold_state *fold, const v
         } else {
             const val_ref entry[2] = {key, item};
             status = group->step(ctx, fold->u.group, entry, 2);
-            item_drop(ctx, &key);
+            fn_item_drop(ctx, &key);
         }
-        item_drop(ctx, &item);
+        fn_item_drop(ctx, &item);
     }
     fn_iter_close(&iter);
     return status == CN_EOF ? CN_OK : status;
@@ -317,8 +329,8 @@ static cn_status fold_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *
     if (fold->mode != FOLD_SCALAR) return fold_add(ctx, fold, &args[0]);
     const struct func_entry *entry = nullptr;
     CN_TRY(exec_func_find(ctx->funcs, LANG_GREMLIN, (cn_slice){(const uint8_t *)"operator", 8}, 3, &entry));
-    const val_ref call[3] = {{.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)fold->op, strlen(fold->op)}}, fold->acc,
-                             args[0]};
+    const val_ref call[3] = {
+        {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)fold->op, strlen(fold->op)}}, fold->acc, args[0]};
     val_ref next;
     CN_TRY(((exec_func_fn *)(uintptr_t)entry->impl)(ctx, call, 3, &next));
     if (!fixed(&next)) return fn_type_error(ctx);
@@ -364,7 +376,7 @@ static const struct exec_agg_vtab fold3_vt = {sizeof(struct fold_state),
                                               nullptr,
                                               nullptr};
 
-/* bulk(count): how many traversers the rows of a group stand for, each row for its bulk count. */
+/* bulk(count): the number of traversers a group's rows stand for; each row counts for its bulk count. */
 static void bulk_init(struct exec_ctx *, uint8_t *state)
 {
     memset(state, 0, sizeof(int64_t));

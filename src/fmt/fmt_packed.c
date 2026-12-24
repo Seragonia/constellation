@@ -8,8 +8,8 @@
 
 enum : uint32_t { ROWS_MAX = FMT_BLOCK_ROWS_MAX, WIDTH_MAX = 64 };
 
-/* The loops over a packed array, whose size was checked when the block was read and whose rows are at most ROWS_MAX: the
- * check of every pointer step would double their time. */
+/* Marks the loops over a packed array whose size was checked when the block was read and whose rows are at most
+ * ROWS_MAX: checking every pointer step would double their time. */
 #define PACKED_LOOP [[gnu::no_sanitize("pointer-overflow")]]
 
 static uint32_t bit_width(uint64_t value)
@@ -61,7 +61,7 @@ PACKED_LOOP static inline uint64_t word_at(const uint8_t *packed, uint64_t size,
     return read_u64le_at(packed + at) >> (bit - 8 * at);
 }
 
-/* bits_get for a packed array of size bytes: one 8-byte load wherever one holds the entry. */
+/* bits_get for a packed array of size bytes; it uses one 8-byte load wherever a single load holds the entry. */
 PACKED_LOOP static inline uint64_t bits_at(const uint8_t *packed, uint64_t size, uint32_t index, uint32_t width)
 {
     if (width > 57 || size < 8) return bits_get(packed, index, width);
@@ -89,9 +89,8 @@ static bool has_avx2(void)
 }
 
 /* Entries [index, index + 4) of a packed array of at least 8 bytes and of width at most 57, or 64. */
-PACKED_LOOP [[gnu::target("avx2"), gnu::always_inline]] static inline __m256i four_at(const uint8_t *packed,
-                                                                                    uint64_t size, uint32_t index,
-                                                                                    uint32_t width)
+PACKED_LOOP [[gnu::target("avx2"), gnu::always_inline]] static inline __m256i
+four_at(const uint8_t *packed, uint64_t size, uint32_t index, uint32_t width)
 {
     const uint64_t bit = (uint64_t)index * width;
     if (width == WIDTH_MAX) return _mm256_loadu_si256((const __m256i *)(const void *)(packed + bit / 8));
@@ -102,14 +101,13 @@ PACKED_LOOP [[gnu::target("avx2"), gnu::always_inline]] static inline __m256i fo
         const __m256i word = _mm256_set1_epi64x((long long)word_at(packed, size, bit));
         return _mm256_and_si256(_mm256_srlv_epi64(word, shifts), mask);
     }
-    const __m256i words = _mm256_set_epi64x((long long)word_at(packed, size, bit + 3ull * width),
-                                            (long long)word_at(packed, size, bit + 2ull * width),
-                                            (long long)word_at(packed, size, bit + width),
-                                            (long long)word_at(packed, size, bit));
+    const __m256i words = _mm256_set_epi64x(
+        (long long)word_at(packed, size, bit + 3ull * width), (long long)word_at(packed, size, bit + 2ull * width),
+        (long long)word_at(packed, size, bit + width), (long long)word_at(packed, size, bit));
     return _mm256_and_si256(words, mask);
 }
 
-/* unpack's first entries, a multiple of four; returns how many. */
+/* Unpacks the first entries for unpack, a multiple of four, and returns how many it did. */
 PACKED_LOOP [[gnu::target("avx2")]] static uint32_t unpack_fours(const uint8_t *packed, uint64_t size, uint32_t first,
                                                                  uint32_t n, uint32_t width, uint64_t base,
                                                                  uint64_t *out)
@@ -122,8 +120,8 @@ PACKED_LOOP [[gnu::target("avx2")]] static uint32_t unpack_fours(const uint8_t *
     return i;
 }
 
-/* Sets mask's bit i for each entry first + i with entry - low <= range, for the first rows, a multiple of four; returns
- * how many. */
+/* Sets bit i of mask for each entry first + i with entry - low <= range, over the first rows, a multiple of four;
+ * returns how many rows it covered. */
 PACKED_LOOP [[gnu::target("avx2")]] static uint32_t mask_fours(const uint8_t *packed, uint64_t size, uint32_t first,
                                                                uint32_t n, uint32_t width, uint64_t low, uint64_t range,
                                                                uint64_t *mask)
@@ -142,7 +140,7 @@ PACKED_LOOP [[gnu::target("avx2")]] static uint32_t mask_fours(const uint8_t *pa
 }
 #endif
 
-/* Entries [first, first + n) of a packed array of size bytes, each added to base. */
+/* Unpacks entries [first, first + n) of a packed array of size bytes, each added to base. */
 PACKED_LOOP static void unpack(const uint8_t *packed, uint64_t size, uint32_t first, uint32_t n, uint32_t width,
                                uint64_t base, uint64_t *out)
 {
@@ -159,7 +157,7 @@ static bool raw_words(const struct fmt_numbers *v)
     return v->tag == FMT_TAG_FLOAT || v->tag == FMT_TAG_DATE;
 }
 
-PACKED_LOOP uint64_t fmt_number_at(const struct fmt_numbers *v, uint32_t row)
+PACKED_LOOP static uint64_t fmt_number_at(const struct fmt_numbers *v, uint32_t row)
 {
     uint32_t i = v->first + row;
     if (raw_words(v)) return read_u64le_at(v->data + 8 * (size_t)i);
@@ -174,14 +172,14 @@ PACKED_LOOP struct fmt_value_ref fmt_entry_at(const struct fmt_numbers *v, uint3
 
 PACKED_LOOP uint32_t fmt_string_code(const struct fmt_numbers *v, cn_slice text)
 {
-    // Validated strings use shortest LEB128 lengths, so the entry size determines the text size.
+    // Validated strings use the shortest LEB128 lengths, so the entry size determines the text size.
     const uint32_t head = 1 + base_leb128_size(text.len);
     uint32_t start = 0;
     for (uint32_t code = 1; code <= v->n_dict; code++) {
         const uint32_t end = offset_at(v->offsets, code);
         if (end - start >= head && end - start - head == text.len &&
-            (!text.len || (v->entries[end - 1] == text.ptr[text.len - 1] &&
-                           !memcmp(v->entries + start + head, text.ptr, text.len))))
+            (!text.len ||
+             (v->entries[end - 1] == text.ptr[text.len - 1] && !memcmp(v->entries + start + head, text.ptr, text.len))))
             return code;
         start = end;
     }
@@ -215,10 +213,11 @@ PACKED_LOOP void fmt_numbers_pick(const struct fmt_numbers *v, uint32_t at, cons
         for (uint32_t i = 0; i < n; i++) out[i] = read_u64le_at(v->data + 8 * (size_t)(v->first + at + sel[i]));
         return;
     }
-    // Rows picked densely: unpacking the whole stretch and taking the picked ones costs less than one load each.
+    // The rows are picked densely, so unpacking the whole stretch and taking the picked ones costs less than one load
+    // for each.
     const uint32_t span = n ? sel[n - 1] + 1u : 0;
     if (span <= FMT_BLOCK_ROWS_MAX && 2 * n >= span) {
-        // Written before read: no zero fill on each call.
+        // Written before it is read, so it needs no zero fill on each call.
         __attribute__((uninitialized)) uint64_t all[FMT_BLOCK_ROWS_MAX];
         unpack(v->data, size, v->first + at, span, v->width, v->base, all);
         for (uint32_t i = 0; i < n; i++) out[i] = all[sel[i]];
@@ -232,7 +231,7 @@ PACKED_LOOP void fmt_numbers_mask(const struct fmt_numbers *v, uint32_t at, uint
 {
     memset(mask, 0, FMT_MASK_WORDS * sizeof *mask);
     if (lo > hi) return;
-    // value - lo <= hi - lo, modulo 2^64, is lo <= value <= hi in signed order.
+    // value - lo <= hi - lo, modulo 2^64, is the same as lo <= value <= hi in signed order.
     const uint64_t range = (uint64_t)hi - (uint64_t)lo;
     uint32_t i = 0;
 #ifdef __x86_64__
@@ -257,7 +256,7 @@ static void bits_put(uint8_t *packed, uint32_t index, uint32_t width, uint64_t v
     }
 }
 
-/* The unused bits of the last byte must be zero, so every packed array has one encoding. */
+/* The unused bits of the last byte must be zero, so that every packed array has a single encoding. */
 static bool packed_read(base_cursor *cur, uint32_t count, uint32_t width, const uint8_t **packed)
 {
     uint64_t size = packed_bytes(count, width);
@@ -274,7 +273,7 @@ static bool packed_reserve(base_wcursor *cur, uint32_t count, uint32_t width, ui
     return fmt_wr_zeros(cur, packed_bytes(count, width));
 }
 
-/* Index of the smallest size, the lower index on a tie; count when every size is UINT64_MAX (no encoding applies). */
+/* The index of the smallest size, the lower one on a tie; count when every size is UINT64_MAX (no encoding applies). */
 static uint32_t smallest(const uint64_t *sizes, uint32_t count)
 {
     uint32_t best = count;
@@ -283,7 +282,7 @@ static uint32_t smallest(const uint64_t *sizes, uint32_t count)
     return best;
 }
 
-/* Fills column[1, n_rows) from one column body; column[0] holds the first tuple's value. */
+/* Fills column[1, n_rows) from one column body; column[0] holds the value of the first tuple. */
 PACKED_LOOP static bool column_read(base_cursor *cur, uint64_t *column, uint32_t n_rows)
 {
     uint8_t enc = 0;
@@ -307,12 +306,12 @@ PACKED_LOOP static bool column_read(base_cursor *cur, uint64_t *column, uint32_t
             for (uint64_t i = 1, value = column[0] + base; i < n_rows; i++, value += base) column[i] = value;
             return true;
         }
-        // The largest sum the widths allow fits: no sum below needs its own check.
+        // The largest sum that the widths allow fits, so no sum below needs its own check.
         const uint64_t most = width < WIDTH_MAX ? (1ull << width) - 1 : UINT64_MAX;
         uint64_t step = 0, all = 0;
-        if (enc == FMT_ENC_FOR ? !ckd_add(&step, base, most)
-                               : !ckd_add(&step, base, most) && !ckd_mul(&all, step, rest) &&
-                                     !ckd_add(&all, all, column[0])) {
+        if (enc == FMT_ENC_FOR
+                ? !ckd_add(&step, base, most)
+                : !ckd_add(&step, base, most) && !ckd_mul(&all, step, rest) && !ckd_add(&all, all, column[0])) {
             unpack(packed, packed_bytes(rest, width), 0, rest, width, base, column + 1);
             for (uint32_t i = 1; enc == FMT_ENC_DFOR && i < n_rows; i++) column[i] += column[i - 1];
             return true;
@@ -345,7 +344,7 @@ struct column_plan {
     uint32_t dfor_width;
 };
 
-/* An RLE run of column[1, n_rows) ends at row. */
+/* Whether an RLE run of column[1, n_rows) ends at row. */
 static bool run_ends_at(const uint64_t *column, uint32_t n_rows, uint32_t row)
 {
     return row + 1 == n_rows || column[row + 1] != column[row];
@@ -386,7 +385,7 @@ static void column_plan_make(const uint64_t *column, uint32_t n_rows, struct col
     plan->sizes[FMT_ENC_RLE] = 1 + rle_bytes;
 }
 
-/* Writes the column body in its smallest encoding. */
+/* Write the column body in smallest encoding. */
 static bool column_encode(base_wcursor *cur, const uint64_t *column, uint32_t n_rows)
 {
     struct column_plan plan;
@@ -415,10 +414,10 @@ static bool column_encode(base_wcursor *cur, const uint64_t *column, uint32_t n_
     }
 }
 
-/* One block has one byte form: a column body must be the one column_encode writes for the decoded column. The body
- * decoded to the column, so its packed entries and runs are the column's: it is the writer's when its encoding and
- * size are the ones the writer picks, with the writer's base and width for FOR and DFOR. A run cut in two, or a base
- * or count in more bytes than it needs, makes the body longer. */
+/* One block has a single byte form, so a column body must be the one that column_encode writes for the decoded column.
+ * Since the body decoded to the column, its packed entries and runs are those of the column. It is therefore the
+ * writer's body when its encoding and size are the ones that the writer picks, with the writer's base and width for FOR
+ * and DFOR. A run cut in two, or a base or count in more bytes than it needs, makes the body longer. */
 static bool column_canonical(const uint8_t *body, size_t len, const uint64_t *column, uint32_t n_rows)
 {
     struct column_plan plan;
@@ -449,7 +448,7 @@ static bool fixed_vector_tag(uint8_t tag)
     }
 }
 
-/* Where a parsed value vector's parts lie in the page. */
+/* Where the parts of a parsed value vector lie in the page. */
 struct vector_view {
     const uint8_t *offsets;
     const uint8_t *data;
@@ -462,7 +461,8 @@ struct vector_view {
     uint16_t codes[ROWS_MAX];
 };
 
-/* Offsets from 0, each entry one value encoding of 1 to 1,000 bytes, then the entries. */
+/* Reads the offsets, which start from 0 and give each entry one value encoding of 1 to 1,000 bytes, and then the
+ * entries. */
 static bool entries_read(base_cursor *cur, uint32_t n_entries, struct vector_view *view)
 {
     if (!base_rd_bytes(cur, 2 * ((uint64_t)n_entries + 1), &view->offsets) || offset_at(view->offsets, 0) != 0)
@@ -521,9 +521,10 @@ PACKED_LOOP static struct fmt_value_ref vector_get(const struct vector_view *vie
 {
     switch (view->venc) {
     case FMT_VENC_INT_FOR:
-        return (struct fmt_value_ref){
-            {nullptr, 0}, view->min + bits_at(view->packed, packed_bytes(n_rows, view->width), row, view->width),
-            FMT_TAG_INTEGER};
+        return (struct fmt_value_ref){{nullptr, 0},
+                                      view->min +
+                                          bits_at(view->packed, packed_bytes(n_rows, view->width), row, view->width),
+                                      FMT_TAG_INTEGER};
     case FMT_VENC_F64_RAW:
         return (struct fmt_value_ref){{nullptr, 0}, read_u64le_at(view->data + 8 * (size_t)row), FMT_TAG_FLOAT};
     case FMT_VENC_BOOL_BITS:
@@ -540,7 +541,7 @@ PACKED_LOOP static struct fmt_value_ref vector_get(const struct vector_view *vie
     }
 }
 
-/* A value's encoding body: the borrowed body, or the 8 scalar bytes of an integer or a float. */
+/* The encoding body of a value: the borrowed body, or the 8 scalar bytes of an integer or a float. */
 static cn_slice value_body(const struct fmt_value_ref *value, uint8_t scalar[8])
 {
     if (value->body.len != 0 || (value->tag != FMT_TAG_INTEGER && value->tag != FMT_TAG_FLOAT)) return value->body;
@@ -548,14 +549,13 @@ static cn_slice value_body(const struct fmt_value_ref *value, uint8_t scalar[8])
     return (cn_slice){scalar, 8};
 }
 
-/* A stored value is never unbound. A large value it names is a database one. */
+/* A stored value is never unbound, and a large value that it names is a database one. */
 static bool value_valid(const struct fmt_value_ref *value)
 {
     uint8_t bytes[8];
     base_cursor lob_bytes = {value->body.ptr, value->body.ptr + value->body.len};
     struct fmt_lob lob;
-    return value->tag != FMT_TAG_UNBOUND &&
-           fmt_value_body_valid(value->tag, value_body(value, bytes)) &&
+    return value->tag != FMT_TAG_UNBOUND && fmt_value_body_valid(value->tag, value_body(value, bytes)) &&
            (value->tag != FMT_TAG_LOB_REF || fmt_lob_decode(&lob_bytes, &lob));
 }
 
@@ -578,9 +578,9 @@ static bool value_scalar(const struct fmt_value_ref *value, uint8_t tag, uint64_
     return true;
 }
 
-/* A keyspace's row of the packed payload table: whether its leaves are packed, its column count and key columns,
- * whether its blocks carry a value vector (all from the registry), the encodings that vector may take and the tags its
- * values may have, as bit sets. */
+/* The row of a keyspace in the packed payload table: whether its leaves are packed, its column count and number of key
+ * columns, and whether its blocks carry a value vector (all from the registry), then the encodings that the vector may
+ * take and the tags that its values may have, as bit sets. */
 struct payload_form {
     bool packed;
     uint8_t arity;
@@ -594,8 +594,8 @@ static struct payload_form payload_form(uint16_t keyspace)
 {
     enum : uint32_t {
         ALL_VENCS = (2u << FMT_VENC_DICT) - (1u << FMT_VENC_INT_FOR),
-        NOT_PROPERTY = (1u << FMT_TAG_RDF_TRIPLE) | (1u << FMT_TAG_LOB_REF) |
-            (1u << FMT_TAG_UNBOUND) | (1u << FMT_TAG_MERGE_SUM),
+        NOT_PROPERTY = (1u << FMT_TAG_RDF_TRIPLE) | (1u << FMT_TAG_LOB_REF) | (1u << FMT_TAG_UNBOUND) |
+            (1u << FMT_TAG_MERGE_SUM),
         PROPERTY_TAGS = ((2u << FMT_TAG_MERGE_SUM) - 1) & ~NOT_PROPERTY,
         TERM_TAGS = (1u << FMT_TAG_IRI) | (1u << FMT_TAG_BLANK_NODE) | (1u << FMT_TAG_RDF_LITERAL),
     };
@@ -615,7 +615,7 @@ static struct payload_form payload_form(uint16_t keyspace)
     return form;
 }
 
-/* A value fits its row when its tag does, a large-value reference by the tag of its content. */
+/* A value fits its row when its tag does; a large-value reference is judged by the tag of its content. */
 static bool form_holds(struct payload_form form, const struct fmt_value_ref *value)
 {
     uint8_t tag = value->tag;
@@ -625,9 +625,9 @@ static bool form_holds(struct payload_form form, const struct fmt_value_ref *val
     return tag < 32 && (form.tags >> tag & 1);
 }
 
-/* A large value belongs to exactly one tree entry, so no two rows of a block name the same root page; values were
- * checked first, so a reference is 32 bytes. Entries of other blocks are bt's to keep apart: it frees a value with its
- * entry and drain copies it. */
+/* A large value belongs to exactly one tree entry, so no two rows of a block name the same root page. The values were
+ * checked first, so a reference is 32 bytes. For entries of other blocks, bt keeps them apart: it frees a value with
+ * its entry, and drain copies it. */
 static bool lob_shared(const struct fmt_value_ref *values, uint32_t n_rows)
 {
     for (uint32_t i = 0; i < n_rows; i++)
@@ -645,8 +645,9 @@ struct vector_plan {
     uint8_t codes[ROWS_MAX];
 };
 
-/* Sizes of the encodings the keyspace allows that hold every value, none when a value is not a valid value encoding,
- * lacks the keyspace's tag or shares a large value with another row. DICT entries are in first-use order. */
+/* The sizes of the encodings that the keyspace allows and that hold every value. There are none when a value is not a
+ * valid value encoding, does not have a tag of the keyspace, or shares a large value with another row. DICT entries are
+ * in first-use order. */
 static void vector_plan_make(const struct fmt_value_ref *values, uint32_t n_rows, uint16_t keyspace,
                              struct vector_plan *plan)
 {
@@ -679,7 +680,7 @@ static void vector_plan_make(const struct fmt_value_ref *values, uint32_t n_rows
         encodable = encodable && body_len < FMT_INLINE_VALUE_MAX && value_valid(value) && form_holds(form, value);
         uint64_t entry = encodable ? 1 + body_len : 0;
         var_bytes += entry;
-        // Keep first-use order, including for scalars supplied as encoded bytes.
+        // Keeps first-use order, including for scalars supplied as encoded bytes.
         uint32_t slot = (body_len ? base_crc32c(value->tag, body.ptr, body_len) : value->tag) % sizeof slots;
         while (slots[slot] && !value_same(&values[plan->dict_rows[slots[slot] - 1]], value))
             slot = (slot + 1) % sizeof slots;
@@ -706,7 +707,7 @@ static void vector_plan_make(const struct fmt_value_ref *values, uint32_t n_rows
         if ((form.vencs >> venc & 1) == 0) plan->sizes[venc] = UINT64_MAX;
 }
 
-/* Offsets then value encodings of values[rows[i]], or of values[i] when rows is nullptr. */
+/* Writes the offsets and then the value encodings of values[rows[i]], or of values[i] when rows is nullptr. */
 static bool entries_write(base_wcursor *cur, const struct fmt_value_ref *values, const uint8_t *rows, uint32_t count)
 {
     uint8_t bytes[8];
@@ -724,7 +725,8 @@ static bool entries_write(base_wcursor *cur, const struct fmt_value_ref *values,
     return ok;
 }
 
-/* Writes the value vector in the smallest encoding the keyspace allows; false when none holds the values. */
+/* Writes the value vector in the smallest encoding that the keyspace allows; false when no encoding holds the
+ * values. */
 static bool vector_encode(base_wcursor *cur, const struct fmt_value_ref *values, uint32_t n_rows, uint16_t keyspace)
 {
     struct vector_plan plan;
@@ -768,9 +770,10 @@ static bool vector_encode(base_wcursor *cur, const struct fmt_value_ref *values,
     }
 }
 
-/* A decoded vector of size bytes is the one vector_encode writes for its values: the same encoding and width, the
- * INT_FOR minimum, and DICT entries without duplicates or unused ones, in first-use order. An INT_FOR row whose
- * min + v passes INT64_MAX wraps to min + v - 2^64, below min, so the minimum check refuses every overflow. */
+/* Whether a decoded vector of size bytes is the one that vector_encode writes for its values: the same encoding and
+ * width, the INT_FOR minimum, and DICT entries in first-use order without duplicates or unused ones. An INT_FOR row
+ * whose min + v exceeds INT64_MAX wraps to min + v - 2^64, which is below min, so the minimum check refuses every
+ * overflow. */
 static bool vector_canonical(const struct vector_view *view, const struct fmt_value_ref *values, uint32_t n_rows,
                              uint16_t keyspace, uint64_t size)
 {
@@ -802,7 +805,8 @@ static bool keys_increasing(const struct fmt_block *block, uint32_t n_rows, uint
     return true;
 }
 
-/* The vector of a block checked before, left packed: false, with nothing read, for one no tag of fmt_numbers names. */
+/* The vector of an already checked block, left packed. Returns false, with nothing read, for a vector that no tag of
+ * fmt_numbers names. */
 PACKED_LOOP static bool vector_borrow(base_cursor *input, uint32_t n_rows, struct fmt_numbers *out)
 {
     base_cursor cur = *input;
@@ -908,7 +912,8 @@ cn_status fmt_packed_block_decode(base_cursor input, uint16_t keyspace, uint32_t
 }
 
 cn_status fmt_packed_block_decode_again(base_cursor input, uint16_t keyspace, uint32_t n_rows, uint8_t arity,
-                                        uint8_t key_cols, bool has_value, struct fmt_block *out, struct fmt_numbers *numbers)
+                                        uint8_t key_cols, bool has_value, struct fmt_block *out,
+                                        struct fmt_numbers *numbers)
 {
     if (numbers) numbers->tag = 0;
     return block_decode(input, keyspace, n_rows, arity, key_cols, has_value, true, out, nullptr, numbers);

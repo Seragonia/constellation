@@ -21,17 +21,35 @@ endif()
 # The real engine on real files: tests/unit/api_engine.
 file(GLOB CN_API_ENGINE_TESTS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/unit/api_engine/*.c)
 if(CN_API_ENGINE_TESTS)
-  add_executable(unit_api_engine ${CN_API_ENGINE_TESTS} ${CMAKE_SOURCE_DIR}/tests/unit/cn_test.c)
+  add_executable(unit_api_engine ${CN_API_ENGINE_TESTS} ${CN_TEST_MAIN})
   target_include_directories(unit_api_engine PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit ${CMAKE_SOURCE_DIR}/bindings/common)
   target_compile_definitions(unit_api_engine PRIVATE CN_SCRATCH_DIR="${CMAKE_SOURCE_DIR}/out/api_scratch")
   target_compile_definitions(unit_api_engine PRIVATE IO_TEST_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/unit/io/data")
-  target_link_libraries(unit_api_engine PRIVATE api advapi32)
+  target_link_libraries(unit_api_engine PRIVATE api)
+  if(WIN32)
+    target_link_libraries(unit_api_engine PRIVATE advapi32)
+  endif()
   cn_add_test(unit_api_engine)
-  # The whole engine suite on real files runs past 300 s in release alone.
-  set_tests_properties(unit_api_engine PROPERTIES TIMEOUT 1500)
+  # The whole engine suite runs on real files, and slow disk syncs multiply its time; the timeout only catches a hang.
+  set_tests_properties(unit_api_engine PROPERTIES TIMEOUT 10800)
+  cn_timed_test(b_api_engine COMMAND unit_api_engine)
+  if(TEST b_api_engine)
+    set_tests_properties(b_api_engine PROPERTIES TIMEOUT 1500)
+  endif()
   # The 4 GiB string results run alone, with the time they need; the whole-suite run skips them.
   cn_add_test(x_api_engine_string_4g COMMAND unit_api_engine x_api_engine_string_4g)
   set_tests_properties(x_api_engine_string_4g PROPERTIES TIMEOUT 1800 ENVIRONMENT CN_STRING_4G=1)
+endif()
+
+# Generated statements and histories: CN_ORACLE_SEED and CN_ORACLE_ROUNDS choose others and more.
+file(GLOB CN_API_ORACLE_TESTS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/unit/api_oracle/*.c)
+if(CN_API_ORACLE_TESTS)
+  add_executable(unit_api_oracle ${CN_API_ORACLE_TESTS} ${CN_TEST_MAIN})
+  target_include_directories(unit_api_oracle PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit)
+  target_compile_definitions(unit_api_oracle PRIVATE CN_SCRATCH_DIR="${CMAKE_SOURCE_DIR}/out/api_scratch")
+  target_link_libraries(unit_api_oracle PRIVATE api)
+  cn_add_test(unit_api_oracle)
+  set_tests_properties(unit_api_oracle PROPERTIES TIMEOUT 5400)
 endif()
 
 # f_api_open_sweep, f_api_call_sweep: the api and every library under it that reaches the OS, compiled again for
@@ -69,6 +87,20 @@ function(cn_api_sim_reaches_os lib out)
     endforeach()
   endif()
 endfunction()
+if(WIN32)
+  set(seen)
+  cn_api_sim_closure(api)
+  set(libraries)
+  foreach(lib IN LISTS seen)
+    get_target_property(type ${lib} TYPE)
+    if(type STREQUAL "STATIC_LIBRARY")
+      list(APPEND libraries $<TARGET_FILE:${lib}>)
+    endif()
+  endforeach()
+  list(JOIN libraries "," libraries)
+  cn_add_test(u_sec_imports COMMAND ${CMAKE_COMMAND} -DNM=${CMAKE_NM} "-DLIBRARIES=${libraries}"
+              -P ${CMAKE_SOURCE_DIR}/tests/harness/imports.cmake)
+endif()
 file(GLOB CN_API_SIM_TESTS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/unit/api_sim/*.c)
 if(CN_API_SIM_TESTS AND TARGET os_sim)
   set(seen)
@@ -107,8 +139,9 @@ if(CN_API_SIM_TESTS AND TARGET os_sim)
       list(APPEND sim_plain ${lib})
     endif()
   endforeach()
-  add_executable(unit_api_sim ${CN_API_SIM_TESTS} ${CMAKE_SOURCE_DIR}/tests/unit/cn_test.c ${sim_objects})
+  add_executable(unit_api_sim ${CN_API_SIM_TESTS} ${CN_TEST_MAIN} ${sim_objects})
   target_include_directories(unit_api_sim PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit ${CMAKE_CURRENT_SOURCE_DIR}
+                                                  ${CMAKE_SOURCE_DIR}/bindings/common
                                                   ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src/mem
                                                   ${CMAKE_SOURCE_DIR}/src/sch)
   target_compile_definitions(mem_on_sim PRIVATE MEM_TEST_FAULTS)
@@ -116,11 +149,11 @@ if(CN_API_SIM_TESTS AND TARGET os_sim)
   target_compile_definitions(unit_api_sim PRIVATE CN_BUILDING MEM_TEST_FAULTS SCH_TEST_FAULTS)
   target_link_libraries(unit_api_sim PRIVATE ${sim_plain} os_sim)
   cn_add_test(unit_api_sim)
-  # The call and spill sweeps run past 300 s in release on a loaded machine, and the simulator further in debug.
-  set_tests_properties(unit_api_sim PROPERTIES TIMEOUT 1500)
+  # The call and spill sweeps take tens of minutes in a debug build.
+  set_tests_properties(unit_api_sim PROPERTIES TIMEOUT 10800)
 endif()
 
-# The benchmark program of docs/bench/first-numbers.md: built with the tree, run by hand, not a test.
+# The benchmark program of docs/bench/comparison.md: built with the tree, run by hand, not a test.
 if(WIN32)
   add_executable(bench_api ${CMAKE_SOURCE_DIR}/tests/bench/bench_api.c)
   target_link_libraries(bench_api PRIVATE api dbghelp winmm)
@@ -130,11 +163,15 @@ endif()
 # tests/unit/api_engine/fuzz/seeds.
 if(CN_FUZZ)
   foreach(name z_lang_parsers z_api_calls z_recovery)
-    add_executable(${name} ${CMAKE_SOURCE_DIR}/tests/unit/api_engine/fuzz/${name}.c)
+    add_executable(${name} ${CMAKE_SOURCE_DIR}/tests/unit/api_engine/fuzz/${name}.c ${CMAKE_SOURCE_DIR}/tests/unit/cn_test_os.c)
+    target_include_directories(${name} PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit)
     target_link_libraries(${name} PRIVATE api)
     target_compile_options(${name} PRIVATE -fsanitize=fuzzer)
-    # libFuzzer links the static CRT; these two, imported by the api's objects, are used by nothing that pulls them in.
-    target_link_options(${name} PRIVATE -fsanitize=fuzzer -Wl,/include:__stdio_common_vsscanf -Wl,/include:_fdclass)
+    target_link_options(${name} PRIVATE -fsanitize=fuzzer)
+    if(WIN32)
+      # libFuzzer links the static CRT; these two, imported by the api's objects, are used by nothing that pulls them in.
+      target_link_options(${name} PRIVATE -Wl,/include:__stdio_common_vsscanf -Wl,/include:_fdclass)
+    endif()
     string(REPLACE "z_" "" corpus ${name})
     # A call sequence runs statements, about 170 inputs a second under asan, so it gets a tenth of the runs.
     set(runs 200000)

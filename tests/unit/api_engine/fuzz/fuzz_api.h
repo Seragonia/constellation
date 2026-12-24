@@ -1,4 +1,5 @@
-/* What the API fuzz targets share: the statuses the public header defines, and one in-memory database per process. */
+/* What the API fuzz targets share: the statuses that the public header defines, and one in-memory database per
+ * process. */
 #ifndef CN_FUZZ_API_H
 #define CN_FUZZ_API_H
 
@@ -17,7 +18,7 @@
         }                                                                                                              \
     } while (0)
 
-/* A status of include/constellation.h other than CN_ERR_INTERNAL: what any API call may return. */
+/* A status of include/constellation.h other than CN_ERR_INTERNAL, which is what any API call may return. */
 static inline bool fuzz_public(cn_status s)
 {
     return s <= CN_EOF || (s >= CN_ERR_LOCKED && s <= CN_ERR_FILE_EXISTS) ||
@@ -27,7 +28,7 @@ static inline bool fuzz_public(cn_status s)
            (s >= CN_ERR_IMPORT_CORRUPT && s <= CN_ERR_UNSUPPORTED_RDF12);
 }
 
-/* A failed call's error names its status and carries a NUL-terminated message. */
+/* The error of a failed call names its status and carries a NUL-terminated message. */
 static inline void fuzz_error_check(cn_status s, const cn_error *err)
 {
     FUZZ_CHECK(fuzz_public(s));
@@ -49,7 +50,7 @@ static inline cn_db fuzz_db(void)
     return database;
 }
 
-/* Only the connections the target keeps are open. */
+/* Only the connections that the target keeps are open. */
 static inline bool fuzz_only_conns(cn_db database, uint32_t conns)
 {
     uint32_t counts[CN_KINDS];

@@ -1,10 +1,11 @@
-/* The Python binding's extension: handles, the GIL, errors and the fast scalar paths. The constellation package
+/* The extension of the Python binding: handles, the GIL, errors and the fast scalar paths. The constellation package
  * subclasses these types for its idioms and decodes the value records of other types (bindings/common/cn_record.h).
  * Built against the limited API of 3.11 (abi3; the build defines Py_LIMITED_API). Every call that can block, do I/O or
- * run long goes through UNLOCKED, which releases the GIL; the objects backing its inputs are immutable (str, bytes) and
- * held by the caller. */
+ * take a long time goes through UNLOCKED, which releases the GIL. The objects behind its inputs are immutable (str,
+ * bytes) and held by the caller. */
 #define PY_SSIZE_T_CLEAN
-/* A debug build of the extension still uses the release interpreter (python3.lib); _DEBUG would ask for python3_d. */
+/* A debug build of the extension still uses the release interpreter (python3.lib), while _DEBUG would require
+ * python3_d. */
 #ifdef _DEBUG
 #undef _DEBUG
 #include <Python.h>
@@ -22,7 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* The engine ABI this extension was built for (major << 16 | minor). */
+/* The engine ABI this extension is built for (major << 16 | minor). */
 #define BINDING_ABI 0x00000001u
 
 #define UNLOCKED(statement)                                                                                            \
@@ -32,15 +33,17 @@
         PyEval_RestoreThread(unlocked_state);                                                                          \
     } while (0)
 
-/* Set once by the package; kept for the life of the process, so no destructor runs after shutdown. */
+/* Set once by the package and kept for the life of the process, so no destructor runs after shutdown. */
 static PyObject *g_error, *g_classes[CN_KINDS];
-static int g_forked;
+static uint32_t g_forks; /* the forks between the process that imported the package and this one */
 
 typedef struct {
     PyObject_HEAD uint64_t h;
     PyObject *parent;
-    PyObject *keep; /* host streams bound to a statement */
-    uint32_t kind;
+    PyObject *keep; /* host streams by parameter: the ones bound to a statement, or the ones a result runs on */
+    uint64_t late;  /* a handle closed while lent, closed by the last borrower */
+    uint32_t kind, lent;
+    uint32_t forks; /* g_forks when it was made: in a child, an object of its parent has a smaller one */
 } Obj;
 
 /* Errors */
@@ -104,8 +107,8 @@ static PyObject *error_new(cn_status s, const cn_error *e)
     return exc;
 }
 
-/* Raises for status s and returns null. An exception a host callback or the interrupt poll left pending wins: a
- * KeyboardInterrupt is raised as is; a host stream's exception becomes the cause of the engine error. */
+/* Raises the error for status s and returns null. An exception left pending by a host callback or the interrupt poll
+ * wins: a KeyboardInterrupt is raised as is, and a host stream's exception becomes the cause of the engine error. */
 static PyObject *fail(cn_status s, const cn_error *e)
 {
     if (PyErr_Occurred()) {
@@ -133,11 +136,15 @@ static PyObject *fail(cn_status s, const cn_error *e)
     return nullptr;
 }
 
+static bool inherited(const Obj *o)
+{
+    return o->forks != g_forks;
+}
+
 static bool live(const Obj *o)
 {
     if (!g_error) return PyErr_SetString(PyExc_RuntimeError, "import the constellation package"), false;
-    if (g_forked) return fail(CN_ERR_FORKED, nullptr), false;
-    (void)o;
+    if (o && inherited(o)) return fail(CN_ERR_FORKED, nullptr), false;
     return true;
 }
 
@@ -145,7 +152,8 @@ static bool live(const Obj *o)
     Obj *o = (Obj *)(self);                                                                                            \
     if (!live(o)) return nullptr
 
-/* Wraps a new handle in the package's class for its kind; closes it if that fails or an interrupt is pending. */
+/* Wraps a new handle in the package's class for its kind. Closes the handle if that fails or an interrupt is
+ * pending. */
 static PyObject *wrap(uint32_t kind, uint64_t h, PyObject *parent)
 {
     if (PyErr_Occurred()) {
@@ -160,6 +168,7 @@ static PyObject *wrap(uint32_t kind, uint64_t h, PyObject *parent)
     Obj *o = (Obj *)obj;
     o->h = h;
     o->kind = kind;
+    o->forks = g_forks;
     o->parent = parent;
     Py_XINCREF(parent);
     return obj;
@@ -187,7 +196,41 @@ static void obj_release(Obj *o)
 {
     uint64_t h = o->h;
     o->h = 0;
-    if (h && !g_forked) UNLOCKED((void)cn_handle_close(o->kind, h));
+    if (h && o->lent)
+        o->late = h;
+    else if (h && !inherited(o))
+        UNLOCKED((void)cn_handle_close(o->kind, h));
+}
+
+/* The engine lends a value until its batch or reader closes, alone or with the database, and another thread may close
+ * either before the value is copied: between borrow and give_back such a close waits. */
+static Obj *obj_root(Obj *o)
+{
+    while (o->parent) o = (Obj *)o->parent;
+    return o;
+}
+
+static bool borrow(Obj *o)
+{
+    Obj *root = obj_root(o);
+    if (!o->h || !root->h) return fail(CN_ERR_HANDLE_CLOSED, nullptr), false;
+    o->lent++;
+    root->lent++;
+    return true;
+}
+
+static void give_back_one(Obj *o)
+{
+    uint64_t h = o->late;
+    if (--o->lent || !h) return;
+    o->late = 0;
+    UNLOCKED((void)cn_handle_close(o->kind, h));
+}
+
+static void give_back(Obj *o)
+{
+    give_back_one(o);
+    give_back_one(obj_root(o));
 }
 
 static void obj_dealloc(PyObject *self)
@@ -201,12 +244,12 @@ static void obj_dealloc(PyObject *self)
     Py_DECREF(tp);
 }
 
-/* close(): idempotent, safe from any thread and in any order. */
+/* close(): idempotent, safe to call from any thread and in any order. */
 static PyObject *obj_close(PyObject *self, PyObject *unused)
 {
     (void)unused;
     Obj *o = (Obj *)self;
-    if (!g_forked) obj_release(o);
+    if (!inherited(o)) obj_release(o);
     o->h = 0;
     Py_RETURN_NONE;
 }
@@ -230,7 +273,28 @@ static PyGetSetDef obj_getset[] = {
     {nullptr, nullptr, nullptr, nullptr, nullptr},
 };
 
-/* Values out: the fast scalars as Python objects, anything else as a 1-tuple holding its record. */
+/* "O&" converters of unsigned arguments: "I" and "K" would wrap a value that does not fit. */
+static int u64_in(PyObject *x, void *out)
+{
+    PyObject *i = PyNumber_Index(x);
+    if (!i) return 0;
+    unsigned long long v = PyLong_AsUnsignedLongLong(i);
+    Py_DECREF(i);
+    if (PyErr_Occurred()) return 0;
+    *(uint64_t *)out = v;
+    return 1;
+}
+
+static int u32_in(PyObject *x, void *out)
+{
+    uint64_t v;
+    if (!u64_in(x, &v)) return 0;
+    if (v > UINT32_MAX) return PyErr_SetString(PyExc_OverflowError, "value above 4294967295"), 0;
+    *(uint32_t *)out = (uint32_t)v;
+    return 1;
+}
+
+/* Values out: the fast scalars are returned as Python objects, anything else as a 1-tuple holding its record. */
 static PyObject *value_out(const cn_value *v)
 {
     if (!v->flags) {
@@ -347,20 +411,26 @@ static PyObject *m_mark_forked(PyObject *m, PyObject *unused)
 {
     (void)m;
     (void)unused;
-    g_forked = 1;
+    g_forks++;
     Py_RETURN_NONE;
 }
 
-/* open(path, temp_dir, options): options as in the Java binding, 13 integers. */
+/* open(path, temp_dir, options): the same options as in the Java binding, 13 integers. */
 static PyObject *m_open(PyObject *m, PyObject *args)
 {
     (void)m;
     const char *path = nullptr, *temp = nullptr;
     Py_ssize_t path_len = 0, temp_len = 0;
-    unsigned long long o[13];
-    if (!PyArg_ParseTuple(args, "z#z#(KKKKKKKKKKKKK)", &path, &path_len, &temp, &temp_len, &o[0], &o[1], &o[2], &o[3],
-                          &o[4], &o[5], &o[6], &o[7], &o[8], &o[9], &o[10], &o[11], &o[12]))
-        return nullptr;
+    PyObject *values;
+    if (!PyArg_ParseTuple(args, "z#z#O!", &path, &path_len, &temp, &temp_len, &PyTuple_Type, &values)) return nullptr;
+    uint64_t o[13];
+    for (int i = 0; i < 13; i++) {
+        PyObject *x = PyTuple_GetItem(values, i);
+        const bool wide = i == 1 || (i >= 3 && i <= 6);
+        uint32_t narrow = 0;
+        if (!x || !(wide ? u64_in(x, &o[i]) : u32_in(x, &narrow))) return nullptr;
+        if (!wide) o[i] = narrow;
+    }
     if (!live(nullptr)) return nullptr;
     cn_open_options options = {
         .struct_size = sizeof options,
@@ -422,8 +492,8 @@ static PyObject *db_add_template(PyObject *self, PyObject *args)
     ENTER(self);
     const char *name, *text;
     Py_ssize_t name_len, len;
-    unsigned int lang;
-    if (!PyArg_ParseTuple(args, "s#Is#", &name, &name_len, &lang, &text, &len)) return nullptr;
+    uint32_t lang;
+    if (!PyArg_ParseTuple(args, "s#O&s#", &name, &name_len, u32_in, &lang, &text, &len)) return nullptr;
     cn_error e;
     cn_status s;
     UNLOCKED(s = cn_template_add((cn_db){o->h}, name, (uint64_t)name_len, lang, text, (uint64_t)len, &e));
@@ -435,8 +505,8 @@ static PyObject *db_grant(PyObject *self, PyObject *args)
     ENTER(self);
     const char *dir;
     Py_ssize_t len;
-    unsigned int rights;
-    if (!PyArg_ParseTuple(args, "s#I", &dir, &len, &rights)) return nullptr;
+    uint32_t rights;
+    if (!PyArg_ParseTuple(args, "s#O&", &dir, &len, u32_in, &rights)) return nullptr;
     cn_error e;
     cn_status s;
     UNLOCKED(s = cn_fs_grant((cn_db){o->h}, dir, (uint64_t)len, rights, &e));
@@ -512,30 +582,13 @@ static PyObject *db_stats(PyObject *self, PyObject *args)
     if (which == 0) {
         struct cn_memory_stats m = {.struct_size = sizeof m};
         s = cn_memory_stats(db, &m);
-        uint64_t v[] = {m.scope,
-                        m.limit,
-                        m.arena_bytes,
-                        m.arena_committed,
-                        m.engine_peak,
-                        m.image_bytes,
-                        m.stack_bytes,
-                        m.cache_bytes,
-                        m.result_bytes,
-                        m.plan_cache_bytes,
-                        m.statement_bytes,
-                        m.reserve_bytes,
-                        m.commit_failures,
-                        m.os_cap_hits,
-                        m.admissions_waiting,
-                        m.process_private_bytes,
-                        m.process_peak_bytes,
-                        m.temp_bytes,
-                        m.temp_max_bytes,
-                        m.oldest_view_age_ms,
-                        m.oldest_view_held_bytes,
-                        m.oldest_txn_age_ms,
-                        m.durable_pins};
-        return s ? fail(s, nullptr) : u64_tuple(v, 23);
+        uint64_t v[] = {
+            m.scope,         m.limit,           m.arena_bytes,        m.arena_committed,        m.engine_peak,
+            m.image_bytes,   m.stack_bytes,     m.cache_bytes,        m.result_bytes,           m.statement_bytes,
+            m.reserve_bytes, m.commit_failures, m.admissions_waiting, m.process_private_bytes,  m.process_peak_bytes,
+            m.temp_bytes,    m.temp_max_bytes,  m.oldest_view_age_ms, m.oldest_view_held_bytes, m.oldest_txn_age_ms,
+            m.durable_pins};
+        return s ? fail(s, nullptr) : u64_tuple(v, 21);
     }
     if (which == 1) {
         struct cn_db_health m = {.struct_size = sizeof m};
@@ -569,8 +622,8 @@ static PyObject *conn_prepare(PyObject *self, PyObject *args)
     ENTER(self);
     const char *text;
     Py_ssize_t len;
-    unsigned int lang, flags;
-    if (!PyArg_ParseTuple(args, "s#II", &text, &len, &lang, &flags)) return nullptr;
+    uint32_t lang, flags;
+    if (!PyArg_ParseTuple(args, "s#O&O&", &text, &len, u32_in, &lang, u32_in, &flags)) return nullptr;
     cn_stmt st;
     cn_error e;
     cn_status s;
@@ -594,15 +647,15 @@ static PyObject *conn_template(PyObject *self, PyObject *args)
 static PyObject *conn_begin(PyObject *self, PyObject *args)
 {
     ENTER(self);
-    unsigned int flags;
-    if (!PyArg_ParseTuple(args, "I", &flags)) return nullptr;
+    uint32_t flags;
+    if (!PyArg_ParseTuple(args, "O&", u32_in, &flags)) return nullptr;
     cn_error e;
     cn_status s;
     UNLOCKED(s = cn_begin((cn_conn){o->h}, flags, &e));
     return s || PyErr_Occurred() ? fail(s, &e) : Py_NewRef(Py_None);
 }
 
-/* Sets name on the pending exception to value (stolen); the exception stays raised. */
+/* Sets the attribute name on the pending exception to value (stolen). The exception stays raised. */
 static PyObject *attach(const char *name, PyObject *value)
 {
     PyObject *type, *exc, *tb;
@@ -614,8 +667,8 @@ static PyObject *attach(const char *name, PyObject *value)
     return nullptr;
 }
 
-/* commit() -> csn. A commit already queued returns its real outcome; a KeyboardInterrupt that came meanwhile is
- * raised after it, carrying commit_csn or commit_error. */
+/* commit() -> csn. If the commit has already been queued, return the real outcome. An exception that a signal handler
+ * raised meanwhile will be raised after it with commit_csn, or, a KeyboardInterrupt, with commit_error. */
 static PyObject *conn_commit(PyObject *self, PyObject *unused)
 {
     (void)unused;
@@ -624,7 +677,7 @@ static PyObject *conn_commit(PyObject *self, PyObject *unused)
     cn_error e;
     cn_status s;
     UNLOCKED(s = cn_commit((cn_conn){o->h}, &info, &e));
-    if (PyErr_Occurred() && !PyErr_ExceptionMatches(PyExc_Exception)) {
+    if (PyErr_Occurred() && (s == CN_OK || !PyErr_ExceptionMatches(PyExc_Exception))) {
         if (s == CN_OK) return attach("commit_csn", PyLong_FromUnsignedLongLong(info.csn));
         PyObject *type, *exc, *tb;
         PyErr_Fetch(&type, &exc, &tb);
@@ -664,8 +717,8 @@ static PyObject *conn_cancel(PyObject *self, PyObject *unused)
 static PyObject *conn_restrict(PyObject *self, PyObject *args)
 {
     ENTER(self);
-    unsigned int mode;
-    if (!PyArg_ParseTuple(args, "I", &mode)) return nullptr;
+    uint32_t mode;
+    if (!PyArg_ParseTuple(args, "O&", u32_in, &mode)) return nullptr;
     cn_status s = cn_conn_restrict((cn_conn){o->h}, mode);
     return s ? fail(s, nullptr) : Py_NewRef(Py_None);
 }
@@ -686,8 +739,8 @@ static PyObject *conn_catalog(PyObject *self, PyObject *args)
 {
     ENTER(self);
     int which;
-    unsigned int arg;
-    if (!PyArg_ParseTuple(args, "iI", &which, &arg)) return nullptr;
+    uint32_t arg;
+    if (!PyArg_ParseTuple(args, "iO&", &which, u32_in, &arg)) return nullptr;
     cn_conn c = {o->h};
     cn_result r;
     cn_error e;
@@ -712,15 +765,25 @@ static PyObject *stmt_param_names(PyObject *self, PyObject *unused)
     if (s) return fail(s, nullptr);
     PyObject *list = PyList_New(0);
     for (uint32_t i = 0; list && i < count; i++) {
-        char buf[1024];
+        char first[64], *buf = nullptr;
         uint32_t n = 0;
         uint64_t len = 0;
-        s = cn_stmt_param_name(st, i, 0, buf, sizeof buf, &n, &len);
-        if (s || len > sizeof buf) {
+        s = cn_stmt_param_name(st, i, 0, first, sizeof first, &n, &len);
+        if (!s && !(buf = len < PY_SSIZE_T_MAX ? PyMem_Malloc(len + 1) : nullptr)) {
             Py_DECREF(list);
-            return fail(s ? s : CN_ERR_UNSUPPORTED, nullptr);
+            return PyErr_NoMemory();
         }
-        PyObject *name = PyUnicode_DecodeUTF8(buf, (Py_ssize_t)n, "strict");
+        for (uint64_t at = 0; !s && at < len; at += n) {
+            uint32_t cap = len - at < UINT32_MAX ? (uint32_t)(len - at) : UINT32_MAX;
+            s = cn_stmt_param_name(st, i, at, buf + at, cap, &n, &len);
+            if (!s && n == 0) s = CN_ERR_INTERNAL;
+        }
+        PyObject *name = s ? nullptr : PyUnicode_DecodeUTF8(buf, (Py_ssize_t)len, "strict");
+        PyMem_Free(buf);
+        if (s) {
+            Py_DECREF(list);
+            return fail(s, nullptr);
+        }
         if (!name || PyList_Append(list, name) < 0) Py_CLEAR(list);
         Py_XDECREF(name);
     }
@@ -730,14 +793,25 @@ static PyObject *stmt_param_names(PyObject *self, PyObject *unused)
 static PyObject *stmt_set_option(PyObject *self, PyObject *args)
 {
     ENTER(self);
-    unsigned int option;
-    unsigned long long value;
-    if (!PyArg_ParseTuple(args, "IK", &option, &value)) return nullptr;
+    uint32_t option;
+    uint64_t value;
+    PyObject *object;
+    if (!PyArg_ParseTuple(args, "O&O", u32_in, &option, &object)) return nullptr;
+    if (PyUnicode_Check(object)) {
+        Py_ssize_t len;
+        const char *text = PyUnicode_AsUTF8AndSize(object, &len);
+        if (!text) return nullptr;
+        cn_error e;
+        cn_status set;
+        UNLOCKED(set = cn_stmt_set_text((cn_stmt){o->h}, option, text, (uint64_t)len, &e));
+        return set ? fail(set, &e) : Py_NewRef(Py_None);
+    }
+    if (!u64_in(object, &value)) return nullptr;
     cn_status s = cn_stmt_set_u64((cn_stmt){o->h}, option, value);
     return s ? fail(s, nullptr) : Py_NewRef(Py_None);
 }
 
-/* _bind(name, value) -> True when value was a fast scalar and is bound, False when the package must encode it. */
+/* _bind(name, value) -> True if value was a fast scalar and is bound, False if the package must encode it. */
 static PyObject *stmt_bind(PyObject *self, PyObject *args)
 {
     ENTER(self);
@@ -771,8 +845,8 @@ static PyObject *stmt_bind_text(PyObject *self, PyObject *args)
     ENTER(self);
     const char *name, *text;
     Py_ssize_t name_len, len;
-    unsigned int type;
-    if (!PyArg_ParseTuple(args, "s#Is#", &name, &name_len, &type, &text, &len)) return nullptr;
+    uint32_t type;
+    if (!PyArg_ParseTuple(args, "s#O&s#", &name, &name_len, u32_in, &type, &text, &len)) return nullptr;
     cn_error e;
     cn_status s;
     UNLOCKED(s = cn_bind_text((cn_stmt){o->h}, name, (uint64_t)name_len, type, text, (uint64_t)len, &e));
@@ -791,9 +865,9 @@ static PyObject *stmt_writer(PyObject *self, PyObject *args)
     return s ? fail(s, nullptr) : wrap(CN_KIND_VALUE_WRITER, w.v, self);
 }
 
-/* Host streams run on the thread inside cn_execute or cn_result_next, with the GIL taken back. An exception they
- * raise stays pending and becomes the cause of the statement's error. ctx is the file object, which the statement
- * keeps alive. */
+/* The Host streams are processed on the thread inside cn_execute or cn_result_next with the GIL taken back. The
+ * exception they raise is pending and is set as the cause of the statement error. ctx is the file object, which the
+ * statement keeps while it is bound and each result as long as it lives. */
 static cn_status source_read(void *ctx, uint8_t *dst, uint32_t cap, uint32_t *n)
 {
     *n = 0;
@@ -817,13 +891,25 @@ static cn_status source_read(void *ctx, uint8_t *dst, uint32_t cap, uint32_t *n)
     return s;
 }
 
+/* A raw file's write() may take part of the bytes and return how many; one that returns no int took all of them. */
 static cn_status sink_write(void *ctx, const uint8_t *src, uint32_t n)
 {
     PyGILState_STATE g = PyGILState_Ensure();
-    PyObject *r = PyErr_Occurred() ? nullptr : PyObject_CallMethod((PyObject *)ctx, "write", "y#", src, (Py_ssize_t)n);
-    Py_XDECREF(r);
+    for (uint32_t at = 0; at < n && !PyErr_Occurred();) {
+        PyObject *r = PyObject_CallMethod((PyObject *)ctx, "write", "y#", src + at, (Py_ssize_t)(n - at));
+        if (!r) break;
+        long long wrote = PyLong_Check(r) ? PyLong_AsLongLong(r) : n - at;
+        Py_DECREF(r);
+        if (PyErr_Occurred()) break;
+        if (wrote <= 0 || wrote > n - at) {
+            PyErr_Format(PyExc_ValueError, "a sink's write() returned %lld for %u bytes", wrote, n - at);
+            break;
+        }
+        at += (uint32_t)wrote;
+    }
+    bool ok = !PyErr_Occurred();
     PyGILState_Release(g);
-    return r ? CN_OK : CN_ERR_IO;
+    return ok ? CN_OK : CN_ERR_IO;
 }
 
 static cn_status sink_finish(void *ctx, uint32_t commit)
@@ -846,8 +932,15 @@ static PyObject *stmt_bind_stream(PyObject *self, PyObject *args, bool sink)
     Py_ssize_t len;
     PyObject *file;
     if (!PyArg_ParseTuple(args, "s#O", &name, &len, &file)) return nullptr;
-    if (!o->keep && !(o->keep = PyList_New(0))) return nullptr;
-    if (PyList_Append(o->keep, file) < 0) return nullptr;
+    if (!o->keep && !(o->keep = PyDict_New())) return nullptr;
+    PyObject *key = PyUnicode_FromStringAndSize(name, len);
+    if (!key) return nullptr;
+    PyObject *before = Py_XNewRef(PyDict_GetItemWithError(o->keep, key));
+    if (PyErr_Occurred() || PyDict_SetItem(o->keep, key, file) < 0) {
+        Py_DECREF(key);
+        Py_XDECREF(before);
+        return nullptr;
+    }
     cn_status s;
     if (sink) {
         cn_sink k = {.struct_size = sizeof k, .write = sink_write, .finish = sink_finish, .ctx = file};
@@ -856,6 +949,9 @@ static PyObject *stmt_bind_stream(PyObject *self, PyObject *args, bool sink)
         cn_source src = {.struct_size = sizeof src, .read = source_read, .ctx = file};
         s = cn_bind_source((cn_stmt){o->h}, name, (uint64_t)len, &src);
     }
+    if (s) (void)(before ? PyDict_SetItem(o->keep, key, before) : PyDict_DelItem(o->keep, key));
+    Py_DECREF(key);
+    Py_XDECREF(before);
     return s ? fail(s, nullptr) : Py_NewRef(Py_None);
 }
 
@@ -868,7 +964,7 @@ static PyObject *stmt_bind_sink(PyObject *self, PyObject *args)
     return stmt_bind_stream(self, args, true);
 }
 
-/* bind_arrow(name, data): the stream of data's __arrow_c_stream__() capsule, which the statement takes. */
+/* bind_arrow(name, data): the stream of data's __arrow_c_stream__() capsule, which the statement takes over. */
 static PyObject *stmt_bind_arrow(PyObject *self, PyObject *args)
 {
     ENTER(self);
@@ -893,8 +989,15 @@ static PyObject *stmt_execute(PyObject *self, PyObject *unused)
     cn_result r;
     cn_error e;
     cn_status s;
+    PyObject *streams = o->keep ? PyDict_Copy(o->keep) : nullptr;
+    if (o->keep && !streams) return nullptr;
     UNLOCKED(s = cn_execute((cn_stmt){o->h}, &r, &e));
-    return s ? fail(s, &e) : wrap(CN_KIND_RESULT, r.v, self);
+    PyObject *result = s ? fail(s, &e) : wrap(CN_KIND_RESULT, r.v, self);
+    if (result)
+        ((Obj *)result)->keep = streams;
+    else
+        Py_XDECREF(streams);
+    return result;
 }
 
 /* Result */
@@ -908,23 +1011,36 @@ static PyObject *result_columns(PyObject *self, PyObject *unused)
     if (s) return fail(s, nullptr);
     PyObject *list = PyList_New(0);
     for (uint32_t i = 0; list && i < count; i++) {
-        char buf[1024];
         uint64_t len = 0;
         uint32_t type = 0, n = 0;
         s = cn_result_column(r, i, &len, &type);
-        if (!s) s = len > sizeof buf ? CN_ERR_UNSUPPORTED : cn_result_column_name(r, i, 0, buf, sizeof buf, &n);
         if (s) {
             Py_DECREF(list);
             return fail(s, nullptr);
         }
-        PyObject *t = Py_BuildValue("(s#I)", buf, (Py_ssize_t)n, type);
+        char *buf = len < PY_SSIZE_T_MAX ? PyMem_Malloc(len + 1) : nullptr;
+        if (!buf) {
+            Py_DECREF(list);
+            return PyErr_NoMemory();
+        }
+        for (uint64_t at = 0; !s && at < len; at += n) {
+            s = cn_result_column_name(r, i, at, buf + at, len - at < UINT32_MAX ? (uint32_t)(len - at) : UINT32_MAX,
+                                      &n);
+            if (!s && n == 0) s = CN_ERR_INTERNAL;
+        }
+        PyObject *t = s ? nullptr : Py_BuildValue("(s#I)", buf, (Py_ssize_t)len, type);
+        PyMem_Free(buf);
+        if (s) {
+            Py_DECREF(list);
+            return fail(s, nullptr);
+        }
         if (!t || PyList_Append(list, t) < 0) Py_CLEAR(list);
         Py_XDECREF(t);
     }
     return list;
 }
 
-/* next() -> Batch, or None at the end. */
+/* next() -> Batch, None at the end. */
 static PyObject *result_next(PyObject *self, PyObject *unused)
 {
     (void)unused;
@@ -975,6 +1091,43 @@ static void host_free(void *ctx, void *p, uint64_t bytes)
 
 static const cn_arrow_allocator g_host_allocator = {host_alloc, host_free, nullptr};
 
+/* A result's Arrow stream, which holds the result: a consumer may keep the stream alone, on any thread. */
+struct result_stream {
+    struct ArrowArrayStream inner;
+    PyObject *result;
+};
+
+static int stream_schema(struct ArrowArrayStream *s, struct ArrowSchema *out)
+{
+    struct result_stream *r = s->private_data;
+    return r->inner.get_schema(&r->inner, out);
+}
+
+static int stream_next(struct ArrowArrayStream *s, struct ArrowArray *out)
+{
+    struct result_stream *r = s->private_data;
+    return r->inner.get_next(&r->inner, out);
+}
+
+static const char *stream_error(struct ArrowArrayStream *s)
+{
+    struct result_stream *r = s->private_data;
+    return r->inner.get_last_error(&r->inner);
+}
+
+static void stream_release(struct ArrowArrayStream *s)
+{
+    struct result_stream *r = s->private_data;
+    s->release = nullptr;
+    r->inner.release(&r->inner);
+    if (Py_IsInitialized()) {
+        PyGILState_STATE g = PyGILState_Ensure();
+        Py_DECREF(r->result);
+        PyGILState_Release(g);
+    }
+    free(r);
+}
+
 static void stream_capsule_free(PyObject *capsule)
 {
     struct ArrowArrayStream *stream = PyCapsule_GetPointer(capsule, "arrow_array_stream");
@@ -986,25 +1139,36 @@ static void stream_capsule_free(PyObject *capsule)
     free(stream);
 }
 
-/* _arrow_stream(large_values) -> the "arrow_array_stream" capsule of the PyCapsule interface. */
+/* _arrow_stream(large_values): the "arrow_array_stream" capsule of PyCapsule interface. */
 static PyObject *result_arrow_stream(PyObject *self, PyObject *args)
 {
     ENTER(self);
-    unsigned int large;
-    if (!PyArg_ParseTuple(args, "I", &large)) return nullptr;
+    uint32_t large;
+    if (!PyArg_ParseTuple(args, "O&", u32_in, &large)) return nullptr;
     struct ArrowArrayStream *stream = calloc(1, sizeof *stream);
-    if (!stream) return PyErr_NoMemory();
+    struct result_stream *held = calloc(1, sizeof *held);
+    if (!stream || !held) {
+        free(stream);
+        free(held);
+        return PyErr_NoMemory();
+    }
     cn_arrow_options opts = {.struct_size = sizeof opts,
                              .large_values = large,
                              .allocator = large == CN_ARROW_HOST ? &g_host_allocator : nullptr};
     cn_error e;
     cn_status s;
-    UNLOCKED(s = cn_result_arrow_stream((cn_result){o->h}, &opts, stream, &e));
-    PyObject *capsule = s ? nullptr : PyCapsule_New(stream, "arrow_array_stream", stream_capsule_free);
-    if (!capsule) {
-        if (!s && stream->release) stream->release(stream);
+    UNLOCKED(s = cn_result_arrow_stream((cn_result){o->h}, &opts, &held->inner, &e));
+    if (s) {
         free(stream);
-        return s ? fail(s, &e) : nullptr;
+        free(held);
+        return fail(s, &e);
+    }
+    held->result = Py_NewRef(self);
+    *stream = (struct ArrowArrayStream){stream_schema, stream_next, stream_error, stream_release, held};
+    PyObject *capsule = PyCapsule_New(stream, "arrow_array_stream", stream_capsule_free);
+    if (!capsule) {
+        stream->release(stream);
+        free(stream);
     }
     return capsule;
 }
@@ -1019,24 +1183,22 @@ static PyObject *batch_rows(PyObject *self, PyObject *unused)
     return s ? fail(s, nullptr) : PyLong_FromUnsignedLong(n);
 }
 
-/* _cell(col, row) -> a fast scalar, or (record,). */
+/* _cell(col, row): fast scalar, or (record,). */
 static PyObject *batch_cell(PyObject *self, PyObject *args)
 {
     ENTER(self);
-    unsigned int col, row;
-    if (!PyArg_ParseTuple(args, "II", &col, &row)) return nullptr;
+    uint32_t col, row;
+    if (!PyArg_ParseTuple(args, "O&O&", u32_in, &col, u32_in, &row)) return nullptr;
     cn_value v;
+    if (!borrow(o)) return nullptr;
     cn_status s = cn_batch_value((cn_batch){o->h}, col, row, &v);
-    return s ? fail(s, nullptr) : value_out(&v);
+    PyObject *value = s ? fail(s, nullptr) : value_out(&v);
+    give_back(o);
+    return value;
 }
 
-/* column(col) -> list of int, float or bool (None for null) for an int64, float64 or bool column. */
-static PyObject *batch_column(PyObject *self, PyObject *args)
+static PyObject *column_list(cn_batch b, uint32_t col)
 {
-    ENTER(self);
-    unsigned int col;
-    if (!PyArg_ParseTuple(args, "I", &col)) return nullptr;
-    cn_batch b = {o->h};
     uint32_t rows = 0;
     const int64_t *i64 = nullptr;
     const double *f64 = nullptr;
@@ -1070,11 +1232,22 @@ static PyObject *batch_column(PyObject *self, PyObject *args)
     return list;
 }
 
+/* column(col) -> list of int, float or bool (None for null), for an int64, float64 or bool column. */
+static PyObject *batch_column(PyObject *self, PyObject *args)
+{
+    ENTER(self);
+    uint32_t col;
+    if (!PyArg_ParseTuple(args, "O&", u32_in, &col) || !borrow(o)) return nullptr;
+    PyObject *list = column_list((cn_batch){o->h}, col);
+    give_back(o);
+    return list;
+}
+
 static PyObject *batch_lob(PyObject *self, PyObject *args)
 {
     ENTER(self);
-    unsigned int col, row;
-    if (!PyArg_ParseTuple(args, "II", &col, &row)) return nullptr;
+    uint32_t col, row;
+    if (!PyArg_ParseTuple(args, "O&O&", u32_in, &col, u32_in, &row)) return nullptr;
     cn_lob l;
     cn_error e;
     cn_status s;
@@ -1085,8 +1258,8 @@ static PyObject *batch_lob(PyObject *self, PyObject *args)
 static PyObject *batch_reader(PyObject *self, PyObject *args)
 {
     ENTER(self);
-    unsigned int col, row;
-    if (!PyArg_ParseTuple(args, "II", &col, &row)) return nullptr;
+    uint32_t col, row;
+    if (!PyArg_ParseTuple(args, "O&O&", u32_in, &col, u32_in, &row)) return nullptr;
     cn_value_reader r;
     cn_error e;
     cn_status s;
@@ -1094,16 +1267,16 @@ static PyObject *batch_reader(PyObject *self, PyObject *args)
     return s ? fail(s, &e) : wrap(CN_KIND_VALUE_READER, r.v, self);
 }
 
-/* _element(record, part, key) -> ValueReader over a node's or relationship's labels or properties. */
+/* _element(record, part, key) -> ValueReader over the labels or properties of a node or relationship. */
 static PyObject *batch_element(PyObject *self, PyObject *args)
 {
     ENTER(self);
     PyObject *rec;
-    unsigned int part;
+    uint32_t part;
     const char *key = nullptr;
     Py_ssize_t key_len = 0;
     cn_value v;
-    if (!PyArg_ParseTuple(args, "OIz#", &rec, &part, &key, &key_len) || !record_in(rec, &v)) return nullptr;
+    if (!PyArg_ParseTuple(args, "OO&z#", &rec, u32_in, &part, &key, &key_len) || !record_in(rec, &v)) return nullptr;
     cn_value_reader r;
     cn_error e;
     cn_status s;
@@ -1111,7 +1284,8 @@ static PyObject *batch_element(PyObject *self, PyObject *args)
     return s ? fail(s, &e) : wrap(CN_KIND_VALUE_READER, r.v, self);
 }
 
-/* Value reader: next() -> (event, value) where value is a fast scalar, (record,) or None; None after the end. */
+/* Value reader: next() -> (event, value), where value is a fast scalar, (record,) or None. Returns None after the
+ * end. */
 static PyObject *reader_next(PyObject *self, PyObject *unused)
 {
     (void)unused;
@@ -1120,11 +1294,12 @@ static PyObject *reader_next(PyObject *self, PyObject *unused)
     cn_value v;
     cn_error e;
     cn_status s;
-    UNLOCKED(s = cn_value_reader_next((cn_value_reader){o->h}, &ev, &v, &e));
-    if (s == CN_EOF) Py_RETURN_NONE;
-    if (s) return fail(s, &e);
-    PyObject *value = v.type ? value_out(&v) : Py_NewRef(Py_None);
-    if (!value) return nullptr;
+    if (!borrow(o)) return nullptr;
+    cn_value_reader reader = {o->h};
+    UNLOCKED(s = cn_value_reader_next(reader, &ev, &v, &e));
+    PyObject *value = s && s != CN_EOF ? fail(s, &e) : !s && v.type ? value_out(&v) : Py_NewRef(Py_None);
+    give_back(o);
+    if (!value || s == CN_EOF) return value;
     PyObject *t = Py_BuildValue("(IO)", ev, value);
     Py_DECREF(value);
     return t;
@@ -1166,13 +1341,37 @@ static PyObject *writer_scalar(PyObject *self, PyObject *args)
     return s ? fail(s, nullptr) : Py_NewRef(Py_None);
 }
 
-/* A large string or bytes scalar of the declared length, sent with write(); UINT64_MAX: ended by end(). */
+/* _scalars(list, at) -> the index from at of the first item that is no fast scalar, or the list's length. The list is
+ * the caller's own, so its items live while the GIL is released. */
+static PyObject *writer_scalars(PyObject *self, PyObject *args)
+{
+    ENTER(self);
+    PyObject *list;
+    Py_ssize_t at;
+    if (!PyArg_ParseTuple(args, "O!n", &PyList_Type, &list, &at)) return nullptr;
+    cn_value v[64];
+    const uint32_t cap = sizeof v / sizeof v[0];
+    uint32_t n = cap;
+    for (; n == cap; at += n) {
+        bool bad = false;
+        for (n = 0; n < cap && at + n < PyList_Size(list); n++)
+            if (!value_in(PyList_GetItem(list, at + n), &v[n], &bad)) break;
+        if (bad) return nullptr;
+        cn_status s = CN_OK;
+        if (n) UNLOCKED(s = cn_value_writer_scalars((cn_value_writer){o->h}, v, n));
+        if (s) return fail(s, nullptr);
+    }
+    return PyLong_FromSsize_t(at);
+}
+
+/* A large string or bytes scalar of the declared length, sent with write(). A length of UINT64_MAX means that end()
+ * ends it. */
 static PyObject *writer_large(PyObject *self, PyObject *args)
 {
     ENTER(self);
-    unsigned int type;
-    unsigned long long length;
-    if (!PyArg_ParseTuple(args, "IK", &type, &length)) return nullptr;
+    uint32_t type;
+    uint64_t length;
+    if (!PyArg_ParseTuple(args, "O&O&", u32_in, &type, u64_in, &length)) return nullptr;
     cn_value v = {.type = type, .flags = CN_VALUE_LARGE, .u.bytes.len = length};
     cn_status s;
     UNLOCKED(s = cn_value_writer_scalar((cn_value_writer){o->h}, &v));
@@ -1197,8 +1396,8 @@ static PyObject *writer_write(PyObject *self, PyObject *args)
 static PyObject *writer_begin(PyObject *self, PyObject *args)
 {
     ENTER(self);
-    unsigned int ev;
-    if (!PyArg_ParseTuple(args, "I", &ev)) return nullptr;
+    uint32_t ev;
+    if (!PyArg_ParseTuple(args, "O&", u32_in, &ev)) return nullptr;
     cn_status s;
     UNLOCKED(s = cn_value_writer_begin((cn_value_writer){o->h}, ev));
     return s ? fail(s, nullptr) : Py_NewRef(Py_None);
@@ -1223,29 +1422,33 @@ static PyObject *lob_size(PyObject *self, PyObject *unused)
     return s ? fail(s, nullptr) : PyLong_FromUnsignedLongLong(n);
 }
 
-/* read_at(offset, n) -> bytes, short only at the end. */
+/* read_at(offset, n) -> bytes, shorter than n only at the end. */
 static PyObject *lob_read_at(PyObject *self, PyObject *args)
 {
     ENTER(self);
-    unsigned long long offset;
+    uint64_t offset;
     Py_ssize_t want;
-    if (!PyArg_ParseTuple(args, "Kn", &offset, &want)) return nullptr;
+    if (!PyArg_ParseTuple(args, "O&n", u64_in, &offset, &want)) return nullptr;
     if (want < 0) return PyErr_SetString(PyExc_ValueError, "negative size"), nullptr;
-    uint32_t cap = want > (1 << 30) ? (1u << 30) : (uint32_t)want, n = 0;
-    PyObject *buf = PyBytes_FromStringAndSize(nullptr, cap);
+    uint64_t size = 0;
+    cn_status s = cn_lob_size((cn_lob){o->h}, &size);
+    if (s) return fail(s, nullptr);
+    const uint64_t left = offset < size ? size - offset : 0;
+    if ((uint64_t)want > left) want = (Py_ssize_t)left;
+    PyObject *buf = PyBytes_FromStringAndSize(nullptr, want);
     if (!buf) return nullptr;
     char *p = PyBytes_AsString(buf);
-    cn_error e;
-    cn_status s;
-    UNLOCKED(s = cn_lob_read((cn_lob){o->h}, offset, p, cap, &n, &e));
-    if (s) {
-        Py_DECREF(buf);
-        return fail(s, &e);
+    for (Py_ssize_t at = 0; at < want;) {
+        uint32_t cap = want - at > (1 << 30) ? (1u << 30) : (uint32_t)(want - at), n = 0;
+        cn_error e;
+        UNLOCKED(s = cn_lob_read((cn_lob){o->h}, offset + (uint64_t)at, p + at, cap, &n, &e));
+        if (s || n == 0) {
+            Py_DECREF(buf);
+            return fail(s ? s : CN_ERR_INTERNAL, s ? &e : nullptr);
+        }
+        at += n;
     }
-    if (n == cap) return buf;
-    PyObject *out = PyBytes_FromStringAndSize(p, n);
-    Py_DECREF(buf);
-    return out;
+    return buf;
 }
 
 /* Types */
@@ -1313,10 +1516,10 @@ static PyMethodDef reader_methods[] = {
     M_END,
 };
 static PyMethodDef writer_methods[] = {
-    M("close", obj_close, METH_NOARGS),     M("_scalar", writer_scalar, METH_VARARGS),
-    M("_large", writer_large, METH_VARARGS), M("write", writer_write, METH_VARARGS),
-    M("_begin", writer_begin, METH_VARARGS), M("end", writer_end, METH_NOARGS),
-    M_END,
+    M("close", obj_close, METH_NOARGS),          M("_scalar", writer_scalar, METH_VARARGS),
+    M("_scalars", writer_scalars, METH_VARARGS), M("_large", writer_large, METH_VARARGS),
+    M("write", writer_write, METH_VARARGS),      M("_begin", writer_begin, METH_VARARGS),
+    M("end", writer_end, METH_NOARGS),           M_END,
 };
 static PyMethodDef lob_methods[] = {
     M("close", obj_close, METH_NOARGS),

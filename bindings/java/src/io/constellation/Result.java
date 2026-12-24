@@ -11,7 +11,9 @@ public final class Result extends Handle {
     public static final int ARROW_ERROR = 0, ARROW_REFERENCE = 1, ARROW_HOST = 2;
     boolean ownsStatement;
 
-    Result(long handle, Object parent) { super(5, handle, parent); }
+    Result(long handle, Connection connection) { super(5, handle, connection); }
+
+    Result(long handle, Statement statement, StreamRefs streams) { super(5, handle, statement, streams); }
 
     public List<String> columnNames() {
         try {
@@ -34,12 +36,14 @@ public final class Result extends Handle {
 
     /** The next batch, or null at the end. Throws ERR_RESULT_CREDIT while too many batches are held. */
     public Batch next() {
+        if (streams != null) streams.retain();
         try {
             long b = Native.next(handle);
             return b == 0 ? null : new Batch(b, this);
         } catch (ConstellationException e) {
-            throw parent instanceof Statement ? ((Statement) parent).withStreams(e) : e;
+            throw streams != null ? streams.withFailures(e) : e;
         } finally {
+            if (streams != null) streams.release();
             Reference.reachabilityFence(this);
         }
     }
@@ -59,7 +63,8 @@ public final class Result extends Handle {
         }
     }
 
-    /** Fills a caller-allocated ArrowArrayStream (Arrow Java's C data interface gives its address). */
+    /** Fills a caller-allocated ArrowArrayStream (Arrow Java's C data interface gives its address). Keep the result
+     * open until the stream is read. */
     public void exportArrowStream(long address) { exportArrowStream(address, ARROW_ERROR); }
 
     /** ARROW_HOST exports values above one slab whole, in native memory the array's release frees. */

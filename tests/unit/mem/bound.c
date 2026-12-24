@@ -1,5 +1,5 @@
-/* Random sequences over the invariants: one thread checking after every step, then threads admitting, parking,
- * cancelling, shrinking and releasing at once. */
+/* Random sequences over the invariants: one thread checking after every step, then threads that admit, park, cancel,
+ * shrink and release at once. */
 #include "mem_test.h"
 
 enum { MEM_TEST_HOLDERS = 6, MEM_TEST_HELD_MAX = 64, MEM_TEST_STEPS = 4000, MEM_TEST_ROUNDS = 2000 };
@@ -51,7 +51,7 @@ static void mem_test_bound_steps(int *failed)
             waits += holder->waiting;
         } else if (holder->held_count != 0 &&
                    (action == 4 || action == 5 || mem_grant_shrink_request(runtime, holder->account) != 0)) {
-            // A holder asked to shrink gives back at its next boundary.
+            // A holder asked to shrink gives slabs back at its next boundary.
             mem_slab_put(runtime, holder->account, holder->held[--holder->held_count]);
         } else if (action < 4 && holder->held_count < MEM_TEST_HELD_MAX) {
             if (mem_slab_get(runtime, holder->account, &holder->held[holder->held_count]) == CN_OK)
@@ -79,7 +79,7 @@ static void mem_test_bound_steps(int *failed)
 
 struct mem_test_shared {
     mem_runtime *runtime;
-    _Atomic uint32_t stop, served, cancels, waits, stalls, doubles, bad;
+    _Atomic uint32_t stop, served, cancels, waits, doubles, bad;
 };
 
 static void mem_test_count(_Atomic uint32_t *counter)
@@ -95,8 +95,8 @@ static void mem_test_put_top(struct mem_test_shared *shared, mem_account account
     mem_slab_put(shared->runtime, account, *top);
 }
 
-/* Waits for an admission like the scheduler: parks on the word and calls again, or gives up now and then, always on
- * the worker's first wait. Returns the last status, CN_WAIT when it gave up. */
+/* Waits for an admission as the scheduler does: parks on the word and calls again, or gives up now and then, and always
+ * on the worker's first wait. Returns the last status, which is CN_WAIT when it gave up. */
 static cn_status mem_test_wait(struct mem_test_shared *shared, struct mem_test_holder *holder, uint64_t *seed,
                                bool *first_wait)
 {
@@ -111,13 +111,8 @@ static cn_status mem_test_wait(struct mem_test_shared *shared, struct mem_test_h
             return CN_WAIT;
         }
         mem_test_count(&shared->waits);
-        uint32_t value = holder->queue.value;
-        uint64_t start = os_now_monotonic_ns();
-        os_park(holder->queue.word, value, 3000);
-        // Three seconds with no change to the word is a lost wake-up.
-        if (atomic_load_explicit(holder->queue.word, memory_order_acquire) == value &&
-            os_now_monotonic_ns() - start > 2500000000ull)
-            mem_test_count(&shared->stalls);
+        // A lost wake-up parks the worker for good, which the ctest timeout reports.
+        os_park(holder->queue.word, holder->queue.value, UINT32_MAX);
     }
 }
 
@@ -162,32 +157,25 @@ static void mem_test_worker(void *arg)
     }
 }
 
-/* The cache and the plan cache grow and give back when asked, like the buffer pool. */
-static void mem_test_caches(void *arg)
+/* The cache grows, and gives back when asked, like the buffer pool. */
+static void mem_test_cache(void *arg)
 {
     struct mem_test_shared *shared = arg;
     uint64_t seed = 12345;
     mem_slab held[MEM_TEST_HELD_MAX];
-    mem_account owner[MEM_TEST_HELD_MAX];
     uint32_t held_count = 0;
     while (!atomic_load_explicit(&shared->stop, memory_order_acquire)) {
         uint32_t action = mem_test_next(&seed) % 5;
-        mem_account account = action % 2 == 0 ? MEM_ACC_CACHE : MEM_ACC_PLANCACHE;
-        bool asked = mem_grant_shrink_request(shared->runtime, MEM_ACC_CACHE) != 0 ||
-                     mem_grant_shrink_request(shared->runtime, MEM_ACC_PLANCACHE) != 0;
+        bool asked = mem_grant_shrink_request(shared->runtime, MEM_ACC_CACHE) != 0;
         if ((asked || action == 4) && held_count != 0) {
-            held_count--;
-            mem_slab_put(shared->runtime, owner[held_count], held[held_count]);
+            mem_slab_put(shared->runtime, MEM_ACC_CACHE, held[--held_count]);
         } else if (action < 2 && held_count < MEM_TEST_HELD_MAX) {
-            if (mem_slab_get(shared->runtime, account, &held[held_count]) == CN_OK) owner[held_count++] = account;
+            if (mem_slab_get(shared->runtime, MEM_ACC_CACHE, &held[held_count]) == CN_OK) held_count++;
         } else {
-            (void)mem_grant_grow(shared->runtime, account, 1);
+            (void)mem_grant_grow(shared->runtime, MEM_ACC_CACHE, 1);
         }
     }
-    while (held_count != 0) {
-        held_count--;
-        mem_slab_put(shared->runtime, owner[held_count], held[held_count]);
-    }
+    while (held_count != 0) mem_slab_put(shared->runtime, MEM_ACC_CACHE, held[--held_count]);
 }
 
 /* Reads the totals under the budget lock while everything runs. */
@@ -219,27 +207,25 @@ static void mem_test_checker(void *arg)
 static void mem_test_bound_threads(int *failed)
 {
     struct mem_test_shared shared = {.runtime = mem_test_runtime(120)};
-    CN_CHECK(shared.runtime != nullptr && shared.runtime->plancache_max >= 2);
-    // Every slab a statement may take is held until a worker has waited and one has cancelled, so the threads
+    CN_CHECK(shared.runtime != nullptr);
+    // Every slab that a statement may take is held until one worker has waited and one has cancelled, so the threads
     // contend however the machine schedules them.
     uint32_t available = mem_admit_preview(shared.runtime, 1, UINT32_MAX);
     mem_account filler = mem_test_admit_now(shared.runtime, available, available, 0);
     CN_CHECK(filler != 0);
     for (uint32_t i = 0; i < MEM_TEST_HOLDERS; i++)
         CN_CHECK(os_thread_start(i + 1, mem_test_worker, &shared, MEM_STACK_BYTES) == CN_OK);
-    uint64_t deadline = os_now_monotonic_ns() + 10000000000ull;
-    while ((atomic_load_explicit(&shared.waits, memory_order_relaxed) == 0 ||
-            atomic_load_explicit(&shared.cancels, memory_order_relaxed) == 0) &&
-           os_now_monotonic_ns() < deadline) {
+    while (atomic_load_explicit(&shared.waits, memory_order_relaxed) == 0 ||
+           atomic_load_explicit(&shared.cancels, memory_order_relaxed) == 0) {
     }
     if (filler != 0) mem_account_close(shared.runtime, filler);
-    CN_CHECK(os_thread_start(MEM_TEST_HOLDERS + 1, mem_test_caches, &shared, MEM_STACK_BYTES) == CN_OK);
+    CN_CHECK(os_thread_start(MEM_TEST_HOLDERS + 1, mem_test_cache, &shared, MEM_STACK_BYTES) == CN_OK);
     CN_CHECK(os_thread_start(MEM_TEST_HOLDERS + 2, mem_test_checker, &shared, MEM_STACK_BYTES) == CN_OK);
     for (uint32_t i = 0; i < MEM_TEST_HOLDERS; i++) os_thread_join(i + 1);
     atomic_store_explicit(&shared.stop, 1, memory_order_release);
     os_thread_join(MEM_TEST_HOLDERS + 1);
     os_thread_join(MEM_TEST_HOLDERS + 2);
-    CN_CHECK(shared.doubles == 0 && shared.bad == 0 && shared.stalls == 0);
+    CN_CHECK(shared.doubles == 0 && shared.bad == 0);
     CN_CHECK(shared.served > MEM_TEST_ROUNDS && shared.waits > 0 && shared.cancels > 0);
     CN_CHECK(shared.runtime->shrink_outstanding == 0 && shared.runtime->waiting == 0);
     CN_CHECK(mem_test_invariants(shared.runtime));

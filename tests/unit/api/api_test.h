@@ -1,14 +1,13 @@
-/* Helpers for the api tests: the doubles' controls and a small open. */
+/* Helpers for the api tests: the controls of the doubles and a small open. */
 #ifndef CN_API_TEST_H
 #define CN_API_TEST_H
-
-#include <threads.h>
 
 #include "api_internal.h"
 #include "cn_test.h"
 
 struct api_double {
     cn_status engine_fail;
+    void (*on_open)(void); /* called inside an engine open, which holds the open lock */
     uint32_t engines_open;
     bool last_in_memory;
     cn_open_options last_options;

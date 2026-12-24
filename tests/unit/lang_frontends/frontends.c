@@ -1,5 +1,5 @@
-/* The built front ends as lang core sees them: one per language or none, their error tables, and a compile abandoned
- * or cancelled in each, which gives back every slab and temp extent. */
+/* The built front ends as lang core sees them: one per language or none, their error tables, and a compile abandoned or
+ * cancelled in each, which gives back every slab and temp extent. */
 #include "cn_test.h"
 #include "exec.h"
 #include "lang.h"
@@ -38,7 +38,7 @@ CN_TEST(u_lang_error_maps)
             CN_CHECK(row->code != CN_OK);
             if (i == 0) continue;
             const struct lang_error_map *prev = &frontend->errors[i - 1];
-            // Sorted by (detail, func), each pair once, as lang_error_find's binary search needs.
+            // Sorted by (detail, func), with each pair once, as the binary search of lang_error_find needs.
             bool ordered =
                 prev->detail < row->detail || (prev->detail == row->detail && strcmp(prev->func, row->func) < 0);
             if (!ordered)
@@ -49,7 +49,7 @@ CN_TEST(u_lang_error_maps)
     }
 }
 
-/* A text long enough to need several turns (abandon) or holding one long token (cancel), for each language. */
+/* For each language, a text long enough to need several turns (abandon) or holding one long token (cancel). */
 static uint64_t sample(cn_lang lang, bool long_token, char *text, uint64_t cap)
 {
     static const char *const heads[][2] = {
@@ -65,11 +65,8 @@ static uint64_t sample(cn_lang lang, bool long_token, char *text, uint64_t cap)
                                         [CN_LANG_SPARQL] = " . ?s ?p ?o",
                                         [CN_LANG_GRAPHQL] = " a"};
     static const char *const tails[][2] = {
-        [CN_LANG_OPENCYPHER] = {"", "'"},
-        [CN_LANG_GQL] = {"", "'"},
-        [CN_LANG_GREMLIN] = {"", "')"},
-        [CN_LANG_SPARQL] = {" }", "\" }"},
-        [CN_LANG_GRAPHQL] = {" }", "\") }"},
+        [CN_LANG_OPENCYPHER] = {"", "'"},  [CN_LANG_GQL] = {"", "'"},           [CN_LANG_GREMLIN] = {"", "')"},
+        [CN_LANG_SPARQL] = {" }", "\" }"}, [CN_LANG_GRAPHQL] = {" }", "\") }"},
     };
     const char *unit = long_token ? "a" : units[lang];
     uint64_t len = (uint64_t)snprintf(text, cap, "%s", heads[lang][long_token]);
@@ -89,8 +86,8 @@ struct compile_case {
     uint64_t peak;
 };
 
-/* Abandon: one turn, then close. Cancel: the flag set before the first turn stops the scan inside the long token.
- * Whole: every turn, keeping the status and the peak temp extents. */
+/* Abandon: one turn, then close. Cancel: the flag is set before the first turn and stops the scan inside the long
+ * token. Whole: every turn, keeping the status and the peak temp extents. */
 static void compile_body(void *arg, uint32_t, int *failed)
 {
     struct compile_case *tcase = arg;
@@ -107,7 +104,7 @@ static void compile_body(void *arg, uint32_t, int *failed)
     cn_slice bytes = {(const uint8_t *)text, sample(tcase->lang, tcase->mode == MODE_CANCEL, text, cap)};
     struct base_src src = base_src_slice(&bytes);
     // Under a temp limit the open itself may fail, which the sweep counts like any other failure.
-    cn_status status = lang_compile_open(&compile, &ctx, tcase->lang, &src, nullptr, 0);
+    cn_status status = lang_compile_open(&compile, &ctx, tcase->lang, &src, nullptr);
     bool done = false;
     if (status == CN_OK) status = lang_compile_step(&compile, &done);
     if (tcase->mode != MODE_ABANDON)
@@ -124,8 +121,8 @@ static void compile_body(void *arg, uint32_t, int *failed)
     tcase->peak = stats.extents_peak;
 }
 
-/* Runs one compile under a temp limit; false when an extent stays held. A slab still held traps when the account
- * closes. */
+/* Runs one compile under a temp limit. False when an extent stays held. A slab that is still held traps when the
+ * account closes. */
 static bool compile_run(struct compile_case *tcase, cn_lang lang, uint8_t mode, uint64_t temp_max_bytes)
 {
     tcase->lang = lang;

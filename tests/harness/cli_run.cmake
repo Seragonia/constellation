@@ -1,5 +1,6 @@
 # CN_TEST(u_cli_run): the constellation program on a scratch database. Run as
 #   cmake -DCLI=<program> -DSCRATCH=<directory> [-DSANITIZE=asan] -P cli_run.cmake
+cmake_policy(SET CMP0054 NEW)
 include(${CMAKE_CURRENT_LIST_DIR}/cli_common.cmake)
 set(script ${SCRATCH}/cli_${tag}.cypher)
 
@@ -14,6 +15,17 @@ run(${common} --format jsonl ${db} "MATCH (n:P) RETURN n.name AS name, [n.age, n
 expect("jsonl" 0 "{\"name\":\"Ann\",\"l\":[30,null],\"m\":{\"k\":1.5}}\n{\"name\":\"Bob\",\"l\":[25,null],\"m\":{\"k\":1.5}}\n")
 run(${common} --format table ${db} "MATCH (n:P) RETURN count(*) AS c, 'x' AS s")
 expect("table" 0 "c | s\n2 | x\n")
+
+# A Gremlin map key that is a number, a vertex or a list is a JSON string of its text.
+run(${common} -l gremlin --format jsonl ${db} "g.V().hasLabel('P').order().by('age').groupCount().by('age')")
+expect("number keys" 0 "{\"result\":{\"25\":1,\"30\":1}}\n")
+run(${common} -l gremlin --format jsonl ${db} "g.V().hasLabel('P').has('age',25).groupCount()")
+expect("vertex key" 0 "-")
+if(NOT run_out MATCHES "^{\"result\":{\"{\\\\\"id\\\\\":[0-9]+,\\\\\"labels\\\\\":\\[\\\\\"P\\\\\"\\],\\\\\"properties\\\\\":{\\\\\"name\\\\\":\\\\\"Bob\\\\\",\\\\\"age\\\\\":25}}\":1}}\n$")
+  message(SEND_ERROR "vertex key: [${run_out}]")
+endif()
+run(${common} -l gremlin --format jsonl ${db} "g.V().hasLabel('P').has('age',25).groupCount().by(values('name').fold())")
+expect("list key" 0 "{\"result\":{\"[\\\"Bob\\\"]\":1}}\n")
 
 # Decimals, RDF literals and blank nodes print; decimals, NaN and signed years take a typed wrapper only with
 # --json-typed, and NaN without it is an error.
@@ -36,7 +48,7 @@ expect("NaN untyped" 1 "-")
 # A runtime error the language maps without a sentence still says what failed.
 run(${common} ${db} "RETURN $nope AS x")
 expect("unbound parameter" 1 "")
-if(NOT run_err MATCHES "error 402: a parameter of the statement has no bound value")
+if(NOT run_err MATCHES "error 402: the parameter \\$nope has no bound value")
   message(SEND_ERROR "unbound parameter: [${run_err}]")
 endif()
 
@@ -61,6 +73,30 @@ file(WRITE ${script} "CREATE (:Q {s: 'a;b'});\nMATCH (n:Q) RETURN n.s;\n")
 run(${common} --format csv -f ${script} ${db})
 expect("file" 0 "n.s\r\na;b\r\n")
 
+# A failed statement of a file names the line it starts on, past blank, comment and dot command lines.
+file(WRITE ${script} "RETURN 1 AS a;\n\n// note\n.timer off\nMATCH (n)\nRETRUN n;\nRETURN 2 AS b;\n")
+run(${common} --continue-on-error --format csv -f ${script} ${db})
+expect("file error line" 1 "a\r\n1\r\nb\r\n2\r\n")
+expect_err("file error line" "line 5: statement: error")
+
+# A leading comment whose CR ends the first 64 KiB read and whose LF starts the next (file(WRITE) writes CRLF here).
+string(REPEAT "x" 65533 xs)
+file(WRITE ${script} "//${xs}\nRETURN 7 AS q;\n")
+set(xs "")
+run(${common} --format csv -f ${script} ${db})
+expect("comment across reads" 0 "q\r\n7\r\n")
+
+# Nodes and relationships print with their labels or type and their properties, also inside a list and a path.
+run(${common} --create ${db}.el "CREATE (:A:B {k: 1})-[:T {w: 'x'}]->(:C)")
+expect("elements" 0 "")
+run(${common} --format jsonl ${db}.el "MATCH p = (a:A)-[r]->(c) RETURN a, r, [c] AS l, p")
+expect("elements as JSON" 0 "{\"a\":{\"id\":1,\"labels\":[\"A\",\"B\"],\"properties\":{\"k\":1}},\
+\"r\":{\"id\":1,\"start\":1,\"end\":2,\"type\":\"T\",\"properties\":{\"w\":\"x\"}},\
+\"l\":[{\"id\":2,\"labels\":[\"C\"],\"properties\":{}}],\
+\"p\":[{\"id\":1,\"labels\":[\"A\",\"B\"],\"properties\":{\"k\":1}},\
+{\"id\":1,\"start\":1,\"end\":2,\"type\":\"T\",\"properties\":{\"w\":\"x\"}},\
+{\"id\":2,\"labels\":[\"C\"],\"properties\":{}}]}\n")
+
 # Exit codes: a refused statement 1, a bad command line 2, a database that cannot be opened 3.
 run(${common} ${db} "MATCH (n) RETRUN n")
 expect("syntax error" 1 "")
@@ -75,15 +111,20 @@ if(NOT run_err MATCHES "does not exist")
   message(SEND_ERROR "missing database: no cause in [${run_err}]")
 endif()
 
-# The default invocation: no memory option, so the process claim under its own cap; a missing file is created. A
-# sanitizer's own memory does not fit under the cap, so those builds create the file under the engine bound.
-if(SANITIZE)
+# The default invocation: no memory option, so the process claim under its own cap; a missing file on NTFS is created
+# without --allow-unverified-fs. A sanitizer's own memory does not fit under the cap, so those builds create the file
+# under the engine bound. macOS has no cap to set, which the default says.
+if(CMAKE_HOST_APPLE)
+  run(${db}.new "RETURN 1")
+  expect("default memory options" 3 "")
+  if(EXISTS ${db}.new OR NOT run_err MATCHES "pass --memory-scope engine")
+    message(SEND_ERROR "default memory options: file left, or no cause in [${run_err}]")
+  endif()
+endif()
+if(SANITIZE OR CMAKE_HOST_APPLE)
   run(${common} ${db}.new "RETURN 1")
 else()
   run(--format csv ${db}.new "RETURN 1 AS one")
-  expect("unverified creation" 3 "")
-  expect_err("unverified creation" "error 105")
-  run(--allow-unverified-fs --format csv ${db}.new "RETURN 1 AS one")
   expect("default memory options" 0 "one\r\n1\r\n")
   run(--memory 256M --format csv ${db}.new "RETURN 2 AS two")
   expect("process cap" 0 "two\r\n2\r\n")
@@ -104,6 +145,15 @@ if(EXISTS ${db}.failed OR NOT run_err MATCHES "temp directory does not exist")
 endif()
 run(${common} --format csv ${db}.failed "RETURN 4 AS four")
 expect("creation after a failed one" 0 "four\r\n4\r\n")
+
+# A process cap below the minimum says so with no file, whether or not the program already holds more than it.
+if(NOT SANITIZE AND NOT CMAKE_HOST_APPLE)
+  run(--memory 1m ${db}.tiny "RETURN 1")
+  expect("cap below the program" 3 "")
+  if(EXISTS ${db}.tiny OR NOT run_err MATCHES "below the minimum(: the program alone holds| of) [0-9]+ bytes")
+    message(SEND_ERROR "cap below the program: file left, or no cause in [${run_err}]")
+  endif()
+endif()
 
 # A limit below the minimum names the minimum.
 run(--memory-scope engine --memory 1m ${db}.small "RETURN 1")

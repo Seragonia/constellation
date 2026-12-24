@@ -1,5 +1,5 @@
-/* libFuzzer: page check after resealing, then the cells, summaries and space-map header a page body holds; each
- * structure that decodes must encode back to its bytes. */
+/* libFuzzer: the page check after resealing, then the cells, summaries and space-map header that a page body holds.
+ * Each structure that decodes must encode back to its bytes. */
 #include "fmt.h"
 
 // NOLINTNEXTLINE(readability-identifier-naming,misc-use-internal-linkage): libFuzzer names its entry point
@@ -12,7 +12,7 @@ static base_wcursor fresh(void)
     return (base_wcursor){again, again + sizeof again};
 }
 
-/* The encoder that wrote into again up to out gave exactly the len bytes it decoded from bytes. */
+/* The encoder that wrote into again up to out gave exactly the len bytes that were decoded from bytes. */
 static bool wrote(base_wcursor out, const uint8_t *bytes, size_t len)
 {
     return (size_t)(out.p - again) == len && memcmp(again, bytes, len) == 0;

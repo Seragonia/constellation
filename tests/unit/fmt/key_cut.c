@@ -1,4 +1,4 @@
-/* Cut long key components and the keyed hash behind them. */
+/* Cut long key components, and the keyed hash behind them. */
 #include "cn_test.h"
 #include "fmt.h"
 
@@ -17,7 +17,7 @@ CN_TEST(u_fmt_key_hash)
     uint8_t whole[FMT_KEY_HASH_BYTES];
     hash_whole((cn_slice){component, sizeof component}, whole);
 
-    // Any split into pieces gives the same hash, which is SipHash-2-4-128 of the whole component.
+    // Any split into pieces gives the same hash, which is the SipHash-2-4-128 of the whole component.
     static const uint32_t pieces[] = {1, 7, 8, 400, 2999};
     for (uint32_t i = 0; i < sizeof pieces / sizeof pieces[0]; i++) {
         struct fmt_hash_state state = {0};
@@ -39,7 +39,7 @@ CN_TEST(u_fmt_key_hash)
     CN_CHECK(base_rd_u64le(&read, &read_low) && base_rd_u64le(&read, &read_high) && read_low == low &&
              read_high == high);
 
-    // One state hashes component after component: the last piece of one leaves the state ready for the next.
+    // One state hashes component after component: the last piece of one component leaves the state ready for the next.
     struct fmt_hash_state reused = {0};
     uint8_t second[FMT_KEY_HASH_BYTES];
     fmt_key_hash(db_key, &reused, (cn_slice){component, 10}, true, second);
@@ -63,7 +63,7 @@ static void constant_hash(const uint8_t key16[16], struct fmt_hash_state *state,
 
 enum { LONG_VALUE = 1000, KEY_BYTES = 600 };
 
-/* keyspace BE, a long string component cut at 400 bytes, then the owner id BE or the disambiguator. */
+/* keyspace BE, a long string component cut at 400 bytes, then either the owner id BE or the disambiguator. */
 static uint32_t cut_key(uint16_t keyspace, const uint8_t *value, bool dictionary, uint64_t owner, uint32_t disamb,
                         uint8_t *key)
 {
@@ -116,7 +116,7 @@ CN_TEST(u_fmt_key_cut_collision)
     fmt_key_hash = saved;
     CN_CHECK(all_ok);
 
-    // A cut component sorts after every uncut key with the same first 400 bytes.
+    // A cut component sorts after every uncut key that has the same first 400 bytes.
     uint8_t uncut[KEY_BYTES];
     memcpy(uncut, first, 2 + FMT_KEY_CUT_PREFIX);
     uncut[2 + FMT_KEY_CUT_PREFIX] = 0xFE;

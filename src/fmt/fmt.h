@@ -9,13 +9,13 @@ enum : uint64_t {
     FMT_SLOT_B_OFFSET = 262144,
     FMT_SLOT_SPAN = 65536,
     FMT_LOG_RUN_OFFSET = 524288,
-    FMT_LOG_BYTES_DEFAULT = 8388608,
     FMT_LOG_BYTES_MIN = 262144,
     FMT_LOG_BYTES_MAX = 1073741824,
     FMT_SM_PAGES_MAX = 367416000000,
     FMT_ID_SPACE_MAX = 1ull << 63,
     FMT_EPOCH_MAX = UINT64_MAX - 2,
-    FMT_ROOT_MAGIC = 0x0042444C54534E43, /* "CNSTLDB" and a zero byte, read little-endian */
+    FMT_ROOT_MAGIC = 0x0042444C54534E43,     /* "CNSTLDB" and a zero byte, read little-endian */
+    FMT_CREATION_MAGIC = 0x0057454E54534E43, /* "CNSTNEW" and a zero byte, read little-endian */
 };
 
 enum : uint32_t {
@@ -49,7 +49,6 @@ enum : uint32_t {
     FMT_SM_INDEX_ENTRIES = 225,
     FMT_SM_HEIGHT_MAX = 4,
     FMT_TREE_HEIGHT_MAX = 35,
-    FMT_HIST_BUCKETS_MAX = 1024,
     FMT_TXN_BEGIN_BYTES = 17,
     FMT_SEQ_RECORD_BYTES = 19,
     FMT_TXN_COMMIT_BYTES = 29,
@@ -89,7 +88,7 @@ enum fmt_summary_kind : uint8_t {
     FMT_SUMMARY_SIGNATURE = 4,
 };
 
-/* Bits of a summary's type_mask, one per value tag class. */
+/* The bits of a summary's type_mask, one per value tag class. */
 enum : uint16_t {
     FMT_CLASS_BOOLEAN = 1u << 0,
     FMT_CLASS_INTEGER = 1u << 1,
@@ -143,7 +142,6 @@ enum fmt_keyspace : uint16_t {
     FMT_KS_SPOG = 0x0201,
     FMT_KS_POSG = 0x0202,
     FMT_KS_OSPG = 0x0203,
-    FMT_KS_GSPO = 0x0204,
     FMT_KS_GRAPHS = 0x0205,
     FMT_KS_TERM2ID = 0x0206,
     FMT_KS_ID2TERM = 0x0207,
@@ -194,7 +192,7 @@ enum fmt_sequence : uint16_t {
     FMT_SEQ_STAGING_OWNER = 11,
 };
 
-/* Rank byte of a value in a mixed key position. */
+/* The rank byte of a value in a mixed key position. */
 enum fmt_key_rank : uint8_t {
     FMT_RANK_MAP = 0x20,
     FMT_RANK_NODE = 0x21,
@@ -300,7 +298,7 @@ struct fmt_durable_pin {
     struct fmt_tree_ref delta;
 };
 
-/* Root record bytes 0-63; this layout never changes. */
+/* Bytes 0-63 of the root record; this layout never changes. */
 struct fmt_prologue {
     uint64_t magic;
     uint32_t format_major;
@@ -314,7 +312,7 @@ struct fmt_prologue {
     uint32_t prologue_crc;
 };
 
-/* Root record bytes 0-1,055 decoded; the rest up to body_crc is reserved zero. */
+/* Bytes 0-1,055 of the root record, decoded; the rest up to body_crc is reserved and zero. */
 struct fmt_root {
     struct fmt_prologue prologue;
     uint64_t generation;
@@ -376,18 +374,18 @@ struct fmt_log_hdr {
     uint32_t reserved;
 };
 
-/* One row's value in a packed block: the value-encoding body borrowed from the page (VAR, DICT, FIXED), or scalar
- * when body is empty (INT_FOR integer, F64_RAW bits; BOOL_BITS is the tag alone). A decoded dictionary string
- * carries its one-based block-local code in scalar. */
+/* The value of one row in a packed block: either the value-encoding body borrowed from the page (VAR, DICT, FIXED), or
+ * scalar when body is empty (the integer for INT_FOR, the bits for F64_RAW; for BOOL_BITS the tag alone is the value).
+ * A decoded dictionary string carries its one-based block-local code in scalar. */
 struct fmt_value_ref {
     cn_slice body;
     uint64_t scalar;
     uint8_t tag;
 };
 
-/* A value vector borrowed in its packed form from an already validated block; tag 0 means ordinary value refs.
- * INTEGER and FLOAT: the number. TRUE: a boolean, 0 or 1. DATE: its 8 bytes. STRING: the one-based code of an entry of
- * the block's dictionary, which holds only strings. */
+/* A value vector borrowed in its packed form from an already validated block; tag 0 means ordinary value refs. INTEGER
+ * and FLOAT: the number. TRUE: a boolean, 0 or 1. DATE: its 8 bytes. STRING: the one-based code of an entry in the
+ * block's dictionary, which holds only strings. */
 struct fmt_numbers {
     const uint8_t *data;
     const uint8_t *offsets, *entries; /* STRING: the dictionary */
@@ -396,21 +394,20 @@ struct fmt_numbers {
     uint16_t n_dict;
     uint8_t width, tag;
 };
-uint64_t fmt_number_at(const struct fmt_numbers *v, uint32_t row);
 /* Row's value as the decoded block would hold it; the entry of a one-based code. */
 struct fmt_value_ref fmt_value_at(const struct fmt_numbers *v, uint32_t row);
 struct fmt_value_ref fmt_entry_at(const struct fmt_numbers *v, uint32_t code);
-/* STRING: the one-based code of text in the dictionary, or zero when absent. */
+/* STRING: the one-based code of text in the dictionary, or zero when it is absent. */
 uint32_t fmt_string_code(const struct fmt_numbers *v, cn_slice text);
 void fmt_numbers_read(const struct fmt_numbers *v, uint32_t at, uint32_t n, uint64_t *out);
-/* The numbers of the rows at + sel[i]. */
+/* Numbers of rows at + sel[i]. */
 void fmt_numbers_pick(const struct fmt_numbers *v, uint32_t at, const uint16_t *sel, uint32_t n, uint64_t *out);
-/* Bit i of mask is set when the number of row at + i, i < n, is within [lo, hi]; the other bits are clear. */
+/* Bit i of mask is set when the number of row at + i, for i < n, is within [lo, hi]; the other bits are clear. */
 enum : uint32_t { FMT_MASK_WORDS = FMT_BLOCK_ROWS_MAX / 64 };
 void fmt_numbers_mask(const struct fmt_numbers *v, uint32_t at, uint32_t n, int64_t lo, int64_t hi,
                       uint64_t mask[FMT_MASK_WORDS]);
 
-/* One decoded packed block, in caller memory (too large for a stack frame). */
+/* One decoded packed block in caller memory (too big for a stack frame). */
 struct fmt_block {
     uint32_t n_rows;
     uint16_t keyspace;
@@ -421,7 +418,7 @@ struct fmt_block {
     struct fmt_value_ref values[FMT_BLOCK_ROWS_MAX];
 };
 
-/* SM_LEAF bytes 32-63; bytes 40-63 are reserved zero. */
+/* Bytes 32-63 of an SM_LEAF page; bytes 40-63 are reserved and zero. */
 struct fmt_sm_leaf_hdr {
     uint32_t free_count;
     uint32_t first_free;
@@ -442,24 +439,16 @@ enum fmt_name_kind : uint8_t {
     FMT_NAME_SCHEMA,
 };
 
-/* The property key "@id" of user-supplied element ids (06-model.md): interned with this id when a database is created,
- * above every id the catalog sequence hands out. */
+/* The property key "@id" of user-supplied element ids (06-model.md). It is interned with this id when a database is
+ * created, above every id that the catalog sequence hands out. */
 enum : uint64_t { FMT_PROP_USERID = (1ull << 63) - 1 };
-
-/* A decoded KS_NAMES key: kind and its value component, borrowed; n_ids counts a set's ids. */
-struct fmt_names_key {
-    cn_slice component;
-    uint32_t n_ids;
-    uint8_t kind;
-};
 
 enum fmt_ks_class : uint8_t { FMT_KS_CLASS_D = 1, FMT_KS_CLASS_DICT, FMT_KS_CLASS_M };
 enum fmt_ks_summary : uint8_t { FMT_KS_SUMMARY_NONE, FMT_KS_SUMMARY_VALUE, FMT_KS_SUMMARY_SIGNATURE };
 
-/* A keyspace registry row. leaf_kind is the base tree's leaf page type (meta is slotted); arity, key_cols and
- * has_value describe packed blocks and are 0 for slotted leaves. summary: VALUE gives kinds 1-3 by the values,
- * SIGNATURE kind 4 on packed column summary_col. guard_col 0: the key guard hashes the whole logical key; else the
- * guard key is graph and the key column guard_col (1-based after graph), the node a write touches. */
+/* Row entries for a keyspace registry: leaf_kind, the type of the base tree's leaf page (meta = slotted), arity,
+ * key_cols and has_value for packed blocks, are 0 for slotted leaves. summary: VALUE = kinds 1-3 by value, SIGNATURE =
+ * kind 4 on packed column summary_col. */
 struct fmt_keyspace_info {
     uint16_t tag;
     uint8_t ks_class;
@@ -471,16 +460,15 @@ struct fmt_keyspace_info {
     bool has_value;
     uint8_t summary;
     uint8_t summary_col;
-    uint8_t guard_col;
 };
 
-/* One SM_INDEX entry: the child page and the free hint, never below the free pages of any leaf under it. */
+/* One SM_INDEX entry: child page, free hint, never below the pages that are free in any leaf under the free hint; */
 struct fmt_sm_index_entry {
     fmt_pref child;
     uint16_t free_hint;
 };
 
-/* min and max: kind 1 the i64, kind 2 the f64 bits, kind 3 the 8 key bytes read BE; sig only for kind 4. */
+/* min, max: kind 1 i64, 2 f64 bits, 3 8 key bytes read BE, sig only for 4; */
 struct fmt_summary {
     uint64_t min;
     uint64_t max;
@@ -490,7 +478,7 @@ struct fmt_summary {
     bool has_nan;
 };
 
-/* Row values of the keyspace registry with a layout of their own; single-u64 values use base_rd_u64le. */
+/* The row values of the keyspace registry that have a layout of their own; single-u64 values use base_rd_u64le. */
 struct fmt_node_row {
     uint64_t label_set;
     uint64_t prop_set;
@@ -509,7 +497,7 @@ struct fmt_status_row {
     uint8_t flags;
 };
 
-/* kind FMT_FREED_RUN uses start_page and n_pages, FMT_FREED_LOB uses lob; write_gen is the oldest page's. */
+/* kind FMT_FREED_RUN uses start_page and n_pages, and FMT_FREED_LOB uses lob; write_gen is that of the oldest page. */
 struct fmt_freed_row {
     struct fmt_lob lob;
     uint64_t write_gen;
@@ -518,7 +506,7 @@ struct fmt_freed_row {
     uint8_t kind;
 };
 
-/* range_end is every byte before the trailing horizon, borrowed. */
+/* range_end: all bytes before the trailing horizon, borrowed; */
 struct fmt_drain_row {
     cn_slice range_end;
     uint64_t horizon;
@@ -529,11 +517,14 @@ struct fmt_vec_owner_row {
     uint64_t vec;
 };
 
-/* KS_FT_POST value up to its delta-coded positions, which the caller reads with base_rd_leb128. */
+/* A KS_FT_POST value up to its delta-coded positions, which the caller reads with base_rd_leb128. */
 struct fmt_posting_head {
-    uint64_t tf;
-    uint64_t position_count;
+    uint64_t tf;         /* and the count of the positions */
+    uint64_t doc_tokens; /* the document's token count */
 };
+
+/* The stat column of KS_FT_STAT: documents and their tokens under term 0, the documents of each term. */
+enum : uint8_t { FMT_FT_STAT_DOCS = 1, FMT_FT_STAT_TOKENS, FMT_FT_STAT_DF };
 
 /* KS_FT_DOC value after its leading owner value. */
 struct fmt_ft_doc_tail {
@@ -554,7 +545,8 @@ struct fmt_numkey {
     bool has_digits;
 };
 
-/* Fields a record type does not carry stay zero. key is borrowed; a PUT's value_len value bytes follow the head. */
+/* Fields that a record type does not carry stay zero. key is borrowed; the value_len value bytes of a PUT follow the
+ * head. */
 struct fmt_log_record {
     cn_slice key;
     uint64_t value_len;
@@ -570,8 +562,8 @@ struct fmt_log_record {
     uint8_t type;
 };
 
-/* What precedes a value's variable body: fixed is a fixed-size body (borrowed), count a LEB128 length or item count,
- * byte_len the LEB128 byte length of a list, set or map. */
+/* What precedes the value's variable body:     fixed = fixed-size body (borrowed);     count  = LEB128 length or item
+ * count;     byte_len = LEB128 byte length of list, set or map; */
 struct fmt_value_head {
     cn_slice fixed;
     uint64_t count;
@@ -579,7 +571,7 @@ struct fmt_value_head {
     uint8_t tag;
 };
 
-/* key and summary are borrowed from the page. */
+/* key and summary borrowed from page. */
 struct fmt_inner_cell {
     fmt_pref child;
     uint64_t rows;
@@ -587,7 +579,7 @@ struct fmt_inner_cell {
     cn_slice summary;
 };
 
-/* key is the suffix after the page's shared prefix; key and value are borrowed from the page. */
+/* key is the suffix after the shared prefix of the page; key and value are borrowed from the page. */
 struct fmt_leaf_cell {
     cn_slice key;
     cn_slice value;
@@ -600,16 +592,21 @@ struct fmt_hash_state {
     bool started;
 };
 
-/* Pure functions. Any thread. Every pointer is borrowed for the call. */
+/* Pure functions that any thread may call. Every pointer is borrowed for the duration of the call. */
 [[nodiscard]] cn_status fmt_prologue_check(base_cursor input, struct fmt_prologue *out);
+/* The creation record: a prologue under FMT_CREATION_MAGIC, which a new file holds in both slots until its first roots
+ * replace it. */
+void fmt_creation_encode(const uint8_t db_id[16], uint8_t rec[FMT_PROLOGUE_BYTES]);
+[[nodiscard]] bool fmt_creation_check(base_cursor input);
 /* Two valid prologues of one file must agree on db_id, page_size and format_major. */
 bool fmt_prologues_agree(const struct fmt_prologue *slot_a, const struct fmt_prologue *slot_b);
-/* input holds one slot; checks both CRCs, version, features and that references lie inside file_size. */
+/* input holds one slot. Checks both CRCs, the version, the features and that references lie inside file_size. */
 [[nodiscard]] cn_status fmt_root_decode(base_cursor input, uint64_t file_size, struct fmt_root *out,
                                         struct base_error *err);
-/* false, rec then undefined, for a root its decoder would refuse whatever the file size. */
+/* Returns false, and leaves rec undefined, for a root that its decoder would refuse whatever the file size. */
 [[nodiscard]] bool fmt_root_encode(const struct fmt_root *root, uint8_t rec[FMT_ROOT_BYTES]);
-/* Decode errors name the failed rule in err (may be nullptr); the caller sets its position to the page id or block. */
+/* Decode errors name the failed rule in err (may be nullptr); the caller sets the position in err to the page id or
+ * block. */
 [[nodiscard]] cn_status fmt_page_check(const uint8_t *page, uint32_t page_size, uint32_t db_seed,
                                        struct fmt_page_hdr *out, struct base_error *err);
 /* Writes the crc last. */
@@ -617,30 +614,30 @@ void fmt_page_seal(uint8_t *page, uint32_t page_size, uint32_t db_seed);
 [[nodiscard]] cn_status fmt_log_block_check(const uint8_t *block, uint32_t page_size, uint32_t seed,
                                             struct fmt_log_hdr *out, struct base_error *err);
 void fmt_log_block_seal(uint8_t *block, uint32_t page_size, uint32_t seed);
-/* 0 for a record no batch can hold: an unknown type, a key outside 2 to 512 bytes, a PUT value of 0 bytes, or a
+/* 0 for a record that no batch can hold: an unknown type, a key outside 2 to 512 bytes, a PUT value of 0 bytes, or a
  * record above FMT_BATCH_PAYLOAD_MAX bytes. val_len counts only for PUT. */
 uint64_t fmt_log_record_size(uint8_t type, uint64_t key_len, uint64_t val_len);
 uint32_t fmt_batch_blocks_max(uint32_t log_blocks);
 uint64_t fmt_batch_payload_max(uint32_t page_size, uint32_t log_blocks);
-/* input spans exactly the block and n_rows is its n, both from the page directory. out borrows value bytes from the
- * page under input; only its first n_rows rows are set. CN_ERR_CORRUPT_PAGE on any broken rule, including a keyspace
- * without packed leaves, arity, key_cols or has_value other than its payload row's, a byte after the block's last part
- * and bytes the encoder would not write. */
+/* input spans exactly the block and n_rows is its n, both taken from the page directory. out borrows value bytes from
+ * the page under input, and only its first n_rows rows are set. CN_ERR_CORRUPT_PAGE on any broken rule, including a
+ * keyspace without packed leaves, an arity, key_cols or has_value that differs from its payload row, a byte after the
+ * last part of the block, and bytes that the encoder would not write. */
 [[nodiscard]] cn_status fmt_packed_block_decode(base_cursor input, uint16_t keyspace, uint32_t n_rows, uint8_t arity,
                                                 uint8_t key_cols, bool has_value, struct fmt_block *out,
                                                 struct base_error *err);
-/* The same for the very bytes a fmt_packed_block_decode already accepted, unchanged since: it reads them without the
- * checks that re-encode (canonical columns and vector, key order, value forms), which those bytes passed. */
+/* The same for bytes that fmt_packed_block_decode has already accepted and that have not changed since. It skips the
+ * checks that re-encode (canonical columns and vector, key order, value forms), which those bytes have passed. */
 [[nodiscard]] cn_status fmt_packed_block_decode_again(base_cursor input, uint16_t keyspace, uint32_t n_rows,
                                                       uint8_t arity, uint8_t key_cols, bool has_value,
                                                       struct fmt_block *out, struct fmt_numbers *numbers);
-/* Writes each column and the value vector in its smallest encoding, the lower number on a tie; the vector only in the
- * encodings and with the tags that the keyspace's payload row names, a large-value reference by its content's tag.
- * CN_ERR_INTERNAL on an invalid block or value, a keyspace, arity, key_cols or has_value its row does not allow, a
- * value no allowed encoding holds, two rows naming one large value, or a short dst. */
+/* Writes each column and the value vector in its smallest encoding, with the lower number on a tie. The vector uses
+ * only the encodings and tags that the keyspace's payload row names; a large-value reference counts by the tag of its
+ * content. CN_ERR_INTERNAL on an invalid block or value, a keyspace, arity, key_cols or has_value that its row does not
+ * allow, a value that no allowed encoding holds, two rows naming one large value, or a short dst. */
 [[nodiscard]] cn_status fmt_packed_block_encode(const struct fmt_block *block, uint8_t *dst, uint32_t cap,
                                                 uint32_t *len);
-/* Writes the class byte, then for NEGATIVE and POSITIVE the base-100 exponent; the other classes take no digits. */
+/* Writes the class byte, then the base-100 exponent for NEGATIVE and POSITIVE; the other classes take no digits. */
 [[nodiscard]] cn_status fmt_key_number_begin(struct fmt_numkey *state, enum fmt_number_class number_class,
                                              bool exp_negative, uint64_t exp_abs, uint8_t *dst, uint32_t cap,
                                              uint32_t *len);
@@ -648,21 +645,21 @@ uint64_t fmt_batch_payload_max(uint32_t page_size, uint32_t log_blocks);
                                               uint8_t *dst, uint32_t cap, uint32_t *len);
 [[nodiscard]] cn_status fmt_key_cut(cn_slice head400, const uint8_t hash[FMT_KEY_HASH_BYTES], bool with_disamb,
                                     uint32_t disamb, uint8_t *dst, uint32_t cap, uint32_t *len);
-/* Sub-structure codecs: false on a short buffer or a broken rule, cursor then unchanged; the caller reports the
- * CN_ERR_CORRUPT_* of its context. Decoders borrow from input. */
+/* Codecs for sub-structures. They return false on a short buffer or a broken rule and then leave the cursor unchanged;
+ * the caller reports the CN_ERR_CORRUPT_* of its context. Decoders borrow from input. */
 [[nodiscard]] bool fmt_pref_encode(const fmt_pref *pref, base_wcursor *out);
 [[nodiscard]] bool fmt_pref_decode(base_cursor *input, fmt_pref *out);
 [[nodiscard]] bool fmt_lob_encode(const struct fmt_lob *lob, base_wcursor *out);
 [[nodiscard]] bool fmt_lob_decode(base_cursor *input, struct fmt_lob *out);
 [[nodiscard]] bool fmt_tree_ref_encode(const struct fmt_tree_ref *ref, base_wcursor *out);
 [[nodiscard]] bool fmt_tree_ref_decode(base_cursor *input, struct fmt_tree_ref *out);
-/* crc is written as given; fmt_page_seal and fmt_log_block_seal stamp it. */
+/* crc as given, fmt_page_seal and fmt_log_block_seal stamp. */
 [[nodiscard]] bool fmt_page_hdr_encode(const struct fmt_page_hdr *hdr, base_wcursor *out);
 [[nodiscard]] bool fmt_log_hdr_encode(const struct fmt_log_hdr *hdr, base_wcursor *out);
-/* A PUT's encoding stops after value_len; the caller writes or reads the value bytes. */
+/* The encoding of a PUT stops after value_len; the caller writes or reads the value bytes. */
 [[nodiscard]] bool fmt_log_record_encode(const struct fmt_log_record *record, base_wcursor *out);
 [[nodiscard]] bool fmt_log_record_decode(base_cursor *input, struct fmt_log_record *out);
-/* Value head layout per tag: the fixed body length in the low byte, then flags for what follows it. */
+/* The value head layout of each tag: the fixed body length in the low byte, then flags for what follows it. */
 enum : uint16_t {
     FMT_HEAD_FIXED_MASK = 0xFF,
     FMT_HEAD_KNOWN = 0x100,
@@ -679,15 +676,8 @@ uint16_t fmt_value_head_layout(uint8_t tag);
 [[nodiscard]] bool fmt_leaf_cell_decode(base_cursor *input, struct fmt_leaf_cell *out);
 [[nodiscard]] bool fmt_sm_leaf_hdr_encode(const struct fmt_sm_leaf_hdr *hdr, base_wcursor *out);
 [[nodiscard]] bool fmt_sm_leaf_hdr_decode(base_cursor *input, struct fmt_sm_leaf_hdr *out);
-/* The registry row of a keyspace tag, nullptr for a tag the registry lacks. */
+/* The registry row of a keyspace tag, or nullptr for a tag that the registry lacks. */
 const struct fmt_keyspace_info *fmt_keyspace(uint16_t tag);
-/* A whole KS_NAMES key. A name (label, type, property, graph): the string key component, UTF-8 with 0x00 as 0x00 0xFF,
- * then 0x00 0x00. A label or property set: 0x01 and the id as u64 BE per id, strictly ascending, then 0x00. false on
- * a kind of the other form, ill-formed UTF-8, unsorted ids or a short buffer. A component above 400 bytes is cut by
- * the caller (fmt_key_cut); the decoder reads uncut keys and stops after the component. */
-[[nodiscard]] bool fmt_names_key_encode_name(uint8_t kind, cn_slice name, base_wcursor *out);
-[[nodiscard]] bool fmt_names_key_encode_set(uint8_t kind, const uint64_t *ids, uint32_t n, base_wcursor *out);
-[[nodiscard]] bool fmt_names_key_decode(base_cursor *input, struct fmt_names_key *out);
 [[nodiscard]] bool fmt_sm_index_entry_encode(const struct fmt_sm_index_entry *entry, base_wcursor *out);
 [[nodiscard]] bool fmt_sm_index_entry_decode(base_cursor *input, struct fmt_sm_index_entry *out);
 [[nodiscard]] bool fmt_summary_encode(const struct fmt_summary *summary, base_wcursor *out);

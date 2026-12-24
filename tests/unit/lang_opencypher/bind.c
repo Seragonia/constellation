@@ -19,7 +19,7 @@
 
 static uint32_t last_turns; // turns the last compile_n took
 
-/* Compiles len bytes of text with the registry funcs; *root is the plan on success. */
+/* Compiles len bytes of text with the registry funcs. *root is the plan on success. */
 static cn_status compile_n(struct plan_test *test, const struct exec_funcs *funcs, const char *text, size_t len,
                            plan_ref *root)
 {
@@ -29,7 +29,7 @@ static cn_status compile_n(struct plan_test *test, const struct exec_funcs *func
     struct base_src src = base_src_slice(&bytes);
     test->base.error = (struct base_error){0};
     cn_status status = exec_lobs_open(&ctx.lobs, &test->base.ctx);
-    if (status == CN_OK) status = lang_compile_open(&compile, &ctx, CN_LANG_OPENCYPHER, &src, nullptr, 0);
+    if (status == CN_OK) status = lang_compile_open(&compile, &ctx, CN_LANG_OPENCYPHER, &src, nullptr);
     bool done = false;
     last_turns = 0;
     while (status == CN_OK && !done) {
@@ -50,7 +50,7 @@ static bool blocked(const struct base_error *error)
            strstr(error->message, "not registered yet") != nullptr;
 }
 
-/* Compiles text and compares the plan's shape with want. */
+/* Compiles text and compares the shape of the plan with want. */
 static bool shape_of(struct plan_test *test, const struct exec_funcs *funcs, const char *text, const char *want)
 {
     plan_ref root = 0;
@@ -81,7 +81,7 @@ static cn_status flags_row(void *ctx, const struct plan_explain_row *row)
     return CN_OK;
 }
 
-/* Compiles text; the first node of op must have row_order and null_target. */
+/* Compiles text. The first node of oper must have row_order and null_target. */
 static bool flags_of(struct plan_test *test, const struct exec_funcs *funcs, const char *text, uint16_t oper,
                      uint8_t row_order, uint8_t null_target)
 {
@@ -123,8 +123,8 @@ static void shapes_body(void *arg, uint32_t, int *failed)
         {"UNWIND [1, 2] AS x WITH x WHERE x > 1 RETURN x ORDER BY x LIMIT 1",
          "0Result 1Project 2Limit 3Sort 4Project 5Project 6Filter 7Project 8Unwind 9Argument"},
         {"MATCH (n) RETURN DISTINCT n.k AS k ORDER BY k", "0Result 1Sort 2Distinct 3Project 4Scan"},
-        // Inside a sub-plan an aggregation without a grouping key gives a row for every outer row: its Aggregate has
-        // no key, under an Apply that puts the outer row in front; with a key it groups on the outer row too.
+        // Inside a sub-plan, an aggregation without a grouping key gives a row for every outer row: its Aggregate has
+        // no key and is under an Apply that puts the outer row in front. With a key, it groups on the outer row too.
         {"MATCH (n) CALL { WITH n MATCH (n)-->(m) RETURN count(m) AS c } RETURN c",
          "0Result 1Project 2Apply 3Scan 3Project 4Project 5Apply 6Argument 6Aggregate 7Expand 8Project 9Argument"},
         {"MATCH (n) CALL { WITH n MATCH (n)-->(m) RETURN m.k AS k, count(m) AS c } RETURN c",
@@ -144,7 +144,7 @@ static void shapes_body(void *arg, uint32_t, int *failed)
          "0Result 1SetLabels 2Eager3 3SetProperty 4Eager3 5Project 6Expand 7Scan"},
         {"MATCH (n) CREATE (a {k: EXISTS { (n)-->() }})-[:T {j: n.k}]->(b) RETURN a, b",
          "0Result 1Project 2Project 3Create 4Eager3 5Apply 6Scan 6Expand 7Argument"},
-        // The relationship reads a property of a, made by the same clause: a second Create runs over the first.
+        // The relationship reads a property of a, which the same clause makes, so a second Create runs over the first.
         {"MATCH (n) CREATE (a {k: EXISTS { (n)-->() }})-[:T {j: a.k}]->(b) RETURN a, b",
          "0Result 1Project 2Project 3Create 4Eager3 5Create 6Eager3 7Apply 8Scan 8Expand 9Argument"},
         {"MATCH (n) RETURN n.k AS k ORDER BY EXISTS { (n)-->() }",
@@ -228,7 +228,7 @@ static void deep_body(void *arg, uint32_t, int *failed)
             *failed = 1;
         }
     }
-    // String literals past and just under the inline limit go through val's builder.
+    // String literals past the inline limit and just under it go through val's builder.
     static const uint32_t lengths[] = {DEPTH, FMT_INLINE_VALUE_MAX - 4};
     for (size_t i = 0; i < sizeof lengths / sizeof lengths[0]; i++) {
         struct text_buf buf = {malloc((size_t)lengths[i] + FORM_BYTES), 0};
@@ -250,7 +250,7 @@ static void deep_body(void *arg, uint32_t, int *failed)
     exec_funcs_close(funcs);
 }
 
-/* The graph each node of the plan under root reads or writes; a fixed stack, enough for tests. */
+/* The graph that each node of the plan under root reads or writes. The fixed stack is large enough for tests. */
 static bool graphs_are(struct plan_test *test, plan_ref root, uint64_t want, uint32_t *checked)
 {
     enum { STACK = 256 };
@@ -337,7 +337,7 @@ static void operator_body(void *arg, uint32_t, int *failed)
         printf("  CALL db.analyze(): status %u %s, Analyze with writes %d\n", status, test->base.error.message, found);
         *failed = 1;
     }
-    // A procedure that reads the graph sees the statement's earlier writes: an Eager stands between them.
+    // A procedure that reads the graph sees the statement's earlier writes, so an Eager stands between them.
     static const struct func_entry reads = {.name = "t.reads",
                                             .impl = &reads,
                                             .name_len = 7,
@@ -354,7 +354,7 @@ static void operator_body(void *arg, uint32_t, int *failed)
     exec_funcs_close(funcs);
 }
 
-/* The first oper node a pre-order walk under root meets, or 0; its parameters' reference in *params. */
+/* The first oper node that a pre-order walk under root meets, or 0, with the reference of its parameters in *params. */
 static plan_ref node_of(struct plan_test *test, plan_ref root, uint16_t oper, plan_ref *params)
 {
     enum { STACK = 64 };
@@ -429,8 +429,8 @@ static bool reads_col(struct plan_test *test, plan_ref root, uint64_t col)
     return false;
 }
 
-/* A subquery in CREATE's values takes column 1 after n; a, the relationship and b move past it, and the
- * relationship's a.k follows a. */
+/* A subquery in CREATE's values takes column 1, after n. a, the relationship and b move past it, and the relationship's
+ * a.k follows a. */
 static bool create_cols_ok(struct plan_test *test, plan_ref root)
 {
     struct plan_create_item items[3];
@@ -447,8 +447,8 @@ static bool create_cols_ok(struct plan_test *test, plan_ref root)
            reads_col(test, rel->properties, 0);
 }
 
-/* SET n[k] = v writes the property whose key k gives per row, SET (expr).k the element expr gives, projected
- * into a column; k must be a string and expr an element. */
+/* SET n[k] = v writes the property whose key k gives per row. SET (expr).k writes to the element that expr gives,
+ * projected into a column. k must be a string and expr an element. */
 static void writes_body(void *arg, uint32_t, int *failed)
 {
     static const char good[] = "MATCH (n) SET n['k' + 'x'] = 1";
@@ -491,13 +491,13 @@ static void writes_body(void *arg, uint32_t, int *failed)
     exec_funcs_close(funcs);
 }
 
-/* The status of compiling text; on success *root holds the plan. */
+/* The status of compiling text. On success, *root holds the plan. */
 static cn_status compile_text(struct plan_test *test, const struct exec_funcs *funcs, const char *text, plan_ref *root)
 {
     return compile_n(test, funcs, text, strlen(text), root);
 }
 
-/* Whether the first Project under root starts with CASE mark WHEN created THEN, as an ON action's subject does. */
+/* Whether the first Project under root starts with CASE mark WHEN created THEN, as the subject of an ON action does. */
 static bool marks_rows(struct plan_test *test, plan_ref root, uint64_t mark, bool created)
 {
     struct plan_project project;
@@ -520,8 +520,8 @@ static bool marks_rows(struct plan_test *test, plan_ref root, uint64_t mark, boo
     return ok;
 }
 
-/* MERGE's created values run their subqueries before it, in columns after the row before it; ON actions with a
- * subquery or an expression as subject run after it, on the rows its created mark selects. */
+/* The created values of MERGE run their subqueries before it, in columns after the row before it. ON actions with a
+ * subquery, or with an expression as subject, run after it, on the rows that its created mark selects. */
 static void merge_body(void *arg, uint32_t, int *failed)
 {
     struct plan_test *test = arg;
@@ -536,7 +536,7 @@ static void merge_body(void *arg, uint32_t, int *failed)
         *failed = 1;
         return;
     }
-    // a is column 0, the subquery 1, n 2; the match projects n alone.
+    // a is column 0, the subquery 1 and n 2. The match projects n alone.
     const char *text = "MATCH (a) MERGE (n:L {k: EXISTS { (a)-->() }})";
     if (compile_text(test, funcs, text, &root) != CN_OK ||
         !params_of(test, root, PLAN_OP_MERGE, &merge, sizeof merge) || merge.flags != 0 ||
@@ -547,7 +547,7 @@ static void merge_body(void *arg, uint32_t, int *failed)
         printf("  %s: %s, flags %u, out %u\n", text, test->base.error.message, merge.flags, made.out_col);
         *failed = 1;
     }
-    // n is column 0, the created mark 1, the projected subject 2, the subquery 3.
+    // n is column 0, the created mark 1, the projected subject 2 and the subquery 3.
     text = "MERGE (n:L) ON CREATE SET n.c = EXISTS { (n)-->() }";
     if (compile_text(test, funcs, text, &root) != CN_OK ||
         !params_of(test, root, PLAN_OP_MERGE, &merge, sizeof merge) || merge.flags != PLAN_MERGE_MARK ||
@@ -556,7 +556,7 @@ static void merge_body(void *arg, uint32_t, int *failed)
         printf("  %s: %s, mark %u, target %u\n", text, test->base.error.message, merge.created_col, item.target_col);
         *failed = 1;
     }
-    // a is column 0: an Apply under the writes puts it back before n, and a Project above them takes it out again.
+    // a is column 0. An Apply under the writes puts it back before n, and a Project above them takes it out again.
     text = "MATCH (a) MERGE (n:L) ON MATCH SET (CASE WHEN a.k = 1 THEN a ELSE n END).k = 1";
     if (compile_text(test, funcs, text, &root) != CN_OK ||
         !params_of(test, root, PLAN_OP_MERGE, &merge, sizeof merge) || merge.created_col != 2 ||
@@ -583,7 +583,7 @@ static void merge_body(void *arg, uint32_t, int *failed)
     exec_funcs_close(funcs);
 }
 
-/* The number of grouping keys of the first Aggregate under root, whose last one must read a column. */
+/* The number of grouping keys of the first Aggregate under root, the last of which must read a column. */
 static bool group_keys(struct plan_test *test, plan_ref root, uint64_t *count)
 {
     struct plan_aggregate group;
@@ -624,7 +624,7 @@ static uint64_t item_columns(struct plan_test *test, plan_ref root, uint64_t ind
     return expr_columns(test, item);
 }
 
-/* A subquery beside an aggregate adds a grouping key the item reads; it may read only grouping keys. */
+/* A subquery beside an aggregate adds a grouping key that the item reads. The subquery may read only grouping keys. */
 static void grouping_body(void *arg, uint32_t, int *failed)
 {
     static const struct {
@@ -667,7 +667,7 @@ static void grouping_body(void *arg, uint32_t, int *failed)
             *failed = 1;
         }
     }
-    // n is key 0, the subquery key 1 and count(n) column 2.
+    // n is key 0, the subquery is key 1 and count(n) is column 2.
     if (compile_text(test, funcs, good[0].text, &root) != CN_OK || item_columns(test, root, 1) != 0x6) {
         printf("  %s: x reads columns %llx\n", good[0].text, (unsigned long long)item_columns(test, root, 1));
         *failed = 1;
@@ -682,8 +682,8 @@ static void grouping_body(void *arg, uint32_t, int *failed)
     exec_funcs_close(funcs);
 }
 
-/* The first inline SUBQUERY under root: in the first item of a Project that holds sub-plans; *holder_children counts
- * that Project's children. */
+/* The first inline SUBQUERY under root, in the first item of a Project that holds sub-plans. *holder_children counts
+ * the children of that Project. */
 static bool inline_sub(struct plan_test *test, plan_ref root, struct plan_expr *sub, uint32_t *holder_children)
 {
     enum { STACK = 64 };
@@ -717,7 +717,7 @@ static bool inline_sub(struct plan_test *test, plan_ref root, struct plan_expr *
 }
 
 /* A subquery that reads a comprehension variable runs inline: its comprehension gets a Project that holds it, and the
- * variables it reads follow the row in its Argument. */
+ * variables that it reads follow the row in its Argument. */
 static void inline_body(void *arg, uint32_t, int *failed)
 {
     static const struct {
@@ -764,7 +764,8 @@ static void inline_body(void *arg, uint32_t, int *failed)
             *failed = 1;
         }
     }
-    // x is the inline plan's column 0 and stays in front of what each WITH keeps, so the second WITH's m is column 2.
+    // x is column 0 of the inline plan and stays in front of what each WITH keeps, so the m of the second WITH is
+    // column 2.
     struct plan_filter where = {0};
     if (compile_text(test, funcs, good[2].text, &root) != CN_OK ||
         !params_of(test, root, PLAN_OP_FILTER, &where, sizeof where) || expr_columns(test, where.predicate) != 0x5) {
@@ -797,14 +798,14 @@ static cn_status funcs_with_lists(struct plan_test *test, struct exec_funcs **fu
 {
     const struct func_entry entries[] = {
         {.name = "size",
-         .impl = (const void *)(uintptr_t)never_called, // NOLINT(performance-no-int-to-ptr)
+         .impl = (const void *)(uintptr_t)never_called,
          .name_len = 4,
          .langs = 1u << CN_LANG_OPENCYPHER,
          .argc_min = 1,
          .argc_max = 1,
          .kind = FUNC_SCALAR},
         {.name = "range",
-         .impl = (const void *)(uintptr_t)never_called, // NOLINT(performance-no-int-to-ptr)
+         .impl = (const void *)(uintptr_t)never_called,
          .name_len = 5,
          .langs = 1u << CN_LANG_OPENCYPHER,
          .argc_min = 2,
@@ -867,7 +868,7 @@ static void search_body(void *arg, uint32_t, int *failed)
                (unsigned long long)accept);
         *failed = 1;
     }
-    // q is bound below the search; r joins the pattern's relationships after it, so must not count.
+    // q is bound below the search. r joins the relationships of the pattern after it, so it must not count.
     text = "MATCH (x)-[q]->(a)-[*]->(b)-[r]->(c) RETURN c";
     uint64_t n_bound = 1;
     if (!SEARCH_OF(text) || plan_list_count(&test->arena, search.bound_rels, &n_bound) != CN_OK || n_bound != 1) {
@@ -876,13 +877,13 @@ static void search_body(void *arg, uint32_t, int *failed)
     }
     // {1,3}: one hop, then a loop with an upper bound.
     text = "MATCH SHORTEST 2 GROUPS (a)-->{1,3}(b) RETURN a";
-    if (!SEARCH_OF(text) || search.selector != PLAN_SELECT_SHORTEST_K_GROUP || search.k != 2 ||
-        search.max_hops != 3 || n != 3 || accept != 1) {
+    if (!SEARCH_OF(text) || search.selector != PLAN_SELECT_SHORTEST_K_GROUP || search.k != 2 || search.max_hops != 3 ||
+        n != 3 || accept != 1) {
         printf("  %s: selector %u k %llu, %llu moves, accepts %llu\n", text, search.selector,
                (unsigned long long)search.k, (unsigned long long)n, (unsigned long long)accept);
         *failed = 1;
     }
-    // The group's WHERE reads the two ends of r: it tests r's move, as its FROM and TO.
+    // The WHERE of the group reads the two ends of r, so it tests the move of r, as its FROM and TO.
     text = "MATCH (x)-->((a)-[r:R]->(b) WHERE a.k < b.k)+-->(y) RETURN r";
     bool on_move = false;
     if (SEARCH_OF(text))
@@ -893,7 +894,7 @@ static void search_body(void *arg, uint32_t, int *failed)
         printf("  %s: the group's WHERE is not on r's move\n", text);
         *failed = 1;
     }
-    // Over two relationships it holds for every repetition, at the end.
+    // Over two relationships, it must hold for every repetition, at the end.
     text = "MATCH ((a)-->(b)-->(c) WHERE a.k = c.k)+ RETURN a";
     struct plan_expr all = {0};
     if (!SEARCH_OF(text) || !read_obj(test, search.predicate, &all, sizeof all) || all.kind != PLAN_EXPR_QUANTIFIER ||
@@ -901,7 +902,7 @@ static void search_body(void *arg, uint32_t, int *failed)
         printf("  %s: the group's WHERE is not a test of every repetition\n", text);
         *failed = 1;
     }
-    // A selector takes the WHERE parts on its pattern; c's filters after it.
+    // A selector takes the WHERE parts on its pattern, and those on c filter after it.
     text = "MATCH ANY 2 (a)-[r]->(b), (c) WHERE r.w > 1 AND c.x = 1 RETURN b";
     if (!SEARCH_OF(text) || search.selector != PLAN_SELECT_ANY_K || search.k != 2 ||
         !expr_reads(test, search.predicate, search.from_col + 1) ||
@@ -944,7 +945,7 @@ static bool sub_under(struct plan_test *test, plan_ref root, struct plan_expr *o
     return false;
 }
 
-/* The child count of the first PathSearch under root, its inline sub-plans after its input. */
+/* The child count of the first PathSearch under root, whose inline sub-plans come after its input. */
 static uint32_t search_children(struct plan_test *test, plan_ref root)
 {
     plan_ref stack[64] = {root};
@@ -959,7 +960,7 @@ static uint32_t search_children(struct plan_test *test, plan_ref root)
     return 0;
 }
 
-/* Tests of a selected path run in its search, before the selection: a subquery runs inline in the PathSearch, which
+/* Tests of a selected path run in its search, before the selection. A subquery runs inline in the PathSearch, which
  * holds its sub-plan after its input and gives it the input row and the elements it reads. */
 static void search_tests_body(void *arg, uint32_t, int *failed)
 {
@@ -978,7 +979,8 @@ static void search_tests_body(void *arg, uint32_t, int *failed)
     (compile_text(test, funcs, text, &root) == CN_OK &&                                                                \
      params_of(test, root, PLAN_OP_PATH_SEARCH, &search, sizeof search) &&                                             \
      plan_list_count(&test->arena, search.transitions, &n) == CN_OK)
-    // The EXISTS of the group tests y of every repetition in the search: a shorter path that fails it is not selected.
+    // The EXISTS of the group tests the y of every repetition in the search, so a shorter path that fails it is not
+    // selected.
     const char *text =
         "MATCH p = ANY SHORTEST (s:S)-->((x)-[r]->(y) WHERE NOT EXISTS { (y)-->(:Bad) })+-->(e:E) RETURN p";
     bool in_search = SEARCH_OF(text) && sub_under(test, search.predicate, &sub) && sub.arg == 1 &&
@@ -988,7 +990,7 @@ static void search_tests_body(void *arg, uint32_t, int *failed)
         printf("  %s: the EXISTS is not a test of every repetition in the search\n", text);
         *failed = 1;
     }
-    // Over two relationships: at the end, for every repetition, the subquery reading the elements at i.
+    // Over two relationships, the test runs at the end, for every repetition, and the subquery reads the elements at i.
     text = "MATCH ANY SHORTEST (s)-->((a)-->(b)-->(c) WHERE EXISTS { (a)-->(c) })+-->(e) RETURN e";
     if (!SEARCH_OF(text) || !read_obj(test, search.predicate, &got, sizeof got) || got.kind != PLAN_EXPR_QUANTIFIER ||
         !sub_under(test, search.predicate, &sub) || sub.child_count != 2 ||
@@ -1004,21 +1006,22 @@ static void search_tests_body(void *arg, uint32_t, int *failed)
         printf("  %s: the EXISTS is not a sub-plan of the search (%u children)\n", text, search_children(test, root));
         *failed = 1;
     }
-    // Another group's variable is its whole list (column 2, r).
+    // The variable of another group is its whole list (column 2, r).
     text =
         "MATCH ANY SHORTEST (s)-->((a)-[r]->(b))+-->((c)-[q]->(d) WHERE any(x IN r WHERE x.k = c.k))+-->(e) RETURN e";
     if (!SEARCH_OF(text) || !expr_reads(test, search.predicate, search.from_col + 2)) {
         printf("  %s: %s\n", text, test->base.error.message);
         *failed = 1;
     }
-    // c's pattern comes first, so the test of b reads it in the search's input (column 0).
+    // The pattern of c comes first, so the test of b reads c in the search's input (column 0).
     text = "MATCH p = ANY SHORTEST (a)-[r]->+(b WHERE b.k = c.k), (c:C) RETURN p";
     if (!SEARCH_OF(text) || search.from_col != 1 || !expr_reads(test, search.predicate, 0) ||
         params_of(test, root, PLAN_OP_FILTER, &filter, sizeof filter)) {
         printf("  %s: the test of b does not read c in the search\n", text);
         *failed = 1;
     }
-    // The second search comes first: the first's test reads d (column 2, after c's hidden relationships) in its input.
+    // The second search comes first. The test of the first one reads d (column 2, after c's hidden relationships) in
+    // its input.
     text = "MATCH ANY SHORTEST (a)-->+(b WHERE b.k = d.k), ANY SHORTEST (c)-->+(d) RETURN b";
     if (!SEARCH_OF(text) || search.from_col != 3 || !expr_reads(test, search.predicate, 2)) {
         printf("  %s: %s\n", text, test->base.error.message);
@@ -1045,7 +1048,7 @@ static void search_where_body(void *arg, uint32_t, int *failed)
 #define SEARCH_OF(text)                                                                                                \
     (compile_text(test, funcs, text, &root) == CN_OK &&                                                                \
      params_of(test, root, PLAN_OP_PATH_SEARCH, &search, sizeof search))
-    // A MATCH WHERE subquery on a selected pattern is a sub-plan of the search, not a filter after it; a.k = 1 reads
+    // A MATCH WHERE subquery on a selected pattern is a sub-plan of the search, not a filter after it. a.k = 1 reads
     // the start only.
     const char *text = "MATCH p = ANY SHORTEST (a)-[r]->+(b) WHERE EXISTS { (b)-->(:Bad) } AND a.k = 1 RETURN p";
     if (!SEARCH_OF(text) || search_children(test, root) != 2 ||
@@ -1053,20 +1056,21 @@ static void search_where_body(void *arg, uint32_t, int *failed)
         printf("  %s: the WHERE is not in the search (%u children)\n", text, search_children(test, root));
         *failed = 1;
     }
-    // The first node's test reads r's list (column 1) at the end of each path.
+    // The test of the first node reads the list of r (column 1) at the end of each path.
     text = "MATCH ANY SHORTEST (a WHERE a.k = size(r))-[r]->+(b) RETURN b";
     if (!SEARCH_OF(text) || !expr_reads(test, search.predicate, 1) ||
         params_of(test, root, PLAN_OP_FILTER, &filter, sizeof filter)) {
         printf("  %s: the test of a is not in the search\n", text);
         *failed = 1;
     }
-    // A group test that names none of the group's elements holds over each repetition, so with none it holds.
+    // A group test that names none of the group's elements must hold over each repetition, so it holds when there is
+    // none.
     text = "MATCH ANY SHORTEST (s)-->((x)-[r]->(y) WHERE e.k = 1){0,2}-->(e) RETURN e";
     if (!SEARCH_OF(text) || !read_obj(test, search.predicate, &got, sizeof got) || got.kind != PLAN_EXPR_QUANTIFIER) {
         printf("  %s: the test does not hold vacuously at zero repetitions\n", text);
         *failed = 1;
     }
-    // The later search avoids the earlier one's relationships, single or in a group.
+    // The later search avoids the relationships of the earlier one, single or in a group.
     text = "MATCH ANY SHORTEST (a)-[r]->+(b)-[q]->(c), ANY SHORTEST (d)-[s]->+(e) RETURN e";
     if (!SEARCH_OF(text) || plan_list_count(&test->arena, search.bound_rels, &n) != CN_OK || n != 2) {
         printf("  %s: the later search avoids %llu relationship columns\n", text, (unsigned long long)n);
@@ -1084,7 +1088,8 @@ static void search_where_body(void *arg, uint32_t, int *failed)
         printf("  %s: the later search avoids %llu relationship columns\n", text, (unsigned long long)n);
         *failed = 1;
     }
-    // Without selectors, searches that read each other filter after both, a group's test over every repetition.
+    // Without selectors, searches that read each other filter after both, with a group's test applied over every
+    // repetition.
     static const char *const mutual[] = {"MATCH (a)-->+(b WHERE b.k = d.k), (c)-->+(d WHERE d.k = b.k) RETURN b",
                                          "MATCH (a)-->((x)-->(y) WHERE y.k = f.k)+-->(b), (e)-->+(f WHERE f.k = b.k) "
                                          "RETURN a"};
@@ -1094,7 +1099,7 @@ static void search_where_body(void *arg, uint32_t, int *failed)
             *failed = 1;
         }
     }
-    // shortestPath as a value: the head of its search's paths collected; allShortestPaths keeps the list.
+    // shortestPath as a value is the head of the collected paths of its search. allShortestPaths keeps the list.
     static const char *const values[][2] = {
         {"MATCH (a), (b) RETURN shortestPath((a)-[*]-(b)) AS p", "head"},
         {"MATCH (a), (b) RETURN allShortestPaths((a)-[*]-(b)) AS p", nullptr},
@@ -1112,20 +1117,20 @@ static void search_where_body(void *arg, uint32_t, int *failed)
             *failed = 1;
         }
     }
-    // A node next to a group is the group's first node, with no relationship between.
+    // A node next to a group is the first node of the group, with no relationship between them.
     text = "MATCH ANY SHORTEST (s)((x)-[r]->(y))+(e) RETURN e";
     if (!SEARCH_OF(text)) {
         printf("  %s: %s\n", text, test->base.error.message);
         *failed = 1;
     }
-    // A group test whose subquery reads a later search filters after both, the later element given as a value.
+    // A group test whose subquery reads a later search filters after both, with the later element given as a value.
     text = "MATCH (a)-->((x)-->(y) WHERE EXISTS { (y)-->(f) })+-->(b), (e)-->+(f WHERE f.k = b.k) RETURN a";
     if (!SEARCH_OF(text) || !params_of(test, root, PLAN_OP_FILTER, &filter, sizeof filter)) {
         printf("  %s: %s\n", text, test->base.error.message);
         *failed = 1;
     }
-    // A test reading a group nested in its own or around it, and a group holding only another group, tell the
-    // repetitions apart by where each starts: both groups take their positions, and the test is the search's.
+    // A test that reads a group nested in its own or around it, and a group holding only another group, can tell the
+    // repetitions apart by where they begin: both groups start on their positions; the test is the search's.
     static const char *const nested[] = {"MATCH ((a)-[r]->((b)-[s]->(c) WHERE c.k = a.k)+)+ RETURN a",
                                          "MATCH ANY SHORTEST (s)-->((()-->())+ WHERE e.k = 1){0,2}-->(e) RETURN e"};
     for (size_t i = 0; i < sizeof nested / sizeof nested[0]; i++) {
@@ -1314,35 +1319,35 @@ static cn_status funcs_with_paths(struct plan_test *test, struct exec_funcs **fu
 {
     const struct func_entry entries[] = {
         {.name = "id",
-         .impl = (const void *)(uintptr_t)never_called, // NOLINT(performance-no-int-to-ptr)
+         .impl = (const void *)(uintptr_t)never_called,
          .name_len = 2,
          .langs = 1u << CN_LANG_OPENCYPHER,
          .argc_min = 1,
          .argc_max = 1,
          .kind = FUNC_SCALAR},
         {.name = "nodes",
-         .impl = (const void *)(uintptr_t)never_called, // NOLINT(performance-no-int-to-ptr)
+         .impl = (const void *)(uintptr_t)never_called,
          .name_len = 5,
          .langs = 1u << CN_LANG_OPENCYPHER,
          .argc_min = 1,
          .argc_max = 1,
          .kind = FUNC_SCALAR},
         {.name = "relationships",
-         .impl = (const void *)(uintptr_t)never_called, // NOLINT(performance-no-int-to-ptr)
+         .impl = (const void *)(uintptr_t)never_called,
          .name_len = 13,
          .langs = 1u << CN_LANG_OPENCYPHER,
          .argc_min = 1,
          .argc_max = 1,
          .kind = FUNC_SCALAR},
         {.name = "size",
-         .impl = (const void *)(uintptr_t)never_called, // NOLINT(performance-no-int-to-ptr)
+         .impl = (const void *)(uintptr_t)never_called,
          .name_len = 4,
          .langs = 1u << CN_LANG_OPENCYPHER,
          .argc_min = 1,
          .argc_max = 1,
          .kind = FUNC_SCALAR},
         {.name = "range",
-         .impl = (const void *)(uintptr_t)never_called, // NOLINT(performance-no-int-to-ptr)
+         .impl = (const void *)(uintptr_t)never_called,
          .name_len = 5,
          .langs = 1u << CN_LANG_OPENCYPHER,
          .argc_min = 2,
@@ -1435,7 +1440,7 @@ CN_TEST(u_cypher_bind_path_quantifiers)
     plan_test_stop(&test);
 }
 
-/* The path column of the search text compiles to: PLAN_COL_NONE when no path value is built. */
+/* The path column of the search that text compiles to, or PLAN_COL_NONE when no path value is built. */
 static bool path_col_of(struct plan_test *test, const struct exec_funcs *funcs, const char *text, uint32_t *col)
 {
     plan_ref root = 0;
@@ -1447,7 +1452,8 @@ static bool path_col_of(struct plan_test *test, const struct exec_funcs *funcs, 
     return true;
 }
 
-/* A start or bound-end conjunct goes below the search; one on both ends, or on an unbound end, stays above. */
+/* A conjunct on the start or on a bound end goes below the search. One on both ends, or on an unbound end, stays
+ * above. */
 static void start_filters_body(void *arg, uint32_t, int *failed)
 {
     struct plan_test *test = arg;
@@ -1641,7 +1647,7 @@ static void copy_errors_body(void *arg, uint32_t, int *failed)
         *failed = 1;
     }
     exec_funcs_close(funcs);
-    /* A label of 1,001 bytes: names have any length, so COPY and CREATE both compile. */
+    /* A label of 1,001 bytes. Names can have any length, so COPY and CREATE both compile. */
     static char label[1002];
     static char copy_text[1100], create_text[1100];
     memset(label, 'a', sizeof label - 1);

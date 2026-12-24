@@ -1,5 +1,5 @@
 /* The writers: one entry for every format, the output buffer, and gzip around a text format. A writer's sink is
- * synchronous; a host sink is fed by the operator from what the writer gave it. */
+ * synchronous; for a host sink, the operator feeds the host from what the writer gave it. */
 #include <stdio.h>
 #include <string.h>
 
@@ -10,14 +10,16 @@ static struct io_write_state *state_of(struct io_writer *writer)
     return (struct io_write_state *)(void *)writer->state;
 }
 
-uint32_t io_write_tags(uint8_t tag)
+/* The tag mask a column's declared tag stands for: one tag, with TRUE standing for both booleans; 0 for any. */
+static uint32_t io_write_tags(uint8_t tag)
 {
     if (tag == FMT_TAG_NULL) return 0;
     if (tag == FMT_TAG_TRUE || tag == FMT_TAG_FALSE) return 1u << FMT_TAG_TRUE | 1u << FMT_TAG_FALSE;
     return 1u << tag;
 }
 
-void io_write_column_name(const struct io_schema *schema, uint64_t index, char *out, uint32_t cap)
+/* The column's name, cut to cap - 1 bytes, NUL-terminated. */
+static void io_write_column_name(const struct io_schema *schema, uint64_t index, char *out, uint32_t cap)
 {
     struct io_column column = {0};
     out[0] = '\0';
@@ -43,8 +45,7 @@ cn_status io_write_lossy(struct io_write_state *w, const char *why)
 
 static int64_t le_at(const uint8_t *src, uint32_t n)
 {
-    uint64_t value = 0;
-    for (uint32_t i = 0; i < n; i++) value |= (uint64_t)src[i] << (8 * i);
+    const uint64_t value = base_le_n(src, n);
     return n == 8 ? (int64_t)value : (int64_t)(int32_t)value;
 }
 
@@ -54,7 +55,7 @@ uint64_t io_columnar_note(uint64_t note, const val_ref *value)
     case FMT_TAG_DECIMAL: {
         if (value->u.s.len < 9) return note;
         const int64_t scale = le_at(value->u.s.ptr + 1, 8);
-        const uint64_t kept = scale < 0 ? 0 : scale > (int64_t)IO_NOTE_SCALE ? IO_NOTE_SCALE : (uint64_t)scale;
+        const uint64_t kept = scale<0 ? 0 : scale>(int64_t) IO_NOTE_SCALE ? IO_NOTE_SCALE : (uint64_t)scale;
         return kept > (note & IO_NOTE_SCALE) ? (note & ~IO_NOTE_SCALE) | kept : note;
     }
     case FMT_TAG_LOCAL_TIME:
@@ -64,8 +65,8 @@ uint64_t io_columnar_note(uint64_t note, const val_ref *value)
         const int64_t seconds = le_at(value->u.raw, 8), nanos = le_at(value->u.raw + 8, 4);
         int64_t at = 0;
         if (nanos % 1000 != 0) note |= IO_NOTE_SUB_MICROS;
-        if (ckd_mul(&at, seconds, 1000000000) || ckd_add(&at, at, nanos)) note |= IO_NOTE_PAST_NANOS;
-        if (ckd_mul(&at, seconds, 1000000) || ckd_add(&at, at, nanos / 1000)) note |= IO_NOTE_PAST_MICROS;
+        if (!io_ticks(seconds, nanos, 1000000000, &at)) note |= IO_NOTE_PAST_NANOS;
+        if (!io_ticks(seconds, nanos, 1000000, &at)) note |= IO_NOTE_PAST_MICROS;
         return note;
     }
     default: return note;
@@ -77,7 +78,7 @@ static bool format_arrow(uint8_t format)
     return format == IO_FMT_ARROW_STREAM || format == IO_FMT_ARROW_FILE;
 }
 
-/* Parquet and Arrow IPC take the rows of a ParquetTranspose, column-major. */
+/* Whether the format is Parquet or Arrow IPC, which take the rows of a ParquetTranspose, column-major. */
 static bool format_columnar(uint8_t format)
 {
     return format == IO_FMT_PARQUET || format_arrow(format);
@@ -109,34 +110,35 @@ static bool format_graph(uint8_t format)
 static bool format_written(uint8_t format)
 {
     return format == IO_FMT_CSV || format == IO_FMT_TSV || format == IO_FMT_PARQUET || format_arrow(format) ||
-           format_json(format) ||
-           format_rdf(format) || format_graph(format);
+           format_json(format) || format_rdf(format) || format_graph(format);
 }
 
-cn_status io_writer_check(uint8_t format, const struct io_options *options, const struct io_schema *schema,
-                          struct base_error *err)
+/* CN_ERR_EXPORT_LOSSY naming the first column without an exact representation, before any byte. */
+static cn_status io_writer_check(uint8_t format, const struct io_options *options, const struct io_schema *schema,
+                                 struct base_error *err)
 {
     if (!format_written(format))
         return base_error_set(err, CN_ERR_UNSUPPORTED, 0, "this format is only read, by COPY ... FROM");
     uint8_t codec = options->outer_codec;
-    if (format == IO_FMT_PARQUET ? codec != IO_CODEC_NONE && codec != IO_CODEC_SNAPPY && codec != IO_CODEC_GZIP
+    if (format == IO_FMT_PARQUET  ? codec != IO_CODEC_NONE && codec != IO_CODEC_SNAPPY && codec != IO_CODEC_GZIP
         : format_columnar(format) ? codec != IO_CODEC_NONE
                                   : codec != IO_CODEC_NONE && codec != IO_CODEC_GZIP)
         return base_error_set(err, CN_ERR_UNSUPPORTED, 0,
-                              format == IO_FMT_PARQUET ? "a Parquet export is compressed with snappy or gzip only"
+                              format == IO_FMT_PARQUET  ? "a Parquet export is compressed with snappy or gzip only"
                               : format_columnar(format) ? "an Arrow export is not compressed"
                                                         : "a text export is compressed with gzip only");
     if (format_rdf(format) && schema->n_columns != 3 && schema->n_columns != 4)
         return base_error_set(err, CN_ERR_EXPORT_LOSSY, 0,
                               "an RDF export takes three or four columns: subject, predicate, object and graph");
-    // A whole graph's rows hold lists and maps, which the writer checks value by value.
+    // The rows of a whole graph hold lists and maps, which the writer checks value by value.
     if (format_graph(format)) return schema->n_columns == 6 ? CN_OK : CN_ERR_INTERNAL;
     if (schema->n_columns == 0) return base_error_set(err, CN_ERR_EXPORT_LOSSY, 0, "an export needs a column");
     const uint32_t allowed = format_tags(format) | 1u << FMT_TAG_NULL;
     for (uint64_t i = 0; i < schema->n_columns; i++) {
         struct io_column column = {0};
         CN_TRY(schema->column(schema->ctx, i, &column));
-        if ((io_write_tags(column.tag) & ~allowed) != 0) return lossy(err, schema, i, "has no exact form in this format");
+        if ((io_write_tags(column.tag) & ~allowed) != 0)
+            return lossy(err, schema, i, "has no exact form in this format");
     }
     return CN_OK;
 }
@@ -195,7 +197,7 @@ cn_status io_write_switch(struct io_write_state *w)
     return CN_OK;
 }
 
-/* The buffer through the codec: every input byte taken, and at the end every output byte given. */
+/* Runs the buffer through the codec: every input byte is taken and, at the end, every output byte is given. */
 static cn_status codec_feed(struct io_write_state *w, bool end)
 {
     const uint8_t *in = (const uint8_t *)w->work.ptr + IO_WRITE_BUF_AT;
@@ -257,20 +259,9 @@ cn_status io_writer_push(struct io_writer *writer, const struct exec_batch *batc
             if (status == CN_OK && !format_graph(w->format)) w->rows++;
         }
     }
-    if (status == CN_OK && w->ctx->run.cancel != nullptr && atomic_load(w->ctx->run.cancel) != 0)
-        status = CN_ERR_CANCELLED;
+    if (status == CN_OK) status = io_cancelled(&w->ctx->run);
     w->failed = status != CN_OK;
     return status;
-}
-
-cn_status io_writer_park(struct io_writer *)
-{
-    return CN_OK;
-}
-
-cn_status io_writer_unpark(struct io_writer *)
-{
-    return CN_OK;
 }
 
 uint64_t io_writer_rows(const struct io_writer *writer)
@@ -298,7 +289,7 @@ cn_status io_writer_close(struct io_writer *writer, bool commit)
     struct run_ctx *run = &w->ctx->run;
     if (w->zout.ptr != nullptr) mem_slab_put(run->runtime, run->account, w->zout);
     if (w->work.ptr != nullptr) mem_slab_put(run->runtime, run->account, w->work);
-    // A CSV pair's relationships file is kept only when its nodes file was.
+    // The relationships file of a CSV pair is kept only when its nodes file was.
     cn_status finished = w->first->finish(w->first->ctx, keep && status == CN_OK);
     if (w->second != nullptr) {
         const cn_status second = w->second->finish(w->second->ctx, keep && status == CN_OK && finished == CN_OK);

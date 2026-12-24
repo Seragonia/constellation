@@ -1,4 +1,4 @@
-/* Dictionary interning (07-mvcc.md): a statement queues its missing entries in a ticket and waits on it; one task
+/* Dictionary interning (07-mvcc.md): a statement queues its missing entries in a ticket and waits on it. One task
  * serves the queue, one system transaction at a time. */
 #include <string.h>
 
@@ -28,7 +28,7 @@ static void ticket_free(struct store_intern *srv, struct store_ticket *ticket)
 
 /* ---- the task ---- */
 
-/* Bytes [off, off + n) of the ticket being served. */
+/* The ticket being served, bytes [off, off+n). */
 static cn_status ticket_read(struct store_intern *srv, const struct store_ticket *ticket, uint64_t off, uint8_t *dst,
                              uint32_t n)
 {
@@ -44,7 +44,7 @@ static cn_status ticket_read(struct store_intern *srv, const struct store_ticket
     return CN_OK;
 }
 
-/* The body of the record at base, a source the task alone reads. */
+/* The body of the record at base, a source that only the task reads. */
 struct record {
     struct store_intern *srv;
     const struct store_ticket *ticket;
@@ -58,7 +58,7 @@ static cn_status record_read(const struct base_src *src, uint64_t off, uint8_t *
     return ticket_read(rec->srv, rec->ticket, rec->base + off, dst, *n);
 }
 
-/* A saved stream nobody read: its extents back to the temp space. */
+/* For a saved stream that nobody read: gives its extents back to the temp space. */
 static void ticket_drop_saved(struct store_intern *srv, struct store_ticket *ticket)
 {
     srv->ctx.temp = ticket->temp;
@@ -66,7 +66,8 @@ static void ticket_drop_saved(struct store_intern *srv, struct store_ticket *tic
     ticket->spilled = false;
 }
 
-/* The system transaction ended with srv->result: every ticket of the batch learns it, a cancelled one is freed. */
+/* The system transaction has ended with srv->result: every ticket of the batch learns it, and a cancelled one is
+ * freed. */
 static void publish(struct store_intern *srv)
 {
     if (srv->loaded) {
@@ -77,7 +78,7 @@ static void publish(struct store_intern *srv)
     bool freed = false;
     for (uint32_t idx = srv->batch; idx != 0;) {
         struct store_ticket *ticket = &srv->tickets[idx - 1];
-        // Once done, the ticket is its statement's again, which may free and reuse it at once.
+        // Once done, the ticket belongs to its statement again, which may free and reuse it at once.
         idx = ticket->next;
         if (ticket->spilled) ticket_drop_saved(srv, ticket);
         os_mutex_lock(&srv->lock);
@@ -104,6 +105,10 @@ static enum sch_turn_result task_fail(struct store_intern *srv, cn_status status
 {
     lob_write_abort(&srv->lob.writer);
     if (srv->sys != nullptr) {
+        const struct txn_env *env = txn_env(srv->sys);
+        if (srv->lob.owner != 0 && !srv->lob.installed)
+            bt_meta_reclaim_all(env->meta, env->sm, sch_worker_scratch(srv->sch, SCH_SCRATCH_DECODE).ptr,
+                                srv->lob.owner);
         if (!srv->stmt_ended) (void)txn_stmt_end(srv->sys, status);
         txn_system_end(srv->sys);
         srv->sys = nullptr;
@@ -113,7 +118,7 @@ static enum sch_turn_result task_fail(struct store_intern *srv, cn_status status
     return SCH_AGAIN;
 }
 
-/* Begins a system transaction when a ticket is queued and takes every queued ticket into it. */
+/* Begins a system transaction when a ticket is queued, and takes every queued ticket into it. */
 static enum sch_turn_result task_idle(struct store *store, struct sch_wait_desc *wait, cn_status *result)
 {
     struct store_intern *srv = store->intern;
@@ -153,8 +158,8 @@ static enum sch_turn_result task_idle(struct store *store, struct sch_wait_desc 
     return SCH_AGAIN;
 }
 
-/* A term record of a KS_TERM2ID or KS_FT_TERM ticket, written like a name: its key component's first bytes, the
- * component's hash when it is cut, then the term's encoding. */
+/* A term record of a KS_TERM2ID or KS_FT_TERM ticket, written like a name: the first bytes of its key component, the
+ * hash of the component when it is cut, then the encoding of the term. */
 static cn_status term_write(struct store_intern *srv, const struct store_ticket *ticket, uint64_t comp_len,
                             uint64_t len, struct sch_wait_desc *wait)
 {
@@ -194,7 +199,7 @@ static cn_status term_write(struct store_intern *srv, const struct store_ticket 
     return CN_OK;
 }
 
-/* The entry at srv->off: looked up again, then written with an id taken now, so ids follow submission order. */
+/* The entry at srv->off is looked up again, then written with an id taken now, so ids follow submission order. */
 static cn_status entry_write(struct store_intern *srv, const struct store_ticket *ticket, struct sch_wait_desc *wait)
 {
     uint8_t rec[RECORD_HEAD];
@@ -212,7 +217,7 @@ static cn_status entry_write(struct store_intern *srv, const struct store_ticket
         if (!found) {
             const uint16_t seq = store_name_is_set(ticket->kind) ? FMT_SEQ_SET : FMT_SEQ_CATALOG;
             CN_TRY(txn_seq_take(srv->sys, seq, 0, 1, wait, &srv->id));
-            // The last catalog id is @id's, reserved at creation.
+            // The last catalog id is that of @id, reserved at creation.
             if (seq == FMT_SEQ_CATALOG && srv->id >= FMT_PROP_USERID) return CN_ERR_CATALOG_FULL;
             srv->disamb = disamb;
             srv->entry_started = true;
@@ -270,7 +275,7 @@ static enum sch_turn_result task_write(struct store_intern *srv, struct sch_wait
 static enum sch_turn_result task_commit(struct store_intern *srv, struct sch_wait_desc *wait)
 {
     const struct txn_env *env = txn_env(srv->sys);
-    // A commit that waited is called again alone: the statement already ended.
+    // A commit that waited is called again alone, because the statement has already ended.
     if (!srv->stmt_ended) {
         srv->stmt_ended = true;
         const cn_status status = txn_stmt_end(srv->sys, CN_OK);
@@ -318,7 +323,7 @@ cn_status store_start(struct store *store)
         status = sch_task_spawn(srv->sch, srv->owner, SCH_CLASS_BACKGROUND_JOB, intern_turn, store, &srv->task);
         if (status == CN_OK) {
             // Statements wait for it, so it runs ahead of them.
-            sch_task_set_urgent(srv->sch, srv->task, true);
+            sch_task_set_urgent(srv->sch, srv->task);
             return CN_OK;
         }
         sch_owner_close(srv->sch, srv->owner);
@@ -327,18 +332,24 @@ cn_status store_start(struct store *store)
     return status;
 }
 
-void store_intern_close(struct store *store)
+void store_stop(struct store *store)
 {
     struct store_intern *srv = store->intern;
     // Only a started store has a task, and only the host thread that started it parks for its end.
-    if (srv->owner != nullptr) {
-        os_mutex_lock(&srv->lock);
-        srv->stop = true;
-        os_mutex_unlock(&srv->lock);
-        atomic_fetch_add_explicit(&srv->word, 1, memory_order_release);
-        sch_wake(srv->sch, &srv->word);
-        sch_owner_close(srv->sch, srv->owner);
-    }
+    if (srv->owner == nullptr) return;
+    os_mutex_lock(&srv->lock);
+    srv->stop = true;
+    os_mutex_unlock(&srv->lock);
+    atomic_fetch_add_explicit(&srv->word, 1, memory_order_release);
+    sch_wake(srv->sch, &srv->word);
+    sch_owner_close(srv->sch, srv->owner);
+    srv->owner = nullptr;
+}
+
+void store_intern_close(struct store *store)
+{
+    struct store_intern *srv = store->intern;
+    store_stop(store);
     os_mutex_deinit(&srv->lock);
     mem_account_close(store->runtime, srv->account);
 }
@@ -379,16 +390,11 @@ static cn_status lob_body_read(const struct base_src *src, uint64_t off, uint8_t
 {
     const struct lob_body *body = src->ctx;
     const uint32_t want = (uint32_t)(src->len - off < cap ? src->len - off : cap);
-    for (*n = 0; *n < want;) {
-        uint32_t part = 0;
-        CN_TRY(lob_read(body->pool, body->sm, &body->loc, body->skip + off + *n, dst + *n, want - *n, &part));
-        if (part == 0) return CN_ERR_CORRUPT_PAGE;
-        *n += part;
-    }
-    return CN_OK;
+    *n = want;
+    return store_lob_read(body->pool, body->sm, &body->loc, body->skip + off, dst, want);
 }
 
-/* A string for a name kind, a list of ascending ids for a set kind; either may be a large value. */
+/* A string for a name kind, or a list of ascending ids for a set kind. Either may be a large value. */
 static cn_status entry_of(const struct txn_env *env, uint8_t kind, const val_ref *val, struct entry *out)
 {
     const uint8_t tag = store_name_is_set(kind) ? FMT_TAG_LIST : FMT_TAG_STRING;
@@ -405,7 +411,7 @@ static cn_status entry_of(const struct txn_env *env, uint8_t kind, const val_ref
         struct fmt_value_head vhead;
         if (!fmt_value_head_decode(&cur, &vhead)) return CN_ERR_ARGUMENT;
         body->skip = (uint64_t)(cur.p - head) - 1;
-        // A string's head holds its length as the count; a name keeps a count only for a set.
+        // The head of a string holds its length as the count. A name keeps a count only for a set.
         const bool set = tag == FMT_TAG_LIST;
         const uint64_t body_len = set ? vhead.byte_len : vhead.count;
         if (body->skip + body_len != body->loc.lob.len) return CN_ERR_ARGUMENT;
@@ -427,7 +433,7 @@ static cn_status entry_of(const struct txn_env *env, uint8_t kind, const val_ref
     return CN_OK;
 }
 
-/* The ticket a statement fills, and the temp stream its records spill to past the inline bytes. */
+/* The ticket that a statement fills, and the temp stream to which its records spill past the inline bytes. */
 struct fill {
     struct store_ticket *ticket;
     struct run_ctx ctx;
@@ -454,7 +460,19 @@ static cn_status fill_put(struct fill *fill, const uint8_t *bytes, uint32_t n)
     return CN_OK;
 }
 
-/* A term's record: its component's length, the body's length, then the body term_write reads. */
+/* The record of a term: the length of its component, the length of the body, then the body that term_write reads. */
+static cn_status fill_src(struct fill *fill, const struct base_src *src)
+{
+    uint8_t chunk[1024];
+    for (uint64_t off = 0; off < src->len;) {
+        const uint32_t n = (uint32_t)(src->len - off < sizeof chunk ? src->len - off : sizeof chunk);
+        CN_TRY(store_src_read(src, off, chunk, n));
+        CN_TRY(fill_put(fill, chunk, n));
+        off += n;
+    }
+    return CN_OK;
+}
+
 static cn_status fill_term(struct fill *fill, const struct store_term *term)
 {
     const struct store_scan *scan = &term->scan;
@@ -467,29 +485,16 @@ static cn_status fill_term(struct fill *fill, const struct store_term *term)
     CN_TRY(fill_put(fill, rec, RECORD_HEAD));
     CN_TRY(fill_put(fill, scan->head, head));
     if (hashed != 0) CN_TRY(fill_put(fill, term->hash, hashed));
-    uint8_t chunk[1024];
-    for (uint64_t off = 0; off < enc->len;) {
-        const uint32_t n = (uint32_t)(enc->len - off < sizeof chunk ? enc->len - off : sizeof chunk);
-        CN_TRY(store_src_read(enc, off, chunk, n));
-        CN_TRY(fill_put(fill, chunk, n));
-        off += n;
-    }
-    return CN_OK;
+    return fill_src(fill, enc);
 }
 
 static cn_status fill_entry(struct fill *fill, const struct store_name *name)
 {
-    uint8_t chunk[1024];
-    base_put_le64(chunk, name->count);
-    base_put_le64(chunk + 8, name->body.len);
-    CN_TRY(fill_put(fill, chunk, RECORD_HEAD));
-    for (uint64_t off = 0; off < name->body.len;) {
-        const uint32_t n = (uint32_t)(name->body.len - off < sizeof chunk ? name->body.len - off : sizeof chunk);
-        CN_TRY(store_src_read(&name->body, off, chunk, n));
-        CN_TRY(fill_put(fill, chunk, n));
-        off += n;
-    }
-    return CN_OK;
+    uint8_t rec[RECORD_HEAD];
+    base_put_le64(rec, name->count);
+    base_put_le64(rec + 8, name->body.len);
+    CN_TRY(fill_put(fill, rec, RECORD_HEAD));
+    return fill_src(fill, &name->body);
 }
 
 /* A free ticket for stmt, or CN_WAIT until one is freed. */
@@ -553,7 +558,7 @@ static cn_status fill_queue(struct store_intern *srv, struct fill *fill, struct 
     return CN_OK;
 }
 
-/* v the ticket, index + 1, and the phase. */
+/* The ticket, as its index + 1, and the phase. */
 struct intern_state {
     uint32_t ticket;
     uint8_t phase;
@@ -561,8 +566,8 @@ struct intern_state {
 static_assert(sizeof(struct intern_state) <= STORE_WSTATE_BYTES);
 enum : uint8_t { INTERN_LOOKUP = 0, INTERN_WAIT = 1, INTERN_CHECK = 2 };
 
-/* Every entry is looked up; the missing ones go to one ticket, and the call that queues it returns CN_WAIT. The
- * re-call after the ticket is done looks them up again, and finds them all. */
+/* Every entry is looked up. The missing ones go to one ticket, and the call that queues it returns CN_WAIT. The
+ * repeated call after the ticket is done looks them up again and finds them all. */
 static cn_status intern(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait, uint8_t kind,
                         const struct store_dict *dict, uint64_t n, entry_fn *entry, const void *entry_ctx, id_fn *id,
                         void *id_ctx)
@@ -606,7 +611,7 @@ static cn_status intern(struct txn *txn, struct store_wstate *wst, struct sch_wa
         if (found) {
             status = id(id_ctx, idx, got);
         } else if (state->phase == INTERN_CHECK) {
-            // The system transaction committed every entry, so one still missing is a broken dictionary.
+            // The system transaction committed every entry, so one that is still missing means a broken dictionary.
             status = CN_ERR_INTERNAL;
         } else {
             if (srv->owner == nullptr)
@@ -619,7 +624,7 @@ static cn_status intern(struct txn *txn, struct store_wstate *wst, struct sch_wa
     }
     if (status == CN_OK && fill.ticket != nullptr) status = fill_queue(srv, &fill, wait);
     if (status != CN_OK) {
-        // An entry source that waited is read again from the start on the re-call.
+        // An entry source that waited is read again from the start on the repeated call.
         fill_abandon(srv, stmt, &fill);
         if (status != CN_WAIT) memset(state, 0, sizeof *state);
         return status;
@@ -677,7 +682,6 @@ struct intern_array {
 };
 
 // The callback type is shared with array_id, which writes through ctx.
-// cppcheck-suppress constParameterCallback
 static cn_status array_entry(void *ctx, uint64_t idx, val_ref *val)
 {
     *val = ((const struct intern_array *)ctx)->entries[idx];
@@ -704,7 +708,7 @@ static cn_status one_id(void *ctx, uint64_t, uint64_t id)
     return CN_OK;
 }
 
-/* A set's ids as its list body, 9 bytes per id, made as they are read. */
+/* The ids of a set as its list body, 9 bytes per id, made as they are read. */
 struct id_list {
     store_id_fn *id_at;
     void *ctx;

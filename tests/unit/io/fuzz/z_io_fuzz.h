@@ -51,7 +51,7 @@ static void z_io_body(void *arg, uint32_t, int *)
     CN_ASSERT(tmp_test_balanced(t, 0));
 }
 
-/* Runs codec over data on a worker of a temp space opened by the first call. */
+/* Runs codec over data on a worker of a temp space that the first call opens. */
 static inline struct z_io_call z_io_run(uint8_t codec, bool decompress, uint32_t slabs, const uint8_t *data,
                                         size_t size, uint8_t *out)
 {

@@ -53,7 +53,8 @@ static cn_status hook_item(struct lang_parser *parser, void *, plan_ref node, st
 
 static const struct lang_expr_hooks hooks = {nullptr, hook_operand, hook_postfix, hook_item};
 
-/* Parses text with budget steps per turn (0: one turn), prints the tree and the token the loop stopped at. */
+/* Parses text with budget steps per turn (0: one turn), then prints the tree and the token at which the loop
+ * stopped. */
 static void parse_print(struct lang_test *test, const struct base_src *src, uint32_t budget, struct lang_test_text *out,
                         uint64_t *turns)
 {
@@ -95,7 +96,7 @@ static bool parse_is(struct lang_test *test, const char *text, const char *want)
     struct lang_test_text *out = &test->out[0], *yielded = &test->out[1];
     uint64_t turns = 0, yield_turns = 0;
     parse_print(test, &src, 0, out, &turns);
-    // The same text a step per turn gives the same tree.
+    // The same text parsed one step per turn gives the same tree.
     parse_print(test, &src, 2, yielded, &yield_turns);
     bool ok = strcmp(out->text, want) == 0 && strcmp(yielded->text, want) == 0 && turns == 1;
     if (!ok) printf("  text:  %s\n  got:   %s\n  turns: %s\n  want:  %s\n", text, out->text, yielded->text, want);
@@ -107,7 +108,7 @@ static void loop_body(void *arg, uint32_t, int *failed)
     struct lang_test *test = arg;
     CN_CHECK(parse_is(test, "a OR b OR c AND d", "[a OR b OR [c AND d]]"));
     CN_CHECK(parse_is(test, "1 + 2 * 3 - 4", "((1 + (2 * 3)) - 4)"));
-    CN_CHECK(parse_is(test, "2 ^ 3 ^ 4", "(2 ^ (3 ^ 4))"));
+    CN_CHECK(parse_is(test, "2 ^ 3 ^ 4", "((2 ^ 3) ^ 4)"));
     CN_CHECK(parse_is(test, "-a ^ 2", "((- a) ^ 2)"));
     CN_CHECK(parse_is(test, "NOT a = b", "(NOT [a = b])"));
     CN_CHECK(parse_is(test, "a < b <= c", "[a < b <= c]"));
@@ -117,7 +118,7 @@ static void loop_body(void *arg, uint32_t, int *failed)
     CN_CHECK(parse_is(test, "a STARTS WITH 'x'", "(a STARTS WITH 'x')"));
     CN_CHECK(parse_is(test, "[1, a.b + 2, [ ], [[x]]]", "{1,((a,b) + 2),{},{{x}}}"));
     CN_CHECK(parse_is(test, "$p * 2.5", "($p * 2.5)"));
-    // The loop stops before a token that continues nothing and does not consume it.
+    // The loop stops before a token that continues nothing, and does not consume it.
     CN_CHECK(parse_is(test, "a b", "a |2"));
     CN_CHECK(parse_is(test, "a + 1 ]", "(a + 1) |40"));
     CN_CHECK(parse_is(test, "1 +", "!2@3"));

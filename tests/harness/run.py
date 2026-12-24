@@ -209,7 +209,7 @@ def run_case(case: Case, cell: Cell, *, library: Path, command: Sequence[str] | 
         out = work_dir / "result.jsonl"
         request = build_request(case, cell, work_dir / "db", out)
         try:
-            done = subprocess.run(  # noqa: S603 - argv is a list built here or by the caller; no shell
+            done = subprocess.run(
                 argv,
                 input=json.dumps(request),
                 capture_output=True,

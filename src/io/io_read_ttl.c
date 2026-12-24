@@ -14,7 +14,7 @@ static bool is_space(int b)
     return b == ' ' || b == '\t' || b == '\n' || b == '\r';
 }
 
-/* A byte that ends a name, a number or a keyword. */
+/* Whether a byte ends a name, a number or a keyword. */
 static bool ends_word(int b)
 {
     return b < 0 || is_space(b) || (b != 0 && strchr("<\"'()[]{},;#^", b) != nullptr);
@@ -52,7 +52,7 @@ uint8_t io_ttl_feed(struct io_ttl_scan *scan, const uint8_t *bytes, uint32_t n, 
             continue;
         case SC_WORD:
             if (scan->word_start && b == '.' && !(i + 1 < n && bytes[i + 1] >= '0' && bytes[i + 1] <= '9')) {
-                // A word starts with '.' only as a number's: else the '.' ends the statement.
+                // A word starts with '.' only when it is a number; otherwise the '.' ends the statement.
                 if (i + 1 == n && !at_end) {
                     *used = i;
                     return IO_CSV_MORE;
@@ -149,12 +149,12 @@ enum : uint8_t { C_TYPE, C_FIRST, C_REST, C_NIL, C_INTEGER, C_DECIMAL, C_DOUBLE,
 
 #define RDF_NS "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
 #define XSD_NS "http://www.w3.org/2001/XMLSchema#"
-static const char *const consts[] = {RDF_NS "type",    RDF_NS "first",  RDF_NS "rest",    RDF_NS "nil",
+static const char *const consts[] = {RDF_NS "type",    RDF_NS "first",   RDF_NS "rest",   RDF_NS "nil",
                                      XSD_NS "integer", XSD_NS "decimal", XSD_NS "double", XSD_NS "boolean",
                                      "true",           "false"};
 
 /* A term of a triple: bytes of the record, a prefixed name, bytes of the work array or of the names area, a constant,
- * or a blank node the record makes. */
+ * or a blank node that the record makes. */
 struct ttl_term {
     uint64_t begin, end; /* the span, a prefixed name's local part, a range of work or names; TK_GEN: its number */
     uint64_t len;        /* the value's length */
@@ -216,7 +216,7 @@ static struct ttl_term constant(uint8_t which)
 
 static uint32_t made_label(const struct ttl *t, uint64_t number, char *buf)
 {
-    // 0xFF is never in UTF-8, so no label of the text has this form.
+    // 0xFF never occurs in UTF-8, so no label in the text has this form.
     return (uint32_t)snprintf(buf, 48, "\xFF%llu.%llu", (unsigned long long)t->start, (unsigned long long)number);
 }
 
@@ -227,7 +227,7 @@ static struct ttl_term made_node(struct ttl *t)
     return (struct ttl_term){.kind = TK_GEN, .begin = number, .tag = FMT_TAG_BYTES, .len = made_label(t, number, buf)};
 }
 
-/* Work array bytes [off, off + len) to or from a buffer. */
+/* Copies work array bytes [off, off + len) to or from a buffer. */
 static cn_status work_write(struct ttl *t, uint64_t off, const void *src, uint64_t len)
 {
     return len == 0 ? CN_OK : pc_array_write_run(io_csv_work(t->reader), off, len, src);
@@ -335,7 +335,7 @@ struct object {
     struct ttl_term term, datatype, lang;
 };
 
-/* One triple: counted in the check pass and for the skipped part of a record, else a row of the batch. */
+/* One triple: only counted in the check pass and in the skipped part of a record, otherwise a row of the batch. */
 static cn_status emit(struct ttl *t, const struct ttl_term *s, const struct ttl_term *p, const struct object *o)
 {
     if (t->out == nullptr || t->emitted < t->st->skip) {
@@ -346,7 +346,8 @@ static cn_status emit(struct ttl *t, const struct ttl_term *s, const struct ttl_
     CN_TRY(exec_batch_row_begin(t->out));
     val_ref sequence = {.tag = FMT_TAG_INTEGER, .u.i = (int64_t)(t->st->triples + t->emitted + 1)};
     CN_TRY(exec_batch_cell_set(reader->ctx, t->out, 0, &sequence));
-    struct ttl_term graph = {.kind = TK_WORK, .end = t->st->graph_len, .len = t->st->graph_len, .tag = t->st->graph_tag};
+    struct ttl_term graph = {
+        .kind = TK_WORK, .end = t->st->graph_len, .len = t->st->graph_len, .tag = t->st->graph_tag};
     if (t->st->graph_tag == FMT_TAG_NULL) graph.kind = TK_NONE;
     const struct ttl_term *terms[IO_NT_COLS] = {s, p, &o->term, &o->datatype, &o->lang, &graph};
     for (uint32_t i = 0; i < IO_NT_COLS; i++) CN_TRY(term_set(t, i + 1, terms[i]));
@@ -393,7 +394,7 @@ static cn_status piece_pop(void *ctx, struct base_iri_piece *piece)
     return work_read(t, t->top, piece, sizeof *piece);
 }
 
-/* The relative IRI ref resolved against the base, into the work array. */
+/* Resolves the relative IRI ref against the base, into the work array. */
 static cn_status resolve(struct ttl *t, const struct io_nt_term *ref, struct ttl_term *out)
 {
     if (!t->st->has_base) return fail(t, "relative IRI with no base IRI");
@@ -441,14 +442,13 @@ static cn_status iri_ref(struct ttl *t, struct ttl_term *out)
     bool absolute = false;
     CN_TRY(io_nt_iri(&t->cur, &term, &absolute));
     if (!absolute) return resolve(t, &term, out);
-    *out = (struct ttl_term){.kind = TK_SPAN, .begin = term.begin, .end = term.end, .len = term.decoded,
-                             .sub = IO_NT_IRI, .tag = FMT_TAG_IRI};
+    *out = (struct ttl_term){.kind = TK_SPAN,
+                             .begin = term.begin,
+                             .end = term.end,
+                             .len = term.decoded,
+                             .sub = IO_NT_IRI,
+                             .tag = FMT_TAG_IRI};
     return CN_OK;
-}
-
-static int hex(int b)
-{
-    return (b >= '0' && b <= '9') || ((b | 0x20) >= 'a' && (b | 0x20) <= 'f');
 }
 
 /* PN_PREFIX up to its ':' at cur->pos, which stays there; false when there is none. */
@@ -473,9 +473,8 @@ static bool prefix_name(struct ttl *t, uint64_t *end)
 
 enum : uint32_t { ENTRY_BASE = UINT32_MAX };
 
-/* The prefix table's entries: a name's length (ENTRY_BASE for a base IRI), its IRI's length, the name, the IRI. */
-static cn_status prefix_find(struct ttl *t, uint64_t name_at, uint64_t name_len, uint64_t *iri_off,
-                             uint64_t *iri_len)
+/* The entries of the prefix table: a name's length (ENTRY_BASE for a base IRI), its IRI's length, the name, the IRI. */
+static cn_status prefix_find(struct ttl *t, uint64_t name_at, uint64_t name_len, uint64_t *iri_off, uint64_t *iri_len)
 {
     uint64_t end = io_csv_names_len(t->reader);
     bool found = false;
@@ -515,7 +514,8 @@ static cn_status pname(struct ttl *t, struct ttl_term *out)
         int b = at(t, pos);
         uint32_t cp = 0, len = 0;
         if (b == '%') {
-            if (!hex(at(t, pos + 1)) || !hex(at(t, pos + 2))) return fail(t, "bad % escape in a prefixed name");
+            if (base_hex_digit(at(t, pos + 1)) < 0 || base_hex_digit(at(t, pos + 2)) < 0)
+                return fail(t, "bad % escape in a prefixed name");
             pos += 3;
             decoded += 3;
         } else if (b == '\\') {
@@ -524,8 +524,7 @@ static cn_status pname(struct ttl *t, struct ttl_term *out)
                 return fail(t, "bad escape in a prefixed name");
             pos += 2;
             decoded += 1;
-        } else if (io_nt_char(t->cur.line, pos, &cp, &len) &&
-                   (io_pn_chars(cp) || cp == ':' || (!first && cp == '.'))) {
+        } else if (io_nt_char(t->cur.line, pos, &cp, &len) && (io_pn_chars(cp) || cp == ':' || (!first && cp == '.'))) {
             if (first && !(io_pn_u(cp) || cp == ':' || (cp >= '0' && cp <= '9'))) break;
             pos += len;
             decoded += len;
@@ -551,7 +550,7 @@ static cn_status iri(struct ttl *t, struct ttl_term *out)
 
 /* ---- Literals ---- */
 
-/* A quoted string at cur->pos, one of the four forms. */
+/* A quoted string at cur->pos, in one of the four forms. */
 static cn_status string(struct ttl *t, struct ttl_term *out)
 {
     int quote = peek(t);
@@ -580,8 +579,12 @@ static cn_status literal(struct ttl *t, struct object *o)
     if (peek(t) == '@') {
         struct io_nt_term lang;
         CN_TRY(io_nt_lang(&t->cur, &lang));
-        o->lang = (struct ttl_term){.kind = TK_SPAN, .sub = IO_NT_LANG, .tag = FMT_TAG_STRING, .begin = lang.begin,
-                                    .end = lang.end, .len = lang.decoded};
+        o->lang = (struct ttl_term){.kind = TK_SPAN,
+                                    .sub = IO_NT_LANG,
+                                    .tag = FMT_TAG_STRING,
+                                    .begin = lang.begin,
+                                    .end = lang.end,
+                                    .len = lang.decoded};
     } else if (peek(t) == '^') {
         if (at(t, t->cur.pos + 1) != '^') return fail(t, "bad datatype");
         t->cur.pos += 2;
@@ -619,14 +622,15 @@ static bool number(struct ttl *t, struct object *o)
         if (has_exp) pos = end;
     }
     if (!has_exp && !has_frac) pos = whole;
-    o->term = (struct ttl_term){.kind = TK_SPAN, .sub = IO_NT_LITERAL, .tag = FMT_TAG_STRING, .begin = begin,
-                                .end = pos, .len = pos - begin};
+    o->term = (struct ttl_term){
+        .kind = TK_SPAN, .sub = IO_NT_LITERAL, .tag = FMT_TAG_STRING, .begin = begin, .end = pos, .len = pos - begin};
     o->datatype = constant(has_exp ? C_DOUBLE : has_frac ? C_DECIMAL : C_INTEGER);
     t->cur.pos = pos;
     return true;
 }
 
-/* The keyword word at cur->pos, letters only and not the start of a prefixed name: its length, 0 when none. */
+/* the keyword word at cur->pos, consisting only of letters and not the beginning of a prefixed name, its length (0 if
+ * none); */
 static uint64_t keyword(struct ttl *t, const char *word)
 {
     uint64_t n = strlen(word);
@@ -666,8 +670,8 @@ static bool at_word(struct ttl *t, const char *word)
 enum : uint8_t { FK_STMT, FK_PROPS, FK_LIST };
 enum : uint8_t { PH_VERB, PH_OBJECT, PH_AFTER, PH_ITEM, PH_DONE };
 
-/* One level of nesting: a statement, a [ property list ] or a ( collection ). The levels below the current one are
- * in the work array, each before the terms parsed inside it. */
+/* One level of nesting: a statement, a [ property list ] or a ( collection ). The levels below the current one are in
+ * the work array, each before the terms parsed inside it. */
 struct frame {
     struct ttl_term subject; /* FK_LIST: the list node the next item goes on */
     struct ttl_term predicate;
@@ -695,7 +699,8 @@ static cn_status pop(struct ttl *t, struct frame *f)
     return CN_OK;
 }
 
-/* A node that opens a level: [ ... ] or ( ... ), its value known before what is inside. *open says which. */
+/* A node that opens a level: [ ... ] or ( ... ). Its value is known before what is inside, and *open says which of the
+ * two it is. */
 static cn_status nested(struct ttl *t, struct ttl_term *node, uint8_t *open)
 {
     int b = peek(t);
@@ -720,15 +725,20 @@ static cn_status nested(struct ttl *t, struct ttl_term *node, uint8_t *open)
 
 static struct frame level(uint8_t open, struct ttl_term node)
 {
-    return (struct frame){.kind = (uint8_t)(open - 1), .subject = node, .phase = open - 1 == FK_LIST ? PH_ITEM : PH_VERB};
+    return (struct frame){
+        .kind = (uint8_t)(open - 1), .subject = node, .phase = open - 1 == FK_LIST ? PH_ITEM : PH_VERB};
 }
 
 static cn_status blank(struct ttl *t, struct ttl_term *out)
 {
     struct io_nt_term label;
     CN_TRY(io_nt_blank(&t->cur, &label));
-    *out = (struct ttl_term){.kind = TK_SPAN, .sub = IO_NT_BLANK, .tag = FMT_TAG_BYTES, .begin = label.begin,
-                             .end = label.end, .len = label.decoded};
+    *out = (struct ttl_term){.kind = TK_SPAN,
+                             .sub = IO_NT_BLANK,
+                             .tag = FMT_TAG_BYTES,
+                             .begin = label.begin,
+                             .end = label.end,
+                             .len = label.decoded};
     return CN_OK;
 }
 
@@ -772,8 +782,8 @@ static cn_status verb(struct ttl *t, struct ttl_term *out)
     return iri(t, out);
 }
 
-/* A term every triple of a level repeats, copied to the work array when the record is in temp: reading it again
- * there for each triple would move the record's read window back and forth. */
+/* A term that every triple of a level repeats is copied to the work array when the record is in temp: reading it there
+ * again for each triple would move the record's read window back and forth. */
 static cn_status pin(struct ttl *t, struct ttl_term *term)
 {
     if (t->cur.line->mem != nullptr || (term->kind != TK_SPAN && term->kind != TK_PNAME)) return CN_OK;
@@ -784,8 +794,8 @@ static cn_status pin(struct ttl *t, struct ttl_term *term)
     return CN_OK;
 }
 
-/* Where a full batch cut a statement: the step that made the cut runs again from here, its triples already sent
- * skipped, so a long statement is parsed once across its batches. */
+/* Where a full batch cut a statement: the step that made the cut runs again from here and skips the triples already
+ * sent, so a long statement is parsed once across its batches. */
 struct cut {
     struct frame f;
     uint64_t pos, made, emitted, top;
@@ -881,7 +891,7 @@ static cn_status names_piece(void *ctx, cn_slice piece)
     return io_csv_names_add(ctx, piece.ptr, (uint32_t)piece.len);
 }
 
-/* Adds a prefix (or with name_len ENTRY_BASE the base) whose IRI is the term. */
+/* Adds a prefix (or, with name_len ENTRY_BASE, the base) whose IRI is the term. */
 static cn_status table_add(struct ttl *t, uint64_t name_at, uint32_t name_len, const struct ttl_term *iri_term)
 {
     if (iri_term->len > UINT32_MAX) return fail(t, "IRI of 4 GB or more");
@@ -940,7 +950,7 @@ static cn_status label_piece(void *ctx, cn_slice piece)
     return CN_OK;
 }
 
-/* A TriG graph opens: its label goes to the start of the work array, before any record's parse. */
+/* A TriG graph opens: its label goes to the start of the work array, before the parse of any record. */
 static cn_status graph_open(struct ttl *t, const struct ttl_term *label)
 {
     struct io_ttl_state *st = t->st;
@@ -962,7 +972,7 @@ static cn_status record_end(struct ttl *t)
 
 static cn_status statement_end(struct ttl *t);
 
-/* One record: SPARQL-style directives, then a directive, a statement or a TriG graph's opening or end. */
+/* One record: SPARQL-style directives, then a directive, a statement, or the opening or end of a TriG graph. */
 static cn_status record(struct ttl *t)
 {
     struct io_ttl_state *st = t->st;

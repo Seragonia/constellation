@@ -11,7 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Parses and checks text in bounded turns; *root is the Request node on success. *turns counts the turns. */
+/* Parses and checks text in bounded turns. *root is the Request node on success, and *turns counts the turns. */
 static inline cn_status sparql_test_parse_n(struct plan_test *test, const char *text, uint64_t len, plan_ref *root,
                                             uint32_t *turns)
 {
@@ -50,7 +50,7 @@ static inline cn_status sparql_test_parse_n(struct plan_test *test, const char *
     return status;
 }
 
-/* The bytes of a file, or nullptr; the caller frees them. */
+/* The bytes of a file, or nullptr. The caller frees them. */
 static inline char *sparql_test_read_file(const char *path, uint64_t *len)
 {
     FILE *file = fopen(path, "rb");
@@ -67,7 +67,7 @@ static inline char *sparql_test_read_file(const char *path, uint64_t *len)
     return text;
 }
 
-/* Splits a case-list line "kind<TAB>file<TAB>name" in place; false when it has fewer fields. */
+/* Splits a case-list line "kind<TAB>file<TAB>name" in place. False when it has fewer fields. */
 static inline bool sparql_test_case_fields(char *line, char **kind, char **path, char **name)
 {
     char *end = strpbrk(line, "\r\n");
@@ -82,7 +82,7 @@ static inline bool sparql_test_case_fields(char *line, char **kind, char **path,
     return true;
 }
 
-/* Compiles text through the core driver with the registry funcs, in its own turns; *turns counts them. */
+/* Compiles text through the core driver with the registry funcs, in its own turns, which *turns counts. */
 static inline cn_status sparql_test_compile(struct plan_test *test, const struct exec_funcs *funcs, const char *text,
                                             uint64_t len, plan_ref *root, uint32_t *turns)
 {
@@ -91,9 +91,9 @@ static inline cn_status sparql_test_compile(struct plan_test *test, const struct
     cn_slice bytes = {(const uint8_t *)text, len};
     struct base_src src = base_src_slice(&bytes);
     test->base.error = (struct base_error){0};
-    // The statement's temp large values: a literal too long for one arena object becomes one.
+    // The temp large values of the statement. A literal too long for one arena object becomes one.
     cn_status status = exec_lobs_open(&ctx.lobs, &test->base.ctx);
-    if (status == CN_OK) status = lang_compile_open(&compile, &ctx, CN_LANG_SPARQL, &src, nullptr, 0);
+    if (status == CN_OK) status = lang_compile_open(&compile, &ctx, CN_LANG_SPARQL, &src, nullptr);
     bool done = false;
     uint32_t n = 0;
     while (status == CN_OK && !done) {
@@ -107,7 +107,8 @@ static inline cn_status sparql_test_compile(struct plan_test *test, const struct
     return status;
 }
 
-/* Whether status refuses a SPARQL function that the registry indeed lacks, so the case turns green when it lands. */
+/* Whether status refuses a SPARQL function that the registry indeed lacks, so that the case turns green when the
+ * function lands. */
 static inline bool sparql_test_function_pending(struct plan_test *test, const struct exec_funcs *funcs,
                                                 cn_status status)
 {
@@ -122,8 +123,8 @@ static inline bool sparql_test_function_pending(struct plan_test *test, const st
     return exec_func_find(funcs, CN_LANG_SPARQL, slice, argc, &entry) == CN_ERR_NOT_FOUND;
 }
 
-/* Compiles text, registering a stand-in for each SPARQL function the registry lacks, so the plan's shape can be
- * checked before exec registers that function. *stubs counts the stand-ins added. */
+/* Compiles text, registering a stand-in for each SPARQL function that the registry lacks, so that the shape of the plan
+ * can be checked before exec registers that function. *stubs counts the stand-ins added. */
 static inline cn_status sparql_test_compile_stubbed(struct plan_test *test, struct exec_funcs *funcs, const char *text,
                                                     uint64_t len, plan_ref *root, uint32_t *stubs)
 {
@@ -160,7 +161,7 @@ static inline cn_status sparql_test_parse(struct plan_test *test, const char *te
     return sparql_test_parse_n(test, text, strlen(text), root, nullptr);
 }
 
-/* Whether the tree under root holds a node of kind; walks with a fixed stack, enough for test statements. */
+/* Whether the tree under root holds a node of kind. Walks with a fixed stack, large enough for test statements. */
 static inline bool sparql_test_has_kind(struct plan_test *test, plan_ref root, uint16_t kind)
 {
     enum { STACK = 4096 };

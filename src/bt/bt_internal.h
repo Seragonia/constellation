@@ -1,4 +1,4 @@
-/* bt's page layer and descent helpers, shared by its files. */
+/* The page layer and descent helpers of bt, shared by its files. */
 #ifndef CN_BT_INTERNAL_H
 #define CN_BT_INTERNAL_H
 
@@ -20,7 +20,6 @@ enum : uint32_t {
     INNER_CELL_HEAD = 28,
     /* An inner page is full when it cannot take one more maximal cell and its slot. */
     INNER_ROOM = FMT_INNER_CELL_MAX + 2,
-    LEAF_ROOM = FMT_CELL_MAX + 2,
     SLOTS_MAX = 512,
     KEY_BUF = FMT_INNER_KEY_MAX + 2,
     VAL_MAX = FMT_INLINE_VALUE_MAX + 1,
@@ -29,7 +28,7 @@ enum : uint32_t {
     BT_CLEAN_BATCH = 16, /* pages one cleaning step writes when no clean frame is left */
 };
 
-/* Tree statuses inside bt: a restart after the miss was read, or one in exclusive mode. */
+/* Tree statuses inside bt: a restart after the miss was read, or a restart in exclusive mode. */
 enum : cn_status { BT_RESTART = 1000u, BT_PESSIMISTIC = 1001u };
 
 static inline uint16_t pg_u16(const uint8_t *ptr)
@@ -63,7 +62,7 @@ static inline bool pref_eq(fmt_pref lhs, fmt_pref rhs)
     return lhs.page_id == rhs.page_id && lhs.write_gen == rhs.write_gen;
 }
 
-/* Byte order, a shorter key first when it prefixes the other. */
+/* Byte order, with a shorter key first when it is a prefix of the other. */
 static inline int key_cmp(cn_slice lhs, cn_slice rhs)
 {
     uint64_t n = lhs.len < rhs.len ? lhs.len : rhs.len;
@@ -76,8 +75,7 @@ static inline uint32_t slots_at(bool inner)
     return inner ? INNER_SLOTS_AT : LEAF_SLOTS_AT;
 }
 
-/* bt_page.c: untrusted page bytes. A page that passes page_valid and whose cells decode cannot make bt trap. */
-bool page_valid(const uint8_t *page, uint8_t type, uint32_t tree_id, uint32_t level);
+/* bt_page.c: untrusted page bytes. If the page passes frame_valid and its cells decode, it can't make bt trap. */
 bool frame_valid(buf_frame *frame, uint8_t type, uint32_t tree_id, uint32_t level);
 bool leaf_cell(const uint8_t *page, uint32_t idx, struct fmt_leaf_cell *out);
 bool inner_cell(const uint8_t *page, uint32_t idx, struct fmt_inner_cell *out);
@@ -85,25 +83,26 @@ uint32_t cell_size(const uint8_t *page, uint32_t idx, bool inner);
 /* Free bytes once compacted, or UINT32_MAX when the cells overrun the page (corrupt). */
 uint32_t page_room(const uint8_t *page, bool inner);
 bool page_compact(uint8_t *page, bool inner);
-/* First slot whose key is >= key (or > key when after); n when none. False on a cell that does not decode. */
+/* The first slot whose key is >= key (or > key when after is set), n when there is none. False on a cell that does not
+ * decode. */
 bool leaf_find(const uint8_t *page, cn_slice key, bool after, uint32_t *slot, bool *equal);
-/* The entry whose range holds key: the last with key_i <= key, or < key when before. */
+/* The entry whose range holds key: the last with key_i <= key, or < key when before is set. */
 bool inner_find(const uint8_t *page, cn_slice key, bool before, uint32_t *entry);
-/* Inserts a cell at slot i; the caller checked page_room. */
+/* Inserts a cell at slot i. The caller has checked page_room. */
 uint32_t leaf_insert_sorted(uint8_t *page, uint32_t pos, const struct bt_update *items, uint32_t count, uint32_t room);
 void leaf_insert(uint8_t *page, uint32_t idx, cn_slice key, cn_slice val, bool lob);
 void inner_insert(uint8_t *page, uint32_t idx, const struct fmt_inner_cell *cell);
 void slot_remove(uint8_t *page, uint32_t idx, bool inner);
 void inner_set_child(uint8_t *page, uint32_t idx, fmt_pref child);
-/* Appends cell i of src to dst as raw bytes; the caller checked the room. */
+/* Appends cell i of src to dst as raw bytes. The caller has checked the room. */
 void cell_append(uint8_t *dst, const uint8_t *src, uint32_t idx, bool inner);
-/* Keeps the first n slots; their cells' space is reclaimed by the next compaction. */
+/* Keeps the first n slots. The space of the other cells is reclaimed by the next compaction. */
 void slots_truncate(uint8_t *page, uint32_t n, bool inner);
 void leaf_init(uint8_t *page);
 void inner_init(uint8_t *page, uint32_t level);
-/* The shortest prefix of high that is above low, into out; its length. */
+/* Writes the shortest prefix of high that is above low into out, and returns its length. */
 uint32_t separator(cn_slice low, cn_slice high, uint8_t *out);
-/* Packed leaves: block i's directory entry, and its first row's key columns as 8-byte big-endian words. */
+/* Packed leaves: block i's directory entry, and the key columns of its first row as 8-byte big-endian words. */
 bool packed_block(const uint8_t *page, uint32_t idx, uint32_t *off, uint32_t *n_rows, uint32_t *len);
 bool packed_first_key(const uint8_t *page, uint32_t idx, uint8_t key_cols, uint8_t *out, uint32_t *len);
 void key_of_columns(const uint64_t *cols, uint8_t key_cols, uint8_t *out);
@@ -120,7 +119,7 @@ struct bt_fix {
 };
 
 uint8_t page_type_at(const bt_tree *tree, uint32_t level);
-/* Never waits: false when not resident. A resident page that fails its checks is corrupt. */
+/* Never waits: resident is false when the page is not resident. A resident page that fails its checks is corrupt. */
 cn_status fix_resident(struct bt_fix *fix, fmt_pref pref, uint32_t level, enum buf_mode mode, buf_frame **out,
                        bool *resident);
 /* Holding nothing: reads the missing page, or in guard mode starts its read and returns CN_MISS. BT_RESTART when the
@@ -131,26 +130,20 @@ void cursor_set_miss(bt_cursor *cursor, buf_pool *pool, struct sm *map, const bt
 /* The tree's root reference and height, read under root_latch. */
 void tree_root(const bt_tree *tree, fmt_pref *root, uint32_t *height);
 
-/* bt_build.c: the static table of packed keyspaces, from 04-format.md's registry. */
-struct packed_form {
-    uint16_t keyspace;
-    bool has_value;
-    uint8_t summary_kind;   /* 0 none, 1 kinds 1-3 from the caller's row summaries, 4 signature */
-    uint8_t summary_column; /* for kind 4 */
-};
-const struct packed_form *packed_form_of(uint16_t keyspace);
+/* bt_build.c: the registry row of a keyspace with packed leaves, or nullptr. */
+const struct fmt_keyspace_info *packed_form_of(uint16_t keyspace);
 
 /* bt_write.c, shared with bt_meta.c and the maintenance steps. */
-uint32_t write_pages(uint32_t height, const struct sm *map);
 /* Unlinks the pages of a partial free plan from the leftmost page that keeps entries. */
 cn_status write_trim_left(buf_pool *pool, struct sm *map, struct sm_edit *edit, bt_tree *tree,
                           const struct bt_free_plan *plan);
-/* lob.c: the pages a database large value names, for release; false on a read failure (recorded when corrupt). */
+/* lob.c: the data and index pages of a large value. */
+uint64_t lob_all_pages(const struct fmt_lob *lob);
+/* lob.c: the pages that a database large value names, for release. False on a read failure (recorded when corrupt). */
 struct lob_tail {
     uint64_t new_len;
     uint32_t n_pages;
     uint64_t pages[96];
-    uint64_t gens[96];
 };
 cn_status lob_release_plan(buf_pool *pool, struct sm *map, const struct fmt_lob *lob, struct lob_tail *out);
 

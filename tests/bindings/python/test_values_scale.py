@@ -34,7 +34,8 @@ SCALARS = [
 LISTS = [[[1, 2], [], None]]
 MAPS = [[{"a": 1, "b": None}, {}, None]]
 
-# The result is read in another process: pyarrow reads the IPC file the parent wrote, and prints the column's values.
+# The result is read in another process: pyarrow reads the IPC file that the parent wrote and prints the values of the
+# column.
 CHILD = """
 import decimal, pickle, sys
 import pyarrow as pa
@@ -79,13 +80,11 @@ def test_map_key_of_64_mib():
     # CN_TEST(s_api_large_map_key)
     key = (ALPHABET * (KEY_BYTES // len(ALPHABET) + 1)).encode()[:KEY_BYTES]
     with cn.open(memory_limit=32 * MIB) as db, db.connect() as conn:
-        stmt = conn.prepare("CREATE (:K {m: $m})")
-        with stmt, stmt.bind_writer("m") as w:
-            w.begin_map().key_stream(io.BytesIO(key), chunk=MIB).scalar(1).end()
-            with stmt.execute() as result:
-                result.fetchall()
-        with conn.execute("MATCH (k:K) RETURN k.m AS m") as result, next(result) as batch:
-            with batch.reader(0, 0) as reader:
+        # A map is not a property value in openCypher: the map goes out and back as a parameter.
+        with conn.prepare("RETURN $m AS m") as stmt:
+            with stmt.bind_writer("m") as w:
+                w.begin_map().key_stream(io.BytesIO(key), chunk=MIB).scalar(1).end()
+            with stmt.execute() as result, next(result) as batch, batch.reader(0, 0) as reader:
                 events = iter(reader)
                 assert next(events)[0] == cn.MAP_BEGIN
                 event, large = next(events)
@@ -105,7 +104,7 @@ def test_pyarrow_reads_a_100_mib_string_column():
             expected = [batch.value(0, row, max_bytes=STRING_BYTES) for row in range(len(batch))]
         with conn.execute(query, {"s": big}) as result:
             result.arrow_large_values = cn.ARROW_HOST
-            # Each array goes back as soon as it is read: holding them all would pass the result's credit.
+            # Each array goes back as soon as it is read, because holding them all would exceed the result's credit.
             column = [v for batch in pa.RecordBatchReader.from_stream(result) for v in batch.column("s").to_pylist()]
     assert expected == ["x", big, "x"]
     assert column == expected

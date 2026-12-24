@@ -47,24 +47,17 @@ static plan_ref side(uint32_t n_rows, const uint32_t *rows, bool unbound)
 static plan_ref join_plan(plan_ref left, plan_ref right, uint8_t kind, uint8_t rule, plan_ref predicate)
 {
     const uint32_t tags[] = {INT_TAGS, INT_TAGS, INT_TAGS, INT_TAGS};
-    bool pairs = kind == PLAN_JOIN_INNER || kind == PLAN_JOIN_LEFT || kind == PLAN_JOIN_FULL;
-    bool marked = kind == PLAN_JOIN_MARK || kind == PLAN_JOIN_COUNT;
-    uint32_t n_out = pairs ? 4 : marked ? 3 : 2;
-    const uint32_t mark_tags[] = {INT_TAGS, INT_TAGS,
-                                  kind == PLAN_JOIN_MARK ? 1u << FMT_TAG_TRUE | 1u << FMT_TAG_FALSE : INT_TAGS};
-    const uint32_t *out_tags = marked ? mark_tags : tags;
     struct plan_join params = {.left_keys = exec_test_list(&fixture, 1, (plan_ref[]){exec_test_col(&fixture, 0)}),
                                .right_keys = exec_test_list(&fixture, 1, (plan_ref[]){exec_test_col(&fixture, 2)}),
                                .predicate = predicate,
-                               .mark_col = 2,
                                .missing_rule = rule};
-    plan_ref node = exec_test_node(&fixture, PLAN_OP_JOIN, left, &params, sizeof params, n_out, out_tags);
+    plan_ref node = exec_test_node(&fixture, PLAN_OP_JOIN, left, &params, sizeof params, 4, tags);
     struct plan_node *pinned = nullptr;
     CN_ASSERT(plan_node_child_add(&fixture.arena, node, right) == CN_OK);
     CN_ASSERT(plan_node_pin(&fixture.arena, node, &pinned) == CN_OK);
     pinned->join_kind = kind;
     plan_node_unpin(&fixture.arena, node);
-    plan_ref root = exec_test_result(&fixture, node, n_out, out_tags);
+    plan_ref root = exec_test_result(&fixture, node, 4, tags);
     if (rule == PLAN_UNBOUND_COMPATIBLE) {
         may_be_unbound(node);
         may_be_unbound(root);
@@ -97,13 +90,7 @@ static void kinds(int *failed)
     char want[512];
     snprintf(want, sizeof want, "%s1,10,-,-;-,14,-,-;", pairs);
     CN_CHECK(rows_are(kind_plan(PLAN_JOIN_LEFT, 0), want));
-    snprintf(want, sizeof want, "%s1,10,-,-;-,14,-,-;-,-,3,22;-,-,-,25;", pairs);
-    CN_CHECK(rows_are(kind_plan(PLAN_JOIN_FULL, 0), want));
-    CN_CHECK(rows_are(kind_plan(PLAN_JOIN_SEMI, 0), "2,11;2,12;4,13;"));
-    CN_CHECK(rows_are(kind_plan(PLAN_JOIN_ANTI, 0), "1,10;-,14;"));
-    CN_CHECK(rows_are(kind_plan(PLAN_JOIN_MARK, 0), "1,10,f;2,11,t;2,12,t;4,13,t;-,14,f;"));
-    CN_CHECK(rows_are(kind_plan(PLAN_JOIN_COUNT, 0), "1,10,0;2,11,2;2,12,2;4,13,2;-,14,0;"));
-    /* The predicate keeps right ids above 21: left row 11 and 12 lose their pairs and come out unmatched. */
+    /* The predicate keeps right ids above 21: left rows 11 and 12 lose their pairs and come out unmatched. */
     plan_ref above = exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_GT, 0, 0, 2, exec_test_col(&fixture, 3),
                                     exec_test_int(&fixture, 21));
     CN_CHECK(rows_are(kind_plan(PLAN_JOIN_LEFT, above), "4,13,4,23;4,13,4,24;1,10,-,-;2,11,-,-;2,12,-,-;-,14,-,-;"));
@@ -116,23 +103,13 @@ static void unbound(int *failed)
     const uint32_t right[] = {1, 20, 3, 21, UNBOUND_KEY, 22};
     plan_ref root = join_plan(side(3, left, true), side(3, right, true), PLAN_JOIN_INNER, PLAN_UNBOUND_COMPATIBLE, 0);
     CN_CHECK(rows_are(root, "1,10,1,20;1,10,?28,22;2,11,?28,22;?28,12,1,20;?28,12,3,21;?28,12,?28,22;"));
-    root = join_plan(side(3, left, true), side(3, right, true), PLAN_JOIN_FULL, PLAN_UNBOUND_COMPATIBLE, 0);
+    root = join_plan(side(3, left, true), side(3, right, true), PLAN_JOIN_LEFT, PLAN_UNBOUND_COMPATIBLE, 0);
     CN_CHECK(rows_are(root, "1,10,1,20;1,10,?28,22;2,11,?28,22;?28,12,1,20;?28,12,3,21;?28,12,?28,22;"));
     /* A bound left row whose only match is a right row with an unbound key comes out once, matched (neon 1). */
     const uint32_t one[] = {1, 10};
     const uint32_t others[] = {3, 21, UNBOUND_KEY, 22};
-    const struct {
-        uint8_t kind;
-        const char *want;
-    } cases[] = {{PLAN_JOIN_LEFT, "1,10,?28,22;"},
-                 {PLAN_JOIN_FULL, "1,10,?28,22;-,-,3,21;"},
-                 {PLAN_JOIN_SEMI, "1,10;"},
-                 {PLAN_JOIN_ANTI, ""},
-                 {PLAN_JOIN_MARK, "1,10,t;"}};
-    for (uint32_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
-        CN_CHECK(
-            rows_are(join_plan(side(1, one, true), side(2, others, true), cases[i].kind, PLAN_UNBOUND_COMPATIBLE, 0),
-                     cases[i].want));
+    CN_CHECK(rows_are(join_plan(side(1, one, true), side(2, others, true), PLAN_JOIN_LEFT, PLAN_UNBOUND_COMPATIBLE, 0),
+                      "1,10,?28,22;"));
 }
 
 /* A group of equal right keys larger than a batch is spilled and replayed for each left row. */
@@ -147,11 +124,9 @@ static void long_group(int *failed)
     }
     const uint32_t left[] = {7, 1, 7, 2, 8, 3};
     plan_ref right = exec_test_values(&fixture, N, 2, cells, tags);
-    plan_ref root = join_plan(side(3, left, false), right, PLAN_JOIN_COUNT, PLAN_NULL_NEVER_EQUAL, 0);
-    CN_CHECK(rows_are(root, "7,1,3000;7,2,3000;8,3,0;"));
     static char text[2 * N * 16];
     uint32_t batches = 0;
-    root = join_plan(side(3, left, false), right, PLAN_JOIN_INNER, PLAN_NULL_NEVER_EQUAL, 0);
+    plan_ref root = join_plan(side(3, left, false), right, PLAN_JOIN_INNER, PLAN_NULL_NEVER_EQUAL, 0);
     CN_CHECK(exec_test_rows(&fixture, root, 40, text, sizeof text, &batches) == CN_OK);
     uint32_t rows = 0;
     for (const char *at = text; *at != 0; at++) rows += *at == ';';
@@ -176,7 +151,7 @@ CN_TEST(u_exec_join_ops)
     CN_CHECK(ok);
 }
 
-/* Under PLAN_MISSING_UNBOUND the padded side of a LEFT or FULL join reads as unbound. */
+/* Under PLAN_MISSING_UNBOUND the padded side of a LEFT join reads as unbound. */
 static void padding_body(void *, uint32_t, int *failed)
 {
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
@@ -186,8 +161,6 @@ static void padding_body(void *, uint32_t, int *failed)
     const uint32_t right[] = {1, 20, 3, 21};
     CN_CHECK(rows_are(join_plan(side(2, left, true), side(2, right, true), PLAN_JOIN_LEFT, PLAN_UNBOUND_COMPATIBLE, 0),
                       "1,10,1,20;2,11,?28,?28;"));
-    CN_CHECK(rows_are(join_plan(side(2, left, true), side(2, right, true), PLAN_JOIN_FULL, PLAN_UNBOUND_COMPATIBLE, 0),
-                      "1,10,1,20;2,11,?28,?28;?28,?28,3,21;"));
     CN_CHECK(exec_test_close(&fixture));
 }
 
@@ -199,7 +172,7 @@ CN_TEST(u_exec_join_unbound_padding)
     CN_CHECK(ok);
 }
 
-/* SPARQL pairs: two shared variables taking 1, 2 or unbound, with duplicates, checked against the nested loop. */
+/* SPARQL pairs: two shared variables that take 1, 2 or unbound, with duplicates, checked against the nested loop. */
 enum : uint32_t { PAIR_LEFT = 12, PAIR_RIGHT = 10, PAIR_TEXT = 8192 };
 static const uint32_t pair_values[] = {1, 2, UNBOUND_KEY};
 
@@ -240,19 +213,15 @@ static int text_cell(char *out, size_t cap, uint32_t value, const char *sep)
     return snprintf(out, cap, "%u%s", value, sep);
 }
 
-static void text_row(char *out, size_t cap, size_t *len, const struct pair_row *left, const struct pair_row *right,
-                     const char *tail)
+static void text_row(char *out, size_t cap, size_t *len, const struct pair_row *left, const struct pair_row *right)
 {
     const struct pair_row *sides[2] = {left, right};
     for (uint32_t side_i = 0; side_i < 2; side_i++) {
-        if (sides[side_i] == nullptr) continue;
         const struct pair_row *row = sides[side_i];
-        bool last = tail == nullptr && (side_i == 1 || right == nullptr);
         *len += (size_t)text_cell(out + *len, cap - *len, row->k1, ",");
         *len += (size_t)text_cell(out + *len, cap - *len, row->k2, ",");
-        *len += (size_t)text_cell(out + *len, cap - *len, row->id, last ? ";" : ",");
+        *len += (size_t)text_cell(out + *len, cap - *len, row->id, side_i == 1 ? ";" : ",");
     }
-    if (tail != nullptr) *len += (size_t)snprintf(out + *len, cap - *len, "%s;", tail);
 }
 
 static bool compatible(const struct pair_row *left, const struct pair_row *right)
@@ -261,11 +230,10 @@ static bool compatible(const struct pair_row *left, const struct pair_row *right
            (left->k2 == UNBOUND_KEY || right->k2 == UNBOUND_KEY || left->k2 == right->k2);
 }
 
-/* The nested-loop answer of kind, rows as exec_test_text writes them. */
+/* The nested-loop answer of kind, with the rows as exec_test_text writes them. */
 static void pair_oracle(uint8_t kind, const struct pair_row *left, const struct pair_row *right, char *out, size_t cap)
 {
     static const struct pair_row none = {NULL_KEY, NULL_KEY, NULL_KEY};
-    bool right_matched[PAIR_RIGHT] = {0};
     size_t len = 0;
     out[0] = 0;
     for (uint32_t i = 0; i < PAIR_LEFT; i++) {
@@ -273,23 +241,10 @@ static void pair_oracle(uint8_t kind, const struct pair_row *left, const struct 
         for (uint32_t j = 0; j < PAIR_RIGHT; j++) {
             if (!compatible(&left[i], &right[j])) continue;
             count++;
-            right_matched[j] = true;
-            if (kind == PLAN_JOIN_INNER || kind == PLAN_JOIN_LEFT || kind == PLAN_JOIN_FULL)
-                text_row(out, cap, &len, &left[i], &right[j], nullptr);
+            text_row(out, cap, &len, &left[i], &right[j]);
         }
-        char tail[24];
-        snprintf(tail, sizeof tail, kind == PLAN_JOIN_COUNT ? "%u" : "%c",
-                 kind == PLAN_JOIN_COUNT ? count : (count ? 't' : 'f'));
-        if ((kind == PLAN_JOIN_LEFT || kind == PLAN_JOIN_FULL) && count == 0)
-            text_row(out, cap, &len, &left[i], &none, nullptr);
-        if ((kind == PLAN_JOIN_SEMI && count > 0) || (kind == PLAN_JOIN_ANTI && count == 0)) {
-            text_row(out, cap, &len, &left[i], nullptr, nullptr);
-        }
-        if (kind == PLAN_JOIN_MARK || kind == PLAN_JOIN_COUNT) text_row(out, cap, &len, &left[i], nullptr, tail);
+        if (kind == PLAN_JOIN_LEFT && count == 0) text_row(out, cap, &len, &left[i], &none);
     }
-    if (kind == PLAN_JOIN_FULL)
-        for (uint32_t j = 0; j < PAIR_RIGHT; j++)
-            if (!right_matched[j]) text_row(out, cap, &len, &none, &right[j], nullptr);
 }
 
 static int line_order(const void *one, const void *two)
@@ -297,7 +252,7 @@ static int line_order(const void *one, const void *two)
     return strcmp(*(char *const *)one, *(char *const *)two);
 }
 
-/* Sorts the ';'-ended rows of text in place, so two answers compare as bags. */
+/* Sorts the ';'-ended rows of text in place, so that two answers compare as bags. */
 static void bag(char *text)
 {
     static char *lines[PAIR_TEXT / 4];
@@ -324,30 +279,21 @@ static void sparql_pairs_body(void *, uint32_t, int *failed)
     qsort(left, PAIR_LEFT, sizeof left[0], pair_order);
     qsort(right, PAIR_RIGHT, sizeof right[0], pair_order);
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
-    static const uint8_t kinds_all[] = {PLAN_JOIN_INNER, PLAN_JOIN_LEFT, PLAN_JOIN_FULL, PLAN_JOIN_SEMI,
-                                        PLAN_JOIN_ANTI,  PLAN_JOIN_MARK, PLAN_JOIN_COUNT};
-    for (uint32_t k = 0; k < sizeof kinds_all; k++) {
-        uint8_t kind = kinds_all[k];
-        bool pairs = kind == PLAN_JOIN_INNER || kind == PLAN_JOIN_LEFT || kind == PLAN_JOIN_FULL;
-        bool marked = kind == PLAN_JOIN_MARK || kind == PLAN_JOIN_COUNT;
-        uint32_t n_out = pairs ? 6 : marked ? 4 : 3;
-        const uint32_t out_tags[] = {
-            INT_TAGS, INT_TAGS, INT_TAGS, kind == PLAN_JOIN_MARK ? 1u << FMT_TAG_TRUE | 1u << FMT_TAG_FALSE : INT_TAGS,
-            INT_TAGS, INT_TAGS};
+    for (uint8_t kind = PLAN_JOIN_INNER; kind <= PLAN_JOIN_LEFT; kind++) {
+        const uint32_t out_tags[] = {INT_TAGS, INT_TAGS, INT_TAGS, INT_TAGS, INT_TAGS, INT_TAGS};
         const plan_ref left_keys[] = {exec_test_col(&fixture, 0), exec_test_col(&fixture, 1)};
         const plan_ref right_keys[] = {exec_test_col(&fixture, 3), exec_test_col(&fixture, 4)};
         struct plan_join params = {.left_keys = exec_test_list(&fixture, 2, left_keys),
                                    .right_keys = exec_test_list(&fixture, 2, right_keys),
-                                   .mark_col = 3,
                                    .missing_rule = PLAN_UNBOUND_COMPATIBLE};
         plan_ref node =
-            exec_test_node(&fixture, PLAN_OP_JOIN, pair_side(left, PAIR_LEFT), &params, sizeof params, n_out, out_tags);
+            exec_test_node(&fixture, PLAN_OP_JOIN, pair_side(left, PAIR_LEFT), &params, sizeof params, 6, out_tags);
         struct plan_node *pinned = nullptr;
         CN_CHECK(plan_node_child_add(&fixture.arena, node, pair_side(right, PAIR_RIGHT)) == CN_OK);
         CN_CHECK(plan_node_pin(&fixture.arena, node, &pinned) == CN_OK);
         pinned->join_kind = kind;
         plan_node_unpin(&fixture.arena, node);
-        plan_ref root = exec_test_result(&fixture, node, n_out, out_tags);
+        plan_ref root = exec_test_result(&fixture, node, 6, out_tags);
         may_be_unbound(node);
         may_be_unbound(root);
         static char got[PAIR_TEXT];
@@ -394,8 +340,7 @@ static cn_status probe_push(exec_op *, struct exec_batch *)
     return CN_ERR_INTERNAL;
 }
 
-static const exec_vtab probe_vtab = {probe_open,   probe_push,     probe_finish, exec_no_park,
-                                     exec_no_park, exec_no_shrink, exec_no_close};
+static const exec_vtab probe_vtab = {probe_open, probe_push, probe_finish, exec_no_park, exec_no_park, exec_no_close};
 
 /* While a sub-plan runs, its caller's stage holds nothing but the join's state slab: three filters and the join's
  * batches are parked. */
@@ -427,7 +372,7 @@ static void subplan_park_body(void *, uint32_t, int *failed)
     struct plan_filter keep = {.predicate = exec_test_const(&fixture, &(val_ref){.tag = FMT_TAG_TRUE})};
     for (uint32_t i = 0; i < 3; i++) node = exec_test_node(&fixture, PLAN_OP_FILTER, node, &keep, sizeof keep, 3, tags);
     CN_CHECK(rows_are(exec_test_result(&fixture, node, 3, tags), "1,1,5;"));
-    /* The caller frame's control slab and the join's state slab. */
+    /* The control slab of the caller frame and the state slab of the join. */
     if (probe_slabs > alone + 2) printf("  alone %u, under a join %u\n", alone, probe_slabs);
     CN_CHECK(probe_slabs <= alone + 2);
     CN_CHECK(exec_test_close(&fixture));
@@ -441,7 +386,8 @@ CN_TEST(u_exec_subplan_park)
     CN_CHECK(ok);
 }
 
-/* A join parked after every result batch, mid-merge and mid-group, gives back its batches and the same rows. */
+/* A join parked after every result batch, mid-merge and mid-group, gives back its batches and still gives the same
+ * rows. */
 static void join_park_body(void *, uint32_t, int *failed)
 {
     enum : uint32_t { N = 3000 };

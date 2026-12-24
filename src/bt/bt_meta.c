@@ -1,5 +1,5 @@
-/* The meta-tree rows of the space map: KS_FREED, KS_STAGED and KS_OWNER, and the steps that release, reclaim and
- * retire them, each change of a row and of its bits inside one edit. */
+/* The meta-tree rows of the space map, KS_FREED, KS_STAGED and KS_OWNER, and the steps that release, reclaim and retire
+ * them. Each change of a row and of its bits is inside one edit. */
 #include "bt_internal.h"
 
 enum : uint32_t {
@@ -9,8 +9,6 @@ enum : uint32_t {
     ROW_KEY = 18,
     STAGED_KEY = 26,
     FREED_VAL_MAX = 64,
-    /* Rows one edit of a retirement or reclaim step changes. */
-    EDIT_ROWS = 16,
 };
 
 static void put_be(uint8_t *ptr, uint64_t val, uint32_t n)
@@ -33,7 +31,7 @@ static cn_slice row_key(uint8_t *buf, uint32_t tag, uint64_t lhs, uint64_t rhs, 
     return (cn_slice){buf, 2 + 8 * n_parts};
 }
 
-/* KS_STAGED: owner, build, first page; n_parts 1 or 2 give the owner or (owner, build) prefix. */
+/* KS_STAGED: owner, build, first page. n_parts of 1 or 2 gives the owner or (owner, build) prefix. */
 static cn_slice staged_key(uint8_t *buf, uint64_t owner, uint64_t build, uint64_t first, uint32_t n_parts)
 {
     put_be(buf, KS_STAGED, 2);
@@ -61,7 +59,7 @@ uint64_t bt_meta_freed_pages(const struct bt_meta *meta)
     return atomic_load_explicit(&meta->freed_pages, memory_order_relaxed);
 }
 
-/* A delete, a flush round and the next: what one row change of a step may take. */
+/* A delete, a flush round and the next one: what one row change of a step may take. */
 static uint32_t step_pages(const struct bt_meta *meta, const struct sm *map, uint32_t ops)
 {
     return (ops + 2) * bt_op_pages(&meta->tree, map);
@@ -71,7 +69,7 @@ cn_status bt_meta_flush_frees(struct bt_meta *meta, struct sm *map, struct sm_ed
 {
     struct fmt_freed_row row;
     uint8_t key[ROW_KEY], val[FREED_VAL_MAX];
-    // Each insert may copy meta pages, whose frees join the buffer; a page is copied once per epoch, so this ends.
+    // Each insert may copy meta pages, whose frees join the buffer. A page is copied once per epoch, so this ends.
     while (sm_pending_take(edit, &row, 1) == 1) {
         uint64_t epoch = buf_epoch(map->pool, map->slot);
         uint64_t seq = atomic_fetch_add_explicit(&meta->seq, 1, memory_order_relaxed);
@@ -86,18 +84,30 @@ cn_status bt_meta_flush_frees(struct bt_meta *meta, struct sm *map, struct sm_ed
     return CN_OK;
 }
 
-/* Inside an edit: flushes once more than SM_PENDING_FLUSH_AT frees wait, before the next operation. */
+/* Inside an edit: flushes before the next operation once more than SM_PENDING_FLUSH_AT frees wait. */
 static cn_status flush_if_full(struct bt_meta *meta, struct sm *map, struct sm_edit *edit)
 {
     return sm_pending_count(edit) > SM_PENDING_FLUSH_AT ? bt_meta_flush_frees(meta, map, edit) : CN_OK;
 }
 
-/* A row's delete and the merge of the leaf it may leave underfull, two operations of the edit: emptied leaves left in
- * place would make every later seek across them walk each one. */
+/* Deletes a row and merges the leaf it may leave underfull, two operations of the edit. If emptied leaves were left in
+ * place, every later seek across them would walk each one. */
 static cn_status row_del(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, cn_slice key)
 {
     cn_status status = bt_del(map->pool, map, edit, &meta->tree, key, nullptr);
     return status == CN_OK ? bt_rebalance(map->pool, map, edit, &meta->tree, key) : status;
+}
+
+/* Inside an edit: deletes the rows of n keys of len bytes each. */
+static cn_status rows_del(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, const uint8_t *keys, uint32_t len,
+                          uint32_t n)
+{
+    cn_status status = CN_OK;
+    for (uint32_t i = 0; i < n && status == CN_OK; i++) {
+        status = flush_if_full(meta, map, edit);
+        if (status == CN_OK) status = row_del(meta, map, edit, (cn_slice){keys + (uint64_t)i * len, len});
+    }
+    return status;
 }
 
 static cn_status edit_open(struct sm *map, struct sm_edit *edit, uint32_t pages, enum sm_class cls,
@@ -105,6 +115,8 @@ static cn_status edit_open(struct sm *map, struct sm_edit *edit, uint32_t pages,
 {
     memset(edit, 0, sizeof *edit);
     CN_TRY(sch_edit_begin(map->sch, map->gate, wait));
+    // A page check that froze its view before this edit sees that pages have moved since.
+    if (cls == SM_RELEASE) sm_release_gen_advance(map);
     cn_status status = sm_reserve_pages(map, edit, pages, cls);
     if (status != CN_OK) sch_edit_end(map->sch, map->gate);
     return status;
@@ -125,18 +137,20 @@ cn_status bt_meta_stage_run(struct bt_meta *meta, struct sm *map, struct sm_edit
     *first_page = 0;
     CN_TRY(edit_open(map, edit, step_pages(meta, map, 1), cls, wait));
     uint64_t first = 0;
-    cn_status status = sm_claim_run(map, edit, n_pages, &first);
-    if (status == CN_OK) {
+    // A refused claim leaves the map whole, so its copies are recorded as frees and writes go on.
+    const cn_status claimed = sm_claim_run(map, edit, n_pages, &first);
+    cn_status status = CN_OK;
+    if (claimed == CN_OK) {
         uint8_t key[STAGED_KEY], val[8];
         base_put_le64(val, n_pages);
         status = bt_put(map->pool, map, edit, &meta->tree, staged_key(key, owner, build, first, 3), (cn_slice){val, 8},
                         BT_PUT_UPSERT, nullptr);
+        // The row and the bits change in one edit, so a checkpoint captures both or neither.
+        if (status == CN_OK) sm_claim_commit(map, edit);
     }
-    // The row and the bits in one edit: a checkpoint captures both or neither.
-    if (status == CN_OK) sm_claim_commit(map, edit);
     status = edit_close(meta, map, edit, status);
-    if (status == CN_OK) *first_page = first;
-    return status;
+    if (status == CN_OK && claimed == CN_OK) *first_page = first;
+    return status == CN_OK ? claimed : status;
 }
 
 struct rows {
@@ -207,16 +221,11 @@ cn_status bt_meta_retire_step(struct bt_meta *meta, struct sm *map, struct sm_ed
     struct rows rows;
     uint8_t prefix[STAGED_KEY];
     *done = false;
-    max_rows = max_rows < EDIT_ROWS ? max_rows : EDIT_ROWS;
+    max_rows = max_rows < BT_EDIT_ROWS ? max_rows : BT_EDIT_ROWS;
     CN_TRY(rows_read(meta, map, staged_key(prefix, owner, 0, 0, 1), max_rows, &rows));
     CN_TRY(edit_open(map, edit, step_pages(meta, map, 2 * (rows.n + 1)), SM_RELEASE, wait));
-    cn_status status = CN_OK;
     // Rows only: the tree or entry that the publication linked owns the pages.
-    for (uint32_t i = 0; i < rows.n && status == CN_OK; i++) {
-        status = flush_if_full(meta, map, edit);
-        if (status == CN_OK)
-            status = row_del(meta, map, edit, (cn_slice){rows.keys[i], STAGED_KEY});
-    }
+    cn_status status = rows_del(meta, map, edit, rows.keys[0], STAGED_KEY, rows.n);
     if (status == CN_OK && rows.n < max_rows) {
         status = row_del(meta, map, edit, row_key(prefix, KS_OWNER, owner, 0, 1));
         *done = status == CN_OK || status == CN_EOF;
@@ -225,8 +234,16 @@ cn_status bt_meta_retire_step(struct bt_meta *meta, struct sm *map, struct sm_ed
     return edit_close(meta, map, edit, status);
 }
 
-/* One staged or freed run: its frames go, then its row and its bits change in one edit. CN_BUSY when a frame of it
- * is pinned or in I/O; the run waits for the next step. */
+cn_status bt_meta_rows_delete(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, const uint8_t *keys,
+                              uint32_t len, uint32_t n, struct sch_wait_desc *wait)
+{
+    CN_ASSERT(n <= BT_EDIT_ROWS);
+    CN_TRY(edit_open(map, edit, step_pages(meta, map, 2 * n), SM_MAINTENANCE, wait));
+    return edit_close(meta, map, edit, rows_del(meta, map, edit, keys, len, n));
+}
+
+/* One run of a staged or freed: its frames go, then its row and bits are changed in one edit; CN_ERR_BUSY if a frame of
+ * it is pinned or in I/O. */
 static cn_status run_release(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, cn_slice key, uint64_t first,
                              uint64_t n, struct sch_wait_desc *wait)
 {
@@ -250,9 +267,12 @@ static cn_status reclaim_rows(struct bt_meta *meta, struct sm *map, struct sm_ed
     if (rows.n == 0) *done = true;
     for (uint32_t i = 0; i < rows.n; i++) {
         uint64_t first = get_be(rows.keys[i] + 18, 8);
-        cn_status status =
-            run_release(meta, map, edit, (cn_slice){rows.keys[i], STAGED_KEY}, first, rows.vals[i], wait);
-        if (status != CN_OK && status != CN_ERR_BUSY) return status;
+        // Callers loop until the owner is empty, and a lone worker ends a write in flight only by waiting for it.
+        cn_status status;
+        while ((status = run_release(meta, map, edit, (cn_slice){rows.keys[i], STAGED_KEY}, first, rows.vals[i],
+                                     wait)) == CN_ERR_BUSY)
+            buf_pages_detach_wait(map->pool, map->slot, first, rows.vals[i]);
+        CN_TRY(status);
     }
     return CN_OK;
 }
@@ -269,6 +289,50 @@ cn_status bt_meta_reclaim_build_step(struct bt_meta *meta, struct sm *map, struc
 {
     uint8_t prefix[STAGED_KEY];
     return reclaim_rows(meta, map, edit, staged_key(prefix, owner, build, 0, 2), max_runs, wait, done);
+}
+
+void bt_meta_reclaim_all(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t owner)
+{
+    for (bool done = false; !done;)
+        if (bt_meta_reclaim_step(meta, map, edit, owner, BT_STEP_ROWS, nullptr, &done) != CN_OK) return;
+}
+
+/* The smallest owner that has a row of the tag, UINT64_MAX if none. */
+static cn_status first_owner(struct bt_meta *meta, struct sm *map, uint32_t tag, uint64_t *owner)
+{
+    bt_cursor cursor;
+    uint8_t prefix[ROW_KEY];
+    *owner = UINT64_MAX;
+    cn_status status = bt_seek(&cursor, map->pool, map, &meta->tree, row_key(prefix, tag, 0, 0, 0), BT_GE);
+    cn_slice key, val;
+    bool lob = false;
+    if (status == CN_OK) status = bt_entry(&cursor, &key, &val, &lob);
+    if (status == CN_OK && key.len >= 2 && get_be(key.ptr, 2) == tag) {
+        if (key.len == (tag == KS_STAGED ? STAGED_KEY : ROW_KEY - 8)) {
+            *owner = get_be(key.ptr + 2, 8);
+        } else {
+            sm_corruption_seen(map, 0);
+            status = CN_ERR_CORRUPT_PAGE;
+        }
+    }
+    bt_cursor_close(&cursor);
+    return status == CN_EOF ? CN_OK : status;
+}
+
+cn_status bt_meta_sweep_step(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t floor, uint64_t end,
+                             struct sch_wait_desc *wait, bool *done)
+{
+    uint64_t staged = 0, published = 0;
+    bool gone = false;
+    *done = false;
+    CN_TRY(first_owner(meta, map, KS_STAGED, &staged));
+    CN_TRY(first_owner(meta, map, KS_OWNER, &published));
+    // An owner before the first published one is unpublished, and below the floor nobody can publish it any more.
+    if (staged < floor && staged < published)
+        return bt_meta_reclaim_step(meta, map, edit, staged, BT_STEP_ROWS, wait, &gone);
+    if (published < end) return bt_meta_retire_step(meta, map, edit, published, BT_STEP_ROWS, wait, &gone);
+    *done = true;
+    return CN_OK;
 }
 
 struct freed {
@@ -294,7 +358,7 @@ static cn_status freed_read(struct bt_meta *meta, struct sm *map, cn_slice from,
     base_cursor src = {val.ptr, val.ptr + val.len};
     out->valid = key.len == ROW_KEY && !lob && fmt_freed_row_decode(&src, &out->row) && src.p == src.end;
     memcpy(out->key, key.ptr, key.len < ROW_KEY ? key.len : ROW_KEY);
-    // A first write generation of 0 or past the row's epoch would release pages a view still reaches.
+    // A first write generation of 0 or past the row's epoch would release pages that a view still reaches.
     uint64_t epoch = get_be(out->key + 2, 8);
     if (out->valid && (out->row.write_gen == 0 || out->row.write_gen > epoch)) out->valid = false;
     if (!out->valid) sm_corruption_seen(map, 0);
@@ -316,13 +380,13 @@ static bool view_holds(const uint64_t *views, uint32_t n, uint64_t write_gen, ui
     return low < n && views[low] < epoch;
 }
 
-/* A freed large value is released from its end, at most 64 data pages and the index pages they empty per step; the
- * row is shortened, or deleted with the root. Each page's SM_LEAF is pinned as the target in turn. */
+/* A freed large value is released from its end, at most 64 data pages and the index pages they empty per step. The row
+ * is shortened, or deleted with the root. Each page's SM_LEAF is pinned as the target in turn. */
 static cn_status lob_release(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, const struct freed *frd,
                              struct sch_wait_desc *wait, bool *gone)
 {
     struct lob_tail tail;
-    // A read failure leaves the value allocated until a later step reads it; nothing halts.
+    // A read failure leaves the value allocated until a later step reads it. Nothing halts.
     if (lob_release_plan(map->pool, map, &frd->row.lob, &tail) != CN_OK) return CN_ERR_BUSY;
     sm_release_gen_advance(map);
     uint32_t leaves = 1;
@@ -383,7 +447,7 @@ cn_status bt_meta_release_from(struct bt_meta *meta, struct sm *map, struct sm_e
         pos = (cn_slice){from, ROW_KEY};
         after = true;
         uint64_t epoch = get_be(frd.key + 2, 8);
-        // Rows are in epoch order: the first one that a root slot can still reach ends the pass.
+        // Rows are in epoch order, so the first one that a root slot can still reach ends the pass.
         if (epoch > durable_epoch) break;
         // The next step starts after the rows this one looked at, so held rows in front never stall the ones behind.
         memcpy(at->key, from, ROW_KEY);
@@ -396,23 +460,15 @@ cn_status bt_meta_release_from(struct bt_meta *meta, struct sm *map, struct sm_e
         } else {
             bool gone = false;
             status = lob_release(meta, map, edit, &frd, wait, &gone);
-            // A large value shortened by one step goes on at the next one.
+            // A large value shortened by one step continues at the next one.
             if (status == CN_OK && !gone) {
                 at->set = at->again = true;
                 return CN_OK;
             }
         }
         if (status == CN_WAIT) *at = start;
-        // A busy run is skipped and retried at the next pass; later rows go on.
+        // A busy run is skipped and retried at the next pass, and later rows go on.
         if (status != CN_OK && status != CN_ERR_BUSY) return status;
     }
     return CN_OK;
-}
-
-cn_status bt_meta_release_step(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t durable_epoch,
-                               const uint64_t *view_epochs, uint32_t n_views, uint32_t max_runs,
-                               struct sch_wait_desc *wait)
-{
-    struct bt_release_pos at = {0};
-    return bt_meta_release_from(meta, map, edit, durable_epoch, view_epochs, n_views, max_runs, &at, wait);
 }

@@ -61,7 +61,19 @@ struct rx_range {
     uint32_t lo, hi;
 };
 
-enum rx_cls : uint8_t { RXC_RANGES = 1, RXC_CAT, RXC_SCRIPT, RXC_BLOCK, RXC_AND, RXC_OR, RXC_NOT, RXC_SPACE, RXC_ALPHABETIC, RXC_LOWERCASE, RXC_UPPERCASE };
+enum rx_cls : uint8_t {
+    RXC_RANGES = 1,
+    RXC_CAT,
+    RXC_SCRIPT,
+    RXC_BLOCK,
+    RXC_AND,
+    RXC_OR,
+    RXC_NOT,
+    RXC_SPACE,
+    RXC_ALPHABETIC,
+    RXC_LOWERCASE,
+    RXC_UPPERCASE
+};
 struct rx_cls_op {
     uint8_t kind;
     uint8_t pad[3];
@@ -75,7 +87,6 @@ struct rx_mem {
     uint32_t used;
 };
 void rx_mem_open(struct rx_mem *mem, struct run_ctx *run);
-void rx_mem_close(struct rx_mem *mem);
 
 struct rx_vec {
     struct rx_mem *mem;
@@ -103,24 +114,25 @@ struct exec_regex {
     uint64_t steps;
     uint64_t from;
     uint64_t mark;
-    uint64_t caps_mark;
     bool backtrack;
     uint8_t dialect;
     struct rx_vec caps;
 };
 
-cn_status exec_regex_compile_in(struct exec_ctx *ctx, uint8_t dialect, const struct fn_text *pattern, const struct fn_text *flags, struct exec_regex *rx, bool quiet);
-cn_status exec_regex_compile(struct exec_ctx *ctx, uint8_t dialect, const struct fn_text *pattern,
-                             const struct fn_text *flags, struct exec_regex *rx);
+/* rx is zeroed, or has its slab in mem already. */
+cn_status exec_regex_compile_in(struct exec_ctx *ctx, uint8_t dialect, const struct fn_text *pattern,
+                                const struct fn_text *flags, struct exec_regex *rx, bool quiet);
 cn_status exec_regex_find(struct exec_regex *rx, const struct fn_text *subject, uint64_t from, uint8_t mode,
                           bool groups, bool *found);
 cn_status exec_regex_group(struct exec_regex *rx, uint32_t group, uint64_t *start, uint64_t *end, bool *set);
 void exec_regex_close(struct exec_regex *rx);
 
+/* Both keep the programs of the statement's last patterns, so a pattern that no row changes is compiled once. */
 cn_status exec_regex_test(struct exec_ctx *ctx, uint8_t dialect, const struct fn_text *pattern,
-                          const struct fn_text *flags, const struct fn_text *subject, uint8_t mode, bool quiet, bool *found);
+                          const struct fn_text *flags, const struct fn_text *subject, uint8_t mode, bool quiet,
+                          bool *found);
 cn_status exec_regex_replace(struct exec_ctx *ctx, const struct fn_text *pattern, const struct fn_text *flags,
-                             const struct fn_text *subject, const struct fn_text *replacement, struct fn_out *result, bool quiet,
-                             bool *failed);
+                             const struct fn_text *subject, const struct fn_text *replacement, struct fn_out *result,
+                             bool quiet, bool *failed);
 
 #endif

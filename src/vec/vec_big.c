@@ -39,12 +39,6 @@ uint32_t vec_big_from_acc(const int64_t limb[VEC_LIMBS], uint32_t out[VEC_ACC_DI
     return vec_big_trim(out, VEC_ACC_DIGITS);
 }
 
-uint32_t vec_big_from_u128(unsigned __int128 value, uint32_t out[4])
-{
-    for (uint32_t i = 0; i < 4; i++) out[i] = (uint32_t)(value >> (32 * i));
-    return vec_big_trim(out, 4);
-}
-
 unsigned __int128 vec_big_to_u128(const uint32_t *lhs, uint32_t n)
 {
     CN_ASSERT(n <= 4);
@@ -164,7 +158,6 @@ static uint32_t divmod_core(uint32_t *num, uint32_t *num_len, uint32_t *den, uin
         int64_t part = (int64_t)num[j + den_n] - borrow;
         num[j + den_n] = (uint32_t)part;
         quot[j] = (uint32_t)qhat;
-        // cppcheck-suppress knownConditionTrueFalse ; den_n >= 2 here, so the loop above runs
         if (part < 0) {
             quot[j]--;
             uint64_t carry = 0;
@@ -187,7 +180,7 @@ static uint32_t divmod_core(uint32_t *num, uint32_t *num_len, uint32_t *den, uin
 uint32_t vec_big_divmod(uint32_t *num, uint32_t *num_len, uint32_t *den, uint32_t den_n, uint32_t *quot)
 {
     CN_ASSERT(den_n > 0 && den[den_n - 1] != 0);
-    // Zero low digits of den divide out: the quotient is unchanged and num's low digits stay in the remainder.
+    // The zero low digits of den divide out: the quotient is unchanged and the low digits of num stay in the remainder.
     uint32_t low = 0;
     while (den[low] == 0) low++;
     if (*num_len <= low) return 0;

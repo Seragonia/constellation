@@ -1,4 +1,5 @@
-/* The log run's reservations and the batch writer: blocks sealed in order, two group buffers, one durability check per batch. */
+/* The reservations of the log run, and the batch writer: blocks are sealed in order, with two group buffers and one
+ * durability check per batch. */
 #include "log_internal.h"
 
 static uint64_t log_claim_word(uint64_t epoch, uint32_t claimed)
@@ -54,7 +55,7 @@ void log_restart(struct log *log, uint64_t new_epoch)
     log->next_block = 0;
     log->batch_seq = 0;
     log->prev_crc = 0;
-    // Reservations of the old epoch end here; their owners reserve again.
+    // Reservations of the old epoch end here, and their owners reserve again.
     atomic_store_explicit(&log->claim, log_claim_word(new_epoch, 0), memory_order_relaxed);
 }
 
@@ -96,31 +97,25 @@ static void log_seal(struct log_batch *batch)
     bool encoded = fmt_log_hdr_encode(&hdr, &out);
     CN_ASSERT(encoded);
     fmt_log_block_seal(block, FMT_PAGE_SIZE, log_block_seed(log->db_seed, log->epoch));
-    base_cursor crc_field = {block, block + sizeof(uint32_t)};
-    bool read = base_rd_u32le(&crc_field, &log->prev_crc);
-    CN_ASSERT(read);
+    log->prev_crc = base_le32(block);
 }
 
-/* Hands the current buffer's sealed blocks to the OS; a refused submission fails like the write. */
+/* Hands the sealed blocks of the current buffer to the OS. A refused submission fails like the write. */
 static void log_submit(struct log_batch *batch)
 {
     struct log *log = batch->log;
     os_io *req = &batch->writes[batch->current];
-    req->file = log->file;
-    req->offset = log_block_offset(batch->first_block + batch->buffer_base);
-    req->buf = log->buffers[batch->current];
-    req->len = (batch->block - batch->buffer_base) * FMT_PAGE_SIZE;
-    req->op = OS_IO_WRITE;
-    req->complete = nullptr;
-    req->owner = nullptr;
-    req->status = CN_OK;
-    req->done_len = 0;
+    *req = (os_io){.file = log->file,
+                   .offset = log_block_offset(batch->first_block + batch->buffer_base),
+                   .buf = log->buffers[batch->current],
+                   .len = (batch->block - batch->buffer_base) * FMT_PAGE_SIZE,
+                   .op = OS_IO_WRITE};
     cn_status status = os_io_submit(&req, 1);
     if (status != CN_OK) req->status = status;
     batch->writing[batch->current] = status == CN_OK;
 }
 
-/* Waits for one buffer's write, if any, and returns how it ended. */
+/* Waits for the write of one buffer, if there is one, and returns how it ended. */
 static cn_status log_settle(struct log_batch *batch, uint8_t which)
 {
     os_io *req = &batch->writes[which];
@@ -129,7 +124,7 @@ static cn_status log_settle(struct log_batch *batch, uint8_t which)
     return req->status;
 }
 
-/* Nothing is in flight on return, and no later batch can start. */
+/* On return, nothing is in flight and no later batch can start. */
 static cn_status log_fail(struct log_batch *batch, cn_status status)
 {
     (void)log_settle(batch, 0);
@@ -139,7 +134,7 @@ static cn_status log_fail(struct log_batch *batch, cn_status status)
     return status;
 }
 
-/* Seals the block being filled; a full buffer, or the batch's last block, goes to disk, and filling moves to the
+/* Seals the block being filled. A full buffer, or the last block of the batch, goes to disk, and filling moves to the
  * other buffer once its previous write is done. */
 static cn_status log_block_done(struct log_batch *batch)
 {
@@ -181,7 +176,7 @@ cn_status log_batch_write_sync(struct log_batch *batch)
     cn_status status = log_settle(batch, 0);
     cn_status other = log_settle(batch, 1);
     if (status == CN_OK) status = other;
-    if (status == CN_OK) status = os_file_log_sync(log->file);
+    if (status == CN_OK) status = os_file_sync(log->file);
     if (status != CN_OK) return log_fail(batch, status);
     log->batch_seq++;
     log->batch_open = false;

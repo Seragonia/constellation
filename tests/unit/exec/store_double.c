@@ -1,6 +1,6 @@
 #include "store_double.h"
-#include "txn.h"
 #include "store_rebuild.h"
+#include "txn.h"
 
 struct store_double store_dbl;
 
@@ -11,6 +11,11 @@ void sd_reset(void)
     store_dbl.sch = sch;
 }
 
+static bool sd_refused(void)
+{
+    return store_dbl.refuse_at != 0 && --store_dbl.refuse_at == 0;
+}
+
 /* Every store call that reads or writes a key works in the worker's decode scratch slab, so each one here fills it. */
 static void scratch_overwrite(void)
 {
@@ -18,7 +23,7 @@ static void scratch_overwrite(void)
         memset(sch_worker_scratch(store_dbl.sch, SCH_SCRATCH_DECODE).ptr, 0xA5, MEM_SLAB_BYTES);
 }
 
-/* The first call of a change waits when the double is asked to; st's first byte marks the wait as taken. */
+/* The first call of a change waits when the double is asked to, and the first byte of st marks the wait as taken. */
 static bool waits(struct store_wstate *wstate)
 {
     if (!store_dbl.wait || wstate->opaque[0] != 0) return false;
@@ -73,7 +78,7 @@ static uint64_t name_find(uint8_t kind, const uint8_t *bytes, uint64_t len)
     return 0;
 }
 
-/* A large string's bytes: its content is the LEB128 length, then the bytes. */
+/* The bytes of a large string: its content is the LEB128 length, then the bytes. */
 static cn_status lob_string(const val_ref *value, uint8_t *buf, uint32_t cap, cn_slice *out)
 {
     const lob_loc *loc = (const lob_loc *)(const void *)value->u.raw;
@@ -111,7 +116,7 @@ cn_status txn_seq_take(struct txn *, uint16_t seq, uint64_t graph, uint64_t n, s
     return CN_OK;
 }
 
-/* A term's bytes: its text, or a blank node's raw id. */
+/* The bytes of a term: its text, or the raw id of a blank node. */
 static cn_slice term_bytes(const val_ref *term)
 {
     return term->tag == FMT_TAG_BLANK_NODE ? (cn_slice){term->u.raw, sizeof(uint64_t)} : term->u.s;
@@ -284,8 +289,8 @@ cn_status store_pmeta_del(struct txn *, struct store_wstate *, struct sch_wait_d
     return CN_ERR_INTERNAL;
 }
 
-cn_status store_rebuild(struct txn *, struct sch_wait_desc *, uint64_t, uint64_t, const uint8_t *, uint32_t,
-                        uint32_t, store_update_fn *, void *, uint32_t)
+cn_status store_rebuild(struct txn *, struct sch_wait_desc *, uint64_t, uint64_t, const uint8_t *, uint32_t, uint32_t,
+                        store_update_fn *, void *, uint32_t)
 {
     return CN_EOF;
 }
@@ -309,7 +314,6 @@ cn_status store_prop_put(struct txn *, struct store_wstate *wstate, struct sch_w
         CN_TRY(store_userid_find(nullptr, owner->graph, owner->kind, value, &found, &other));
         if (found && owner_id(&other) != owner_id(owner)) return CN_ERR_CONSTRAINT;
     }
-    // NOLINTNEXTLINE(performance-no-int-to-ptr): the double owns the row it found
     struct sd_prop *prop_p = (struct sd_prop *)(uintptr_t)sd_prop_get(owner->kind, owner_id(owner), prop);
     if (value == nullptr) {
         if (prop_p != nullptr) prop_p->live = false;
@@ -331,6 +335,7 @@ cn_status store_prop_put(struct txn *, struct store_wstate *wstate, struct sch_w
 cn_status store_element_labels(struct txn *, const struct store_owner *owner,
                                cn_status (*label)(void *ctx, uint64_t label), void *ctx)
 {
+    if (sd_refused()) return CN_ERR_NO_FRAME;
     scratch_overwrite();
     const struct sd_node *n = node_find(owner->graph, owner->node);
     if (owner->kind != FMT_TAG_NODE || n == nullptr) return CN_ERR_ENTITY_NOT_FOUND;
@@ -341,6 +346,7 @@ cn_status store_element_labels(struct txn *, const struct store_owner *owner,
 
 cn_status store_node_has_label(struct txn *, uint64_t graph, uint64_t node, uint64_t label, bool *has)
 {
+    if (sd_refused()) return CN_ERR_NO_FRAME;
     scratch_overwrite();
     const struct sd_node *n = node_find(graph, node);
     if (n == nullptr) return CN_ERR_ENTITY_NOT_FOUND;
@@ -423,8 +429,8 @@ uint64_t sd_rel_add(uint64_t graph, uint64_t src, uint64_t type, uint64_t dst)
     return rel_id;
 }
 
-/* Iterators over the keys the double's records imply, a few rows per call so callers cross row blocks: KS_NODE,
- * KS_LABEL, KS_RTYPE, KS_OUT, KS_IN, KS_KEY, KS_GRAPHS and the node properties of KS_NPROP. */
+/* Iterators over the keys that the double's records imply, a few rows per call so that callers cross row blocks:
+ * KS_NODE, KS_LABEL, KS_RTYPE, KS_OUT, KS_IN, KS_KEY, KS_GRAPHS and the node properties of KS_NPROP. */
 enum : uint32_t { SD_KEY_MAX = 64, SD_ITER_ROWS = 5, SD_VAL_MAX = 512 };
 static_assert(FMT_GRAPHS_ROW_BYTES <= SD_VAL_MAX);
 struct sd_iter {
@@ -448,7 +454,7 @@ static uint32_t sd_put(uint8_t *out, uint16_t tag, const uint64_t *cols, uint32_
     return 2 + 8 * n;
 }
 
-/* The idx-th key of tag (any order), or 0 past the last. */
+/* The idx-th key of tag, any order, or 0 if past the last. */
 static uint32_t sd_entry(uint16_t tag, uint64_t index, uint32_t idx, uint8_t *out)
 {
     if (tag == FMT_KS_GRAPHS) {
@@ -492,7 +498,7 @@ static uint32_t sd_entry(uint16_t tag, uint64_t index, uint32_t idx, uint8_t *ou
         if (!prop->live || prop->owner.kind != FMT_TAG_NODE) return 1;
         return sd_put(out, tag, (const uint64_t[]){prop->owner.graph, prop->key, prop->owner.node}, 3);
     }
-    // KS_NODE: one key per node; KS_LABEL: SD_SET_IDS slots per node.
+    // KS_NODE: one key per node. KS_LABEL: SD_SET_IDS slots per node.
     uint32_t per = tag == FMT_KS_LABEL ? SD_SET_IDS : 1;
     if (idx >= store_dbl.n_nodes * per) return 0;
     const struct sd_node *node = &store_dbl.node[idx / per];
@@ -512,6 +518,7 @@ static int sd_cmp(const uint8_t *key, uint32_t len, const uint8_t *other, uint32
 cn_status store_iter_open(struct store_iter *iter, struct txn *, const struct run_ctx *, uint16_t keyspace, uint64_t,
                           uint64_t index, cn_slice low, cn_slice high, const struct bt_pred *pred)
 {
+    if (sd_refused()) return CN_ERR_NO_FRAME;
     struct sd_iter *state = (struct sd_iter *)iter->opaque;
     bool known = keyspace == FMT_KS_OUT || keyspace == FMT_KS_IN || keyspace == FMT_KS_RTYPE ||
                  keyspace == FMT_KS_NODE || keyspace == FMT_KS_LABEL || keyspace == FMT_KS_KEY ||
@@ -553,14 +560,19 @@ cn_status store_iter_range(struct store_iter *iter, cn_slice low, cn_slice high)
 {
     const struct sd_iter *state = (const struct sd_iter *)iter->opaque;
     if (!state->open) return CN_ERR_ARGUMENT;
+    if (sd_refused()) return CN_ERR_NO_FRAME;
     const uint16_t tag = state->tag;
     const uint64_t index = state->index;
     store_dbl.open_iters--;
     store_dbl.iter_ranges++;
-    return store_iter_open(iter, nullptr, nullptr, tag, 0, index, low, high, nullptr);
+    const uint32_t refuse_at = store_dbl.refuse_at;
+    store_dbl.refuse_at = 0;
+    const cn_status status = store_iter_open(iter, nullptr, nullptr, tag, 0, index, low, high, nullptr);
+    store_dbl.refuse_at = refuse_at;
+    return status;
 }
 
-/* The KS_GRAPHS row of a key (graph, named) as its encoded value in out, empty when none. */
+/* The KS_GRAPHS row of a key (graph, named) as its encoded value in out, empty when there is none. */
 static cn_slice sd_graph_value(const uint8_t *key, uint8_t *out)
 {
     uint64_t graph = 0, named = 0;
@@ -582,6 +594,7 @@ static cn_slice sd_prop_value(const uint8_t *key, uint8_t *out);
 
 cn_status store_iter_next_rows(struct store_iter *iter, const struct store_rows **out)
 {
+    if (sd_refused()) return CN_ERR_NO_FRAME;
     struct sd_iter *state = (struct sd_iter *)iter->opaque;
     store_dbl.iter_calls++;
     state->rows.n = 0;
@@ -619,7 +632,7 @@ cn_status store_iter_next_rows(struct store_iter *iter, const struct store_rows 
     return CN_OK;
 }
 
-/* A block of what store_iter_next_rows gives, so a block holds at most SD_ITER_ROWS rows; payload columns are 0. */
+/* A block of what store_iter_next_rows gives, so it holds at most SD_ITER_ROWS rows. The payload columns are 0. */
 cn_status store_iter_next_column(struct store_iter *iter, struct fmt_block *out, struct fmt_numbers *numbers)
 {
     if (numbers) numbers->tag = 0;
@@ -673,7 +686,7 @@ void sd_key_add(uint64_t graph, uint64_t index, int64_t value, uint64_t node)
     store_dbl.key[store_dbl.n_keys++] = (struct sd_key_entry){graph, index, value, node};
 }
 
-/* One integer: the double's KS_KEY value component is the integer, sign bit flipped, big-endian. */
+/* One integer: the value component of the double's KS_KEY is the integer, sign bit flipped, big-endian. */
 cn_status store_index_range(const struct txn *, uint64_t graph, uint64_t index, const val_ref *values, uint32_t n,
                             uint8_t *low, uint32_t *low_len, uint8_t *high, uint32_t *high_len)
 {
@@ -685,6 +698,19 @@ cn_status store_index_range(const struct txn *, uint64_t graph, uint64_t index, 
         if (++high[i - 1] != 0) return CN_OK;
     *high_len = 0;
     return CN_OK;
+}
+
+cn_status store_index_span(const struct txn *txn, uint64_t graph, uint64_t index, const val_ref *from,
+                           const val_ref *to, bool prefix, uint8_t *low, uint32_t *low_len, uint8_t *high,
+                           uint32_t *high_len, bool *any)
+{
+    const val_ref least = {.tag = FMT_TAG_INTEGER, .u.i = INT64_MIN}, most = {.tag = FMT_TAG_INTEGER, .u.i = INT64_MAX};
+    uint8_t other[FMT_KEY_MAX];
+    uint32_t other_len = 0;
+    if (prefix) return CN_ERR_ARGUMENT;
+    *any = true;
+    CN_TRY(store_index_range(txn, graph, index, from != nullptr ? from : &least, 1, low, low_len, other, &other_len));
+    return store_index_range(txn, graph, index, to != nullptr ? to : &most, 1, other, &other_len, high, high_len);
 }
 
 static struct sd_rel *rel_find(uint64_t graph, uint64_t rel_id)
@@ -730,6 +756,7 @@ static cn_slice sd_prop_value(const uint8_t *key, uint8_t *out)
 cn_status store_element_props(struct txn *, const struct store_owner *owner,
                               cn_status (*prop)(void *ctx, uint64_t prop, cn_slice value_enc, bool is_lob), void *ctx)
 {
+    if (sd_refused()) return CN_ERR_NO_FRAME;
     scratch_overwrite();
     bool node = owner->kind == FMT_TAG_NODE;
     if (node ? node_find(owner->graph, owner->node) == nullptr : rel_find(owner->graph, owner->rel_id) == nullptr)
@@ -753,6 +780,7 @@ cn_status store_row_lob(const struct txn *, cn_slice, lob_loc *)
 
 cn_status store_name_find(struct txn *, uint8_t kind, const struct base_src *name, bool *found, uint64_t *id)
 {
+    if (sd_refused()) return CN_ERR_NO_FRAME;
     static uint8_t text[sizeof store_dbl.name[0].text];
     scratch_overwrite();
     store_dbl.name_finds++;
@@ -783,6 +811,7 @@ cn_status store_stmt_open(struct txn *, const struct run_ctx *ctx)
     store_dbl.stmt_ctx = ctx;
     return CN_OK;
 }
+void store_stmt_count_into(struct txn *, _Atomic(uint64_t) *) {}
 
 cn_status store_stmt_check(struct txn *)
 {
@@ -872,7 +901,8 @@ cn_status store_graph_default(struct txn *, uint64_t *instance, uint64_t *catalo
 static uint32_t lpg_find(const struct base_src *name, char *text, uint32_t *len)
 {
     *len = 0;
-    if (name->len >= sizeof store_dbl.lpg[0].name || name->read_at(name, 0, (uint8_t *)text, (uint32_t)name->len, len) != CN_OK)
+    if (name->len >= sizeof store_dbl.lpg[0].name ||
+        name->read_at(name, 0, (uint8_t *)text, (uint32_t)name->len, len) != CN_OK)
         return UINT32_MAX - 1;
     for (uint32_t i = 0; i < store_dbl.n_lpg; i++)
         if (store_dbl.lpg[i].len == *len && memcmp(store_dbl.lpg[i].name, text, *len) == 0) return i;
@@ -893,9 +923,9 @@ cn_status store_graph_resolve(struct txn *, const struct base_src *name, uint64_
     return CN_OK;
 }
 
-/* Names only: the instance a name points at, 0 once dropped. With wait set the first call returns CN_WAIT. */
-cn_status store_graph_replace(struct txn *, struct store_wstate *wst, struct sch_wait_desc *, const struct base_src *name,
-                              uint64_t new_graph)
+/* Names only: the instance that a name points at, 0 once dropped. With wait set, the first call returns CN_WAIT. */
+cn_status store_graph_replace(struct txn *, struct store_wstate *wst, struct sch_wait_desc *,
+                              const struct base_src *name, uint64_t new_graph)
 {
     char text[32];
     uint32_t len = 0;
@@ -938,8 +968,8 @@ static void named_quads_delete(uint64_t graph, uint64_t named)
     }
 }
 
-/* Store's rules (06-model.md): CREATE needs an absent graph, DROP and CLEAR a present one, unless silent; the default
- * graph (0) always exists and only CLEAR applies to it. */
+/* Store's rules (06-model.md): CREATE needs an absent graph, and DROP and CLEAR a present one, unless silent. The
+ * default graph (0) always exists, and only CLEAR applies to it. */
 cn_status store_named_graph_op(struct txn *, struct store_wstate *wstate, struct sch_wait_desc *, uint64_t graph,
                                uint64_t named, uint8_t action, bool silent)
 {
@@ -976,6 +1006,7 @@ cn_status store_tree_shape(struct txn *, uint16_t, uint64_t, uint64_t, struct st
 
 cn_status store_stat_read(struct txn *, uint64_t graph, uint8_t stat, const uint64_t subject[3], int64_t *value)
 {
+    if (sd_refused()) return CN_ERR_NO_FRAME;
     scratch_overwrite();
     *value = 0;
     if (stat == STAT_QUADS && subject[0] == 0 && subject[1] != 0) *value = named_quads(graph, subject[1]);
@@ -993,6 +1024,11 @@ cn_status store_stat_read(struct txn *, uint64_t graph, uint8_t stat, const uint
         *value += counts;
     }
     return CN_OK;
+}
+
+cn_status store_stat_estimate(struct txn *txn, uint64_t graph, uint8_t stat, const uint64_t subject[3], int64_t *value)
+{
+    return store_stat_read(txn, graph, stat, subject, value);
 }
 
 static struct sd_catalog *catalog_slot(uint8_t kind, uint64_t id)
@@ -1087,8 +1123,8 @@ cn_status store_element_prop(struct txn *txn, const struct store_owner *owner, u
     return store_element_props(txn, owner, sd_one_prop_take, &one);
 }
 
-cn_status store_update_existing(struct txn *txn, uint64_t graph, uint64_t prop, struct store_update *rows,
-                                uint32_t n, bool read)
+cn_status store_update_existing(struct txn *txn, uint64_t graph, uint64_t prop, struct store_update *rows, uint32_t n,
+                                bool read)
 {
     for (uint32_t i = 0; i < n; i++) {
         struct store_owner owner = {.kind = FMT_TAG_NODE, .graph = graph, .node = rows[i].node};
@@ -1099,7 +1135,8 @@ cn_status store_update_existing(struct txn *txn, uint64_t graph, uint64_t prop, 
         if (!found || lob) return CN_EOF;
         base_cursor cur = {bytes, bytes + len};
         if (read && (!val_decode(&cur, &rows[i].value) ||
-                     (rows[i].value.tag != FMT_TAG_INTEGER && rows[i].value.tag != FMT_TAG_FLOAT))) return CN_EOF;
+                     (rows[i].value.tag != FMT_TAG_INTEGER && rows[i].value.tag != FMT_TAG_FLOAT)))
+            return CN_EOF;
     }
     return CN_OK;
 }

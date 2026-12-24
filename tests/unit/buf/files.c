@@ -10,11 +10,12 @@ struct files_run {
 /* Cleans every dirty page and waits for the writes. */
 static cn_status files_clean(struct buf_test *test)
 {
-    while (buf_test_stats(test).frames_dirty != 0) CN_TRY(buf_clean_step(test->pool, BUF_BATCH));
-    return buf_clean_step(test->pool, 0);
+    while (buf_test_stats(test).frames_dirty != 0) buf_clean_step(test->pool, BUF_BATCH);
+    buf_clean_step(test->pool, 0);
+    return CN_OK;
 }
 
-/* Each file gets page id with its own fill at the same generation; once detached, each reads back its own. */
+/* Each file gets page id with its own fill at the same generation. Once detached, each one reads back its own. */
 static void files_own_bytes(struct files_run *run, uint32_t first, uint64_t page_id, int *failed)
 {
     struct buf_test *test = &run->test;
@@ -64,7 +65,7 @@ static void file_slots_body(void *arg, uint32_t, int *failed)
     buf_mark_dirty(test->pool, frame);
     buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
     uint64_t written = buf_test_stats(test).pages_written;
-    CN_CHECK(buf_clean_step(test->pool, BUF_BATCH) == CN_OK);
+    buf_clean_step(test->pool, BUF_BATCH);
     uint8_t closed = run->files[0].slot;
     buf_discard_file(test->pool, closed);
     struct buf_stats stats = buf_test_stats(test);
@@ -106,7 +107,7 @@ CN_TEST(u_buf_file_slots)
     buf_test_stop(&run.test);
 }
 
-/* A runs at epoch e + 1 = 3 with a durable page of generation 2; B opens from a root of epoch 1. */
+/* A runs at epoch e + 1 = 3 with a durable page of generation 2. B opens from a root of epoch 1. */
 static void epoch_body(void *arg, uint32_t, int *failed)
 {
     struct files_run *run = arg;
@@ -126,7 +127,7 @@ static void epoch_body(void *arg, uint32_t, int *failed)
     buf_unfix(test->pool, copy, BUF_EXCLUSIVE);
     buf_unfix(test->pool, old, BUF_EXCLUSIVE);
 
-    // B's page of its own epoch changes in place; B's epoch moves and B closes, A's stays.
+    // B's page of its own epoch changes in place. B's epoch moves and B closes, while A's stays.
     CN_CHECK(buf_test_fix(test, second, 10, 1, BUF_EXCLUSIVE, &old) == CN_OK);
     CN_CHECK(!buf_needs_cow(test->pool, old));
     buf_mark_dirty(test->pool, old);
@@ -138,7 +139,7 @@ static void epoch_body(void *arg, uint32_t, int *failed)
     buf_discard_file(test->pool, second->slot);
     CN_CHECK(buf_epoch(test->pool, first->slot) == 3);
 
-    // Only the copy was written; the page A's durable root reaches is untouched.
+    // Only the copy was written. The page that A's durable root reaches is untouched.
     CN_CHECK(buf_test_disk_fill(test, first, 10) == 0x10 && buf_test_disk_fill(test, first, 11) == 0x11);
     CN_CHECK(buf_test_stats(test).pages_written == 2);
     buf_discard_file(test->pool, first->slot);

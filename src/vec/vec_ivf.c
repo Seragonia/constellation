@@ -1,5 +1,5 @@
 /* The approximate vector index (18-search.md): a centroid tree in KS_VEC_CENT, each vector's sign code under its leaf
- * in KS_VEC_LIST, and each owner's place in KS_VEC_OWNER; its build, maintenance and probe. Squared L2 only. */
+ * in KS_VEC_LIST, and each owner's place in KS_VEC_OWNER, with its build, maintenance and probe. Squared L2 only. */
 #include <math.h>
 #include <string.h>
 
@@ -26,11 +26,13 @@ enum : uint32_t {
     KEY_MAX = 64,
     STEP_MEMBERS = 2048,
     CACHE_DOUBLES = MEM_SLAB_BYTES / 8,
+    SORT_KEEP = 10,   /* slabs that the arrays, streams and trees beside the build's sorter take */
     FRONT_BYTES = 25, /* distance and centroid as a vec entry, level, parent */
-    CAND_PAYLOAD = 24,
-    RERANK_MIN = 200,
-    FRONT_SLABS = 4,
+    LANES = 8,
+    PROBE_BATCHES = 32, /* the row batches of the lists one turn of a probe reads */
 };
+/* Standard deviations by which RaBitQ's estimate of an angle may be off before a vector is left out for it. */
+static const double estimate_sure = 3;
 
 /* ---- keys ---- */
 
@@ -87,7 +89,7 @@ static cn_slice owner_key(uint8_t *buf, const struct cat_index *index, const str
     return key_end(buf, &cur);
 }
 
-/* The end of the keys that start with prefix: the prefix plus one as a big-endian number. */
+/* The end of the keys that start with prefix: the prefix plus one, as a big-endian number. */
 static cn_slice prefix_end(cn_slice prefix, uint8_t *out)
 {
     memcpy(out, prefix.ptr, prefix.len);
@@ -99,13 +101,6 @@ static cn_slice prefix_end(cn_slice prefix, uint8_t *out)
         out[i - 1] = 0;
     }
     return (cn_slice){out, prefix.len};
-}
-
-static uint64_t key_u64(cn_slice key, size_t at)
-{
-    uint64_t value = 0;
-    for (size_t i = 0; i < 8; i++) value = value << 8 | key.ptr[at + i];
-    return value;
 }
 
 static void owner_put(uint8_t out[OWNER_BYTES], const struct store_owner *owner)
@@ -140,10 +135,10 @@ static void wr_f64(uint8_t *dst, double value)
 {
     uint64_t bits;
     memcpy(&bits, &value, sizeof bits);
-    for (uint32_t i = 0; i < 8; i++) dst[i] = (uint8_t)(bits >> (8 * i));
+    base_put_le64(dst, bits);
 }
 
-/* ---- byte contents: a row's bytes value inline or large, or a temp stream ---- */
+/* ---- byte contents: a row's bytes value, inline or large, or a temp stream ---- */
 
 enum : uint8_t { BLOB_INLINE, BLOB_LOB, BLOB_TEMP };
 
@@ -174,7 +169,7 @@ static cn_status blob_read(const struct blob *blob, uint64_t off, uint8_t *dst, 
     return CN_OK;
 }
 
-/* A KS_VEC_CENT or KS_VEC_LIST row's value: a bytes value, inline or large. */
+/* The value of a KS_VEC_CENT or KS_VEC_LIST row: a bytes value, inline or large. */
 static cn_status blob_of_row(struct txn *txn, const struct run_ctx *run, const struct store_row *row, struct blob *out)
 {
     *out = (struct blob){.run = run};
@@ -193,16 +188,15 @@ static cn_status blob_of_row(struct txn *txn, const struct run_ctx *run, const s
     return CN_OK;
 }
 
-/* ---- coordinates: a vector value, f64 in a blob, or f64 in a paged array or a memory cache ---- */
+/* ---- coordinates: vector value f64 in blob, or f64 in paged array ---- */
 
-enum : uint8_t { SRC_VALUE, SRC_BLOB, SRC_ARRAY, SRC_CACHE };
+enum : uint8_t { SRC_VALUE, SRC_BLOB, SRC_ARRAY };
 
 struct src {
     struct vec_body body;
     struct blob blob;
     struct pc_array *arr;
-    const double *cache;
-    uint64_t off; /* SRC_BLOB: byte offset; SRC_ARRAY, SRC_CACHE: element index */
+    uint64_t off; /* SRC_BLOB: byte offset; SRC_ARRAY: element index */
     uint8_t kind;
 };
 
@@ -221,8 +215,7 @@ static cn_status src_read(struct src *src, uint32_t first, uint32_t n, double *o
         CN_TRY(blob_read(&src->blob, src->off + 8ull * first, raw, 8 * n));
         for (uint32_t i = 0; i < n; i++) out[i] = rd_f64(raw + 8 * i);
         return CN_OK;
-    case SRC_ARRAY: return pc_array_read_run(src->arr, src->off + first, n, out);
-    default: memcpy(out, src->cache + src->off + first, sizeof(double) * n); return CN_OK;
+    default: return pc_array_read_run(src->arr, src->off + first, n, out);
     }
 }
 
@@ -239,6 +232,18 @@ static cn_status src_value(const val_ref *value, const struct run_ctx *run, stru
     return vec_body_of(value, run, &out->body);
 }
 
+/* The squared distance, summed in lanes, which the compiler can keep in vector registers. */
+static double chunk_distance(const double *x, const double *y, uint32_t n)
+{
+    double lane[LANES] = {0}, sum = 0;
+    uint32_t i = 0;
+    for (; i + LANES <= n; i += LANES)
+        for (uint32_t j = 0; j < LANES; j++) lane[j] += (x[i + j] - y[i + j]) * (x[i + j] - y[i + j]);
+    for (; i < n; i++) sum += (x[i] - y[i]) * (x[i] - y[i]);
+    for (uint32_t j = 0; j < LANES; j++) sum += lane[j];
+    return sum;
+}
+
 static cn_status centroid_distance(struct src *a, struct src *b, uint32_t dims, struct scratch *s, bool ip, double *out)
 {
     double sum = 0;
@@ -246,8 +251,8 @@ static cn_status centroid_distance(struct src *a, struct src *b, uint32_t dims, 
         const uint32_t n = dims - first < CHUNK ? dims - first : CHUNK;
         CN_TRY(src_read(a, first, n, s->x, s->raw));
         CN_TRY(src_read(b, first, n, s->y, s->raw));
-        for (uint32_t i = 0; i < n; i++)
-            sum += ip ? -s->x[i] * s->y[i] : (s->x[i] - s->y[i]) * (s->x[i] - s->y[i]);
+        if (!ip) sum += chunk_distance(s->x, s->y, n);
+        for (uint32_t i = 0; ip && i < n; i++) sum -= s->x[i] * s->y[i];
     }
     *out = sum;
     return CN_OK;
@@ -292,7 +297,7 @@ static cn_status out_begin(struct outval *out, const struct run_ctx *run, uint64
     return CN_OK;
 }
 
-/* A put can be longer than the buffer (a chunk of 256 coordinates is 2 KiB): a large value takes it in pieces. */
+/* A put can be longer than the buffer (a chunk of 256 coordinates is 2 KiB), so a large value takes it in pieces. */
 static cn_status out_put(struct outval *out, const uint8_t *bytes, uint32_t n)
 {
     while (n != 0) {
@@ -332,7 +337,7 @@ static val_ref out_value(const struct outval *out)
     return value;
 }
 
-/* The row value for store_tree_build_add: the encoding, or the temp large value's locator. */
+/* The row value for store_tree_build_add: the encoding, or the locator of the temp large value. */
 static cn_slice out_row(struct outval *out, bool *is_lob)
 {
     *is_lob = out->large;
@@ -346,9 +351,9 @@ static cn_slice out_row(struct outval *out, bool *is_lob)
     return (cn_slice){out->buf + 16 - head_len, head_len + out->used};
 }
 
-/* KS_VEC_LIST's value of vector o under centroid c: the residual r = o - c's norm, the factor <x, u> = sum |r_i| /
- * (sqrt(D) |r|) of the code x = sign(r) / sqrt(D) against u = r / |r|, the owner, then the code, bit i of byte i / 8
- * set where r_i >= 0. */
+/* The KS_VEC_LIST value of vector o under centroid c. It holds the norm of the residual r = o - c, then the factor <x,
+ * u> = sum |r_i| / (sqrt(D) |r|) of the code x = sign(r) / sqrt(D) against u = r / |r|, then the owner, then the code.
+ * Bit i of byte i / 8 is set where r_i >= 0. */
 static cn_status code_make(struct src *o, struct src *c, uint32_t dims, struct scratch *s,
                            const uint8_t owner[OWNER_BYTES], struct outval *out, const struct run_ctx *run)
 {
@@ -383,7 +388,7 @@ static cn_status code_make(struct src *o, struct src *c, uint32_t dims, struct s
     return out_end(out);
 }
 
-/* KS_VEC_CENT's value: member count and flags, then the coordinates. */
+/* The value of KS_VEC_CENT: member count and flags, then the coordinates. */
 static cn_status cent_make(struct src *c, uint32_t dims, uint64_t members, uint8_t flags, struct scratch *s,
                            struct outval *out, const struct run_ctx *run)
 {
@@ -413,7 +418,7 @@ static cn_status cent_check(const struct blob *blob, uint32_t dims)
 
 /* ---- maintenance ---- */
 
-/* A leaf the statement's changes touched: a split when it gained members, a merge when it lost some. */
+/* A leaf that the statement's changes touched: a split when it gained members, a merge when it lost some. */
 enum : uint8_t { CAND_SPLIT = 1, CAND_MERGE = 2 };
 struct cand {
     uint64_t cluster, parent;
@@ -442,7 +447,7 @@ struct change_stmt {
 };
 static_assert(sizeof(struct change_stmt) <= sizeof(struct store_index_stmt));
 
-/* The nearest leaf by a greedy walk down the tree, and its level and parent; *found false for an empty tree. */
+/* The nearest leaf by a greedy walk down the tree, with its level and parent. *found is false for an empty tree. */
 static cn_status descend(struct change_work *work, struct txn *txn, const struct cat_index *index, struct src *o,
                          uint32_t dims, uint64_t *leaf, uint8_t *leaf_level, uint64_t *leaf_parent, bool *found)
 {
@@ -471,7 +476,7 @@ static cn_status descend(struct change_work *work, struct txn *txn, const struct
                 if (status == CN_OK && (!any || d < best_d)) {
                     any = true;
                     best_d = d;
-                    best = key_u64(rows->row[i].key, prefix.len);
+                    best = base_be64(rows->row[i].key.ptr + prefix.len);
                 }
             }
         }
@@ -488,7 +493,7 @@ static cn_status descend(struct change_work *work, struct txn *txn, const struct
     }
 }
 
-/* One row of a point range, its value in out handed to fn while the iterator holds it. */
+/* One row of a point range. Its value in out is handed to fn while the iterator holds it. */
 static cn_status point_row(struct store_iter *iter, struct txn *txn, const struct run_ctx *run, uint16_t keyspace,
                            const struct cat_index *index, cn_slice key, struct blob *out, bool *found)
 {
@@ -587,7 +592,7 @@ static cn_status cand_add(struct change_work *work, uint64_t cluster, uint64_t p
     return CN_OK;
 }
 
-/* The leaf an old vector left, when the walk down the tree still leads to it. */
+/* The leaf that an old vector left, when the walk down the tree still leads to it. */
 static cn_status merge_note(struct change_work *work, struct txn *txn, const struct cat_index *index,
                             const struct vec_spec *spec, const val_ref *old_v)
 {
@@ -724,16 +729,17 @@ void vec_ivf_stmt_drop(struct store_index_stmt *stmt)
 
 /* ---- builds ---- */
 
-enum : uint8_t { B_SCAN, B_MEAN, B_PART, B_FINISH, B_TREES, B_CENT, B_PUBLISH, B_DONE };
+enum : uint8_t { B_SCAN, B_MEAN, B_PART, B_FINISH, B_FEED, B_SORT, B_TREES, B_CENT, B_PUBLISH, B_DONE };
 enum : uint8_t { MODE_BUILD, MODE_SPLIT, MODE_MERGE };
-enum : uint8_t { K_START, K_TRAIN, K_ASSIGN, K_LEAF };
+enum : uint8_t { K_START, K_SAMPLE, K_TRAIN, K_ASSIGN, K_LEAF };
 enum : uint32_t { TREE_LIST, TREE_OWNER, TREE_CENT, TREES };
 
 struct part {
     uint64_t lo, hi, id;
 };
 
-/* A centroid's place: its parent, members and flags; level u8 in the low byte of level_flags, flags above. */
+/* The place of a centroid: its parent, members and flags. The level (u8) is in the low byte of level_flags, with the
+ * flags above it. */
 struct meta {
     uint64_t parent, members;
     uint64_t level_flags;
@@ -749,6 +755,7 @@ struct build_work {
     struct vec_spec spec;
     struct tmp_stream vecs; /* per vector: the owner, then its f64 coordinates */
     struct pc_array perm, perm2, asg, cent, meta, sums, tdist, leafof;
+    struct pc_array sample; /* the training vectors of the partition, which every pass reads */
     struct pc_queue parts;
     struct store_iter rows_iter; /* a split or merge: the leaf's list, then centroids */
     struct sorter sorter;
@@ -762,9 +769,9 @@ struct build_work {
     double dist[FANOUT];
     double *cache;                            /* the current children's centroids when they fit one slab */
     uint64_t target, target_parent, to, base; /* a split or merge: the leaf, its parent, the merge's sibling, ids */
-    uint32_t k, tree;
-    uint8_t phase, kphase, mode, target_level, sub, key[KEY_MAX], payload[16];
-    uint32_t key_len;
+    uint32_t k;
+    uint8_t phase, kphase, mode, target_level, sub, key[KEY_MAX], payload[FMT_INLINE_VALUE_MAX];
+    uint32_t key_len, payload_len;
     bool owners_open, vecs_open, arrays_open, parts_open, sorter_open, iter_open, pending, out_ready, tree_open[TREES];
 };
 static_assert(sizeof(struct build_work) <= MEM_SLAB_BYTES);
@@ -796,23 +803,33 @@ static struct src cent_src(struct build_work *bld, uint64_t id)
     return (struct src){.kind = SRC_ARRAY, .arr = &bld->cent, .off = id * bld->spec.dims};
 }
 
+static struct src sample_src(struct build_work *bld, uint64_t t)
+{
+    return (struct src){.kind = SRC_ARRAY, .arr = &bld->sample, .off = t * bld->spec.dims};
+}
+
+/* to[slot] = the vector x. */
+static cn_status vector_copy(struct build_work *bld, struct src x, struct pc_array *to, uint64_t slot)
+{
+    const uint32_t dims = bld->spec.dims;
+    for (uint32_t first = 0; first < dims; first += CHUNK) {
+        const uint32_t n = dims - first < CHUNK ? dims - first : CHUNK;
+        CN_TRY(src_read(&x, first, n, bld->s.x, bld->s.raw));
+        CN_TRY(pc_array_write_run(to, slot * dims + first, n, bld->s.x));
+    }
+    return CN_OK;
+}
+
 static cn_status scan_prop(void *arg, uint64_t prop, cn_slice value_enc, bool is_lob)
 {
     struct build_work *bld = arg;
     if (prop != bld->index->props[0]) return CN_OK;
-    val_ref value = {.tag = FMT_TAG_LOB_REF};
-    if (is_lob) {
-        lob_loc loc;
-        CN_TRY(store_row_lob(bld->txn, value_enc, &loc));
-        memcpy(value.u.raw, &loc, sizeof loc);
-    } else {
-        base_cursor cur = {value_enc.ptr, value_enc.ptr + value_enc.len};
-        if (!val_decode(&cur, &value) || cur.p != cur.end) return CN_ERR_CORRUPT_PAGE;
-    }
+    val_ref value;
+    CN_TRY(store_row_value(bld->txn, value_enc, is_lob, &value));
     const cn_status status = vec_check(&value, bld->spec.dims, bld->spec.metric, &bld->run);
     // Other values are not vectors of this index and stay out of it, as nulls do.
     if (status == CN_ERR_TYPE) return CN_OK;
-    CN_TRY(vec_refuse(&bld->run, &bld->owner, &bld->spec, &value, status));
+    CN_TRY(vec_refuse(&bld->run, &bld->owner, bld->spec.dims, true, &value, status));
     uint8_t owner[OWNER_BYTES];
     owner_put(owner, &bld->owner);
     CN_TRY(tmp_stream_append(&bld->vecs, (cn_slice){owner, OWNER_BYTES}));
@@ -840,28 +857,24 @@ static cn_status meta_set(struct build_work *bld, uint64_t id, uint64_t parent, 
     return pc_array_set(&bld->meta, id, &meta);
 }
 
-enum : uint32_t { ARRAYS = 8 };
+enum : uint32_t { ARRAYS = 9 };
 
 static void arrays_of(struct build_work *bld, struct pc_array *out[ARRAYS])
 {
-    struct pc_array *arrays[ARRAYS] = {&bld->perm, &bld->perm2, &bld->asg,   &bld->cent,
-                                       &bld->meta, &bld->sums,  &bld->tdist, &bld->leafof};
+    struct pc_array *arrays[ARRAYS] = {&bld->perm, &bld->perm2, &bld->asg,    &bld->cent,  &bld->meta,
+                                       &bld->sums, &bld->tdist, &bld->leafof, &bld->sample};
     memcpy(out, arrays, sizeof arrays);
 }
 
 static cn_status arrays_open(struct build_work *bld)
 {
     struct pc_array *arrays[ARRAYS];
-    static const uint32_t sizes[ARRAYS] = {8, 8, 1, 8, sizeof(struct meta), 8, 8, 8};
+    static const uint32_t sizes[ARRAYS] = {8, 8, 1, 8, sizeof(struct meta), 8, 8, 8, 8};
     arrays_of(bld, arrays);
     bld->arrays_open = true;
     for (uint32_t i = 0; i < ARRAYS; i++) CN_TRY(pc_array_open(arrays[i], &bld->run, sizes[i], PC_HINT_GROW));
     CN_TRY(pc_queue_open(&bld->parts, &bld->run, sizeof(struct part)));
     bld->parts_open = true;
-    if (bld->mode != MODE_BUILD) return CN_OK;
-    const struct sort_spec spec = {.slabs = SORT_SLABS_MIN, .prefix_len = KEY_MAX, .limit = UINT64_MAX};
-    CN_TRY(sort_open(&bld->sorter, &bld->run, &spec));
-    bld->sorter_open = true;
     return CN_OK;
 }
 
@@ -885,10 +898,9 @@ static cn_status scan_step(struct build_work *bld)
     return CN_OK;
 }
 
-/* sums[slot] += the vector of rec. */
-static cn_status sums_add(struct build_work *bld, uint64_t slot, uint64_t rec)
+/* sums[slot] += the vector x. */
+static cn_status sums_add(struct build_work *bld, uint64_t slot, struct src x)
 {
-    struct src x = rec_src(bld, rec);
     const uint32_t dims = bld->spec.dims;
     for (uint32_t first = 0; first < dims; first += CHUNK) {
         const uint32_t n = dims - first < CHUNK ? dims - first : CHUNK;
@@ -915,22 +927,10 @@ static cn_status sums_take(struct build_work *bld, uint64_t slot, uint64_t count
     return CN_OK;
 }
 
-static cn_status rec_to_cent(struct build_work *bld, uint64_t rec, uint64_t id)
-{
-    struct src x = rec_src(bld, rec);
-    const uint32_t dims = bld->spec.dims;
-    for (uint32_t first = 0; first < dims; first += CHUNK) {
-        const uint32_t n = dims - first < CHUNK ? dims - first : CHUNK;
-        CN_TRY(src_read(&x, first, n, bld->s.x, bld->s.raw));
-        CN_TRY(pc_array_write_run(&bld->cent, id * dims + first, n, bld->s.x));
-    }
-    return CN_OK;
-}
-
 static cn_status mean_step(struct build_work *bld)
 {
     const uint64_t end = bld->pos + STEP_MEMBERS < bld->n ? bld->pos + STEP_MEMBERS : bld->n;
-    for (; bld->pos < end; bld->pos++) CN_TRY(sums_add(bld, 0, bld->pos));
+    for (; bld->pos < end; bld->pos++) CN_TRY(sums_add(bld, 0, rec_src(bld, bld->pos)));
     if (bld->pos < bld->n) return CN_OK;
     CN_TRY(sums_take(bld, 0, bld->n, 1));
     CN_TRY(meta_set(bld, 1, 0, bld->n, 0, 0));
@@ -941,7 +941,7 @@ static cn_status mean_step(struct build_work *bld)
     return CN_OK;
 }
 
-/* The children centroids into the cache when they fit it. */
+/* Loads the centroids of the children into the cache when they fit in it. */
 static cn_status cache_load(struct build_work *bld)
 {
     const uint64_t doubles = (uint64_t)bld->k * bld->spec.dims;
@@ -949,12 +949,11 @@ static cn_status cache_load(struct build_work *bld)
     return pc_array_read_run(&bld->cent, bld->next_id * bld->spec.dims, doubles, bld->cache);
 }
 
-/* The child nearest to rec, ties to the lowest. */
-static cn_status nearest(struct build_work *bld, uint64_t rec, uint32_t *best, double *best_d)
+/* The nearest child to the vector x, ties broken to lowest. */
+static cn_status nearest(struct build_work *bld, struct src x, uint32_t *best, double *best_d)
 {
     const uint32_t dims = bld->spec.dims;
     const bool cached = bld->cache != nullptr && (uint64_t)bld->k * dims <= CACHE_DOUBLES;
-    struct src x = rec_src(bld, rec);
     for (uint32_t j = 0; j < bld->k; j++) bld->dist[j] = 0;
     for (uint32_t first = 0; first < dims; first += CHUNK) {
         const uint32_t n = dims - first < CHUNK ? dims - first : CHUNK;
@@ -965,9 +964,7 @@ static cn_status nearest(struct build_work *bld, uint64_t rec, uint32_t *best, d
                 c = bld->cache + (uint64_t)j * dims + first;
             else
                 CN_TRY(pc_array_read_run(&bld->cent, (bld->next_id + j) * dims + first, n, bld->s.y));
-            double sum = 0;
-            for (uint32_t i = 0; i < n; i++) sum += (bld->s.x[i] - c[i]) * (bld->s.x[i] - c[i]);
-            bld->dist[j] += sum;
+            bld->dist[j] += chunk_distance(bld->s.x, c, n);
         }
     }
     *best = 0;
@@ -985,7 +982,7 @@ static cn_status perm_at(struct build_work *bld, uint64_t pos, uint64_t *rec)
 static uint64_t train_pos(const struct build_work *bld, uint64_t t)
 {
     const uint64_t m = bld->part.hi - bld->part.lo;
-    // t * m / train without overflow: t < train <= FANOUT * TRAIN_PER_CHILD.
+    // t * m / train (without overflow): t < train <= FANOUT * TRAIN_PER_CHILD.
     return bld->part.lo + t * (m / bld->train) + t * (m % bld->train) / bld->train;
 }
 
@@ -1006,12 +1003,24 @@ static cn_status part_start(struct build_work *bld)
     const uint64_t k = (m + LEAF_TARGET - 1) / LEAF_TARGET;
     bld->k = k > FANOUT ? FANOUT : (uint32_t)k;
     bld->train = (uint64_t)bld->k * TRAIN_PER_CHILD < m ? (uint64_t)bld->k * TRAIN_PER_CHILD : m;
-    // Seeds spread over the training sample, so a deterministic build gives the same tree each time.
-    for (uint32_t j = 0; j < bld->k; j++) {
+    bld->pos = 0;
+    bld->kphase = K_SAMPLE;
+    return CN_OK;
+}
+
+/* The training vectors are copied once: the partition's members lie anywhere in the scan's stream. */
+static cn_status sample_step(struct build_work *bld)
+{
+    const uint64_t end = bld->pos + STEP_MEMBERS < bld->train ? bld->pos + STEP_MEMBERS : bld->train;
+    for (; bld->pos < end; bld->pos++) {
         uint64_t rec = 0;
-        CN_TRY(perm_at(bld, train_pos(bld, (uint64_t)j * bld->train / bld->k), &rec));
-        CN_TRY(rec_to_cent(bld, rec, bld->next_id + j));
+        CN_TRY(perm_at(bld, train_pos(bld, bld->pos), &rec));
+        CN_TRY(vector_copy(bld, rec_src(bld, rec), &bld->sample, bld->pos));
     }
+    if (bld->pos < bld->train) return CN_OK;
+    // Seeds are spread over the training sample, so a deterministic build gives the same tree each time.
+    for (uint32_t j = 0; j < bld->k; j++)
+        CN_TRY(vector_copy(bld, sample_src(bld, (uint64_t)j * bld->train / bld->k), &bld->cent, bld->next_id + j));
     memset(bld->members, 0, sizeof bld->members);
     bld->iter = 0;
     bld->pos = 0;
@@ -1019,7 +1028,8 @@ static cn_status part_start(struct build_work *bld)
     return cache_load(bld);
 }
 
-/* The end of a training pass: centroids are the means; an empty child takes the farthest training vector left. */
+/* The end of a training pass: the centroids become the means, and an empty child takes the farthest training vector
+ * left. */
 static cn_status train_end(struct build_work *bld)
 {
     for (uint32_t j = 0; j < bld->k; j++) {
@@ -1039,9 +1049,7 @@ static cn_status train_end(struct build_work *bld)
         }
         const double used = -1;
         CN_TRY(pc_array_set(&bld->tdist, far, &used));
-        uint64_t rec = 0;
-        CN_TRY(perm_at(bld, train_pos(bld, far), &rec));
-        CN_TRY(rec_to_cent(bld, rec, bld->next_id + j));
+        CN_TRY(vector_copy(bld, sample_src(bld, far), &bld->cent, bld->next_id + j));
     }
     memset(bld->members, 0, sizeof bld->members);
     bld->iter++;
@@ -1054,19 +1062,17 @@ static cn_status train_step(struct build_work *bld)
 {
     const uint64_t end = bld->pos + STEP_MEMBERS < bld->train ? bld->pos + STEP_MEMBERS : bld->train;
     for (; bld->pos < end; bld->pos++) {
-        uint64_t rec = 0;
         uint32_t best = 0;
         double d = 0;
-        CN_TRY(perm_at(bld, train_pos(bld, bld->pos), &rec));
-        CN_TRY(nearest(bld, rec, &best, &d));
+        CN_TRY(nearest(bld, sample_src(bld, bld->pos), &best, &d));
         bld->members[best]++;
-        CN_TRY(sums_add(bld, best, rec));
+        CN_TRY(sums_add(bld, best, sample_src(bld, bld->pos)));
         CN_TRY(pc_array_set(&bld->tdist, bld->pos, &d));
     }
     return bld->pos < bld->train ? CN_OK : train_end(bld);
 }
 
-/* The partition's members grouped by child, each group a new partition under a new centroid. */
+/* The members of the partition grouped by child. Each group is a new partition under a new centroid. */
 static cn_status part_split(struct build_work *bld, uint8_t level)
 {
     uint64_t start[FANOUT];
@@ -1106,7 +1112,7 @@ static cn_status assign_step(struct build_work *bld)
         uint32_t best = 0;
         double d = 0;
         CN_TRY(perm_at(bld, bld->pos, &rec));
-        CN_TRY(nearest(bld, rec, &best, &d));
+        CN_TRY(nearest(bld, rec_src(bld, rec), &best, &d));
         const uint8_t child = (uint8_t)best;
         CN_TRY(pc_array_set(&bld->asg, bld->pos, &child));
         bld->members[best]++;
@@ -1117,7 +1123,7 @@ static cn_status assign_step(struct build_work *bld)
     const uint64_t m = bld->part.hi - bld->part.lo;
     uint64_t largest = 0;
     for (uint32_t j = 0; j < bld->k; j++) largest = bld->members[j] > largest ? bld->members[j] : largest;
-    // A split whose largest child keeps more than 90% made no progress: the partition stays one leaf.
+    // A split whose largest child keeps more than 90% made no progress, so the partition stays one leaf.
     if (largest * 10 > m * 9) {
         CN_TRY(meta_set(bld, bld->part.id, meta.parent, m, (uint8_t)meta.level_flags, FMT_VEC_CENT_NO_SPLIT));
         bld->pos = bld->part.lo;
@@ -1140,33 +1146,53 @@ static cn_status sorter_put(struct build_work *bld, cn_slice key, const uint8_t 
     }
 }
 
-/* A leaf's members go to the sorter: each list key with its record, and each owner key with its row. A split notes
- * each member's leaf instead. */
+/* Each member's leaf. */
 static cn_status leaf_step(struct build_work *bld)
 {
     const uint64_t end = bld->pos + STEP_MEMBERS < bld->part.hi ? bld->pos + STEP_MEMBERS : bld->part.hi;
     for (; bld->pos < end; bld->pos++) {
         uint64_t rec = 0;
         CN_TRY(perm_at(bld, bld->pos, &rec));
-        if (bld->mode != MODE_BUILD) {
-            CN_TRY(pc_array_set(&bld->leafof, rec, &bld->part.id));
-            continue;
-        }
+        CN_TRY(pc_array_set(&bld->leafof, rec, &bld->part.id));
+    }
+    if (bld->pos == bld->part.hi) bld->kphase = K_START;
+    return CN_OK;
+}
+
+static bool code_inline(const struct build_work *bld)
+{
+    return fits_inline(LIST_HEAD + (bld->spec.dims + 7ull) / 8);
+}
+
+/* The list and owner rows of every vector to the sorter, in the scan's order, which reads its stream once through. A
+ * list row past the inline limit is made as the trees are built, from the record named here. */
+static cn_status feed_step(struct build_work *bld)
+{
+    const uint64_t end = bld->pos + STEP_MEMBERS < bld->n ? bld->pos + STEP_MEMBERS : bld->n;
+    for (; bld->pos < end; bld->pos++) {
+        uint64_t leaf = 0;
+        CN_TRY(pc_array_get(&bld->leafof, bld->pos, &leaf));
         uint8_t owner_bytes[OWNER_BYTES];
-        struct blob vecs = {.kind = BLOB_TEMP, .stream = &bld->vecs, .run = &bld->run, .len = UINT64_MAX};
-        CN_TRY(blob_read(&vecs, rec * bld->rec_bytes, owner_bytes, OWNER_BYTES));
+        struct src x = rec_src(bld, bld->pos), c = cent_src(bld, leaf);
+        CN_TRY(blob_read(&x.blob, bld->pos * bld->rec_bytes, owner_bytes, OWNER_BYTES));
         struct store_owner owner;
         CN_TRY(owner_get(owner_bytes, bld->index->graph, &owner));
         uint8_t key[KEY_MAX], payload[FMT_VEC_OWNER_ROW_BYTES];
-        base_wcursor cur = {payload, payload + 8};
-        CN_ASSERT(base_wr_u64le(&cur, rec));
-        CN_TRY(sorter_put(bld, list_key(key, bld->index, bld->part.id, vec_id(&owner)), payload, 8));
-        cur = (base_wcursor){payload, payload + sizeof payload};
-        CN_ASSERT(fmt_vec_owner_row_encode(&(struct fmt_vec_owner_row){.cluster = bld->part.id, .vec = vec_id(&owner)},
-                                           &cur));
+        base_wcursor cur = {payload, payload + sizeof payload};
+        cn_slice value = {payload, 8};
+        if (code_inline(bld)) {
+            bool is_lob = false;
+            CN_TRY(code_make(&x, &c, bld->spec.dims, &bld->s, owner_bytes, &bld->out, &bld->run));
+            value = out_row(&bld->out, &is_lob);
+        } else {
+            CN_ASSERT(base_wr_u64le(&cur, bld->pos));
+        }
+        CN_TRY(sorter_put(bld, list_key(key, bld->index, leaf, vec_id(&owner)), value.ptr, (uint32_t)value.len));
+        cur.p = payload;
+        CN_ASSERT(fmt_vec_owner_row_encode(&(struct fmt_vec_owner_row){.cluster = leaf, .vec = vec_id(&owner)}, &cur));
         CN_TRY(sorter_put(bld, owner_key(key, bld->index, &owner), payload, sizeof payload));
     }
-    if (bld->pos == bld->part.hi) bld->kphase = K_START;
+    if (bld->pos == bld->n) bld->phase = B_SORT;
     return CN_OK;
 }
 
@@ -1174,6 +1200,7 @@ static cn_status part_step(struct build_work *bld)
 {
     switch (bld->kphase) {
     case K_START: return part_start(bld);
+    case K_SAMPLE: return sample_step(bld);
     case K_TRAIN: return train_step(bld);
     case K_ASSIGN: return assign_step(bld);
     default: return leaf_step(bld);
@@ -1202,7 +1229,7 @@ static cn_status tree_end(struct build_work *bld, uint32_t tree, struct sch_wait
     return CN_OK;
 }
 
-/* The sorted list rows, codes computed against their leaf, then the owner rows; a row is added again after CN_WAIT. */
+/* Sorted list rows, then owner rows; row is added once more after CN_WAIT. */
 static cn_status trees_step(struct build_work *bld, struct sch_wait_desc *wait)
 {
     for (uint32_t item = 0; item < STEP_MEMBERS / 8; item++) {
@@ -1223,6 +1250,7 @@ static cn_status trees_step(struct build_work *bld, struct sch_wait_desc *wait)
             memcpy(bld->key, key.ptr, key.len);
             bld->key_len = (uint32_t)key.len;
             memcpy(bld->payload, payload.ptr, payload.len);
+            bld->payload_len = (uint32_t)payload.len;
             bld->pending = true;
             bld->out_ready = false;
         }
@@ -1231,9 +1259,11 @@ static cn_status trees_step(struct build_work *bld, struct sch_wait_desc *wait)
         if (keyspace == FMT_KS_VEC_OWNER) {
             CN_TRY(tree_end(bld, TREE_LIST, wait));
             CN_TRY(tree_add(bld, TREE_OWNER, wait, (cn_slice){bld->payload, FMT_VEC_OWNER_ROW_BYTES}, false));
+        } else if (code_inline(bld)) {
+            CN_TRY(tree_add(bld, TREE_LIST, wait, (cn_slice){bld->payload, bld->payload_len}, false));
         } else {
             if (!bld->out_ready) {
-                const uint64_t rec = base_le64(bld->payload), cluster = key_u64(key, 18);
+                const uint64_t rec = base_le64(bld->payload), cluster = base_be64(key.ptr + 18);
                 uint8_t owner_bytes[OWNER_BYTES];
                 struct src x = rec_src(bld, rec), c = cent_src(bld, cluster);
                 CN_TRY(blob_read(&x.blob, rec * bld->rec_bytes, owner_bytes, OWNER_BYTES));
@@ -1250,7 +1280,7 @@ static cn_status trees_step(struct build_work *bld, struct sch_wait_desc *wait)
     return CN_OK;
 }
 
-/* Centroids in id order, which is key order: a breadth-first build numbers them by level, then parent. */
+/* Centroids in id order, which is key order: a breadth-first build numbers them by level, then by parent. */
 static cn_status cent_step(struct build_work *bld, struct sch_wait_desc *wait)
 {
     for (uint32_t item = 0; item < STEP_MEMBERS / 64 && bld->pos < bld->next_id; item++) {
@@ -1294,7 +1324,7 @@ cn_status vec_ivf_build_open(struct vec_build *build, struct exec_ctx *exec, con
     bld->spec = spec;
     bld->rec_bytes = OWNER_BYTES + 8ull * spec.dims;
     ((struct build_state *)(void *)build->state)->bld = bld;
-    // The cache is a speed-up only: without its slab the centroids are read from their paged array.
+    // The cache is only a speed-up: without its slab, the centroids are read from their paged array.
     if (mem_slab_get(bld->run.runtime, bld->run.account, &bld->cache_slab) == CN_OK) bld->cache = bld->cache_slab.ptr;
     cn_status status = tmp_stream_create(&bld->run, TMP_REWINDABLE, &bld->vecs);
     bld->vecs_open = status == CN_OK;
@@ -1312,14 +1342,31 @@ cn_status vec_ivf_build_step(struct vec_build *build, struct sch_wait_desc *wait
     case B_SCAN: return scan_step(bld);
     case B_MEAN: return mean_step(bld);
     case B_PART: return part_step(bld);
-    case B_FINISH:
-        if (!bld->sorter_open) {
+    case B_FINISH: {
+        if (bld->n == 0) {
             bld->phase = B_PUBLISH;
             return CN_OK;
         }
-        for (bool ready = false; !ready;) CN_TRY(sort_finish_step(&bld->sorter, &ready));
-        bld->phase = B_TREES;
+        // The sorter takes the memory of what only the partitions needed.
+        struct pc_array *spent[] = {&bld->perm, &bld->perm2, &bld->asg, &bld->sums, &bld->tdist, &bld->sample};
+        for (uint32_t i = 0; i < sizeof spent / sizeof spent[0]; i++) pc_array_close(spent[i]);
+        const struct sort_spec spec = {.slabs = SORT_SLABS_MIN,
+                                       .prefix_len = KEY_MAX,
+                                       .share = sort_share(&bld->run, SORT_SLABS_MIN, SORT_KEEP),
+                                       .limit = UINT64_MAX};
+        CN_TRY(sort_open(&bld->sorter, &bld->run, &spec));
+        bld->sorter_open = true;
+        bld->pos = 0;
+        bld->phase = B_FEED;
         return CN_OK;
+    }
+    case B_FEED: return feed_step(bld);
+    case B_SORT: {
+        bool ready = false;
+        CN_TRY(sort_finish_step(&bld->sorter, &ready));
+        if (ready) bld->phase = B_TREES;
+        return CN_OK;
+    }
     case B_TREES: return trees_step(bld, wait);
     case B_CENT: return cent_step(bld, wait);
     case B_PUBLISH: {
@@ -1367,11 +1414,12 @@ void vec_ivf_build_close(struct vec_build *build)
 
 /* ---- rebalancing ---- */
 
-/* At the statement's flush, inside its transaction, each leaf its changes touched is judged: past SPLIT_AT members it
- * splits as a build splits a partition, its members moving to the new leaves under it; below MERGE_AT its members move
- * to the nearest sibling leaf and its centroid goes. */
+/* At the statement's flush, inside its transaction, each leaf that its changes touched is judged. Past SPLIT_AT members
+ * it splits as a build splits a partition, and its members move to the new leaves under it. Below MERGE_AT its members
+ * move to the nearest sibling leaf and its centroid goes. */
 enum : uint32_t { SPLIT_AT = 2 * LEAF_MAX, MERGE_AT = LEAF_TARGET / 2 };
-enum : uint8_t { R_SCAN = B_DONE + 1, R_IDS, R_MOVE, R_CENT, R_PICK, R_DROP, R_END };
+/* The index is written from R_MOVE on. */
+enum : uint8_t { R_SCAN = B_DONE + 1, R_IDS, R_PICK, R_MOVE, R_CENT, R_DROP, R_END };
 
 static void rebal_close(struct change_work *work)
 {
@@ -1380,25 +1428,13 @@ static void rebal_close(struct change_work *work)
     work->rebal = nullptr;
 }
 
-/* New centroids take ids from the catalog sequence with the top bit set, past every id a build numbers. */
+/* New centroids take ids from the catalog sequence with the top bit set, past every id that a build numbers. */
 static uint64_t global_id(const struct build_work *bld, uint64_t local)
 {
     return local == 1 ? bld->target : 1ull << 63 | (bld->base + local - 2);
 }
 
-static cn_status cent_load(struct build_work *bld, const struct blob *blob, uint64_t local)
-{
-    struct src c = src_blob(blob, CENT_HEAD);
-    const uint32_t dims = bld->spec.dims;
-    for (uint32_t first = 0; first < dims; first += CHUNK) {
-        const uint32_t n = dims - first < CHUNK ? dims - first : CHUNK;
-        CN_TRY(src_read(&c, first, n, bld->s.x, bld->s.raw));
-        CN_TRY(pc_array_write_run(&bld->cent, local * dims + first, n, bld->s.x));
-    }
-    return CN_OK;
-}
-
-/* The leaf's members with their vectors, as a build's scan records them. */
+/* The members of the leaf with their vectors, as a build's scan records them. */
 static cn_status rebal_scan_step(struct build_work *bld)
 {
     const struct store_rows *rows = nullptr;
@@ -1432,7 +1468,7 @@ static cn_status rebal_scan_step(struct build_work *bld)
     return CN_OK;
 }
 
-/* The centroid row of id under the target's parent into cent[local]; *found false when it is gone. */
+/* Reads the centroid row of id under the target's parent into cent[local]. *found is false when it is gone. */
 static cn_status sibling_load(struct build_work *bld, uint64_t id, uint64_t local, bool *found)
 {
     uint8_t key[KEY_MAX];
@@ -1440,7 +1476,7 @@ static cn_status sibling_load(struct build_work *bld, uint64_t id, uint64_t loca
     cn_status status = point_row(&bld->rows_iter, bld->txn, &bld->run, FMT_KS_VEC_CENT, bld->index,
                                  cent_key(key, bld->index, bld->target_level, bld->target_parent, id), &blob, found);
     if (status == CN_OK && *found) status = cent_check(&blob, bld->spec.dims);
-    if (status == CN_OK && *found) status = cent_load(bld, &blob, local);
+    if (status == CN_OK && *found) status = vector_copy(bld, src_blob(&blob, CENT_HEAD), &bld->cent, local);
     store_iter_close(&bld->rows_iter);
     return status;
 }
@@ -1452,8 +1488,8 @@ static cn_status is_leaf(struct build_work *bld, uint64_t id, bool *leaf)
     *leaf = bld->target_level == UINT8_MAX;
     if (*leaf) return CN_OK;
     const cn_slice prefix = cent_prefix(low, bld->index, (uint8_t)(bld->target_level + 1), id);
-    CN_TRY(store_iter_open(&bld->rows_iter, bld->txn, &bld->run, FMT_KS_VEC_CENT, bld->index->graph, bld->index->key_index,
-                           prefix, prefix_end(prefix, high), nullptr));
+    CN_TRY(store_iter_open(&bld->rows_iter, bld->txn, &bld->run, FMT_KS_VEC_CENT, bld->index->graph,
+                           bld->index->key_index, prefix, prefix_end(prefix, high), nullptr));
     const struct store_rows *rows = nullptr;
     const cn_status status = store_iter_next_rows(&bld->rows_iter, &rows);
     store_iter_close(&bld->rows_iter);
@@ -1462,7 +1498,8 @@ static cn_status is_leaf(struct build_work *bld, uint64_t id, bool *leaf)
     return status == CN_EOF ? CN_OK : status;
 }
 
-/* The merge's sibling: the leaf under the same parent whose centroid is nearest the target's (cent[1] and cent[0]). */
+/* The sibling for the merge: the leaf under the same parent whose centroid is nearest to the target's (cent[1] and
+ * cent[0]). */
 static cn_status pick_step(struct build_work *bld)
 {
     bool found = false;
@@ -1473,15 +1510,15 @@ static cn_status pick_step(struct build_work *bld)
     }
     uint8_t low[KEY_MAX], high[KEY_MAX];
     const cn_slice prefix = cent_prefix(low, bld->index, bld->target_level, bld->target_parent);
-    CN_TRY(store_iter_open(&bld->rows_iter, bld->txn, &bld->run, FMT_KS_VEC_CENT, bld->index->graph, bld->index->key_index,
-                           prefix, prefix_end(prefix, high), nullptr));
+    CN_TRY(store_iter_open(&bld->rows_iter, bld->txn, &bld->run, FMT_KS_VEC_CENT, bld->index->graph,
+                           bld->index->key_index, prefix, prefix_end(prefix, high), nullptr));
     uint64_t n = 0;
     cn_status status = CN_OK;
     while (status == CN_OK) {
         const struct store_rows *rows = nullptr;
         status = store_iter_next_rows(&bld->rows_iter, &rows);
         for (uint32_t i = 0; status == CN_OK && i < rows->n; i++) {
-            const uint64_t id = key_u64(rows->row[i].key, prefix.len);
+            const uint64_t id = base_be64(rows->row[i].key.ptr + prefix.len);
             if (id == bld->target) continue;
             struct blob blob;
             double d = 0;
@@ -1495,7 +1532,7 @@ static cn_status pick_step(struct build_work *bld)
     }
     store_iter_close(&bld->rows_iter);
     if (status != CN_EOF) return status;
-    // Nearest first; an inner sibling is passed over.
+    // Nearest first; inner sibling is skipped.
     for (uint64_t tried = 0; tried < n; tried++) {
         uint64_t best = n, id = 0;
         double best_d = 0;
@@ -1525,8 +1562,8 @@ static cn_status pick_step(struct build_work *bld)
     return CN_OK;
 }
 
-/* Each member to its new leaf: the list row from the old leaf to the new one, its code against the new centroid, and
- * the owner row; a write that waits is made again. */
+/* Moves each member to its new leaf: the list row from the old leaf to the new one, its code against the new centroid,
+ * and the owner row. A write that waits is made again. */
 static cn_status move_step(struct build_work *bld, struct store_wstate *wst, struct sch_wait_desc *wait)
 {
     for (uint32_t item = 0; item < STEP_MEMBERS / 8 && bld->pos < bld->n; item++) {
@@ -1574,7 +1611,7 @@ static cn_status move_step(struct build_work *bld, struct store_wstate *wst, str
     return CN_OK;
 }
 
-/* The split's new centroids, then the leaf's own row again when the split made no progress. */
+/* The new centroids of the split, then the leaf's own row again when the split made no progress. */
 static cn_status split_cent_step(struct build_work *bld, struct store_wstate *wst, struct sch_wait_desc *wait)
 {
     uint8_t key[KEY_MAX];
@@ -1607,7 +1644,8 @@ static cn_status split_cent_step(struct build_work *bld, struct store_wstate *ws
     if (!bld->pending) {
         struct blob blob;
         bool found = false;
-        cn_status status = point_row(&bld->rows_iter, bld->txn, &bld->run, FMT_KS_VEC_CENT, bld->index, at, &blob, &found);
+        cn_status status =
+            point_row(&bld->rows_iter, bld->txn, &bld->run, FMT_KS_VEC_CENT, bld->index, at, &blob, &found);
         if (status == CN_OK && !found) status = CN_ERR_CORRUPT_PAGE;
         if (status == CN_OK) status = cent_check(&blob, bld->spec.dims);
         struct src c = src_blob(&blob, CENT_HEAD);
@@ -1652,7 +1690,7 @@ static cn_status rebal_step(struct build_work *bld, struct store_wstate *wst, st
     }
 }
 
-/* What a touched leaf needs: its flags and, counted up to the bounds, its members. */
+/* What a touched leaf needs, judged from its flags and its members, which are counted up to the bounds. */
 static cn_status rebal_judge(struct change_work *work, struct txn *txn, const struct cat_index *index,
                              const struct cand *cand, uint8_t *mode)
 {
@@ -1731,7 +1769,9 @@ cn_status vec_ivf_flush_step(struct txn *txn, const struct cat_index *index, str
     work->run = *ctx;
     if (work->rebal != nullptr) {
         const cn_status status = rebal_step(work->rebal, wst, wait);
-        if (status == CN_WAIT) return status;
+        if (status == CN_WAIT || (status == CN_ERR_NO_FRAME && work->rebal->phase >= R_MOVE)) return status;
+        // Refused a page before that, the split or merge starts again.
+        work->flush_pos -= status == CN_ERR_NO_FRAME;
         if (status != CN_OK || work->rebal->phase == R_END) rebal_close(work);
         return status;
     }
@@ -1748,31 +1788,37 @@ cn_status vec_ivf_flush_step(struct txn *txn, const struct cat_index *index, str
     work->flush_pos++;
     if (mode == MODE_BUILD) return CN_OK;
     const cn_status status = rebal_open(work, txn, index, &cand, mode);
+    work->flush_pos -= status == CN_ERR_NO_FRAME;
     if (status != CN_OK) rebal_close(work);
     return status;
 }
 
 /* ---- probes ---- */
 
-enum : uint8_t { P_ROOTS, P_WALK, P_DONE };
+enum : uint8_t { WALK_CHILDREN, WALK_LIST, WALK_NEXT };
 
 struct probe_work {
     struct store_iter iter, cent_iter;
-    struct pc_pq front;
-    struct fts_topk cands;
-    struct pc_array resid; /* q - c of the list being read */
+    struct pc_array front;  /* a min-heap of entries by their bytes, but for the one still moving to its place */
+    uint64_t front_n, hole; /* hole: where moving goes unless a neighbour takes the place */
+    struct pc_array resid;  /* the query's side of a list's angles: q - c, or q for inner products */
     struct scratch s;
     struct src q;
     struct txn *txn;
     struct run_ctx *run;
     const struct cat_index *index;
-    mem_slab slab;
-    uint64_t k, nprobe, lists, entries, rerank;
-    uint32_t dims;
-    uint8_t phase;
-    bool front_open, cands_open, resid_open, exhausted, ip;
+    uint64_t k, nprobe, lists, entries;
+    /* the centroid being read, at first the root's place above level 0: the rows at hand of its children, then of its
+     * list, and the first id not yet used */
+    const struct store_rows *rows;
+    uint64_t parent, id, from;
+    double base, mag, qnorm; /* the part of the distance the centroid gives, the size of its terms, resid's norm */
+    uint32_t dims, row, n_rows, batches;
+    uint8_t level, stage;
+    uint8_t moving[FRONT_BYTES];
+    bool front_open, resid_open, iter_open, listed, exhausted, unsure, ip, move, up;
 };
-static_assert(sizeof(struct probe_work) <= MEM_SLAB_BYTES);
+static_assert(sizeof(struct probe_work) <= VEC_PROBE_BYTES);
 
 static void front_entry(uint8_t out[FRONT_BYTES], double d, uint64_t id, uint8_t level, uint64_t parent)
 {
@@ -1782,71 +1828,110 @@ static void front_entry(uint8_t out[FRONT_BYTES], double d, uint64_t id, uint8_t
     CN_ASSERT(base_wr_u64be(&cur, parent));
 }
 
-/* The children of (level, parent) onto the frontier; *any whether there were some. */
-static cn_status push_children(struct probe_work *work, uint8_t level, uint64_t parent, bool *any)
+/* Ends the heap's last move. A refused page leaves it to the next call, which goes on from hole. */
+static cn_status front_settle(struct probe_work *work)
 {
-    *any = false;
-    uint8_t low[KEY_MAX], high[KEY_MAX];
-    const cn_slice prefix = cent_prefix(low, work->index, level, parent);
-    CN_TRY(store_iter_open(&work->iter, work->txn, work->run, FMT_KS_VEC_CENT, work->index->graph,
-                           work->index->key_index, prefix, prefix_end(prefix, high), nullptr));
-    cn_status status = CN_OK;
-    while (status == CN_OK) {
-        const struct store_rows *rows = nullptr;
-        status = store_iter_next_rows(&work->iter, &rows);
-        for (uint32_t i = 0; status == CN_OK && i < rows->n; i++) {
-            struct blob blob;
-            double d = 0;
-            status = blob_of_row(work->txn, work->run, &rows->row[i], &blob);
-            if (status == CN_OK) status = cent_check(&blob, work->dims);
-            struct src c = src_blob(&blob, CENT_HEAD);
-            if (status == CN_OK) status = centroid_distance(&work->q, &c, work->dims, &work->s, work->ip, &d);
-            uint8_t entry[FRONT_BYTES];
-            front_entry(entry, d, key_u64(rows->row[i].key, prefix.len), level, parent);
-            if (status == CN_OK) status = pc_pq_push(&work->front, entry);
-            *any = true;
+    while (work->move) {
+        uint8_t near[FRONT_BYTES], other[FRONT_BYTES];
+        const uint64_t hole = work->hole;
+        uint64_t next = work->up ? (hole - 1) / 2 : 2 * hole + 1;
+        bool swap = work->up ? hole > 0 : next < work->front_n;
+        if (swap) CN_TRY(pc_array_get(&work->front, next, near));
+        if (swap && !work->up && next + 1 < work->front_n) {
+            CN_TRY(pc_array_get(&work->front, next + 1, other));
+            if (memcmp(other, near, FRONT_BYTES) < 0) {
+                memcpy(near, other, FRONT_BYTES);
+                next++;
+            }
         }
+        const int order = swap ? memcmp(near, work->moving, FRONT_BYTES) : 0;
+        swap = work->up ? order > 0 : order < 0;
+        CN_TRY(pc_array_set(&work->front, hole, swap ? near : work->moving));
+        work->hole = next;
+        work->move = swap;
     }
-    store_iter_close(&work->iter);
-    return status == CN_EOF ? CN_OK : status;
+    return CN_OK;
 }
 
-/* resid = q - c for the centroid id at (level, parent); its squared norm. */
-static cn_status resid_set(struct probe_work *work, uint8_t level, uint64_t parent, uint64_t id, double *qc2)
+static cn_status front_push(struct probe_work *work, const uint8_t entry[FRONT_BYTES])
+{
+    CN_TRY(front_settle(work));
+    memcpy(work->moving, entry, FRONT_BYTES);
+    work->hole = work->front_n++;
+    work->move = work->up = true;
+    return CN_OK;
+}
+
+/* CN_EOF when it is empty. */
+static cn_status front_pop(struct probe_work *work, uint8_t least[FRONT_BYTES])
+{
+    CN_TRY(front_settle(work));
+    if (work->front_n == 0) return CN_EOF;
+    CN_TRY(pc_array_get(&work->front, 0, least));
+    CN_TRY(pc_array_get(&work->front, work->front_n - 1, work->moving));
+    work->hole = 0;
+    work->move = --work->front_n > 0;
+    work->up = false;
+    return CN_OK;
+}
+
+static cn_status child_push(struct probe_work *work, const struct store_row *row, uint64_t id)
+{
+    struct blob blob;
+    double d = 0;
+    CN_TRY(blob_of_row(work->txn, work->run, row, &blob));
+    CN_TRY(cent_check(&blob, work->dims));
+    struct src c = src_blob(&blob, CENT_HEAD);
+    CN_TRY(centroid_distance(&work->q, &c, work->dims, &work->s, work->ip, &d));
+    uint8_t entry[FRONT_BYTES];
+    front_entry(entry, d, id, (uint8_t)(work->level + 1), work->id);
+    return front_push(work, entry);
+}
+
+/* What the open list's centroid gives: resid with its norm, and |q - c|^2 or -<q, c>. */
+static cn_status resid_set(struct probe_work *work)
 {
     uint8_t key[KEY_MAX];
     struct blob blob;
     bool found = false;
     cn_status status = point_row(&work->cent_iter, work->txn, work->run, FMT_KS_VEC_CENT, work->index,
-                                 cent_key(key, work->index, level, parent, id), &blob, &found);
+                                 cent_key(key, work->index, work->level, work->parent, work->id), &blob, &found);
     if (status == CN_OK && !found) status = CN_ERR_CORRUPT_PAGE;
     if (status == CN_OK) status = cent_check(&blob, work->dims);
     struct src c = src_blob(&blob, CENT_HEAD);
-    double sum = 0;
+    double norm2 = 0, dot = 0, mag = 0;
     for (uint32_t first = 0; status == CN_OK && first < work->dims; first += CHUNK) {
         const uint32_t n = work->dims - first < CHUNK ? work->dims - first : CHUNK;
         status = src_read(&work->q, first, n, work->s.x, work->s.raw);
         if (status == CN_OK) status = src_read(&c, first, n, work->s.y, work->s.raw);
         for (uint32_t i = 0; status == CN_OK && i < n; i++) {
-            if (work->ip) sum -= work->s.x[i] * work->s.y[i];
-            else {
+            if (work->ip) {
+                dot += work->s.x[i] * work->s.y[i];
+                mag += fabs(work->s.x[i] * work->s.y[i]);
+            } else {
                 work->s.x[i] -= work->s.y[i];
-                sum += work->s.x[i] * work->s.x[i];
             }
+            norm2 += work->s.x[i] * work->s.x[i];
         }
         if (status == CN_OK) status = pc_array_write_run(&work->resid, first, n, work->s.x);
     }
     store_iter_close(&work->cent_iter);
-    *qc2 = sum;
+    work->base = work->ip ? -dot : norm2;
+    work->mag = work->ip ? mag : norm2;
+    work->qnorm = sqrt(norm2);
     return status;
 }
 
-/* The estimate |o - c|^2 + |q - c|^2 - 2 |o - c| <x, q - c> / <x, u>, from the entry's code and factors. */
-static cn_status estimate(struct probe_work *work, const struct blob *entry, double qc2, double *out)
+/* Lower bounds of an entry's distance |r|^2 + |q - c|^2 - 2 |r| |q - c| cos(r, q - c), or -<q, c> - |r| |q| cos(r, q).
+ * The code's direction x makes known angles with r, whose cosine is the stored factor f, and with the query's side,
+ * cosine g, so the cosine wanted is at most f g + sqrt((1 - f^2)(1 - g^2)): *sure. *likely is above it, and takes
+ * RaBitQ's estimate g / f, whose error has the standard deviation sqrt(1 / f^2 - 1) / sqrt(D - 1) when what x lacks of
+ * r points nowhere in particular. */
+static cn_status entry_bounds(struct probe_work *work, const struct blob *entry, double *sure, double *likely)
 {
     uint8_t head[16];
     CN_TRY(blob_read(entry, 0, head, sizeof head));
-    const double norm = rd_f64(head), factor = rd_f64(head + 8);
+    const double norm = rd_f64(head), f = rd_f64(head + 8);
     double dot = 0;
     for (uint32_t first = 0; first < work->dims; first += CHUNK) {
         const uint32_t n = work->dims - first < CHUNK ? work->dims - first : CHUNK;
@@ -1854,59 +1939,108 @@ static cn_status estimate(struct probe_work *work, const struct blob *entry, dou
         CN_TRY(blob_read(entry, LIST_HEAD + first / 8, work->s.raw, (n + 7) / 8));
         for (uint32_t i = 0; i < n; i++) dot += (work->s.raw[i / 8] >> (i % 8) & 1) ? work->s.x[i] : -work->s.x[i];
     }
-    dot /= sqrt((double)work->dims);
-    *out = work->ip ? qc2 - (factor > 0 ? norm * dot / factor : 0)
-                    : norm * norm + qc2 - (factor > 0 ? 2 * norm * dot / factor : 0);
+    // What rounding may have taken from each sum of dims terms, relative to the size of its terms.
+    const double eps = (work->dims + 16.0) * 0x1p-51;
+    const double g = work->qnorm > 0 ? dot / (sqrt((double)work->dims) * work->qnorm) : 0;
+    const double most = f * g + sqrt(fmax(1 - f * f, 0) + eps) * sqrt(fmax(1 - g * g, 0) + eps);
+    const double spread = sqrt(fmax(1 / (f * f) - 1, 0) + eps) / sqrt(work->dims > 1 ? work->dims - 1.0 : 1);
+    const double reach = (work->ip ? 1 : 2) * norm * work->qnorm, own = work->ip ? 0 : norm * norm;
+    const double near = work->base + own - eps * (work->mag + own + reach) - 0x1p-1022;
+    *sure = near - reach * most;
+    *likely = near - reach * fmin(most, g / f + estimate_sure * spread);
     return CN_OK;
 }
 
-/* The list of centroid id, every entry ranked by its estimate; *any whether it held entries. */
-static cn_status read_list(struct probe_work *work, uint8_t level, uint64_t parent, uint64_t id, bool *any)
+/* The next centroid of the walk: its children go onto the frontier and its list is read. An inner centroid has one too,
+ * of the entries that a writer put under a leaf split since. */
+static cn_status centroid_next(struct probe_work *work)
 {
-    *any = false;
-    uint8_t low[KEY_MAX], high[KEY_MAX];
-    const cn_slice prefix = list_prefix(low, work->index, id);
-    CN_TRY(store_iter_open(&work->iter, work->txn, work->run, FMT_KS_VEC_LIST, work->index->graph,
-                           work->index->key_index, prefix, prefix_end(prefix, high), nullptr));
-    double qc2 = 0;
-    cn_status status = CN_OK;
-    while (status == CN_OK) {
-        const struct store_rows *rows = nullptr;
-        status = store_iter_next_rows(&work->iter, &rows);
-        for (uint32_t i = 0; status == CN_OK && i < rows->n; i++) {
-            if (!*any) status = resid_set(work, level, parent, id, &qc2);
-            *any = true;
-            struct blob blob;
-            if (status == CN_OK) status = blob_of_row(work->txn, work->run, &rows->row[i], &blob);
-            if (status == CN_OK && blob.len != LIST_HEAD + (work->dims + 7ull) / 8) status = CN_ERR_CORRUPT_PAGE;
-            double d = 0;
-            if (status == CN_OK) status = estimate(work, &blob, qc2, &d);
-            uint8_t owner_bytes[OWNER_BYTES];
-            if (status == CN_OK) status = blob_read(&blob, 16, owner_bytes, OWNER_BYTES);
-            struct store_owner owner;
-            if (status == CN_OK) status = owner_get(owner_bytes, work->index->graph, &owner);
-            uint8_t entry[VEC_ENTRY_BYTES + CAND_PAYLOAD];
-            vec_entry_encode(d, vec_id(&owner), entry);
-            base_wcursor cur = {entry + VEC_ENTRY_BYTES, entry + sizeof entry};
-            CN_ASSERT(base_wr_u64le(&cur, owner.node) && base_wr_u64le(&cur, owner.type) &&
-                      base_wr_u64le(&cur, owner.dst));
-            if (status == CN_OK) status = fts_topk_add(&work->cands, entry);
-            work->entries++;
-        }
+    if (work->lists >= work->nprobe && work->entries >= work->k) return CN_EOF;
+    uint8_t entry[FRONT_BYTES];
+    const cn_status status = front_pop(work, entry);
+    work->exhausted = status == CN_EOF;
+    CN_TRY(status);
+    double d = 0;
+    vec_entry_decode(entry, &d, &work->id);
+    work->level = entry[VEC_ENTRY_BYTES];
+    work->parent = base_be64(entry + VEC_ENTRY_BYTES + 1);
+    work->stage = WALK_CHILDREN;
+    work->listed = false;
+    return work->level == UINT8_MAX ? CN_ERR_CORRUPT_PAGE : CN_OK;
+}
+
+static void rows_close(struct probe_work *work)
+{
+    if (work->iter_open) store_iter_close(&work->iter);
+    work->iter_open = false;
+    work->row = work->n_rows = 0;
+}
+
+/* The next rows of the centroid's children or list, or none and the next stage at their end. */
+static cn_status rows_next(struct probe_work *work)
+{
+    const bool children = work->stage == WALK_CHILDREN;
+    if (!work->iter_open) {
+        const struct cat_index *index = work->index;
+        const uint8_t level = (uint8_t)(work->level + 1);
+        uint8_t low[KEY_MAX], prefix[KEY_MAX], high[KEY_MAX];
+        const cn_slice from =
+            children ? cent_key(low, index, level, work->id, work->from) : list_key(low, index, work->id, work->from);
+        const cn_slice all =
+            children ? cent_prefix(prefix, index, level, work->id) : list_prefix(prefix, index, work->id);
+        CN_TRY(store_iter_open(&work->iter, work->txn, work->run, children ? FMT_KS_VEC_CENT : FMT_KS_VEC_LIST,
+                               index->graph, index->key_index, from, prefix_end(all, high), nullptr));
+        work->iter_open = true;
     }
-    store_iter_close(&work->iter);
-    return status == CN_EOF ? CN_OK : status;
+    const cn_status status = store_iter_next_rows(&work->iter, &work->rows);
+    if (status == CN_EOF) {
+        rows_close(work);
+        work->from = 0;
+        work->stage = children && work->level != UINT8_MAX ? WALK_LIST : WALK_NEXT;
+        return CN_OK;
+    }
+    CN_TRY(status);
+    if (!children && !work->listed) {
+        CN_TRY(resid_set(work));
+        work->lists++;
+        work->listed = true;
+    }
+    work->row = 0;
+    work->n_rows = work->rows->n;
+    return CN_OK;
+}
+
+/* *taken when topk may take the entry's vector. */
+static cn_status entry_take(struct probe_work *work, const struct vec_topk *topk, const struct store_row *row,
+                            struct store_owner *owner, bool *taken)
+{
+    struct blob blob;
+    CN_TRY(blob_of_row(work->txn, work->run, row, &blob));
+    if (blob.len != LIST_HEAD + (work->dims + 7ull) / 8) return CN_ERR_CORRUPT_PAGE;
+    double sure = 0, likely = 0;
+    CN_TRY(entry_bounds(work, &blob, &sure, &likely));
+    *taken = vec_topk_takes(topk, likely);
+    if (*taken) {
+        uint8_t owner_bytes[OWNER_BYTES];
+        CN_TRY(blob_read(&blob, 16, owner_bytes, OWNER_BYTES));
+        CN_TRY(owner_get(owner_bytes, work->index->graph, owner));
+    } else {
+        work->unsure = work->unsure || vec_topk_takes(topk, sure);
+    }
+    work->entries++;
+    return CN_OK;
+}
+
+static struct probe_work *probe_of(struct vec_probe *probe)
+{
+    return (struct probe_work *)(void *)probe->state;
 }
 
 cn_status vec_probe_open(struct vec_probe *probe, struct txn *txn, struct run_ctx *run, const struct cat_index *index,
                          const struct vec_query *query, uint64_t k, uint64_t nprobe)
 {
-    probe->work = nullptr;
-    mem_slab slab;
-    CN_TRY(mem_slab_get(run->runtime, run->account, &slab));
-    struct probe_work *work = slab.ptr;
+    struct probe_work *work = probe_of(probe);
     memset(work, 0, sizeof *work);
-    work->slab = slab;
     work->txn = txn;
     work->run = run;
     work->index = index;
@@ -1914,99 +2048,57 @@ cn_status vec_probe_open(struct vec_probe *probe, struct txn *txn, struct run_ct
     work->nprobe = nprobe;
     work->dims = query->dims;
     work->ip = query->metric == VEC_NEG_IP;
-    probe->work = work;
-    work->rerank = k > RERANK_MIN / 4 ? 4 * k : RERANK_MIN;
+    work->level = UINT8_MAX;
     cn_status status = src_value(&query->vector, run, &work->q);
-    if (status == CN_OK) status = pc_pq_open(&work->front, run, FRONT_BYTES, FRONT_SLABS);
+    if (status == CN_OK) status = pc_array_open(&work->front, run, FRONT_BYTES, PC_HINT_GROW);
     work->front_open = status == CN_OK;
-    if (status == CN_OK)
-        status = fts_topk_open(&work->cands, run, work->rerank, VEC_ENTRY_BYTES, VEC_ENTRY_BYTES, CAND_PAYLOAD);
-    work->cands_open = status == CN_OK;
     if (status == CN_OK) status = pc_array_open(&work->resid, run, sizeof(double), PC_HINT_GROW);
     work->resid_open = status == CN_OK;
     if (status != CN_OK) vec_probe_close(probe);
     return status;
 }
 
-cn_status vec_probe_step(struct vec_probe *probe, bool *done)
+static cn_status walk_step(struct probe_work *work, const struct vec_topk *topk, struct store_owner *owner)
 {
-    struct probe_work *work = probe->work;
-    *done = false;
-    if (work->phase == P_ROOTS) {
-        bool any = false;
-        CN_TRY(push_children(work, 0, 0, &any));
-        work->phase = P_WALK;
-        return CN_OK;
-    }
-    for (uint32_t item = 0; item < 8; item++) {
-        if (work->phase == P_DONE || (work->lists >= work->nprobe && work->entries >= work->k)) {
-            work->phase = P_DONE;
-            *done = true;
-            return CN_OK;
-        }
-        uint8_t entry[FRONT_BYTES];
-        const cn_status status = pc_pq_pop_min(&work->front, entry);
-        if (status == CN_EOF) {
-            work->phase = P_DONE;
-            work->exhausted = true;
+    for (;;) {
+        if (work->row == work->n_rows) {
+            if (work->batches++ == PROBE_BATCHES) {
+                work->batches = 0;
+                return CN_PENDING;
+            }
+            CN_TRY(work->stage == WALK_NEXT ? centroid_next(work) : rows_next(work));
             continue;
         }
-        CN_TRY(status);
-        double d = 0;
-        uint64_t id = 0;
-        vec_entry_decode(entry, &d, &id);
-        const uint8_t level = entry[VEC_ENTRY_BYTES];
-        const uint64_t parent = key_u64((cn_slice){entry, FRONT_BYTES}, VEC_ENTRY_BYTES + 1);
-        bool children = false, listed = false;
-        if (level == UINT8_MAX) return CN_ERR_CORRUPT_PAGE;
-        CN_TRY(push_children(work, (uint8_t)(level + 1), id, &children));
-        // An inner centroid's list is read too: entries a writer put under a leaf that was split since stay found.
-        CN_TRY(read_list(work, level, parent, id, &listed));
-        work->lists += listed;
+        const struct store_row *row = &work->rows->row[work->row];
+        const uint64_t id = base_be64(row->key.ptr + row->key.len - 8);
+        bool taken = false;
+        CN_TRY(work->stage == WALK_CHILDREN ? child_push(work, row, id) : entry_take(work, topk, row, owner, &taken));
+        work->from = id + 1;
+        work->row++;
+        if (taken) return CN_OK;
     }
-    return CN_OK;
 }
 
-cn_status vec_probe_next(struct vec_probe *probe, struct store_owner *owner)
+cn_status vec_probe_next(struct vec_probe *probe, const struct vec_topk *topk, struct store_owner *owner)
 {
-    struct probe_work *work = probe->work;
-    const uint8_t *entry = nullptr;
-    CN_TRY(fts_topk_next(&work->cands, &entry));
-    double d = 0;
-    uint64_t id = 0;
-    vec_entry_decode(entry, &d, &id);
-    const uint8_t *payload = entry + VEC_ENTRY_BYTES;
-    const bool rel = work->index->element == CAT_ELEM_REL;
-    *owner = rel ? (struct store_owner){.kind = FMT_TAG_RELATIONSHIP,
-                                        .graph = work->index->graph,
-                                        .node = base_le64(payload),
-                                        .type = base_le64(payload + 8),
-                                        .dst = base_le64(payload + 16),
-                                        .rel_id = id}
-                 : (struct store_owner){.kind = FMT_TAG_NODE, .graph = work->index->graph, .node = id};
-    return CN_OK;
-}
-
-void vec_probe_counts(const struct vec_probe *probe, uint64_t *lists, uint64_t *entries)
-{
-    const struct probe_work *work = probe->work;
-    *lists = work == nullptr ? 0 : work->lists;
-    *entries = work == nullptr ? 0 : work->entries;
+    struct probe_work *work = probe_of(probe);
+    const cn_status status = walk_step(work, topk, owner);
+    // An iterator that failed has dropped rows: the next call opens another at from.
+    if (status != CN_OK && status != CN_PENDING) rows_close(work);
+    return status;
 }
 
 bool vec_probe_cut(const struct vec_probe *probe)
 {
-    const struct probe_work *work = probe->work;
-    return work->exhausted && work->entries > work->rerank;
+    const struct probe_work *work = (const struct probe_work *)(const void *)probe->state;
+    return work->exhausted && work->unsure;
 }
 
 void vec_probe_close(struct vec_probe *probe)
 {
-    struct probe_work *work = probe->work;
-    if (work == nullptr) return;
-    if (work->front_open) pc_pq_close(&work->front);
-    if (work->cands_open) fts_topk_close(&work->cands);
+    struct probe_work *work = probe_of(probe);
+    rows_close(work);
+    if (work->front_open) pc_array_close(&work->front);
     if (work->resid_open) pc_array_close(&work->resid);
-    mem_slab_put(work->run->runtime, work->run->account, work->slab);
-    probe->work = nullptr;
+    work->front_open = work->resid_open = false;
 }

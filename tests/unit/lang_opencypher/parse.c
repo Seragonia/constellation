@@ -1,4 +1,4 @@
-/* The openCypher parser: tree shapes of each form, refusals, resumption across turns, and every TCK statement. */
+/* The openCypher parser: the tree shapes of each form, refusals, resumption across turns, and every TCK statement. */
 #include "cypher_test.h"
 
 #include <stdlib.h>
@@ -46,7 +46,7 @@ static const struct shape shapes[] = {
     {"RETURN toUpper('a') + 1, a.b.c(1), $p, -1 ^ 2, NOT true IS NULL;", LANG_AST_CALL, 0, 2},
 };
 
-/* One node at a child index path: kind 0 means an empty slot; flags must all be set. */
+/* One node at a child index path. Kind 0 means an empty slot, and flags must all be set. */
 struct probe {
     const char *text;
     const char *path;
@@ -94,6 +94,11 @@ static const char *const refused[] = {
     "UNION RETURN 1",
     "RETURN 1 +",
     "RETURN reduce(s, x IN l | s)",
+    "MATCH (n {a: 1}:A) RETURN n",
+    "MATCH ($p:A) RETURN 1",
+    "MATCH ()-[r {}:R]->() RETURN 1",
+    "CREATE (n {a: 1} + {b: 2})",
+    "MERGE (n $p.x)",
 };
 
 static void shapes_body(void *arg, uint32_t, int *failed)
@@ -193,7 +198,7 @@ CN_TEST(u_cypher_parse_deep)
 }
 
 #ifdef CN_TCK_CORPUS
-/* A statement the parser accepts although the TCK expects a syntax error: the binder owns the check when the tree
+/* A statement that the parser accepts although the TCK expects a syntax error. The binder owns the check when the tree
  * holds a pattern used as a value or a procedure call (in-query YIELD *). */
 static bool binder_owns(struct plan_test *test, plan_ref root)
 {

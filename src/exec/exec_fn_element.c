@@ -13,18 +13,6 @@ enum : uint32_t {
 };
 enum : uint8_t { NN = FUNC_NULL_IN_NULL_OUT };
 
-static struct store_owner owner_of(const val_ref *element)
-{
-    const uint8_t *raw = element->u.raw;
-    struct store_owner owner = {.kind = element->tag, .graph = exec_u64_at(raw, 0), .node = exec_u64_at(raw, 1)};
-    if (element->tag == FMT_TAG_RELATIONSHIP) {
-        owner.type = exec_u64_at(raw, 2);
-        owner.dst = exec_u64_at(raw, 3);
-        owner.rel_id = exec_u64_at(raw, 4);
-    }
-    return owner;
-}
-
 static cn_status element_gone(struct exec_ctx *ctx, cn_status status)
 {
     return status == CN_ERR_ENTITY_NOT_FOUND
@@ -32,8 +20,8 @@ static cn_status element_gone(struct exec_ctx *ctx, cn_status status)
                : status;
 }
 
-/* The last short name a worker read in a statement: a label or key repeats from row to row, and a name id keeps its
- * name for the statement, so a repeat skips the store's lookup. */
+/* The last short name that a worker read in a statement. A label or key repeats from row to row, and a name id keeps
+ * its name for the whole statement, so a repeat skips the store's lookup. */
 enum : uint32_t { NAME_KEPT_MAX = 64 };
 static _Thread_local struct {
     const struct exec_ctx *ctx;
@@ -88,7 +76,7 @@ cn_status fn_element_labels(struct exec_ctx *ctx, const val_ref *element, cn_sta
                             void *arg)
 {
     if (element->tag != FMT_TAG_NODE) return fn_type_error(ctx);
-    const struct store_owner owner = owner_of(element);
+    const struct store_owner owner = exec_owner_of(element);
     return element_gone(ctx, store_element_labels(ctx->txn, &owner, label, arg));
 }
 
@@ -125,37 +113,21 @@ static cn_status fn_type(struct exec_ctx *ctx, const val_ref *args, uint32_t, va
 
 static cn_status prop_value(struct exec_ctx *ctx, cn_slice enc, bool is_lob, val_ref *out)
 {
-    if (is_lob) {
-        lob_loc loc;
-        CN_TRY(store_row_lob(ctx->txn, enc, &loc));
-        *out = (val_ref){.tag = FMT_TAG_LOB_REF};
-        memcpy(out->u.raw, &loc, sizeof loc);
-        return CN_OK;
-    }
-    base_cursor cur = {enc.ptr, enc.ptr + enc.len};
-    if (!val_decode(&cur, out) || cur.p != cur.end) return CN_ERR_CORRUPT_PAGE;
-    if (exec_tag_body(out->tag) != EXEC_BODY_BYTES || out->u.s.len == 0) return CN_OK;
-    uint8_t *bytes = nullptr;
-    CN_TRY(exec_func_bytes(ctx, (uint32_t)out->u.s.len, &bytes));
-    memcpy(bytes, out->u.s.ptr, out->u.s.len);
-    out->u.s.ptr = bytes;
-    return CN_OK;
-}
-
-static void put_u64(uint8_t *dst, uint64_t value)
-{
-    for (uint32_t byte = 0; byte < 8; byte++) dst[byte] = (uint8_t)(value >> (8 * byte));
+    CN_TRY(store_row_value(ctx->txn, enc, is_lob, out));
+    return exec_value_keep(ctx, out);
 }
 
 static cn_status prop_item(struct exec_ctx *ctx, const val_ref *element, uint64_t key, uint64_t ordinal, val_ref *out)
 {
-    const uint32_t owner = element->tag == FMT_TAG_PROPERTY ? 33 : element->tag == FMT_TAG_RELATIONSHIP ? REL_BYTES : NODE_BYTES;
+    const uint32_t owner = element->tag == FMT_TAG_PROPERTY       ? 33
+                           : element->tag == FMT_TAG_RELATIONSHIP ? REL_BYTES
+                                                                  : NODE_BYTES;
     uint8_t *body = nullptr;
     CN_TRY(exec_func_bytes(ctx, 1 + owner + 2 * sizeof(uint64_t), &body));
     body[0] = element->tag;
     memcpy(body + 1, element->tag == FMT_TAG_PROPERTY ? element->u.s.ptr : element->u.raw, owner);
-    put_u64(body + 1 + owner, key);
-    put_u64(body + 9 + owner, ordinal);
+    base_put_le64(body + 1 + owner, key);
+    base_put_le64(body + 9 + owner, ordinal);
     *out = (val_ref){.tag = FMT_TAG_PROPERTY, .u.s = {body, 1 + owner + 2 * sizeof(uint64_t)}};
     return CN_OK;
 }
@@ -169,7 +141,8 @@ struct prop_walk {
     uint64_t ordinal;
 };
 
-/* The user-supplied id (@id, 06-model.md) is the element's id, read through Gremlin's id(), not one of its entries. */
+/* The user-supplied id (@id, 06-model.md) is the element's id, which is read through Gremlin's id() and is not one of
+ * its entries. */
 static cn_status prop_count(void *arg, uint64_t prop, cn_slice, bool)
 {
     uint64_t *count = arg;
@@ -222,7 +195,7 @@ static cn_status extras(struct exec_ctx *ctx, const val_ref *element, uint64_t *
         ordinal = exec_u64_at(body + 17, 1);
     }
     if (vertex.tag != FMT_TAG_NODE) return CN_OK;
-    const struct store_owner owner = owner_of(&vertex);
+    const struct store_owner owner = exec_owner_of(&vertex);
     struct store_pmeta row = {.prop = prop, .ordinal = ordinal};
     cn_status status;
     while ((status = store_pmeta_next(ctx->txn, &owner, &row)) == CN_OK) {
@@ -242,7 +215,7 @@ static cn_status extras(struct exec_ctx *ctx, const val_ref *element, uint64_t *
 static cn_status entries(struct exec_ctx *ctx, const val_ref *element, uint8_t mode, uint32_t *n, val_ref **pairs,
                          bool multi)
 {
-    const struct store_owner owner = owner_of(element);
+    const struct store_owner owner = exec_owner_of(element);
     uint64_t count = 0;
     cn_status status = CN_OK;
     if (element->tag != FMT_TAG_PROPERTY) status = store_element_props(ctx->txn, &owner, prop_count, &count);
@@ -254,11 +227,8 @@ static cn_status entries(struct exec_ctx *ctx, const val_ref *element, uint8_t m
     uint8_t *raw = nullptr;
     CN_TRY(exec_func_bytes(ctx, (uint32_t)want, &raw));
     const size_t skip = (alignof(val_ref) - (uintptr_t)raw % alignof(val_ref)) % alignof(val_ref);
-    struct prop_walk walk = {.ctx = ctx,
-                             .element = element,
-                             .n = (uint32_t)count,
-                             .pairs = (val_ref *)(void *)(raw + skip),
-                             .mode = mode};
+    struct prop_walk walk = {
+        .ctx = ctx, .element = element, .n = (uint32_t)count, .pairs = (val_ref *)(void *)(raw + skip), .mode = mode};
     if (element->tag != FMT_TAG_PROPERTY) status = store_element_props(ctx->txn, &owner, prop_fill, &walk);
     if (multi && status == CN_OK) status = extras(ctx, element, nullptr, &walk);
     if (status == CN_OK && walk.at != walk.n) status = CN_ERR_CORRUPT_PAGE;
@@ -292,7 +262,7 @@ cn_status fn_item_field(struct exec_ctx *ctx, const val_ref *item, uint64_t meta
     const uint32_t owner = body[0] == FMT_TAG_RELATIONSHIP ? REL_BYTES : NODE_BYTES;
     val_ref element = {.tag = body[0]};
     memcpy(element.u.raw, body + 1, owner);
-    const struct store_owner store = owner_of(&element);
+    const struct store_owner store = exec_owner_of(&element);
     const uint64_t prop = exec_u64_at(body + 1 + owner, 0), ordinal = exec_u64_at(body + 1 + owner, 1);
     struct store_pmeta row = {.prop = prop, .ordinal = ordinal, .meta = meta};
     *out = (val_ref){.tag = FMT_TAG_NULL};
@@ -335,7 +305,7 @@ static cn_status fn_projection_all(struct exec_ctx *ctx, const val_ref *args, ui
 
 #define ROW(fname, fn, arg0, result)                                                                                   \
     {.name = (fname),                                                                                                  \
-     .impl = (const void *)(uintptr_t)(fn), /* NOLINT(performance-no-int-to-ptr): a function pointer by contract */    \
+     .impl = (const void *)(uintptr_t)(fn),                                                                            \
      .name_len = sizeof(fname) - 1,                                                                                    \
      .langs = CY,                                                                                                      \
      .arg_types = {(arg0)},                                                                                            \
@@ -352,7 +322,7 @@ static const struct func_entry rows[] = {
     ROW("type", fn_type, T_REL, T_STR),
     ROW("properties", fn_properties, T_MAP | T_NODE | T_REL, T_MAP),
     {.name = "projection:all",
-     .impl = (const void *)(uintptr_t)fn_projection_all, /* NOLINT(performance-no-int-to-ptr): a function pointer */
+     .impl = (const void *)(uintptr_t)fn_projection_all,
      .name_len = sizeof("projection:all") - 1,
      .langs = CY,
      .arg_types = {T_MAP | T_NODE | T_REL, T_MAP},

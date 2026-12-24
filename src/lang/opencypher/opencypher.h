@@ -1,4 +1,4 @@
-/* openCypher front end: clauses, patterns, the operator table, the TCK error table. */
+/* The openCypher front end: clauses, patterns, the operator table and the TCK error table. */
 #ifndef CN_LANG_OPENCYPHER_H
 #define CN_LANG_OPENCYPHER_H
 #include "lang.h"

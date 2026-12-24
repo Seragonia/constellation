@@ -1,5 +1,5 @@
-/* The sequence table: next per (seq, graph), loaded from KS_SEQ on a miss. A slot is never emptied, only taken over
- * by another key once its value is durable, so a probe chain never breaks. */
+/* The sequence table: next per (seq, graph), loaded from KS_SEQ on a miss. A slot is never emptied, only taken over by
+ * another key once its value is durable, so a probe chain never breaks. */
 #include "ckpt_internal.h"
 
 enum : uint32_t { SEQ_PER_SLAB = MEM_SLAB_BYTES / CKPT_SEQ_ENTRY_BYTES };
@@ -48,13 +48,10 @@ void ckpt_seq_close(struct ckpt *ckp)
         if (ckp->seq_slab[ent].ptr != nullptr) mem_slab_put(ckp->deps.mem, MEM_ACC_FIXED, ckp->seq_slab[ent]);
 }
 
-void ckpt_seq_key(uint8_t out[12], uint16_t seq, uint64_t graph)
+static void seq_key(uint8_t out[12], uint16_t seq, uint64_t graph)
 {
-    out[0] = FMT_KS_SEQ >> 8;
-    out[1] = FMT_KS_SEQ & 0xFF;
-    out[2] = (uint8_t)(seq >> 8);
-    out[3] = (uint8_t)seq;
-    for (uint32_t index = 0; index < 8; index++) out[4 + index] = (uint8_t)(graph >> (56 - 8 * index));
+    base_put_be32(out, (uint32_t)FMT_KS_SEQ << 16 | seq);
+    base_put_be64(out + 4, graph);
 }
 
 /* Under seq_mutex: the key's entry, else the slot a load may take (free or durable), else nullptr. */
@@ -74,11 +71,11 @@ static struct ckpt_seq *find(struct ckpt *ckp, uint16_t seq, uint64_t graph, str
     return nullptr;
 }
 
-/* Holding nothing: the KS_SEQ value of (seq, graph), 1 when no row. */
+/* Holding nothing: reads the KS_SEQ value of (seq, graph), 1 when there is no row. */
 static cn_status load_row(struct ckpt *ckp, uint16_t seq, uint64_t graph, uint64_t *next)
 {
     uint8_t key[12];
-    ckpt_seq_key(key, seq, graph);
+    seq_key(key, seq, graph);
     bt_cursor cur;
     *next = 1;
     cn_status status = bt_seek(&cur, ckp->deps.buf, ckp->sm, &ckp->meta.tree, (cn_slice){key, sizeof key}, BT_GE);
@@ -98,29 +95,34 @@ static cn_status load_row(struct ckpt *ckp, uint16_t seq, uint64_t graph, uint64
     return status == CN_EOF ? CN_OK : status;
 }
 
-/* The entry of (seq, graph), seq_mutex held on CN_OK; CN_WAIT when every slot holds a moved value. */
+/* The entry of (seq, graph), with seq_mutex held on CN_OK. CN_WAIT when every slot holds a moved value. */
 static cn_status acquire(struct ckpt *ckp, uint16_t seq, uint64_t graph, struct ckpt_seq **out)
 {
     struct ckpt_seq *slot = nullptr;
     os_mutex_lock(&ckp->seq_mutex);
     *out = find(ckp, seq, graph, &slot);
-    if (*out != nullptr) return CN_OK;
-    os_mutex_unlock(&ckp->seq_mutex);
-    uint64_t next = 0;
-    CN_TRY(load_row(ckp, seq, graph, &next));
-    os_mutex_lock(&ckp->seq_mutex);
-    *out = find(ckp, seq, graph, &slot);
-    if (*out != nullptr) return CN_OK;
-    if (slot == nullptr) {
+    while (*out == nullptr) {
+        // While unlocked, another take can load the key, move it, flush it and lose its entry to a takeover: the row
+        // read then is stale, so a takeover in between means reading it again.
+        const uint64_t takeovers = ckp->seq_takeovers;
         os_mutex_unlock(&ckp->seq_mutex);
-        return CN_WAIT;
+        uint64_t next = 0;
+        CN_TRY(load_row(ckp, seq, graph, &next));
+        os_mutex_lock(&ckp->seq_mutex);
+        *out = find(ckp, seq, graph, &slot);
+        if (*out != nullptr || ckp->seq_takeovers != takeovers) continue;
+        if (slot == nullptr) {
+            os_mutex_unlock(&ckp->seq_mutex);
+            return CN_WAIT;
+        }
+        if (slot->used) ckp->seq_takeovers++;
+        slot->seq = seq;
+        slot->graph = graph;
+        slot->written = next;
+        atomic_store_explicit(&slot->next, next, memory_order_relaxed);
+        slot->used = true;
+        *out = slot;
     }
-    slot->seq = seq;
-    slot->graph = graph;
-    slot->written = next;
-    atomic_store_explicit(&slot->next, next, memory_order_relaxed);
-    slot->used = true;
-    *out = slot;
     return CN_OK;
 }
 
@@ -159,16 +161,20 @@ cn_status ckpt_seq_raise(struct ckpt *ckp, uint16_t seq, uint64_t graph, uint64_
     return CN_OK;
 }
 
-cn_status ckpt_seq_replay(struct ckpt *ckp, uint16_t seq, uint64_t graph, uint64_t next)
-{
-    return ckpt_seq_raise(ckp, seq, graph, next);
-}
-
 cn_status ckpt_seq_peek(struct ckpt *ckp, uint16_t seq, uint64_t graph, uint64_t *next)
 {
-    struct ckpt_seq *ent = nullptr;
-    CN_TRY(acquire(ckp, seq, graph, &ent));
-    *next = atomic_load_explicit(&ent->next, memory_order_relaxed);
+    struct ckpt_seq *slot = nullptr;
+    os_mutex_lock(&ckp->seq_mutex);
+    const struct ckpt_seq *ent = find(ckp, seq, graph, &slot);
+    // A miss takes no slot: the leader of a commit could not wait for one.
+    for (bool stale = true; ent == nullptr && stale; ent = find(ckp, seq, graph, &slot)) {
+        const uint64_t takeovers = ckp->seq_takeovers;
+        os_mutex_unlock(&ckp->seq_mutex);
+        CN_TRY(load_row(ckp, seq, graph, next));
+        os_mutex_lock(&ckp->seq_mutex);
+        stale = ckp->seq_takeovers != takeovers;
+    }
+    if (ent != nullptr) *next = atomic_load_explicit(&ent->next, memory_order_relaxed);
     os_mutex_unlock(&ckp->seq_mutex);
     return CN_OK;
 }
@@ -185,11 +191,10 @@ cn_status ckpt_seq_flush(struct ckpt *ckp, ckpt_put_fn *put, void *ctx)
         os_mutex_unlock(&ckp->seq_mutex);
         if (!moved) continue;
         uint8_t key[12], val[8];
-        ckpt_seq_key(key, seq, graph);
-        base_wcursor wcur = {val, val + sizeof val};
-        if (!base_wr_u64le(&wcur, next)) return CN_ERR_INTERNAL;
+        seq_key(key, seq, graph);
+        base_put_le64(val, next);
         CN_TRY(put(ctx, (cn_slice){key, sizeof key}, (cn_slice){val, sizeof val}));
-        // A moved entry is never taken over, so s is still (seq, graph); a take since the read keeps it moved.
+        // A moved entry is never taken over, so s is still (seq, graph). A take since the read keeps it moved.
         os_mutex_lock(&ckp->seq_mutex);
         ent->written = next;
         os_mutex_unlock(&ckp->seq_mutex);

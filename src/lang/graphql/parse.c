@@ -1,6 +1,6 @@
-/* GraphQL parser: one automaton step per token over the open node at the top of the tree, no recursion and no depth
- * limit. A step reads the top node, then either moves its phase locally or commits one change: a new child linked
- * under it, written last, so an arena failure before that write leaves the document as it was. */
+/* GraphQL parser: one automaton step per token over the open node at the top of the tree, with no recursion and no
+ * depth limit. A step reads the top node, then either moves its phase locally or commits one change: a new child linked
+ * under it. The link is written last, so an arena failure before that write leaves the document as it was. */
 #include "gql_internal.h"
 
 const struct lang_keyword gql_keywords[GQL_KEYWORD_COUNT] = {
@@ -35,20 +35,12 @@ const struct lang_scan_table gql_scan_table = GQL_SCAN_TABLE;
 
 cn_status gql_node_get(struct plan_arena *arena, plan_ref ref, struct gql_node *out)
 {
-    void *bytes = nullptr;
-    CN_TRY(plan_arena_pin(arena, ref, &bytes));
-    memcpy(out, bytes, sizeof *out);
-    plan_arena_unpin(arena, ref);
-    return CN_OK;
+    return plan_arena_read(arena, ref, out, sizeof *out);
 }
 
 cn_status gql_node_put(struct plan_arena *arena, plan_ref ref, const struct gql_node *node)
 {
-    void *bytes = nullptr;
-    CN_TRY(plan_arena_pin(arena, ref, &bytes));
-    memcpy(bytes, node, sizeof *node);
-    plan_arena_unpin(arena, ref);
-    return CN_OK;
+    return plan_arena_write(arena, ref, node, sizeof *node);
 }
 
 cn_status gql_error(struct run_ctx *ctx, cn_status code, uint8_t diag, uint64_t pos, const char *message)
@@ -71,7 +63,7 @@ cn_status gql_span_text(struct lang_scanner *scanner, struct gql_span span, uint
         if (span.len & GQL_SPAN_LOB) {
             lob_loc loc;
             uint32_t got = 0, want = (uint32_t)(*len < cap ? *len : cap);
-            CN_TRY(gql_rec_get(scanner->arena, span.offset, &loc, sizeof loc));
+            CN_TRY(plan_arena_read(scanner->arena, span.offset, &loc, sizeof loc));
             for (uint32_t done = 0; done < want; done += got) {
                 uint64_t pos = base_leb128_size(*len) + done;
                 cn_status status = lob_read(scanner->ctx->pool, nullptr, &loc, pos, dst + done, want - done, &got);
@@ -136,8 +128,8 @@ static cn_status commit_eat(struct gql_parser *parser, struct gql_node *top, uin
     return eat(parser);
 }
 
-/* A child of kind under top: its name is the lookahead with ADD_NAME, it becomes the top with ADD_PUSH, and the
- * lookahead is consumed with ADD_EAT. top's own changes are written with the link. */
+/* Adds a child of kind under top: with ADD_NAME its name is the lookahead, with ADD_PUSH it becomes the top, and with
+ * ADD_EAT the lookahead is consumed. The changes to top itself are written with the link. */
 static cn_status add(struct gql_parser *parser, struct gql_node *top, const struct lang_token *look, uint8_t kind,
                      uint8_t flags, uint8_t how)
 {
@@ -187,7 +179,7 @@ static cn_status list_open(struct gql_parser *parser, struct gql_node *top, uint
     return commit_eat(parser, top, phase);
 }
 
-/* The closer of a bracketed list: refused with nothing since the opener, or with a description waiting. */
+/* The closer of a bracketed list: refused when nothing came since the opener, or when a description is waiting. */
 static cn_status list_close_check(struct gql_parser *parser, const struct gql_node *top, const char *what)
 {
     if (parser->has_desc) return fail(parser, "a description must be followed by a definition");
@@ -338,7 +330,7 @@ static cn_status step_operation(struct gql_parser *parser, struct gql_node *top,
     }
 }
 
-/* Directives at the end of a node, then pop. */
+/* Directives at end of node, then pop. */
 static cn_status directives_then_pop(struct gql_parser *parser, struct gql_node *top, const struct lang_token *look)
 {
     if (look->kind == GQL_P_AT) return add(parser, top, look, GQL_DIRECTIVE, 0, ADD_PUSH | ADD_EAT);
@@ -386,8 +378,8 @@ static cn_status step_selection_set(struct gql_parser *parser, struct gql_node *
     return fail(parser, "expected a selection or '}'");
 }
 
-/* 0 alias ':' or arguments, 1 name after the alias, 2 arguments, 10 inside them, 3 directives or selection set,
- * 4 done. */
+/* 0 alias ':' or arguments, 1 name after the alias, 2 arguments, 10 inside them, 3 directives or selection set, 4
+ * done. */
 static cn_status step_field(struct gql_parser *parser, struct gql_node *top, const struct lang_token *look)
 {
     switch (top->phase) {
@@ -574,8 +566,8 @@ static cn_status step_members(struct gql_parser *parser, struct gql_node *top, c
     return add(parser, top, look, kind, 0, ADD_PUSH | ADD_NAME | ADD_EAT);
 }
 
-/* Object and interface types: 0 name, 1 implements, 2 first interface, 22 interface after '&', 3 more, 4 directives
- * and fields, 10 fields. */
+/* Object and interface types: 0 name, 1 implements, 2 first interface, 22 interface after '&', 3 more, 4 directives and
+ * fields, 10 fields. */
 static cn_status step_object_type(struct gql_parser *parser, struct gql_node *top, const struct lang_token *look)
 {
     switch (top->phase) {

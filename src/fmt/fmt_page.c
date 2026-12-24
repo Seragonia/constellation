@@ -1,4 +1,4 @@
-/* Page header, page checksum and the space-map leaf header. */
+/* The page header, the page checksum and the header of a space-map leaf. */
 #include "fmt_cursor.h"
 
 static bool page_type_known(uint8_t page_type)
@@ -17,14 +17,15 @@ static bool page_type_known(uint8_t page_type)
     }
 }
 
-/* The broken rule, or nullptr. No page flag is defined; only inner pages have a level, the height above the leaves. */
+/* The broken rule, or nullptr. No page flag is defined; only inner pages have a level, which is the height above the
+ * leaves. */
 static const char *page_hdr_rule(const struct fmt_page_hdr *hdr, uint32_t page_size)
 {
     if (!page_type_known(hdr->page_type)) return "page: reserved page_type";
     if (hdr->flags != 0) return "page: flags not zero";
     if (hdr->page_type == FMT_PAGE_INNER ? hdr->level == 0 || hdr->level >= FMT_TREE_HEIGHT_MAX : hdr->level != 0)
         return "page: level not the page type's";
-    // free_off is the offset of the unused gap, so it lies between the header end and the page end.
+    // free_off is the offset of the unused gap, so it's between the end of the header and the end of the page.
     if (hdr->free_off < FMT_PAGE_HDR_BYTES || hdr->free_off > page_size) return "page: free_off outside the page body";
     return nullptr;
 }
@@ -81,8 +82,8 @@ bool fmt_sm_leaf_hdr_encode(const struct fmt_sm_leaf_hdr *hdr, base_wcursor *out
     return fmt_wr_commit(out, cur, ok);
 }
 
-/* A hint above a leaf's page count would let a pass expect pages no leaf has; an entry without a child has hint 0, so
- * an empty entry has one form. */
+/* A hint above the page count of a leaf would let a pass expect pages that no leaf has. An entry without a child has
+ * hint 0, so an empty entry has a single form. */
 static bool sm_index_entry_valid(const struct fmt_sm_index_entry *entry)
 {
     return entry->free_hint <= FMT_SM_LEAF_PAGES && (entry->child.page_id != 0 || entry->free_hint == 0);

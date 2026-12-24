@@ -1,17 +1,17 @@
 #include "exec_internal.h"
 
-/* Union (UNION ALL): the branches are sub-plans of one chain and run in order, each with the frame's Argument. A
- * branch's rows go to a rewindable spool and leave through its column map: output column i is the branch's column
- * map[i], or unbound when the entry is PLAN_COL_NONE; with starts, map[i - start] from the branch's start on and unbound
- * outside it. Without maps the rows pass through. */
+/* Union (UNION ALL): the branches are sub-plans of one chain and run in order, each with the Argument of the frame. The
+ * rows of a branch go to a rewindable spool and leave through its column map: output column i is the branch's column
+ * map[i], or unbound when the entry is PLAN_COL_NONE. With starts, it is map[i - start] from the branch's start on, and
+ * unbound outside the map. Without maps, the rows pass through unchanged. */
 
 struct union_state {
     struct exec_spool spool; /* the running branch's rows */
     struct exec_cursor cur;
     mem_slab batch; /* the cursor's batch */
     plan_ref columns, starts;
-    plan_ref map;            /* the running branch's column map */
-    uint32_t start, n_map;   /* the output columns it covers */
+    plan_ref map;          /* the running branch's column map */
+    uint32_t start, n_map; /* the output columns it covers */
     uint32_t branch, n_branches, n_out;
     uint8_t spool_open, calling, parked;
 };
@@ -61,7 +61,7 @@ static cn_status union_open(exec_op *oper, struct exec_ctx *ctx)
     return batch_take(oper);
 }
 
-/* Output column col from the branch's column map. */
+/* Sets output column col from the branch's column map. */
 static cn_status mapped_cells(exec_op *oper, const struct exec_batch *in, uint32_t row, struct exec_batch *out)
 {
     struct union_state *state = union_of(oper);
@@ -95,7 +95,7 @@ static cn_status branch_row(exec_op *oper, uint32_t row)
     return exec_row_end_or_emit(oper, out);
 }
 
-/* The running branch's rows, from the cursor's place; CN_EOF after the last. */
+/* The rows of the running branch, from the cursor's place; CN_EOF after the last. */
 static cn_status branch_rows(exec_op *oper)
 {
     struct union_state *state = union_of(oper);
@@ -151,8 +151,8 @@ static cn_status union_finish(exec_op *oper)
     }
 }
 
-/* Parked, Union keeps its state slab and its spool, which the sub-plan it called may be writing: that spool is left
- * alone while the call runs. The cursor reads its spool again up to its row. */
+/* When parked, Union keeps its state slab and its spool, which the sub-plan it called may be writing, so that spool is
+ * left alone while the call runs. The cursor reads its spool again up to its row. */
 static cn_status union_park(exec_op *oper)
 {
     struct union_state *state = union_of(oper);
@@ -191,5 +191,4 @@ static cn_status union_push(exec_op *, struct exec_batch *)
     return CN_ERR_INTERNAL;
 }
 
-const exec_vtab exec_union_vtab = {union_open,   union_push,     union_finish, union_park,
-                                   union_unpark, exec_no_shrink, union_close};
+const exec_vtab exec_union_vtab = {union_open, union_push, union_finish, union_park, union_unpark, union_close};

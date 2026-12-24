@@ -53,7 +53,7 @@ public final class ExceptionsTest {
                 Check.equal(thrown, io.getSuppressed()[0]);
             }
             if (Database.version().startsWith("constellation-stub")) {
-                // COPY ... TO is not built in the engine yet.
+                // The stub's own statement; EngineTest exports a query.
                 try (Statement st = conn.prepare("COPY (x) TO $out")) {
                     st.bindSink("out", new OutputStream() {
                         @Override

@@ -2,14 +2,14 @@
 #include "sort.h"
 
 /* Minus (SPARQL MINUS). The right side is spooled, then split: a right row whose shared variables are all bound goes
- * into one sorter as a record of its key with the side tag SIDE_RIGHT; a right row with an unbound shared variable goes
- * to a small spool. The left side is spooled too. A left row with all shared variables bound is tested against the
- * small spool, and a survivor goes into the same sorter as a record of its key with SIDE_LEFT and its whole row. The
- * tag sorts a right record before the left ones of its key, so one pass over the sorted records removes every left row
- * whose key a right row holds. Left rows with an unbound shared variable are tested in input order against the whole
- * right spool. Output: the surviving left rows with all shared variables bound, in key order (duplicates in input
- * order), then the surviving left rows with an unbound shared variable, in input order. With no shared variable the
- * right side is never read and the left rows come out in input order. */
+ * into a sorter as a record of its key with the side tag SIDE_RIGHT, and a right row with an unbound shared variable
+ * goes to a small spool. The left side is spooled too. A left row whose shared variables are all bound is tested
+ * against the small spool, and a survivor goes into the same sorter as a record of its key with SIDE_LEFT and its whole
+ * row. The tag sorts a right record before the left ones of its key, so one pass over the sorted records removes every
+ * left row whose key a right row holds. Left rows with an unbound shared variable are tested in input order against the
+ * whole right spool. Output: first the surviving left rows whose shared variables are all bound, in key order
+ * (duplicates in input order), then the surviving left rows with an unbound shared variable, in input order. With no
+ * shared variable, the right side is never read and the left rows come out in input order. */
 
 enum : uint8_t {
     PH_LEFT,
@@ -25,8 +25,8 @@ enum : uint8_t {
     PH_DONE,
 };
 enum : uint32_t { SPOOL_LEFT, SPOOL_RIGHT, SPOOL_SMALL, N_SPOOLS };
-/* The batch slabs are shared by phases that never run together: LEFT is the left cursor and the small spool's writer
- * (split right), RIGHT is the right cursor and the small spool's cursor (split left). */
+/* Phases that never run together share the batch slabs: LEFT is the left cursor, or the small spool's writer (split
+ * right); RIGHT is the right cursor, or the small spool's cursor (split left). */
 enum : uint32_t { SLAB_LEFT, SLAB_RIGHT, N_SLABS };
 enum : uint8_t { SIDE_RIGHT, SIDE_LEFT };
 enum : uint32_t { KEY_ROOM = EXEC_KEY_WINDOW + 8, PAYLOAD_ROOM = MEM_SLAB_BYTES - KEY_ROOM };
@@ -41,7 +41,7 @@ struct minus_state {
     plan_ref keys, right_map;
     uint64_t n_keys, seq;
     uint32_t n_right_defs, group_len;
-    uint8_t phase, spool_open[N_SPOOLS], calling, parked, sorted_open, sorted_parked, group_has, small_any;
+    uint8_t phase, spool_open[N_SPOOLS], calling, parked, sorted_open, sorted_parked, group_has, small_any, graph_key;
 };
 static_assert(sizeof(struct minus_state) <= MEM_SLAB_BYTES);
 
@@ -65,8 +65,8 @@ static struct exec_batch *slab_batch(struct minus_state *state, uint32_t idx)
     return state->slabs[idx].ptr;
 }
 
-/* SPARQL has no null term: an unset cell that has no bound bit, as an aggregate fanout's fixed row or a wide row's
- * overflow column leaves it, reads as null. */
+/* SPARQL has no null term. An unset cell without a bound bit, as left by the fixed row of an aggregate fanout or by the
+ * overflow column of a wide row, reads as null. */
 static bool is_unbound(const val_ref *value)
 {
     return value->tag == FMT_TAG_UNBOUND || value->tag == FMT_TAG_NULL;
@@ -99,7 +99,7 @@ static cn_status key_write(struct val_sink *sink, const uint8_t *bytes, uint32_t
     return CN_OK;
 }
 
-/* The shared variable's column of the left (side SIDE_LEFT) or the right child for key k. */
+/* The column of the shared variable for key k, in the left child (side SIDE_LEFT) or the right one. */
 static cn_status key_col(exec_op *oper, uint8_t side, uint64_t k, plan_ref *col)
 {
     struct minus_state *state = minus_of(oper);
@@ -110,8 +110,8 @@ static cn_status key_col(exec_op *oper, uint8_t side, uint64_t k, plan_ref *col)
     return plan_list_get(ctx->arena, state->right_map, left_col, col);
 }
 
-/* The keys of row, concatenated in SPARQL term order into buf (EXEC_KEY_WINDOW bytes); bound false when a shared
- * variable is unbound in it. */
+/* The keys of row, concatenated in SPARQL term order into buf (EXEC_KEY_WINDOW bytes); bound is false when a shared
+ * variable is unbound in the row. */
 static cn_status keys_encode(exec_op *oper, uint8_t side, const struct exec_batch *batch, uint32_t row, uint8_t *buf,
                              uint32_t *len, bool *bound)
 {
@@ -140,8 +140,8 @@ static cn_status keys_encode(exec_op *oper, uint8_t side, const struct exec_batc
     return CN_OK;
 }
 
-/* Whether the two rows are compatible and share a bound variable: each key both rows bind holds the same term, and at
- * least one key is bound on both sides. */
+/* Whether the two rows are compatible and share a bound variable: each key that both rows bind holds the same term, and
+ * at least one key is bound on both sides. */
 static cn_status matches(exec_op *oper, const struct exec_batch *left, uint32_t left_row,
                          const struct exec_batch *right, uint32_t right_row, bool *match)
 {
@@ -160,7 +160,7 @@ static cn_status matches(exec_op *oper, const struct exec_batch *left, uint32_t 
         CN_TRY(exec_cell_read(ctx, left, (uint32_t)lcol, left_row, left_buf, &lv));
         CN_TRY(exec_cell_read(ctx, right, (uint32_t)rcol, right_row, right_buf, &rv));
         if (is_unbound(&lv) || is_unbound(&rv)) continue;
-        shared = true;
+        shared = shared || !state->graph_key || k + 1 < state->n_keys;
         int8_t same = 0;
         CN_TRY(val_equal(&lv, &rv, VAL_CMP_SPARQL_TERM, ctx->vals, &same));
         if (same != 1) return CN_OK;
@@ -191,8 +191,8 @@ static cn_status small_removes(exec_op *oper, const struct exec_batch *left, uin
     }
 }
 
-/* Whether some right row of the whole right spool removes the left row (the nested rule for a left row with an unbound
- * shared variable); a row with no shared variable reads nothing. */
+/* Whether some row of the whole right spool removes the left row (the nested rule for a left row with an unbound shared
+ * variable); with no shared variable, nothing is read. */
 static cn_status is_removed(exec_op *oper, uint32_t left_row, bool *removed)
 {
     struct minus_state *state = minus_of(oper);
@@ -214,7 +214,7 @@ static cn_status is_removed(exec_op *oper, uint32_t left_row, bool *removed)
     }
 }
 
-/* Writes the small spool's pending rows and empties the writer batch (the left slab, in the split right phase). */
+/* Writes the pending rows of the small spool and empties the writer batch (the left slab, in the split right phase). */
 static cn_status small_flush(exec_op *oper)
 {
     struct minus_state *state = minus_of(oper);
@@ -225,7 +225,7 @@ static cn_status small_flush(exec_op *oper)
     return CN_OK;
 }
 
-/* Appends row of batch to the small spool through the writer batch. */
+/* Appends a row of batch to the small spool through the writer batch. */
 static cn_status small_row_add(exec_op *oper, const struct exec_batch *batch, uint32_t row)
 {
     struct minus_state *state = minus_of(oper);
@@ -261,7 +261,7 @@ static uint8_t *worker_scratch(exec_op *oper)
     return sch_worker_scratch(exec_op_ctx(oper)->sch, SCH_SCRATCH_DECODE).ptr;
 }
 
-/* Right rows: the bound ones into the sorter, the others into the small spool. */
+/* Right rows: the bound ones go into the sorter, the others into the small spool. */
 static cn_status split_right(exec_op *oper)
 {
     struct minus_state *state = minus_of(oper);
@@ -286,7 +286,8 @@ static cn_status split_right(exec_op *oper)
     return exec_spool_seal(&state->spools[SPOOL_SMALL]);
 }
 
-/* Left rows with all shared variables bound that no small row removes go into the sorter with their whole row. */
+/* Left rows whose shared variables are all bound, and which no small row removes, go into the sorter with their whole
+ * row. */
 static cn_status split_left(exec_op *oper)
 {
     struct minus_state *state = minus_of(oper);
@@ -313,8 +314,8 @@ static cn_status split_left(exec_op *oper)
     }
 }
 
-/* The sorted records in order: a right record sets the group key, a left record is removed when the group key is its
- * key. Survivors are decoded into the output as they come. CN_EOF after the last record. */
+/* Reads the sorted records in order: a right record sets the group key, and a left record is removed when its key is
+ * the group key. Survivors are decoded into the output as they come. CN_EOF after the last record. */
 static cn_status bound_rows(exec_op *oper)
 {
     struct minus_state *state = minus_of(oper);
@@ -340,7 +341,7 @@ static cn_status bound_rows(exec_op *oper)
     }
 }
 
-/* The left rows with an unbound shared variable, in input order: each is tested against the whole right spool. */
+/* The left rows with an unbound shared variable, in input order; each is tested against the whole right spool. */
 static cn_status unbound_rows(exec_op *oper)
 {
     struct minus_state *state = minus_of(oper);
@@ -385,6 +386,7 @@ static cn_status minus_open(exec_op *oper, struct exec_ctx *ctx)
     state->right.spool = &state->spools[SPOOL_RIGHT];
     state->small.spool = &state->spools[SPOOL_SMALL];
     state->keys = params.keys;
+    state->graph_key = params.graph_key;
     CN_TRY(plan_list_count(ctx->arena, params.keys, &state->n_keys));
     CN_TRY(plan_list_get(ctx->arena, params.columns, 1, &state->right_map));
     plan_ref right_child = 0;
@@ -527,5 +529,4 @@ static cn_status minus_push(exec_op *, struct exec_batch *)
     return CN_ERR_INTERNAL;
 }
 
-const exec_vtab exec_minus_vtab = {minus_open,   minus_push,     minus_finish, minus_park,
-                                   minus_unpark, exec_no_shrink, minus_close};
+const exec_vtab exec_minus_vtab = {minus_open, minus_push, minus_finish, minus_park, minus_unpark, minus_close};

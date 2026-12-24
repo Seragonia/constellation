@@ -1,4 +1,4 @@
-/* Threads, parking, ranked mutexes and the per-thread counters. */
+/* Threads, parking, ranked mutexes, per-thread counters. */
 #include "os_test.h"
 
 enum { THREAD_INDEX = 7, STACK = 262144 };
@@ -19,6 +19,13 @@ static void contend(void *arg)
     }
 }
 
+/* The OS lock inside an os_mutex, at its first 8-aligned byte: its word changes from the held value once a thread
+ * waits for it. */
+static volatile uintptr_t *mutex_word(os_mutex *mutex)
+{
+    return (volatile uintptr_t *)(mutex->bytes + ((8 - (uintptr_t)mutex->bytes % 8) % 8));
+}
+
 static void wait_for_word(_Atomic uint32_t *word, uint32_t value)
 {
     uint32_t now = 0;
@@ -34,9 +41,9 @@ CN_TEST(u_os_counters)
         os_mutex_init(&low, strcmp(mode, "order") == 0 ? OS_RANK_TREE_LATCH : OS_RANK_PAGE_TABLE_STRIPE);
         os_mutex_lock(&high);
         os_mutex_lock(strcmp(mode, "order") == 0 ? &low : &high); // traps
-        ExitProcess(0);
+        os_test_exit(0);
     }
-    // A wrong-order and a recursive acquire trap; an increasing order passes.
+    // A wrong-order acquire and a recursive one trap, and an increasing order passes.
     CN_CHECK(os_test_child("u_os_counters", "order", "") != 0);
     CN_CHECK(os_test_child("u_os_counters", "recursive", "") != 0);
 
@@ -60,19 +67,18 @@ CN_TEST(u_os_counters)
     CN_CHECK(os_file_size(plain, &size) == CN_OK);               // other
     _Atomic uint32_t word = 1;
     os_park(&word, 2, 0); // park; the word differs
-    os_unpark_one(&word); // wake
     os_unpark_all(&word); // wake
     os_io_wake(0);        // wake
     os_io *done[1];
     CN_CHECK(os_io_collect(done, 1, 1000) == 0); // collect: the token
     os_io req = {.file = direct, .buf = slab, .len = 4096, .op = OS_IO_WRITE};
     os_io *batch = &req;
-    CN_CHECK(os_io_submit(&batch, 1) == CN_OK);                          // submit and write
-    CN_CHECK(os_io_collect(done, 1, 10000) == 1 && req.status == CN_OK); // collect, and a wake for done
+    CN_CHECK(os_io_submit(&batch, 1) == CN_OK);                               // submit and write
+    CN_CHECK(os_io_collect(done, 1, UINT32_MAX) == 1 && req.status == CN_OK); // collect, and a wake for done
     os_counters_read(&after);
     static const uint64_t expected[8] = {
         [OS_CALL_READ] = 1,    [OS_CALL_WRITE] = 2, [OS_CALL_SYNC] = 1, [OS_CALL_SUBMIT] = 1,
-        [OS_CALL_COLLECT] = 2, [OS_CALL_PARK] = 1,  [OS_CALL_WAKE] = 4, [OS_CALL_OTHER] = 1,
+        [OS_CALL_COLLECT] = 2, [OS_CALL_PARK] = 1,  [OS_CALL_WAKE] = 3, [OS_CALL_OTHER] = 1,
     };
     for (uint32_t kind = 0; kind < 8; kind++) CN_CHECK(after.calls[kind] - before.calls[kind] == expected[kind]);
     os_file_close(plain);
@@ -80,18 +86,20 @@ CN_TEST(u_os_counters)
     os_mem_release(slab, 65536);
     os_test_remove(dir);
 
-    // One forced contended acquire per rank, made by an engine thread: exactly one wait counted per rank.
+    // One forced contended acquire per rank, made by an engine thread: exactly one wait is counted per rank.
     os_mutex mutexes[OS_RANKS];
+    uintptr_t held[OS_RANKS];
     for (uint32_t rank = 1; rank <= OS_RANKS; rank++) {
         os_mutex_init(&mutexes[rank - 1], (enum os_lock_rank)rank);
         os_mutex_lock(&mutexes[rank - 1]);
+        held[rank - 1] = *mutex_word(&mutexes[rank - 1]);
     }
     struct contender state = {.mutexes = mutexes};
     os_counters_read(&before);
     CN_CHECK(os_thread_start(THREAD_INDEX, contend, &state, STACK) == CN_OK);
     for (uint32_t rank = 1; rank <= OS_RANKS; rank++) {
         wait_for_word(&state.trying, rank);
-        Sleep(20); // lets the thread reach the held lock
+        while (*mutex_word(&mutexes[rank - 1]) == held[rank - 1]) cn_test_yield();
         os_mutex_unlock(&mutexes[rank - 1]);
     }
     os_thread_join(THREAD_INDEX);
@@ -101,7 +109,7 @@ CN_TEST(u_os_counters)
         CN_CHECK(after.lock_wait_ns[i] > before.lock_wait_ns[i]);
         os_mutex_deinit(&mutexes[i]);
     }
-    // The thread's own parks and wakes land in its block and are summed after it ended.
+    // The thread's own parks and wakes land in its block and are summed after it has ended.
     CN_CHECK(after.calls[OS_CALL_WAKE] >= before.calls[OS_CALL_WAKE] + OS_RANKS);
     CN_CHECK(os_thread_start(OS_THREADS_MAX, contend, &state, STACK) == CN_ERR_ARGUMENT);
 }
@@ -114,7 +122,7 @@ struct parker {
 static void park_until_set(void *arg)
 {
     struct parker *state = arg;
-    while (atomic_load_explicit(&state->word, memory_order_acquire) == 0) os_park(&state->word, 0, INFINITE);
+    while (atomic_load_explicit(&state->word, memory_order_acquire) == 0) os_park(&state->word, 0, UINT32_MAX);
     atomic_fetch_add_explicit(&state->woken, 1, memory_order_release);
     os_unpark_all(&state->woken);
 }
@@ -128,7 +136,7 @@ CN_TEST(u_os_park)
     struct parker state = {0};
     for (uint32_t i = 0; i < 3; i++)
         CN_CHECK(os_thread_start(THREAD_INDEX + i, park_until_set, &state, STACK) == CN_OK);
-    Sleep(20);
+    cn_test_sleep(20);
     CN_CHECK(atomic_load_explicit(&state.woken, memory_order_acquire) == 0);
     atomic_store_explicit(&state.word, 1, memory_order_release);
     os_unpark_all(&state.word);
@@ -158,12 +166,13 @@ CN_TEST(u_os_thread_count)
     CN_CHECK(exact);
     // The stack is committed when the thread starts.
     CN_CHECK(private_after >= private_before + STACK * 3 / 4);
-    // A snapshot the OS refuses gives 0, which no live process has.
+    // A snapshot that the OS refuses gives 0, which no live process has.
     os_test_fault(OS_FAULT_SNAPSHOT);
     CN_CHECK(os_thread_count() == 0 && os_test_fault_used(OS_FAULT_SNAPSHOT));
     CN_CHECK(os_thread_count() > 0);
 }
 
+#ifdef _WIN32
 struct stack_seen {
     void *base;  /* the reservation */
     void *limit; /* the TEB stack limit */
@@ -186,6 +195,35 @@ CN_TEST(u_os_thread_stack_limit)
     os_thread_join(THREAD_INDEX);
     CN_CHECK(seen.base != nullptr && seen.limit == (uint8_t *)seen.base + 4096);
 }
+#else
+struct stack_seen {
+    uint8_t *mapped, *local; /* the stack's mapping, a local of the thread */
+    uint64_t length;
+};
+
+static void record_stack(void *arg)
+{
+    struct stack_seen *seen = arg;
+    uint8_t local = 0;
+    seen->local = &local;
+    seen->mapped = os_state.threads[THREAD_INDEX].stack;
+    seen->length = os_state.threads[THREAD_INDEX].stack_map;
+    // In the child, a write to the lowest page, the guard, ends the process.
+    if (strcmp(os_test_mode(), "guard") == 0) *(volatile uint8_t *)seen->mapped = 1;
+}
+
+CN_TEST(u_os_thread_stack_guard)
+{
+    // The thread runs on the stack the start mapped, above a guard page that no write passes.
+    struct stack_seen seen = {0};
+    CN_CHECK(os_thread_start(THREAD_INDEX, record_stack, &seen, STACK) == CN_OK);
+    os_thread_join(THREAD_INDEX);
+    if (strcmp(os_test_mode(), "guard") == 0) os_test_exit(0);
+    CN_CHECK(seen.mapped != nullptr && seen.length >= STACK);
+    CN_CHECK(seen.local > seen.mapped + 4096 && seen.local < seen.mapped + seen.length);
+    CN_CHECK(os_test_child("u_os_thread_stack_guard", "guard", "") != 0);
+}
+#endif
 
 static void record_slot(void *arg)
 {
@@ -216,7 +254,7 @@ CN_TEST(u_os_rank)
         os_rank_leave(OS_RANK_SPACE_MAP_LATCH);
         os_mutex_lock(&stripe);
         if (strcmp(mode, "rank_latch_under_mutex") == 0) os_rank_enter(OS_RANK_TREE_LATCH, true); // traps
-        ExitProcess(0);
+        os_test_exit(0);
     }
     CN_CHECK(os_test_child("u_os_rank", "rank_lower_latch", "") != 0);
     CN_CHECK(os_test_child("u_os_rank", "rank_park", "") != 0);
@@ -224,7 +262,7 @@ CN_TEST(u_os_rank)
     CN_CHECK(os_test_child("u_os_rank", "rank_latch_under_mutex", "") != 0);
     CN_CHECK(os_test_child("u_os_rank", "rank_none", "") == 0);
 
-    // Parent and child latches of one rank, a higher one after them, a try acquire toward a lower rank.
+    // Parent and child latches of one rank, a higher rank after them, and a try acquire toward a lower rank.
     os_rank_enter(OS_RANK_TREE_LATCH, true);
     os_rank_enter(OS_RANK_TREE_LATCH, true);
     os_rank_enter(OS_RANK_SPACE_MAP_LATCH, true);

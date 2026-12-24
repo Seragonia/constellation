@@ -1,4 +1,4 @@
-/* The sorter of one pass at a time: a record that does not fit the area spills first, looped here. */
+/* The sorter, used by one pass at a time. A record that does not fit the area makes it spill first, in a loop here. */
 #include <string.h>
 
 #include "ld_internal.h"
@@ -14,8 +14,8 @@ cn_status ld_key_order(void *ctx, cn_slice a, cn_slice b, int *order)
         return CN_OK;
     }
     if (a.len != SORT_PREFIX_MAX || b.len != SORT_PREFIX_MAX) return CN_ERR_CORRUPT_TEMP;
-    uint64_t x = get_u64le(a.ptr + LD_KEY_PREFIX), y = get_u64le(b.ptr + LD_KEY_PREFIX);
-    const uint64_t end_x = get_u64le(a.ptr + LD_KEY_PREFIX + 8), end_y = get_u64le(b.ptr + LD_KEY_PREFIX + 8);
+    uint64_t x = base_le64(a.ptr + LD_KEY_PREFIX), y = base_le64(b.ptr + LD_KEY_PREFIX);
+    const uint64_t end_x = base_le64(a.ptr + LD_KEY_PREFIX + 8), end_y = base_le64(b.ptr + LD_KEY_PREFIX + 8);
     while (x < end_x && y < end_y) {
         uint8_t left[512], right[512];
         uint64_t n = end_x - x < end_y - y ? end_x - x : end_y - y;
@@ -36,15 +36,15 @@ static cn_status open_sort(struct ld_state *st, struct sort_spec spec)
     struct run_ctx *run = &st->exec->run;
     st->sort_grant = 0;
     st->sort_width = 0;
-    // Two slabs for work and output, then one per input up to 32. Long keys have a separate stream.
+    // Two slabs for work and output, then one per input, up to 32. Long keys have a separate stream.
     if (st->merge_extra)
         spec.slabs += st->merge_extra;
     else if (!spec.long_keys && mem_grant_grow(run->runtime, run->account, 32 + 2 - spec.slabs)) {
         st->sort_grant = 32 + 2 - spec.slabs;
         spec.slabs = 32 + 2;
     }
-    // Reserve the run area once. Growth requested by the sorter itself stays
-    // granted after a flush, but only the original budget is reusable.
+    // Reserve the run area once. Growth that the sorter itself requested stays granted after a flush, but only the
+    // original budget can be reused.
     if (st->readers[0].open && st->packed[st->readers[0].stream]) {
         for (uint32_t n = 3 * SORT_RUN_SLABS_MAX - st->merge_extra; n >= 16; n /= 2) {
             if (!mem_grant_grow(run->runtime, run->account, n)) continue;
@@ -64,8 +64,11 @@ static cn_status open_sort(struct ld_state *st, struct sort_spec spec)
 
 cn_status ld_key_sort_open(struct ld_state *st)
 {
-    const struct sort_spec spec = {.slabs = SORT_SLABS_LONG_MIN, .prefix_len = SORT_PREFIX_MAX, .limit = UINT64_MAX,
-                                   .compare = ld_key_order, .compare_ctx = st};
+    const struct sort_spec spec = {.slabs = SORT_SLABS_LONG_MIN,
+                                   .prefix_len = SORT_PREFIX_MAX,
+                                   .limit = UINT64_MAX,
+                                   .compare = ld_key_order,
+                                   .compare_ctx = st};
     return open_sort(st, spec);
 }
 
@@ -98,8 +101,7 @@ cn_status ld_sort_add(struct ld_state *st, const uint8_t *key, uint32_t key_len,
 cn_status ld_sort_finish(struct ld_state *st)
 {
     bool ready = false;
-    while (!ready)
-        CN_TRY(sort_finish_step(&st->sorter, &ready));
+    while (!ready) CN_TRY(sort_finish_step(&st->sorter, &ready));
     return CN_OK;
 }
 

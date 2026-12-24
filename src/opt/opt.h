@@ -1,4 +1,4 @@
-/* opt.h — layer 12. Compile task, except the Analyze operator, which runs in a statement. */
+/* opt.h is layer 12. It runs in the compile task, except the Analyze operator, which runs in a statement. */
 #ifndef CN_OPT_H
 #define CN_OPT_H
 
@@ -18,7 +18,7 @@ enum : uint32_t {
     OPT_HIST_ROW_BYTES = 56,
 };
 
-/* Sampled statistics in KS_HIST; exact counts are the STAT_* of store.h. */
+/* Sampled statistics in KS_HIST; the exact counts are the STAT_* of store.h. */
 enum : uint8_t {
     HIST_PROP = 1,          /* key, type class, element kind */
     HIST_DEGREE = 2,        /* label (0 any), type, direction */
@@ -27,7 +27,7 @@ enum : uint8_t {
     HIST_CLUSTER = 5,       /* keyspace, key */
 };
 
-/* Device and row constants from the database settings; all positive and finite. */
+/* Device and row constants from the database settings, all positive and finite. */
 struct opt_costs {
     double t_rand_us;          /* 100 */
     double seq_bytes_per_us;   /* 3 GiB/s */
@@ -50,9 +50,9 @@ struct opt {
     alignas(8) uint8_t state[512];
 }; /* zeroed is closed */
 
-/* The logical plan must have passed plan_validate and plan_place_eager; it stays unchanged. */
+/* The logical plan must have passed plan_validate and plan_place_eager. It stays unchanged. */
 cn_status opt_open(struct opt *opt, struct plan_arena *arena, plan_ref logical_root, const struct opt_env *env);
-/* One compile turn: at most 256 plan nodes or candidates; returns holding no pin and no open iterator. */
+/* One compile turn: at most 256 plan nodes or candidates. It returns holding no pin and no open iterator. */
 cn_status opt_step(struct opt *opt, bool *done);
 plan_ref opt_result(const struct opt *opt); /* physical root once done, else 0 */
 void opt_close(struct opt *opt);            /* safe zeroed or failed; frees no arena page; never writes the error */
@@ -62,7 +62,8 @@ void opt_close(struct opt *opt);            /* safe zeroed or failed; frees no a
 cn_status opt_fresh_step(struct plan_arena *arena, plan_ref physical_root, struct txn *txn, uint64_t graph,
                          uint64_t *pos, bool *stale);
 
-/* Registers the Analyze operator (PLAN_OP_ANALYZE) with exec_op_register; api/modules.c, before workers start. */
+/* Registers the Analyze operator (PLAN_OP_ANALYZE) with exec_op_register. Called from api/modules.c, before the workers
+ * start. */
 cn_status opt_register(void);
 
 #endif

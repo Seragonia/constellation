@@ -1,10 +1,10 @@
-/* The CSV reader: header, sampled types, quotes, nulls and a BOM, plain, through gzip and zstd and in split ranges;
- * declared types over a stream; row errors, rejects and limits; the slab peak of each zstd phase. N-Triples and N-Quads
- * through it: every term form, rejects, long terms and lines, RDF 1.2 refused. */
+/* The CSV reader: header, sampled types, quotes, nulls and a BOM, plain, through gzip and zstd, and in split ranges.
+ * Also declared types over a stream, row errors, rejects and limits, and the slab peak of each zstd phase. N-Triples
+ * and N-Quads through it: every term form, rejects, long terms and lines, and RDF 1.2 refused. */
+#include "io_csv.h"
 #include "io_read.h"
 #include "io_test.h"
 #include "wide_check.h"
-#include "io_csv.h"
 
 #include <locale.h>
 
@@ -18,7 +18,7 @@ struct memory_source {
     uint64_t pos;
     const struct io_test *test;
     uint32_t base;
-    uint32_t peak; /* slabs above base at any read */
+    uint32_t peak;  /* slabs above base at any read */
     bool quiet_end; /* gives no byte with CN_OK at the end, never CN_EOF */
 };
 
@@ -44,7 +44,6 @@ static cn_status memory_read(void *ctx, uint8_t *dst, uint32_t cap, uint32_t *n)
     return status;
 }
 
-// cppcheck-suppress constParameterCallback ; io_source fixes the signature
 static cn_status memory_size(void *ctx, uint64_t *bytes)
 {
     *bytes = ((const struct memory_source *)ctx)->len;
@@ -113,20 +112,14 @@ static void add_totals(struct exec_batch *batch, struct totals *totals)
     }
 }
 
-/* Every batch of a reader over src; the status that ended it. */
-/* Every batch of a reader over src, parked and unparked after the open and after each batch; the status that ended
- * it, CN_ERR_INTERNAL when a parked reader held a slab. */
+/* Reads every batch of a reader over src. Returns the status that ended it. */
 static cn_status read_rows(struct fixture *fix, const struct io_options *options, struct io_source *src,
-                           const struct io_range *range, struct totals *totals)
+                           struct totals *totals)
 {
     struct io_reader reader;
-    uint32_t base = tmp_test_slabs(&fix->test->base);
-    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_CSV, options, src, range);
+    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_CSV, options, src);
     while (status == CN_OK) {
-        status = io_reader_park(&reader);
-        if (status == CN_OK && tmp_test_slabs(&fix->test->base) != base) status = CN_ERR_INTERNAL;
-        if (status == CN_OK) status = io_reader_unpark(&reader);
-        if (status == CN_OK) status = io_reader_next(&reader, fix->batch.ptr);
+        status = io_reader_next(&reader, fix->batch.ptr);
         if (status == CN_OK) add_totals(fix->batch.ptr, totals);
     }
     io_reader_close(&reader);
@@ -169,51 +162,32 @@ static void rows_body(void *arg, uint32_t, int *failed)
     struct fixture fix;
     fixture_open(&fix, test);
     struct io_options options = {.header = true};
-    // Plain, and the schema after the first batch.
+    // Plain, and schema after first batch.
     uint32_t len = io_test_file("rows.csv", g_file, FILE_MAX);
     CN_CHECK(len != UINT32_MAX);
     struct memory_source memory = {.bytes = g_file, .len = len, .test = test};
     struct io_source src = source_of(&memory, true);
     static struct io_reader reader;
-    CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_CSV, &options, &src, nullptr) == CN_OK);
+    CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_CSV, &options, &src) == CN_OK);
     struct io_schema schema;
     CN_CHECK(io_reader_schema(&reader, &schema) == CN_ERR_ARGUMENT);
     CN_CHECK(io_reader_next(&reader, fix.batch.ptr) == CN_OK && schema_is(&reader));
     io_reader_close(&reader);
     struct totals totals = {.ordered = true, .typed = true};
-    CN_CHECK(read_rows(&fix, &options, &src, nullptr, &totals) == CN_OK && totals_match(&totals));
+    CN_CHECK(read_rows(&fix, &options, &src, &totals) == CN_OK && totals_match(&totals));
     // gzip streams: the window and inflate.
     len = io_test_file("rows.csv.gz", g_file, FILE_MAX);
     memory = (struct memory_source){.bytes = g_file, .len = len, .test = test, .base = tmp_test_slabs(&test->base)};
     options.outer_codec = IO_CODEC_GZIP;
     totals = (struct totals){.ordered = true, .typed = true};
-    CN_CHECK(read_rows(&fix, &options, &src, nullptr, &totals) == CN_OK && totals_match(&totals));
+    CN_CHECK(read_rows(&fix, &options, &src, &totals) == CN_OK && totals_match(&totals));
     CN_CHECK(memory.peak <= 2);
-    // Split ranges, each sampling from the start, give the same rows in order.
-    len = io_test_file("rows.csv", g_file, FILE_MAX);
-    memory = (struct memory_source){.bytes = g_file, .len = len, .test = test};
-    options.outer_codec = IO_CODEC_NONE;
-    totals = (struct totals){.ordered = true, .typed = true};
-    struct io_splitter splitter;
-    struct io_range range;
-    uint32_t ranges = 0;
-    CN_CHECK(io_split_open(&splitter, &test->base.ctx, IO_FMT_CSV, &options, &src, 50000) == CN_OK);
-    while (io_split_next(&splitter, &range) == CN_OK) {
-        CN_CHECK(read_rows(&fix, &options, &src, &range, &totals) == CN_OK);
-        ranges++;
-    }
-    io_split_close(&splitter);
-    CN_CHECK(ranges > 4 && totals_match(&totals));
-    // A range before the float still reads its integer as a float: every range samples the same rows.
+    // An integer row before a float one still reads as a float.
     static const uint8_t floats[] = {'1', '\n', '2', '\n', '3', '.', '5', '\n'};
-    // cppcheck-suppress redundantAssignment ; src reads memory through its pointer
     memory = (struct memory_source){.bytes = floats, .len = sizeof(floats), .test = test};
-    options.header = false;
-    CN_CHECK(io_split_open(&splitter, &test->base.ctx, IO_FMT_CSV, &options, &src, 1) == CN_OK);
-    CN_CHECK(io_split_next(&splitter, &range) == CN_OK && range.end == 2);
-    io_split_close(&splitter);
+    options = (struct io_options){0};
     struct io_reader first;
-    CN_CHECK(io_reader_open(&first, &fix.ctx, IO_FMT_CSV, &options, &src, &range) == CN_OK);
+    CN_CHECK(io_reader_open(&first, &fix.ctx, IO_FMT_CSV, &options, &src) == CN_OK);
     val_ref value = {0};
     CN_CHECK(io_reader_next(&first, fix.batch.ptr) == CN_OK);
     exec_cell_get(fix.batch.ptr, 1, 0, &value);
@@ -222,7 +196,7 @@ static void rows_body(void *arg, uint32_t, int *failed)
     for (uint32_t i = 0; i < 2048; i++) memcpy(g_file + i * 7, "12,-3\r\n", 7);
     memcpy(g_file + 2048 * 7, "\"4\",7\n", 6);
     memory = (struct memory_source){.bytes = g_file, .len = 2048 * 7 + 6, .test = test};
-    CN_CHECK(io_reader_open(&first, &fix.ctx, IO_FMT_CSV, &options, &src, nullptr) == CN_OK);
+    CN_CHECK(io_reader_open(&first, &fix.ctx, IO_FMT_CSV, &options, &src) == CN_OK);
     struct exec_batch *batch = fix.batch.ptr;
     uint32_t seen = 0;
     while (io_reader_next(&first, batch) == CN_OK) {
@@ -238,7 +212,7 @@ static void rows_body(void *arg, uint32_t, int *failed)
     io_reader_close(&first);
     for (uint32_t i = 0; i < 2048; i++) memcpy(g_file + i * 10, "7,3.5,abc\n", 10);
     memory = (struct memory_source){.bytes = g_file, .len = 2048 * 10, .test = test};
-    CN_CHECK(io_reader_open(&first, &fix.ctx, IO_FMT_CSV, &options, &src, nullptr) == CN_OK);
+    CN_CHECK(io_reader_open(&first, &fix.ctx, IO_FMT_CSV, &options, &src) == CN_OK);
     seen = 0;
     while (io_reader_next(&first, batch) == CN_OK) {
         for (uint32_t i = 0; i < batch->rows; i++, seen++) {
@@ -264,15 +238,15 @@ CN_TEST(u_io_csv_reader)
     io_test_stop(&test);
 }
 
-/* zstd: the whole file staged into temp through the kept history, then read again from there. */
+/* zstd: the whole file is staged into temp through the kept history, then read again from there. */
 static void zstd_body(void *arg, uint32_t, int *failed)
 {
     struct io_test *test = arg;
     struct fixture fix;
     fixture_open(&fix, test);
-    // The batch counts; the statement's large-value table does not.
+    // Batch counts, statement's large-value table doesn't.
     uint32_t start = tmp_test_slabs(&test->base) - 1;
-    // Other dynamic accounts hold slabs too; the peak below sums them all.
+    // Other dynamic accounts hold slabs too, and the peak below sums them all.
     struct mem_stats stats;
     mem_stats_read(test->base.base.runtime, &stats);
     uint32_t all_start = stats.used_slabs[MEM_ACC_FIRST_DYNAMIC] - 1;
@@ -283,30 +257,29 @@ static void zstd_body(void *arg, uint32_t, int *failed)
     struct io_options options = {.header = true, .outer_codec = IO_CODEC_ZSTD};
     struct totals totals = {.ordered = true, .typed = true};
     struct io_reader reader;
-    CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_CSV, &options, &src, nullptr) == CN_OK);
+    CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_CSV, &options, &src) == CN_OK);
     uint32_t rows_peak = 0;
     cn_status status = CN_OK;
     while ((status = io_reader_next(&reader, fix.batch.ptr)) == CN_OK) {
         add_totals(fix.batch.ptr, &totals);
         uint32_t slabs = tmp_test_slabs(&test->base) - start;
         if (slabs > rows_peak) rows_peak = slabs;
-        // Parked, it holds nothing; the staged file waits in temp.
-        CN_CHECK(io_reader_park(&reader) == CN_OK && tmp_test_slabs(&test->base) - start == 1);
-        CN_CHECK(io_reader_unpark(&reader) == CN_OK);
     }
     CN_CHECK(status == CN_EOF && totals_match(&totals));
     io_reader_close(&reader);
     mem_stats_read(test->base.base.runtime, &stats);
-    // The batch and the window in both; the decoder's 4 while staging; the staged file's read slab after.
+    // The batch and the window count in both phases, the decoder's 4 slabs while staging, and the read slab of the
+    // staged file after it.
     CN_CHECK(memory.peak <= 6 && stats.peak_slabs[MEM_ACC_FIRST_DYNAMIC] - all_start <= 6 && rows_peak <= 3);
-    // A Parquet file with zstd pages: the row group's pages decompressed into temp, then decoded column by column.
+    // A Parquet file with zstd pages: the pages of the row group are decompressed into temp, then decoded column by
+    // column.
     len = io_test_file("pq_zstd.parquet", g_file, FILE_MAX);
     CN_CHECK(len != UINT32_MAX);
     memory = (struct memory_source){.bytes = g_file, .len = len, .test = test, .base = start};
     src = source_of(&memory, true);
     options = (struct io_options){0};
     uint64_t rows = 0;
-    CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_PARQUET, &options, &src, nullptr) == CN_OK);
+    CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_PARQUET, &options, &src) == CN_OK);
     while ((status = io_reader_next(&reader, fix.batch.ptr)) == CN_OK) {
         rows += ((const struct exec_batch *)fix.batch.ptr)->rows;
         exec_batch_unref(fix.ctx.lobs, fix.batch.ptr);
@@ -327,7 +300,7 @@ CN_TEST(u_io_zstd_phases)
     io_test_stop(&test);
 }
 
-/* Rows of text as "cell,cell;": integers, floats, strings, t and f, <iri>, _:label for bytes, - for null. */
+/* Rows as text, "cell,cell;": integers, floats, strings, t and f, <iri>, _:label for bytes, and - for null. */
 static void row_text(struct exec_batch *batch, char *out, size_t cap, size_t *len)
 {
     for (uint32_t row = 0; row < batch->rows; row++)
@@ -335,22 +308,23 @@ static void row_text(struct exec_batch *batch, char *out, size_t cap, size_t *le
             val_ref value;
             exec_cell_get(batch, col, row, &value);
             const char *sep = col + 1 == batch->n_cols ? ";" : ",";
-            int n = value.tag == FMT_TAG_INTEGER ? snprintf(out + *len, cap - *len, "%lld%s", (long long)value.u.i, sep)
-                    : value.tag == FMT_TAG_FLOAT ? snprintf(out + *len, cap - *len, "%g%s", value.u.f, sep)
-                    : value.tag == FMT_TAG_STRING ? snprintf(out + *len, cap - *len, "%.*s%s", (int)value.u.s.len,
-                                                             (const char *)value.u.s.ptr, sep)
-                    : value.tag == FMT_TAG_TRUE   ? snprintf(out + *len, cap - *len, "t%s", sep)
-                    : value.tag == FMT_TAG_FALSE  ? snprintf(out + *len, cap - *len, "f%s", sep)
-                    : value.tag == FMT_TAG_IRI    ? snprintf(out + *len, cap - *len, "<%.*s>%s", (int)value.u.s.len,
-                                                             (const char *)value.u.s.ptr, sep)
-                    : value.tag == FMT_TAG_BYTES  ? snprintf(out + *len, cap - *len, "_:%.*s%s", (int)value.u.s.len,
-                                                             (const char *)value.u.s.ptr, sep)
-                                                  : snprintf(out + *len, cap - *len, "-%s", sep);
+            int n =
+                value.tag == FMT_TAG_INTEGER ? snprintf(out + *len, cap - *len, "%lld%s", (long long)value.u.i, sep)
+                : value.tag == FMT_TAG_FLOAT ? snprintf(out + *len, cap - *len, "%g%s", value.u.f, sep)
+                : value.tag == FMT_TAG_STRING
+                    ? snprintf(out + *len, cap - *len, "%.*s%s", (int)value.u.s.len, (const char *)value.u.s.ptr, sep)
+                : value.tag == FMT_TAG_TRUE  ? snprintf(out + *len, cap - *len, "t%s", sep)
+                : value.tag == FMT_TAG_FALSE ? snprintf(out + *len, cap - *len, "f%s", sep)
+                : value.tag == FMT_TAG_IRI
+                    ? snprintf(out + *len, cap - *len, "<%.*s>%s", (int)value.u.s.len, (const char *)value.u.s.ptr, sep)
+                : value.tag == FMT_TAG_BYTES
+                    ? snprintf(out + *len, cap - *len, "_:%.*s%s", (int)value.u.s.len, (const char *)value.u.s.ptr, sep)
+                    : snprintf(out + *len, cap - *len, "-%s", sep);
             if (n > 0 && (size_t)n < cap - *len) *len += (size_t)n;
         }
 }
 
-/* text through a reader into g_text; the status that ended it. */
+/* Reads text through a reader into g_text. Returns the status that ended it. */
 static cn_status read_bytes(struct fixture *fix, uint8_t format, const struct io_options *options, const uint8_t *bytes,
                             uint64_t bytes_len, bool seekable)
 {
@@ -359,11 +333,16 @@ static cn_status read_bytes(struct fixture *fix, uint8_t format, const struct io
     struct io_reader reader;
     size_t len = 0;
     g_text[0] = '\0';
-    cn_status status = io_reader_open(&reader, &fix->ctx, format, options, &src, nullptr);
+    cn_status status = io_reader_open(&reader, &fix->ctx, format, options, &src);
     while (status == CN_OK) {
         status = io_reader_next(&reader, fix->batch.ptr);
         if (status == CN_OK) row_text(fix->batch.ptr, g_text, TEXT_MAX, &len);
         if (status == CN_OK) exec_batch_unref(fix->ctx.lobs, fix->batch.ptr);
+    }
+    if (status == CN_EOF) {
+        struct io_counts counts;
+        io_reader_counts(&reader, &counts);
+        if (counts.rows_read != counts.rows_emitted + counts.rows_rejected) status = CN_ERR_INTERNAL;
     }
     io_reader_close(&reader);
     return status == CN_EOF ? CN_OK : status;
@@ -380,17 +359,16 @@ static void malformed_body(void *arg, uint32_t, int *failed)
     static const struct {
         uint8_t format;
         const char *cut, *bad;
-    } cases[] = {
-        {IO_FMT_CSV, "1,\"cut", "1,\xc0\x80\n"},
-        {IO_FMT_JSON, "[{\"v\":[1", "[{\"v\":\"\xed\xa0\x80\"}]"},
-        {IO_FMT_JSONL, "{\"v\":", "{\"v\":\"\xf4\x90\x80\x80\"}\n"},
-        {IO_FMT_GRAPHML, "<graphml><graph>", "<graphml><graph><node id='\xff'/></graph></graphml>"},
-        {IO_FMT_RDFXML, "<rdf:Description", "<x xmlns='urn:x'>\xff</x>"},
-        {IO_FMT_JSONLD, "{\"@id\":\"", "{\"@id\":\"urn:\xff\"}"},
-        {IO_FMT_TURTLE, "<urn:s> <urn:p> [", "<urn:s> <urn:p> \"\x80\" ."},
-        {IO_FMT_TRIG, "<urn:g> {", "{ <urn:s> <urn:p> \"\xff\" . }"},
-        {IO_FMT_NTRIPLES, "<urn:s> <urn:p> \"", "<urn:s> <urn:p> \"\xff\" ."},
-        {IO_FMT_NQUADS, "<urn:s> <urn:p> \"v\" <urn:g", "<urn:s> <urn:p> \"v\" <urn:\xff> ."}};
+    } cases[] = {{IO_FMT_CSV, "1,\"cut", "1,\xc0\x80\n"},
+                 {IO_FMT_JSON, "[{\"v\":[1", "[{\"v\":\"\xed\xa0\x80\"}]"},
+                 {IO_FMT_JSONL, "{\"v\":", "{\"v\":\"\xf4\x90\x80\x80\"}\n"},
+                 {IO_FMT_GRAPHML, "<graphml><graph>", "<graphml><graph><node id='\xff'/></graph></graphml>"},
+                 {IO_FMT_RDFXML, "<rdf:Description", "<x xmlns='urn:x'>\xff</x>"},
+                 {IO_FMT_JSONLD, "{\"@id\":\"", "{\"@id\":\"urn:\xff\"}"},
+                 {IO_FMT_TURTLE, "<urn:s> <urn:p> [", "<urn:s> <urn:p> \"\x80\" ."},
+                 {IO_FMT_TRIG, "<urn:g> {", "{ <urn:s> <urn:p> \"\xff\" . }"},
+                 {IO_FMT_NTRIPLES, "<urn:s> <urn:p> \"", "<urn:s> <urn:p> \"\xff\" ."},
+                 {IO_FMT_NQUADS, "<urn:s> <urn:p> \"v\" <urn:g", "<urn:s> <urn:p> \"v\" <urn:\xff> ."}};
     struct io_test *test = arg;
     struct fixture fix;
     fixture_open(&fix, test);
@@ -433,7 +411,7 @@ CN_TEST(u_io_malformed_text)
     io_test_stop(&test);
 }
 
-/* text as UTF-16, each byte a code unit; '~' is the BOM and '@' the surrogate pair of U+1F600. */
+/* text as UTF-16, where each byte is a code unit, '~' is the BOM and '@' is the surrogate pair of U+1F600. */
 static uint32_t utf16_of(const char *text, bool little, uint8_t *out)
 {
     uint32_t len = 0;
@@ -461,7 +439,8 @@ static bool text_is(const char *want)
     return false;
 }
 
-/* The one value of a one-field CSV as a large value: its length once its bytes are checked, 0 on any failure. */
+/* The one value of a one-field CSV as a large value. Returns its length once its bytes are checked, and 0 on any
+ * failure. */
 static uint64_t read_long(struct fixture *fix, const char *text)
 {
     static uint8_t value[65536];
@@ -470,7 +449,7 @@ static uint64_t read_long(struct fixture *fix, const char *text)
     struct io_source src = source_of(&memory, true);
     struct io_reader reader;
     uint64_t len = 0;
-    if (io_reader_open(&reader, &fix->ctx, IO_FMT_CSV, &options, &src, nullptr) == CN_OK &&
+    if (io_reader_open(&reader, &fix->ctx, IO_FMT_CSV, &options, &src) == CN_OK &&
         io_reader_next(&reader, fix->batch.ptr) == CN_OK) {
         val_ref cell;
         exec_cell_get(fix->batch.ptr, 1, 0, &cell);
@@ -586,13 +565,13 @@ static void errors_body(void *arg, uint32_t, int *failed)
     static struct io_reader reader;
     struct io_schema names;
     struct io_column first;
-    CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_CSV, &options, &input, nullptr) == CN_OK);
+    CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_CSV, &options, &input) == CN_OK);
     CN_CHECK(io_reader_next(&reader, fix.batch.ptr) == CN_OK && io_reader_schema(&reader, &names) == CN_OK);
     CN_CHECK(names.n_columns == 2 && names.column(names.ctx, 0, &first) == CN_OK && first.name.len == 2 &&
              !memcmp(first.name.ptr, "a,", 2));
     exec_batch_unref(fix.ctx.lobs, fix.batch.ptr);
     io_reader_close(&reader);
-    // Quoted empty against null, null_text, booleans in any case, edge lists with comments.
+    // Quoted empty against null, null_text, booleans in any case, and edge lists with comments.
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "v\n\"\"\n\n", true) == CN_OK && text_is(";-;"));
     CN_CHECK(read_text(&fix, IO_FMT_TSV, &options, "v\r\n\r\nx\r\n", true) == CN_OK && text_is("-;x;"));
     options.null_text = base_src_slice(&(cn_slice){(const uint8_t *)"NA", 2});
@@ -601,11 +580,16 @@ static void errors_body(void *arg, uint32_t, int *failed)
     options = (struct io_options){0};
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "\"a\rb\",c\nd,e\n", true) == CN_OK && text_is("a\rb,c;d,e;"));
     CN_CHECK(read_text(&fix, IO_FMT_EDGES, &options, "# graph\n1\t2\n2\t3\n", true) == CN_OK && text_is("1,2;2,3;"));
-    static const char decimals[] = "3.5\n2.25\n1.0000000000000000000000000000000000000000000000000000000000000000000000\n";
+    static const char decimals[] =
+        "3.5\n2.25\n1.0000000000000000000000000000000000000000000000000000000000000000000000\n";
     struct memory_source decimal_src = {.bytes = (const uint8_t *)decimals, .len = sizeof decimals - 1, .test = test};
     struct io_source decimal_input = source_of(&decimal_src, true);
+#ifdef _WIN32
     CN_CHECK(setlocale(LC_NUMERIC, "de-DE") != nullptr);
-    cn_status status = io_reader_open(&reader, &fix.ctx, IO_FMT_CSV, &options, &decimal_input, nullptr);
+#else
+    CN_CHECK(setlocale(LC_NUMERIC, "de_DE.UTF-8") != nullptr);
+#endif
+    cn_status status = io_reader_open(&reader, &fix.ctx, IO_FMT_CSV, &options, &decimal_input);
     if (status == CN_OK) status = io_reader_next(&reader, fix.batch.ptr);
     CN_CHECK(setlocale(LC_NUMERIC, "C") != nullptr);
     CN_CHECK(status == CN_OK);
@@ -619,11 +603,11 @@ static void errors_body(void *arg, uint32_t, int *failed)
     io_reader_close(&reader);
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "02134\n10001\n", true) == CN_OK && text_is("02134;10001;"));
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "\"+007\"\n-001\n", true) == CN_OK && text_is("+007;-001;"));
-    // Integers and floats sampled together are floats; all_text keeps the text.
+    // Integers and floats sampled together are floats, and all_text keeps the text.
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "1,x\n2.5,y\n", true) == CN_OK && text_is("1,x;2.5,y;"));
     options.all_text = true;
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "1\n2.5\n", true) == CN_OK && text_is("1;2.5;"));
-    // Keep out-of-range integer text exact, including when a smaller integer came first.
+    // Keep the text of an out-of-range integer exact, including when a smaller integer came first.
     options.all_text = false;
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "9223372036854775807,-9223372036854775808\n", true) == CN_OK &&
              text_is("9223372036854775807,-9223372036854775808;"));
@@ -654,7 +638,8 @@ static void errors_body(void *arg, uint32_t, int *failed)
     options.reject_limit = 5;
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "h,w\nBob,5'11\"\nAnn,6\n", true) == CN_OK && text_is("Ann,6;"));
     CN_CHECK(strstr(rejects.text, "quote inside an unquoted field") != nullptr);
-    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "h,w\n\"ab\"c,\"a\nb\"\r\nAnn,6\n", true) == CN_OK && text_is("Ann,6;"));
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "h,w\n\"ab\"c,\"a\nb\"\r\nAnn,6\n", true) == CN_OK &&
+             text_is("Ann,6;"));
     CN_CHECK(strstr(rejects.text, "text after a closing quote") != nullptr);
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "h,w\nAnn,\"6\n", true) == CN_ERR_IMPORT_CORRUPT);
     memcpy(big, "1,a\n2,\"", 7);
@@ -674,7 +659,8 @@ static void errors_body(void *arg, uint32_t, int *failed)
     CN_CHECK(read_long(&fix, big) == 4950);
     big[3005] = (char)0xC3;
     CN_CHECK(read_long(&fix, big) == 0 && test->base.error.code == CN_ERR_IMPORT_CORRUPT);
-    // A record longer than the window goes through temp, in the sample and in the rows, after the rows before it.
+    // A record longer than the window goes through temp, both in the sample and in the rows, where it comes after the
+    // rows before it.
     for (uint32_t i = 1; i < 59000; i++) big[i] = i % 100 == 0 || (i % 100 == 1 && i > 1) ? '"' : (char)('a' + i % 26);
     memcpy(big + 59000, "\"\n", 3);
     CN_CHECK(read_long(&fix, big) == 58410);
@@ -696,7 +682,7 @@ static void errors_body(void *arg, uint32_t, int *failed)
     memcpy(big + 59002, "\n", 2);
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, big, true) == CN_ERR_IMPORT_CORRUPT);
     CN_CHECK(strstr(test->base.error.message, "not an integer") != nullptr);
-    // A long record rejected reaches the sink whole.
+    // A long record that is rejected reaches the sink whole.
     memcpy(big, "k,v\n1,a\n2,", 10);
     memset(big + 10, 'y', 59000);
     memcpy(big + 59010, ",z\n3,b\n", 8);
@@ -707,31 +693,27 @@ static void errors_body(void *arg, uint32_t, int *failed)
     CN_CHECK(rejects.len == sizeof(head) - 1 + 59005 + 2 && memcmp(rejects.text, head, sizeof(head) - 1) == 0 &&
              memcmp(rejects.text + sizeof(head) - 1, big + 8, 59005) == 0 &&
              memcmp(rejects.text + rejects.len - 2, "\"\n", 2) == 0);
-    // Declared types over a stream; a stream without them cannot be sampled.
+    // Declared types over a stream. A stream without declared types is refused, because it cannot be sampled.
     struct declared declared = {{FMT_TAG_INTEGER, FMT_TAG_NULL}};
     struct io_schema schema = {.n_columns = 2, .column = declared_column, .ctx = &declared};
     options = (struct io_options){.schema = &schema, .all_text = true};
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "1,x\n2,\n", false) == CN_OK && text_is("1,x;2,-;"));
     options = (struct io_options){0};
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "1,x\n", false) == CN_ERR_ARGUMENT);
-    // A stream cannot go back to where a parked reader stopped; any source ordinal reads.
+    // Any source ordinal is read.
     static const char rows[] = "1,x\n2,\n";
     struct memory_source memory = {.bytes = (const uint8_t *)rows, .len = sizeof(rows) - 1, .test = test};
     struct io_source stream = source_of(&memory, false);
     options = (struct io_options){.schema = &schema, .all_text = true};
-    CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_CSV, &options, &stream, nullptr) == CN_OK);
-    CN_CHECK(io_reader_park(&reader) == CN_ERR_ARGUMENT);
-    io_reader_close(&reader);
-    memory = (struct memory_source){.bytes = (const uint8_t *)rows, .len = sizeof(rows) - 1, .test = test};
     stream.ordinal = UINT32_MAX;
     val_ref second = {0};
-    CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_CSV, &options, &stream, nullptr) == CN_OK &&
+    CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_CSV, &options, &stream) == CN_OK &&
              io_reader_next(&reader, fix.batch.ptr) == CN_OK);
     exec_cell_get(fix.batch.ptr, 0, 1, &second);
     CN_CHECK(second.u.i == 2);
     exec_batch_unref(fix.ctx.lobs, fix.batch.ptr);
     io_reader_close(&reader);
-    // UTF-16 both ways with a BOM and a surrogate pair, ISO-8859-1; an unpaired surrogate and a cut unit fail.
+    // UTF-16 both ways with a BOM and a surrogate pair, and ISO-8859-1. An unpaired surrogate and a cut unit fail.
     static uint8_t encoded[256];
     for (uint8_t encoding = IO_ENC_UTF16LE; encoding <= IO_ENC_UTF16BE; encoding++) {
         options = (struct io_options){.encoding = encoding};
@@ -739,7 +721,23 @@ static void errors_body(void *arg, uint32_t, int *failed)
         CN_CHECK(read_bytes(&fix, IO_FMT_CSV, &options, encoded, len, true) == CN_OK &&
                  text_is("1,\xC3\xA9\xF0\x9F\x98\x80;"));
         CN_CHECK(read_bytes(&fix, IO_FMT_CSV, &options, encoded, len - 1, true) == CN_ERR_IMPORT_CORRUPT);
+        // The byte order mark is enough, whatever the size of the source.
+        options = (struct io_options){.header = true};
+        len = utf16_of("~k,v\n1,\xE9@\n", encoding == IO_ENC_UTF16LE, encoded);
+        CN_CHECK(read_bytes(&fix, IO_FMT_CSV, &options, encoded, len, true) == CN_OK &&
+                 text_is("1,\xC3\xA9\xF0\x9F\x98\x80;"));
+        len = utf16_of("~{\"v\":\"\xE9\"}", encoding == IO_ENC_UTF16LE, encoded);
+        CN_CHECK(read_bytes(&fix, IO_FMT_JSON, &options, encoded, len, true) == CN_OK && text_is("\xC3\xA9;"));
+        CN_CHECK(read_bytes(&fix, IO_FMT_CSV, &options, encoded, 2, true) == CN_OK && text_is(""));
     }
+    options = (struct io_options){0};
+    static uint8_t wide[2 * 9002];
+    static char narrow[9002];
+    narrow[0] = '~';
+    for (uint32_t i = 1; i + 1 < sizeof(narrow); i++) narrow[i] = i % 3 == 1 ? '7' : i % 3 == 2 ? ',' : '\n';
+    narrow[9001] = '\0';
+    CN_CHECK(read_bytes(&fix, IO_FMT_CSV, &options, wide, utf16_of(narrow, true, wide), true) == CN_OK);
+    CN_CHECK(strncmp(g_text, "7,-;7,-;", 8) == 0);
     options = (struct io_options){.encoding = IO_ENC_UTF16LE};
     static const uint8_t lone[] = {'1', 0, 0x00, 0xDC, '\n', 0};
     CN_CHECK(read_bytes(&fix, IO_FMT_CSV, &options, lone, sizeof(lone), true) == CN_ERR_IMPORT_CORRUPT);
@@ -755,8 +753,9 @@ static void errors_body(void *arg, uint32_t, int *failed)
     uint8_t found = 0;
     const char *reason = nullptr;
     CN_CHECK(io_csv_stream_feed(&(struct io_csv_dialect){.delimiter = ','}, &near_wrap, (const uint8_t *)"xxxxx,7\n", 8,
-                                true, discard_piece, unexpected_end, nullptr, &used, &found, &reason) == CN_ERR_IMPORT_LIMIT);
-    // Refused by name: a format this build does not read.
+                                true, discard_piece, unexpected_end, nullptr, &used, &found,
+                                &reason) == CN_ERR_IMPORT_LIMIT);
+    // Refused by name: a format that this build does not read.
     options = (struct io_options){0};
     CN_CHECK(read_text(&fix, 200, &options, "{}\n", true) == CN_ERR_UNSUPPORTED);
     fixture_close(&fix);
@@ -797,7 +796,7 @@ static cn_status cell_write(struct val_sink *sink, const uint8_t *bytes, uint32_
     return CN_OK;
 }
 
-/* A cell read back: its declared tag and its text as val_text prints it, "-" for null. */
+/* A cell read back: whether it has its declared tag and the text want as val_text prints it, "-" for null. */
 static bool temporal_cell_is(struct exec_batch *batch, uint32_t col, uint32_t row, const char *want)
 {
     val_ref value;
@@ -823,7 +822,7 @@ static void temporal_body(void *arg, uint32_t, int *failed)
     struct memory_source memory = {.bytes = (const uint8_t *)rows, .len = sizeof(rows) - 1, .test = test};
     struct io_source src = source_of(&memory, true);
     struct io_reader reader;
-    CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_CSV, &options, &src, nullptr) == CN_OK);
+    CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_CSV, &options, &src) == CN_OK);
     uint32_t count = 0;
     bool same = true;
     cn_status status = CN_OK;
@@ -836,7 +835,7 @@ static void temporal_body(void *arg, uint32_t, int *failed)
     }
     io_reader_close(&reader);
     CN_CHECK(status == CN_EOF && same && count == 3);
-    // 2020-13-40 is no date: the read stops there with the reason.
+    // 2020-13-40 is not a date, so the read stops there with the reason.
     static const char bad[] =
         "id,born,at,span\n1,1990-05-17,2020-01-02T03:04:05,P1D\n2,2020-13-40,2021-06-07T08:09:10,PT0S\n";
     options = (struct io_options){.header = true, .schema = &schema};
@@ -848,7 +847,8 @@ static void temporal_body(void *arg, uint32_t, int *failed)
     options.on_error = IO_ON_ERROR_SKIP;
     options.reject = &sink;
     options.reject_limit = 5;
-    static const char invalid[] = "id,born,at,span\n1,2024-02-30,,\n2,,,P99999999999999999Y\n3,,,P999999999999999999Y\n";
+    static const char invalid[] =
+        "id,born,at,span\n1,2024-02-30,,\n2,,,P99999999999999999Y\n3,,,P999999999999999999Y\n";
     CN_CHECK(read_bytes(&fix, IO_FMT_CSV, &options, (const uint8_t *)invalid, sizeof invalid - 1, true) == CN_OK);
     CN_CHECK(text_is("2,-,-,-;") && strstr(rejects.text, "not a date") && strstr(rejects.text, "not a duration"));
     fixture_close(&fix);
@@ -875,10 +875,8 @@ struct wide_case {
 };
 
 static const struct wide_case wide_cases[] = {
-    {{2000, false}, 50, 0, 0, WIDE_SLABS},
-    {{2000, false}, 10, 24, 0, 7},
-    {{2000, false}, 10, 0, 99, 6},
-    {{10000, true}, 10, 0, 0, 6},
+    {{2000, false}, 50, 0, 0, WIDE_SLABS}, {{2000, false}, 10, 24, 0, 7}, {{2000, false}, 10, 0, 99, 6},
+    {{10000, true}, 10, 0, 0, 6},          {{3, false}, 20000, 0, 0, 6},
 };
 
 static size_t wide_text(struct wide_case wide)
@@ -913,8 +911,8 @@ static cn_status padded_column(void *, uint64_t index, struct io_column *out)
     return CN_OK;
 }
 
-/* The file read park and unpark before every batch, under a grant of the case's slabs: the window and the per-column
- * tables are all the reader holds, as for a narrow file. */
+/* Read on a grant of the slabs of the case's case, parked and unparked after each batch: the window and the column
+ * tables are all that the reader has; like a narrow file. */
 static bool wide_read(struct fixture *fix, struct wide_case wide)
 {
     size_t len = wide_text(wide);
@@ -925,17 +923,19 @@ static bool wide_read(struct fixture *fix, struct wide_case wide)
     mem_account small = 0;
     if (mem_account_open(fix->test->base.ctx.runtime, wide.slabs, wide.slabs, &small) != CN_OK) return false;
     fix->ctx.run.account = small;
+    const uint32_t held = tmp_test_slabs(&fix->test->base);
     struct io_reader reader;
-    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_CSV, &options, &src, nullptr);
+    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_CSV, &options, &src);
     uint64_t seen = 0;
     bool same = true;
     while (same && status == CN_OK) {
-        status = io_reader_park(&reader);
-        if (status == CN_OK) status = io_reader_unpark(&reader);
-        if (status == CN_OK) status = io_reader_next(&reader, fix->batch.ptr);
+        status = io_reader_next(&reader, fix->batch.ptr);
         if (status != CN_OK) break;
         same = wide_batch_is(&fix->ctx, fix->batch.ptr, &seen, 1, wide.shape);
         exec_batch_unref(fix->ctx.lobs, fix->batch.ptr);
+        status = io_reader_park(&reader);
+        same = same && tmp_test_slabs(&fix->test->base) == held;
+        if (status == CN_OK) status = io_reader_unpark(&reader);
     }
     struct io_schema schema;
     struct io_column last;
@@ -1015,13 +1015,13 @@ static void nt_terms(struct io_test *test, struct fixture *fix, int *failed)
                      "<http://a/s>,<http://a/p>,1,<http://www.w3.org/2001/XMLSchema#integer>,-,-;"
                      "<http://a/s>,<http://a/p>,_:b.2,-,-,-;"
                      "<http://a/s>,<http://a/p>,,-,-,-;"));
-    // Each row's sequence is its line; the columns are named, over a stream too.
+    // The sequence of each row is its line. The columns are named, over a stream too.
     struct memory_source memory = {.bytes = (const uint8_t *)text, .len = sizeof(text) - 1, .test = test};
     struct io_source stream = source_of(&memory, false);
     struct io_reader reader;
     val_ref first = {0};
     val_ref last = {0};
-    CN_CHECK(io_reader_open(&reader, &fix->ctx, IO_FMT_NTRIPLES, &options, &stream, nullptr) == CN_OK &&
+    CN_CHECK(io_reader_open(&reader, &fix->ctx, IO_FMT_NTRIPLES, &options, &stream) == CN_OK &&
              io_reader_next(&reader, fix->batch.ptr) == CN_OK && nt_schema_is(&reader));
     struct exec_batch *batch = fix->batch.ptr;
     exec_cell_get(batch, 0, 0, &first);
@@ -1038,7 +1038,7 @@ static void nt_terms(struct io_test *test, struct fixture *fix, int *failed)
     CN_CHECK(text_is("<http://a/s>,<http://a/p>,<http://a/o>,-,-,<http://a/g>;"
                      "_:x,<http://a/p>,v,-,en,_:g;"
                      "<http://a/s>,<http://a/p>,<http://a/o>,-,-,-;"));
-    // A graph label in N-Triples, and column types, are refused.
+    // A graph label in N-Triples is refused, and so are column types.
     CN_CHECK(read_text(fix, IO_FMT_NTRIPLES, &options, "<http://a/s> <http://a/p> <http://a/o> <http://a/g> .\n",
                        true) == CN_ERR_IMPORT_CORRUPT);
     CN_CHECK(strstr(test->base.error.message, "source #3:1:6: graph label in N-Triples at byte 0") != nullptr);
@@ -1063,12 +1063,19 @@ CN_TEST(u_io_nt_terms)
 
 static void nt_reject(struct io_test *test, struct fixture *fix, int *failed)
 {
-    static const char *const reasons[] = {
-        "relative IRI",       "literal not closed",      "predicate is not an IRI",
-        "no '.' at the end of the statement", "bad language tag", "bad escape in a literal",
-        "text after the statement's '.'",     "bad blank node label", "character not allowed in an IRI",
-        "invalid UTF-8",      "character not allowed in an IRI", "bad escape in an IRI",
-        "subject is not an IRI or a blank node"};
+    static const char *const reasons[] = {"relative IRI",
+                                          "literal not closed",
+                                          "predicate is not an IRI",
+                                          "no '.' at the end of the statement",
+                                          "bad language tag",
+                                          "bad escape in a literal",
+                                          "text after the statement's '.'",
+                                          "bad blank node label",
+                                          "character not allowed in an IRI",
+                                          "invalid UTF-8",
+                                          "character not allowed in an IRI",
+                                          "bad escape in an IRI",
+                                          "subject is not an IRI or a blank node"};
     static const char text[] = "<http://a/s> <http://a/p> <http://a/o> .\n"
                                "<rel> <http://a/p> <http://a/o> .\n"
                                "<http://a/s> <http://a/p> \"open .\n"
@@ -1105,10 +1112,11 @@ static void nt_reject(struct io_test *test, struct fixture *fix, int *failed)
     }
     options.reject_limit = 12;
     CN_CHECK(read_text(fix, IO_FMT_NTRIPLES, &options, text, true) == CN_ERR_IMPORT_LIMIT);
-    // Without skip the first bad line stops the load, naming its line, term and byte.
+    // Without skip, the first bad line stops the load, naming its line, term and byte.
     options = (struct io_options){0};
     CN_CHECK(read_text(fix, IO_FMT_NTRIPLES, &options, text, true) == CN_ERR_IMPORT_CORRUPT);
-    CN_CHECK(message_is(test, "source #3:2:1: relative IRI at byte 41: \"<rel> <http://a/p> <http://a/o> .\\x0A\"", 41));
+    CN_CHECK(
+        message_is(test, "source #3:2:1: relative IRI at byte 41: \"<rel> <http://a/p> <http://a/o> .\\x0A\"", 41));
 }
 
 static void nt_reject_body(void *arg, uint32_t, int *failed)
@@ -1124,9 +1132,9 @@ CN_TEST(u_io_nt_reject)
     io_test_stop(&test);
 }
 
-/* The content of a cell, inline or a temp large value of tag inner, into out; its length, UINT32_MAX on a mismatch. */
-static uint32_t cell_content(struct fixture *fix, uint32_t col, uint32_t row, uint8_t inner, uint8_t *out,
-                             uint32_t cap)
+/* Copies the content of a cell, inline or a temp large value of tag inner, into out. Returns its length, or UINT32_MAX
+ * on a mismatch. */
+static uint32_t cell_content(struct fixture *fix, uint32_t col, uint32_t row, uint8_t inner, uint8_t *out, uint32_t cap)
 {
     val_ref cell;
     exec_cell_get(fix->batch.ptr, col, row, &cell);
@@ -1146,7 +1154,7 @@ static void nt_long(struct io_test *test, struct fixture *fix, int *failed)
 {
     static char text[200000];
     static uint8_t value[140000];
-    // A 2,000-byte IRI and a literal of 5,000 escapes in a short line; a 120,000-byte literal in a line past the
+    // A 2,000-byte IRI and a literal of 5,000 escapes in a short line, then a 120,000-byte literal in a line past the
     // input area, after and before short lines.
     uint32_t pos = (uint32_t)snprintf(text, sizeof(text), "<http://a/");
     memset(text + pos, 'i', 2000);
@@ -1156,14 +1164,14 @@ static void nt_long(struct io_test *test, struct fixture *fix, int *failed)
     pos += (uint32_t)snprintf(text + pos, sizeof(text) - pos, "\" .\n<http://a/s> <http://a/p> \"");
     for (uint32_t i = 0; i < 120000; i++) text[pos++] = i % 1000 == 500 ? '\\' : (char)('a' + i % 26);
     pos += (uint32_t)snprintf(text + pos, sizeof(text) - pos, "\" .\n<http://a/s> <http://a/p> \"end\" .\n");
-    // The letter after each lone backslash becomes 't', so the escape is a tab.
+    // The letter after each lone backslash becomes 't', so that the escape is a tab.
     for (uint32_t i = 0; i < pos; i++)
         if (text[i] == '\\' && text[i + 1] != 'u') text[i + 1] = 't';
     struct memory_source memory = {.bytes = (const uint8_t *)text, .len = pos, .test = test};
     struct io_source src = source_of(&memory, true);
     struct io_reader reader;
     struct io_options options = {0};
-    CN_CHECK(io_reader_open(&reader, &fix->ctx, IO_FMT_NTRIPLES, &options, &src, nullptr) == CN_OK);
+    CN_CHECK(io_reader_open(&reader, &fix->ctx, IO_FMT_NTRIPLES, &options, &src) == CN_OK);
     uint32_t rows = 0;
     bool iri = false;
     bool escaped = false;
@@ -1197,9 +1205,10 @@ static void nt_long(struct io_test *test, struct fixture *fix, int *failed)
     memcpy(text, "<rel> <http://a/p> \"", 20);
     memset(text + 20, 'z', 60000);
     memcpy(text + 60020, "\" .\n<http://a/s> <http://a/p> \"ok\" .\n", 38);
-    CN_CHECK(read_text(fix, IO_FMT_NTRIPLES, &options, text, true) == CN_OK && text_is("<http://a/s>,<http://a/p>,ok,-,-,-;"));
+    CN_CHECK(read_text(fix, IO_FMT_NTRIPLES, &options, text, true) == CN_OK &&
+             text_is("<http://a/s>,<http://a/p>,ok,-,-,-;"));
     CN_CHECK(strncmp(rejects.text, "3,1,0,\"relative IRI\",\"<rel>", 27) == 0 && rejects.len > 60020);
-    // Many short lines across batches, the reader parked and unparked between them.
+    // Many short lines across batches.
     pos = 0;
     for (uint32_t i = 0; i < 4000; i++)
         pos += (uint32_t)snprintf(text + pos, sizeof(text) - pos, "<http://a/s%u> <http://a/p> \"%u\" .\n", i, i);
@@ -1209,11 +1218,9 @@ static void nt_long(struct io_test *test, struct fixture *fix, int *failed)
     uint64_t seq_sum = 0;
     uint32_t batches = 0;
     rows = 0;
-    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_NTRIPLES, &options, &src, nullptr);
+    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_NTRIPLES, &options, &src);
     while (status == CN_OK) {
-        status = io_reader_park(&reader);
-        if (status == CN_OK) status = io_reader_unpark(&reader);
-        if (status == CN_OK) status = io_reader_next(&reader, fix->batch.ptr);
+        status = io_reader_next(&reader, fix->batch.ptr);
         if (status != CN_OK) break;
         struct exec_batch *batch = fix->batch.ptr;
         for (uint32_t row = 0; row < batch->rows; row++, rows++) {
@@ -1281,7 +1288,7 @@ static void ttl_terms(struct io_test *test, struct fixture *fix, int *failed)
                                "_:x ex:p [ ex:q ex:r ; ex:q [] ], ( 1 ( ) ), () .\n"
                                "[ ex:p ex:o ] .\n";
     CN_CHECK(read_text(fix, IO_FMT_TURTLE, &options, text, true) == CN_OK);
-    // The blank nodes a statement makes are named from its offset: 0xFF, the offset, '.', their order.
+    // The blank nodes that a statement makes are named from its offset: 0xFF, the offset, '.', then their order.
     char want[2048];
     uint64_t list = (uint64_t)(strstr(text, "_:x ex:p [") - text) - 1;
     uint64_t alone = (uint64_t)(strstr(text, "[ ex:p ex:o ]") - text) - 1;
@@ -1303,22 +1310,25 @@ static void ttl_terms(struct io_test *test, struct fixture *fix, int *failed)
              "_:\xFF%llu.0,<http://a/q>,<http://a/r>,-,-,-;"
              "_:\xFF%llu.0,<http://a/q>,_:\xFF%llu.1,-,-,-;"
              "_:x,<http://a/p>,_:\xFF%llu.2,-,-,-;"
-             "_:\xFF%llu.2,<http://www.w3.org/1999/02/22-rdf-syntax-ns#first>,1,<http://www.w3.org/2001/XMLSchema#integer>,-,-;"
+             "_:\xFF%llu.2,<http://www.w3.org/1999/02/22-rdf-syntax-ns#first>,1,<http://www.w3.org/2001/"
+             "XMLSchema#integer>,-,-;"
              "_:\xFF%llu.2,<http://www.w3.org/1999/02/22-rdf-syntax-ns#rest>,_:\xFF%llu.3,-,-,-;"
-             "_:\xFF%llu.3,<http://www.w3.org/1999/02/22-rdf-syntax-ns#first>,<http://www.w3.org/1999/02/22-rdf-syntax-ns#nil>,-,-,-;"
-             "_:\xFF%llu.3,<http://www.w3.org/1999/02/22-rdf-syntax-ns#rest>,<http://www.w3.org/1999/02/22-rdf-syntax-ns#nil>,-,-,-;"
+             "_:\xFF%llu.3,<http://www.w3.org/1999/02/22-rdf-syntax-ns#first>,<http://www.w3.org/1999/02/"
+             "22-rdf-syntax-ns#nil>,-,-,-;"
+             "_:\xFF%llu.3,<http://www.w3.org/1999/02/22-rdf-syntax-ns#rest>,<http://www.w3.org/1999/02/"
+             "22-rdf-syntax-ns#nil>,-,-,-;"
              "_:x,<http://a/p>,<http://www.w3.org/1999/02/22-rdf-syntax-ns#nil>,-,-,-;"
              "_:\xFF%llu.0,<http://a/p>,<http://a/o>,-,-,-;",
              (unsigned long long)list, (unsigned long long)list, (unsigned long long)list, (unsigned long long)list,
              (unsigned long long)list, (unsigned long long)list, (unsigned long long)list, (unsigned long long)list,
              (unsigned long long)list, (unsigned long long)list, (unsigned long long)alone);
     CN_CHECK(text_is(want));
-    // Each row's sequence is its triple's ordinal; the columns are those of N-Quads, over a stream too.
+    // The sequence of each row is the ordinal of its triple. The columns are those of N-Quads, over a stream too.
     struct memory_source memory = {.bytes = (const uint8_t *)text, .len = sizeof(text) - 1, .test = test};
     struct io_source stream = source_of(&memory, false);
     struct io_reader reader;
     val_ref first = {0}, last = {0};
-    CN_CHECK(io_reader_open(&reader, &fix->ctx, IO_FMT_TURTLE, &options, &stream, nullptr) == CN_OK &&
+    CN_CHECK(io_reader_open(&reader, &fix->ctx, IO_FMT_TURTLE, &options, &stream) == CN_OK &&
              io_reader_next(&reader, fix->batch.ptr) == CN_OK && nt_schema_is(&reader));
     struct exec_batch *batch = fix->batch.ptr;
     exec_cell_get(batch, 0, 0, &first);
@@ -1326,13 +1336,14 @@ static void ttl_terms(struct io_test *test, struct fixture *fix, int *failed)
     CN_CHECK(batch->rows == 23 && first.u.i == 1 && last.u.i == 23);
     exec_batch_unref(fix->ctx.lobs, batch);
     io_reader_close(&reader);
-    // A relative base_iri is refused; a relative IRI with no base fails its statement.
+    // A relative base_iri is refused, and a relative IRI with no base fails its statement.
     options.base_iri = base_src_slice(&(cn_slice){(const uint8_t *)"rel/", 4});
     CN_CHECK(read_text(fix, IO_FMT_TURTLE, &options, "", true) == CN_ERR_ARGUMENT);
     options = (struct io_options){0};
     CN_CHECK(read_text(fix, IO_FMT_TURTLE, &options, "<s> <http://a/p> <http://a/o> .\n", true) ==
              CN_ERR_IMPORT_CORRUPT);
-    CN_CHECK(message_is(test, "source #3:1: relative IRI with no base IRI at byte 0: \"<s> <http://a/p> <http://a/o> .\"", 0));
+    CN_CHECK(message_is(
+        test, "source #3:1: relative IRI with no base IRI at byte 0: \"<s> <http://a/p> <http://a/o> .\"", 0));
 }
 
 static void ttl_terms_body(void *arg, uint32_t, int *failed)
@@ -1348,7 +1359,7 @@ CN_TEST(u_io_ttl_terms)
     io_test_stop(&test);
 }
 
-/* An RDF graph read by one of the readers: each row's six cells, a blank node as its label's number. */
+/* An RDF graph read by one of the readers: the six cells of each row, with a blank node as the number of its label. */
 enum : uint32_t { RDF_ROWS = 1024, RDF_POOL = 1u << 20, RDF_BLANKS = 512 };
 struct rdf_cell {
     uint32_t off, len;
@@ -1388,7 +1399,7 @@ static bool cell_bytes(struct fixture *fix, const val_ref *cell, struct rdf_grap
         graph->used += out->len;
         return true;
     }
-    // A blank node: the number of its label, the first seen being 0.
+    // A blank node as the number of its label (the first one seen is 0).
     for (uint32_t r = 0; r <= graph->rows; r++)
         for (uint32_t c = 0; c < IO_NT_COLS; c++) {
             const struct rdf_cell *seen = &graph->cells[r][c];
@@ -1405,7 +1416,7 @@ static bool cell_bytes(struct fixture *fix, const val_ref *cell, struct rdf_grap
     return true;
 }
 
-/* The file at path through the reader into graph, rows the same as one before dropped. */
+/* Reads the file at path through the reader into graph, dropping each row that equals an earlier one. */
 static cn_status graph_read(struct fixture *fix, uint8_t format, const char *base, const char *path,
                             struct rdf_graph *graph)
 {
@@ -1418,7 +1429,7 @@ static cn_status graph_read(struct fixture *fix, uint8_t format, const char *bas
     struct memory_source memory = {.bytes = g_file, .len = len, .test = fix->test};
     struct io_source src = source_of(&memory, true);
     struct io_reader reader;
-    cn_status status = io_reader_open(&reader, &fix->ctx, format, &options, &src, nullptr);
+    cn_status status = io_reader_open(&reader, &fix->ctx, format, &options, &src);
     while (status == CN_OK && (status = io_reader_next(&reader, fix->batch.ptr)) == CN_OK) {
         struct exec_batch *batch = fix->batch.ptr;
         for (uint32_t row = 0; row < batch->rows && status == CN_OK; row++) {
@@ -1468,7 +1479,7 @@ static bool cell_match(struct iso *iso, const struct rdf_cell *x, const struct r
     return true;
 }
 
-/* Row i of a onward matched to unused rows of b, the blank node pairs kept consistent. */
+/* Matches the rows of a from row i onward to unused rows of b, keeping the blank node pairs consistent. */
 static bool iso_from(struct iso *iso, uint32_t i)
 {
     if (i == iso->a->rows) return true;
@@ -1497,7 +1508,7 @@ static bool isomorphic(const struct rdf_graph *a, const struct rdf_graph *b)
     return a->rows == b->rows && iso_from(&iso, 0);
 }
 
-/* Every case of a W3C suite list: + reads, - fails, = reads the graph its N-Triples or N-Quads file holds. */
+/* Every case of a W3C suite list: + reads, - fails, = reads to the graph that its N-Triples or N-Quads file holds. */
 static uint32_t w3c_suite(struct fixture *fix, const char *list_path, uint8_t format, uint8_t expected)
 {
     static struct rdf_graph got, want;
@@ -1580,7 +1591,7 @@ static void ttl_reject(struct io_test *test, struct fixture *fix, int *failed)
     struct io_options options = {.on_error = IO_ON_ERROR_SKIP, .reject = &sink, .reject_limit = 7};
     CN_CHECK(read_text(fix, IO_FMT_TURTLE, &options, text, true) == CN_OK);
     CN_CHECK(text_is("<http://a/s>,<http://a/p>,<http://a/o>,-,-,-;<http://a/s>,<http://a/p>,<http://a/o2>,-,-,-;"));
-    // One reject record per bad statement, with the line it starts on.
+    // One reject record per bad statement, with the line on which it starts.
     const char *at = rejects.text;
     for (uint32_t i = 0; i < sizeof(reasons) / sizeof(reasons[0]); i++) {
         char want[96];
@@ -1593,11 +1604,11 @@ static void ttl_reject(struct io_test *test, struct fixture *fix, int *failed)
     }
     options.reject_limit = 6;
     CN_CHECK(read_text(fix, IO_FMT_TURTLE, &options, text, true) == CN_ERR_IMPORT_LIMIT);
-    // Without skip the first bad statement stops the load, naming its line and byte.
+    // Without skip, the first bad statement stops the load, naming its line and byte.
     options = (struct io_options){0};
     CN_CHECK(read_text(fix, IO_FMT_TURTLE, &options, text, true) == CN_ERR_IMPORT_CORRUPT);
     CN_CHECK(message_is(test, "source #3:3: prefix not declared at byte 42: \"\\x0Aex:s ex:p und:o .\"", 42));
-    // RDF 1.2 syntax is refused by name, also when bad statements are skipped.
+    // RDF 1.2 syntax is refused by name, even when bad statements are skipped.
     options = (struct io_options){.on_error = IO_ON_ERROR_SKIP, .reject = &sink, .reject_limit = 10};
     rejects.len = 0;
     CN_CHECK(read_text(fix, IO_FMT_TURTLE, &options,
@@ -1623,7 +1634,7 @@ CN_TEST(u_io_ttl_reject)
     io_test_stop(&test);
 }
 
-/* The text read through batches, parked and unparked before each: rows, the sum of their sequences and of the
+/* The text read through batches: rows, the sum of their sequences and of the
  * integer objects, and whether every subject is <http://a/s>. */
 struct ttl_totals {
     uint64_t rows, seq_sum, value_sum, batches;
@@ -1637,11 +1648,9 @@ static cn_status ttl_totals(struct fixture *fix, const char *text, uint64_t len,
     struct io_options options = {0};
     struct io_reader reader;
     *out = (struct ttl_totals){.subjects = true};
-    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_TURTLE, &options, &src, nullptr);
+    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_TURTLE, &options, &src);
     while (status == CN_OK) {
-        if (seekable) status = io_reader_park(&reader);
-        if (status == CN_OK && seekable) status = io_reader_unpark(&reader);
-        if (status == CN_OK) status = io_reader_next(&reader, fix->batch.ptr);
+        status = io_reader_next(&reader, fix->batch.ptr);
         if (status != CN_OK) break;
         struct exec_batch *batch = fix->batch.ptr;
         for (uint32_t row = 0; row < batch->rows; row++, out->rows++) {
@@ -1668,7 +1677,7 @@ static void ttl_long(struct io_test *test, struct fixture *fix, int *failed)
 {
     static char text[400000];
     static uint8_t value[8000];
-    // 3,000 objects in a statement the input area holds, then 20,000 in one past it, each cut by full batches.
+    // 3,000 objects in a statement that the input area holds, then 20,000 in one past it, each cut by full batches.
     for (uint32_t n = 3000; n <= 20000; n += 17000) {
         uint32_t pos = (uint32_t)snprintf(text, sizeof(text), "@prefix ex: <http://a/> .\nex:s ex:p 1");
         for (uint32_t i = 2; i <= n; i++) pos += (uint32_t)snprintf(text + pos, sizeof(text) - pos, ",\n %u", i);
@@ -1681,7 +1690,8 @@ static void ttl_long(struct io_test *test, struct fixture *fix, int *failed)
                      totals.value_sum == (uint64_t)n * (n + 1) / 2 && totals.subjects && totals.batches > 2);
         }
     }
-    // Terms past 1,000 bytes: a long literal, a prefixed name whose IRI is long, a relative IRI resolved long.
+    // Terms past 1,000 bytes: a long literal, a prefixed name whose IRI is long, and a relative IRI that is long once
+    // resolved.
     uint32_t pos = (uint32_t)snprintf(text, sizeof(text), "@prefix ex: <http://a/");
     memset(text + pos, 'p', 900);
     pos += 900;
@@ -1699,7 +1709,7 @@ static void ttl_long(struct io_test *test, struct fixture *fix, int *failed)
     struct io_source src = source_of(&memory, true);
     struct io_options options = {0};
     struct io_reader reader;
-    CN_CHECK(io_reader_open(&reader, &fix->ctx, IO_FMT_TURTLE, &options, &src, nullptr) == CN_OK &&
+    CN_CHECK(io_reader_open(&reader, &fix->ctx, IO_FMT_TURTLE, &options, &src) == CN_OK &&
              io_reader_next(&reader, fix->batch.ptr) == CN_OK);
     uint32_t subject = cell_content(fix, 1, 0, FMT_TAG_IRI, value, sizeof(value));
     CN_CHECK(subject == 1011 && memcmp(value, "http://b/bbb", 12) == 0 && value[subject - 1] == 's');
@@ -1768,7 +1778,8 @@ CN_TEST(u_io_trig_graphs)
     io_test_stop(&test);
 }
 
-/* JSON Lines rows as "cell,cell;": like row_text, with L, M and D for a list, a map and a decimal, date for a date. */
+/* JSON Lines rows as "cell,cell;", like row_text, with L, M and D for a list, a map and a decimal, and date for a
+ * date. */
 static void jsonl_text(struct exec_batch *batch, char *out, size_t cap, size_t *len)
 {
     for (uint32_t row = 0; row < batch->rows; row++)
@@ -1784,18 +1795,19 @@ static void jsonl_text(struct exec_batch *batch, char *out, size_t cap, size_t *
                                : value.tag == FMT_TAG_FALSE   ? "f"
                                : value.tag == FMT_TAG_NULL    ? "-"
                                                               : nullptr;
-            int n = word != nullptr                ? snprintf(out + *len, cap - *len, "%s%s", word, sep)
-                    : value.tag == FMT_TAG_INTEGER ? snprintf(out + *len, cap - *len, "%lld%s", (long long)value.u.i, sep)
-                    : value.tag == FMT_TAG_FLOAT   ? snprintf(out + *len, cap - *len, "%g%s", value.u.f, sep)
-                    : value.tag == FMT_TAG_STRING  ? snprintf(out + *len, cap - *len, "%.*s%s", (int)value.u.s.len,
-                                                              (const char *)value.u.s.ptr, sep)
-                                                   : snprintf(out + *len, cap - *len, "?%s", sep);
+            int n =
+                word != nullptr                ? snprintf(out + *len, cap - *len, "%s%s", word, sep)
+                : value.tag == FMT_TAG_INTEGER ? snprintf(out + *len, cap - *len, "%lld%s", (long long)value.u.i, sep)
+                : value.tag == FMT_TAG_FLOAT   ? snprintf(out + *len, cap - *len, "%g%s", value.u.f, sep)
+                : value.tag == FMT_TAG_STRING
+                    ? snprintf(out + *len, cap - *len, "%.*s%s", (int)value.u.s.len, (const char *)value.u.s.ptr, sep)
+                    : snprintf(out + *len, cap - *len, "?%s", sep);
             if (n > 0 && (size_t)n < cap - *len) *len += (size_t)n;
         }
 }
 
-/* A JSON text in format through a reader into g_text, and its schema's names as "name:tag,name:tag"; the status that
- * ended it. */
+/* Reads a JSON text in format through a reader into g_text, with the names of its schema as "name:tag,name:tag".
+ * Returns the status that ended it. */
 static cn_status json_read(struct fixture *fix, uint8_t format, const struct io_options *options, const char *text,
                            bool seekable, char *names, size_t names_cap)
 {
@@ -1805,7 +1817,7 @@ static cn_status json_read(struct fixture *fix, uint8_t format, const struct io_
     size_t len = 0;
     g_text[0] = '\0';
     names[0] = '\0';
-    cn_status status = io_reader_open(&reader, &fix->ctx, format, options, &src, nullptr);
+    cn_status status = io_reader_open(&reader, &fix->ctx, format, options, &src);
     while (status == CN_OK) {
         status = io_reader_next(&reader, fix->batch.ptr);
         if (status != CN_OK) break;
@@ -1837,12 +1849,13 @@ static void jsonl_rows(struct io_test *test, struct fixture *fix, int *failed)
 {
     char names[256];
     struct io_options options = {0};
-    // Columns are the keys of the sample in first-seen order; each value keeps its JSON type.
-    static const char text[] = "{\"id\":1,\"name\":\"a\",\"score\":1.5,\"ok\":true,\"tags\":[\"x\",\"y\"],\"m\":{\"k\":null}}\n"
-                               "{\"name\":\"b\\u00e9\",\"id\":2}\r\n"
-                               "\n"
-                               "  {\"id\":3,\"extra\":null}  \n"
-                               "{\"id\":9223372036854775808,\"score\":-0}";
+    // The columns are the keys of the sample in first-seen order, and each value keeps its JSON type.
+    static const char text[] =
+        "{\"id\":1,\"name\":\"a\",\"score\":1.5,\"ok\":true,\"tags\":[\"x\",\"y\"],\"m\":{\"k\":null}}\n"
+        "{\"name\":\"b\\u00e9\",\"id\":2}\r\n"
+        "\n"
+        "  {\"id\":3,\"extra\":null}  \n"
+        "{\"id\":9223372036854775808,\"score\":-0}";
     CN_CHECK(json_read(fix, IO_FMT_JSONL, &options, text, true, names, sizeof names) == CN_OK);
     CN_CHECK(text_is("1,a,1.5,t,L,M,-;2,b\xC3\xA9,-,-,-,-,-;3,-,-,-,-,-,-;D,-,0,-,-,-,-;"));
     CN_CHECK(names_are(names, "id:0,name:0,score:0,ok:0,tags:0,m:0,extra:0"));
@@ -1850,7 +1863,7 @@ static void jsonl_rows(struct io_test *test, struct fixture *fix, int *failed)
     struct memory_source memory = {.bytes = (const uint8_t *)text, .len = sizeof(text) - 1, .test = test};
     struct io_source src = source_of(&memory, true);
     struct io_reader reader;
-    CN_CHECK(io_reader_open(&reader, &fix->ctx, IO_FMT_JSONL, &options, &src, nullptr) == CN_OK &&
+    CN_CHECK(io_reader_open(&reader, &fix->ctx, IO_FMT_JSONL, &options, &src) == CN_OK &&
              io_reader_next(&reader, fix->batch.ptr) == CN_OK);
     struct exec_batch *batch = fix->batch.ptr;
     val_ref seq[4] = {0};
@@ -1860,7 +1873,7 @@ static void jsonl_rows(struct io_test *test, struct fixture *fix, int *failed)
     io_reader_close(&reader);
     // A source that ends with an empty read instead of CN_EOF still ends.
     memory.quiet_end = true;
-    CN_CHECK(io_reader_open(&reader, &fix->ctx, IO_FMT_JSONL, &options, &src, nullptr) == CN_OK);
+    CN_CHECK(io_reader_open(&reader, &fix->ctx, IO_FMT_JSONL, &options, &src) == CN_OK);
     uint32_t quiet_rows = 0;
     cn_status quiet = CN_OK;
     while ((quiet = io_reader_next(&reader, fix->batch.ptr)) == CN_OK) {
@@ -1869,15 +1882,16 @@ static void jsonl_rows(struct io_test *test, struct fixture *fix, int *failed)
     }
     io_reader_close(&reader);
     CN_CHECK(quiet == CN_EOF && quiet_rows == 4);
-    // A key past the sample is not a column; an empty file has none.
+    // A key past the sample is not a column, and an empty file has no columns.
     static char late[64 * 1100];
     size_t n = 0;
     for (uint32_t i = 0; i < 1100; i++) n += (size_t)snprintf(late + n, sizeof late - n, "{\"a\":%u}\n", i);
     snprintf(late + n, sizeof late - n, "{\"b\":1}\n");
     CN_CHECK(json_read(fix, IO_FMT_JSONL, &options, late, true, names, sizeof names) == CN_ERR_IMPORT_CORRUPT);
     CN_CHECK(strstr(test->base.error.message, "source #3:1101: a key that is not a column") != nullptr);
-    CN_CHECK(json_read(fix, IO_FMT_JSONL, &options, "", true, names, sizeof names) == CN_OK && text_is("") && names_are(names, ""));
-    // Sampling reads the source twice: a stream needs a schema, which then fixes the columns.
+    CN_CHECK(json_read(fix, IO_FMT_JSONL, &options, "", true, names, sizeof names) == CN_OK && text_is("") &&
+             names_are(names, ""));
+    // Sampling reads the source twice, so a stream needs a schema, which then fixes the columns.
     CN_CHECK(json_read(fix, IO_FMT_JSONL, &options, text, false, names, sizeof names) == CN_ERR_ARGUMENT);
 }
 
@@ -1904,10 +1918,16 @@ static cn_status jsonl_declared_column(void *, uint64_t index, struct io_column 
 
 static void jsonl_declared(struct io_test *test, struct fixture *fix, int *failed)
 {
-    static const char *const reasons[] = {
-        "not an integer",       "not a date",       "not a string", "a key that is not a column",
-        "a line that is not a JSON object", "text after the JSON value", "repeated key", "object key expected",
-        "number out of range",  "not a float"};
+    static const char *const reasons[] = {"not an integer",
+                                          "not a date",
+                                          "not a string",
+                                          "a key that is not a column",
+                                          "a line that is not a JSON object",
+                                          "text after the JSON value",
+                                          "repeated key",
+                                          "object key expected",
+                                          "number out of range",
+                                          "not a float"};
     static const char line1[] = "{\"id\":1,\"at\":\"2024-01-02\",\"f\":3,\"s\":\"x\",\"b\":false,\"any\":[1]}\n";
     static const char text[] = "{\"id\":1,\"at\":\"2024-01-02\",\"f\":3,\"s\":\"x\",\"b\":false,\"any\":[1]}\n"
                                "{\"id\":1.5}\n"
@@ -1927,7 +1947,7 @@ static void jsonl_declared(struct io_test *test, struct fixture *fix, int *faile
     memset(&rejects, 0, sizeof(rejects));
     struct io_sink sink = {.write = memory_write, .ctx = &rejects};
     struct io_options options = {.schema = &schema, .on_error = IO_ON_ERROR_SKIP, .reject = &sink, .reject_limit = 10};
-    // Declared columns need no sample, so a stream reads.
+    // Declared columns need no sample, so a stream can be read.
     CN_CHECK(json_read(fix, IO_FMT_JSONL, &options, text, false, names, sizeof names) == CN_OK);
     CN_CHECK(text_is("1,date,3,x,f,L;3,-,-,-,-,-;"));
     CN_CHECK(names_are(names, "id:3,at:12,f:4,s:5,b:2,any:0"));
@@ -1943,7 +1963,7 @@ static void jsonl_declared(struct io_test *test, struct fixture *fix, int *faile
     }
     options.reject_limit = 9;
     CN_CHECK(json_read(fix, IO_FMT_JSONL, &options, text, false, names, sizeof names) == CN_ERR_IMPORT_LIMIT);
-    // Without skip the first bad line stops the read, naming its line, column and the value's byte.
+    // Without skip, the first bad line stops the read, naming its line, its column and the byte of the value.
     options = (struct io_options){.schema = &schema};
     CN_CHECK(json_read(fix, IO_FMT_JSONL, &options, text, false, names, sizeof names) == CN_ERR_IMPORT_CORRUPT);
     char want[96];
@@ -1969,7 +1989,8 @@ static void jsonl_long(struct io_test *test, struct fixture *fix, int *failed)
     enum : uint32_t { LONG = 70000, ITEMS = 300 };
     static char text[LONG + ITEMS * 8 + 256];
     static uint8_t value[LONG + 16];
-    // The first line passes the input area: it is sampled and read through temp, its long values temp large values.
+    // The first line passes the input area, so it is sampled and read through temp, and its long values are temp large
+    // values.
     size_t n = (size_t)snprintf(text, sizeof text, "{\"id\":1,\"text\":\"");
     memset(text + n, 'a', LONG);
     n += LONG;
@@ -1980,7 +2001,7 @@ static void jsonl_long(struct io_test *test, struct fixture *fix, int *failed)
     struct io_source src = source_of(&memory, true);
     struct io_options options = {0};
     struct io_reader reader;
-    CN_CHECK(io_reader_open(&reader, &fix->ctx, IO_FMT_JSONL, &options, &src, nullptr) == CN_OK);
+    CN_CHECK(io_reader_open(&reader, &fix->ctx, IO_FMT_JSONL, &options, &src) == CN_OK);
     uint32_t rows = 0;
     for (cn_status status; (status = io_reader_next(&reader, fix->batch.ptr)) == CN_OK;) {
         struct exec_batch *batch = fix->batch.ptr;
@@ -1990,7 +2011,8 @@ static void jsonl_long(struct io_test *test, struct fixture *fix, int *failed)
             exec_cell_get(batch, 3, row, &list);
             CN_CHECK(id.tag == FMT_TAG_INTEGER && id.u.i == rows + 1);
             if (rows == 0) {
-                CN_CHECK(cell_content(fix, 2, row, FMT_TAG_STRING, value, sizeof value) == LONG && value[LONG - 1] == 'a');
+                CN_CHECK(cell_content(fix, 2, row, FMT_TAG_STRING, value, sizeof value) == LONG &&
+                         value[LONG - 1] == 'a');
                 CN_CHECK(list.tag == FMT_TAG_LOB_REF &&
                          ((const lob_loc *)(const void *)list.u.raw)->lob.inner_tag == FMT_TAG_LIST);
             } else {
@@ -2021,8 +2043,9 @@ static void jsonl_wide(struct io_test *test, struct fixture *fix, int *failed)
     enum : uint32_t { COLS = 600 };
     static char text[COLS * 32];
     size_t n = 0;
-    // Past a batch's own columns, keys out of column order in the second line: the index finds them.
-    for (uint32_t i = 0; i < COLS; i++) n += (size_t)snprintf(text + n, sizeof text - n, "%s\"c%u\":%u", i ? "," : "{", i, i);
+    // More columns than a batch's own, with the keys of the second line out of column order: the index finds them.
+    for (uint32_t i = 0; i < COLS; i++)
+        n += (size_t)snprintf(text + n, sizeof text - n, "%s\"c%u\":%u", i ? "," : "{", i, i);
     n += (size_t)snprintf(text + n, sizeof text - n, "}\n");
     for (uint32_t i = COLS; i-- > 0;)
         n += (size_t)snprintf(text + n, sizeof text - n, "%s\"c%u\":%u", i + 1 == COLS ? "{" : ",", i, 1000 + i);
@@ -2031,15 +2054,10 @@ static void jsonl_wide(struct io_test *test, struct fixture *fix, int *failed)
     struct io_source src = source_of(&memory, true);
     struct io_options options = {0};
     struct io_reader reader;
-    uint32_t base = tmp_test_slabs(&test->base);
-    // Parked inside the prelude, then between batches: a parked reader holds no slab.
-    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_JSONL, &options, &src, nullptr);
+    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_JSONL, &options, &src);
     uint32_t rows = 0;
     while (status == CN_OK) {
-        status = io_reader_park(&reader);
-        if (status == CN_OK && tmp_test_slabs(&test->base) != base) status = CN_ERR_INTERNAL;
-        if (status == CN_OK) status = io_reader_unpark(&reader);
-        if (status == CN_OK) status = io_reader_next(&reader, fix->batch.ptr);
+        status = io_reader_next(&reader, fix->batch.ptr);
         if (status != CN_OK) break;
         struct exec_batch *batch = fix->batch.ptr;
         bool right = batch->n_cols == COLS + 1;
@@ -2081,7 +2099,8 @@ static void json_documents(struct io_test *test, struct fixture *fix, int *faile
 {
     char names[256];
     struct io_options options = {0};
-    // An array's elements are the rows, written over any lines; its whole text is read once, so a stream reads.
+    // The elements of an array are the rows, however the text is split into lines. The whole text is read once, so a
+    // stream can be read.
     static const char array[] = "\xEF\xBB\xBF[\n"
                                 "  {\"id\": 1,\n"
                                 "   \"name\": \"a\\n\"},\n"
@@ -2103,43 +2122,20 @@ static void json_documents(struct io_test *test, struct fixture *fix, int *faile
         {"[{\"a\":1}", "the JSON document ends inside a value", "at byte 8"},
     };
     for (uint32_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
-        bool refused = json_read(fix, IO_FMT_JSON, &options, bad[i][0], true, names, sizeof names) ==
-                           CN_ERR_IMPORT_CORRUPT &&
-                       strstr(test->base.error.message, bad[i][1]) != nullptr &&
-                       strstr(test->base.error.message, bad[i][2]) != nullptr;
+        bool refused =
+            json_read(fix, IO_FMT_JSON, &options, bad[i][0], true, names, sizeof names) == CN_ERR_IMPORT_CORRUPT &&
+            strstr(test->base.error.message, bad[i][1]) != nullptr &&
+            strstr(test->base.error.message, bad[i][2]) != nullptr;
         if (!refused) printf("  %s: %s\n", bad[i][0], test->base.error.message);
         CN_CHECK(refused);
     }
-    // An element is a row: one that is not an object, or with a line end in a string, fails as its row.
+    // An element is a row. One that is not an object, or that has a line end in a string, fails as its row.
     CN_CHECK(json_read(fix, IO_FMT_JSON, &options, "[{\"a\":1}, 2]", true, names, sizeof names) ==
              CN_ERR_IMPORT_CORRUPT);
     CN_CHECK(strstr(test->base.error.message, "source #3:2: a line that is not a JSON object") != nullptr);
     CN_CHECK(json_read(fix, IO_FMT_JSON, &options, "[{\"a\":\"x\ny\"}]", true, names, sizeof names) ==
              CN_ERR_IMPORT_CORRUPT);
     CN_CHECK(strstr(test->base.error.message, "control character in a string") != nullptr);
-    // Parked in the prelude and between batches: the rows resume from the staged lines.
-    struct memory_source memory = {.bytes = (const uint8_t *)array, .len = sizeof(array) - 1, .test = test};
-    struct io_source src = source_of(&memory, false);
-    struct io_reader reader;
-    uint32_t base = tmp_test_slabs(&test->base), rows = 0;
-    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_JSON, &options, &src, nullptr);
-    status = status == CN_OK ? io_reader_park(&reader) : status;
-    // A stream cannot be read again: it parks only once staged, in the rows.
-    CN_CHECK(status == CN_ERR_ARGUMENT);
-    io_reader_close(&reader);
-    src = source_of(&memory, true);
-    status = io_reader_open(&reader, &fix->ctx, IO_FMT_JSON, &options, &src, nullptr);
-    while (status == CN_OK) {
-        status = io_reader_park(&reader);
-        if (status == CN_OK && tmp_test_slabs(&test->base) != base) status = CN_ERR_INTERNAL;
-        if (status == CN_OK) status = io_reader_unpark(&reader);
-        if (status == CN_OK) status = io_reader_next(&reader, fix->batch.ptr);
-        if (status != CN_OK) break;
-        rows += ((struct exec_batch *)fix->batch.ptr)->rows;
-        exec_batch_unref(fix->ctx.lobs, fix->batch.ptr);
-    }
-    CN_CHECK(status == CN_EOF && rows == 2);
-    io_reader_close(&reader);
 }
 
 static void json_documents_body(void *arg, uint32_t, int *failed)

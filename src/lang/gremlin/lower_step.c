@@ -1,7 +1,7 @@
 /* Gremlin steps into plan operators. Each step runs twice: a planning pass that only asks for its nested traversals
  * (gr_child), then a building pass that finds them lowered and builds its operators. A step that needs no nested
- * traversal builds in the second pass all the same. Steps whose meaning is a value function or an aggregate bind a
- * registry entry named after the step (gr_func_id). */
+ * traversal also builds in the second pass. Steps whose meaning is a value function or an aggregate bind a registry
+ * entry named after the step (gr_func_id). */
 #include "lower_internal.h"
 
 #include "fmt.h"
@@ -51,7 +51,7 @@ uint64_t gr_step_end(struct plan_arena *arena, plan_ref list, uint64_t index, ui
     return next;
 }
 
-/* The n-th modulator of keyword after the step; false when there is none. */
+/* The n-th modulator of keyword after the step; *found is false when there is none. */
 static cn_status modulator(struct step_ctx *step, uint16_t keyword, uint32_t n, plan_ref *ref, struct lang_ast *out,
                            bool *found)
 {
@@ -133,7 +133,7 @@ static cn_status call1(struct step_ctx *step, const char *name, plan_ref arg, pl
     return gr_call_expr(step->ctx, &step->call, name, &arg, 1, out);
 }
 
-/* The value of T.id, T.label, T.key or T.value of subject. */
+/* The value of T.id, T.label, T.key, or T.value of subject. */
 static cn_status token_value(struct step_ctx *step, uint16_t member, plan_ref subject, plan_ref *out)
 {
     const char *name = member == GREMLIN_KW_ID      ? "id"
@@ -145,9 +145,61 @@ static cn_status token_value(struct step_ctx *step, uint16_t member, plan_ref su
 
 /* by() modulators */
 
-enum by_kind : uint8_t { BY_IDENTITY = 1, BY_KEY, BY_TOKEN, BY_COLUMN, BY_TRAVERSAL };
+/* What the row holds in column col: CUR_VALUE unless it is known to be an element. */
+static cn_status col_kind(struct lower_ctx *ctx, const struct lower_row *row, uint32_t col, uint8_t *kind)
+{
+    *kind = col == row->cur_col ? row->cur_kind : CUR_VALUE;
+    for (plan_ref ref = row->tags; ref != 0 && col != row->cur_col;) {
+        struct lower_tag tag;
+        CN_TRY(plan_arena_read(ctx->arena, ref, &tag, sizeof tag));
+        if (tag.col == col) {
+            *kind = tag.kind;
+            break;
+        }
+        ref = tag.below;
+    }
+    return CN_OK;
+}
 
-/* The value a by() modulator gives for the subject column, and its order. role tells its nested traversal apart. */
+/* The expression gives unbound where it would give null for having nothing. */
+static cn_status unbound_on_miss(struct plan_arena *arena, plan_ref ref)
+{
+    struct plan_expr expr;
+    CN_TRY(plan_arena_read(arena, ref, &expr, sizeof expr));
+    expr.flags = PLAN_CASE_UNBOUND_ON_MISS;
+    return plan_arena_write(arena, ref, &expr, sizeof expr);
+}
+
+/* What by(key) gives on subject beside value, the property of that name: *given is unbound if there is none, and *there
+ * tests it. A property stored as null is there. */
+static cn_status prop_given(struct step_ctx *step, plan_ref value, plan_ref subject, plan_ref key,
+                            struct lower_subs *subs, plan_ref *given, plan_ref *there)
+{
+    struct plan_arena *arena = step->ctx->arena;
+    plan_ref args[3] = {value, subject, 0}, some = 0;
+    CN_TRY(gr_value(step, key, 0, subs, &args[2]));
+    CN_TRY(gr_call_expr(step->ctx, &step->call, "by:value", args, 3, given));
+    CN_TRY(call1(step, "by:there", *given, there));
+    // Only a null is worth the call.
+    CN_TRY(gr_expr2(arena, PLAN_EXPR_IS_NULL, 1, value, 0, &some));
+    return gr_expr2(arena, PLAN_EXPR_OR, 0, some, *there, there);
+}
+
+/* select(keys) or select(values) of the subject: of a map entry, which has one key, that key and not a list. */
+static cn_status column_value(struct step_ctx *step, uint16_t member, plan_ref subject, uint32_t subject_col,
+                              plan_ref *out)
+{
+    const struct lower_row *row = &step->frame->row;
+    plan_ref parts[2] = {subject, 0};
+    if (subject_col != PLAN_COL_NONE && row->unfold_source != 0 && row->unfold_result == subject_col + 1)
+        CN_TRY(gr_column(step->ctx->arena, row->unfold_source - 1, &parts[1]));
+    return gr_call_expr(step->ctx, &step->call, member == GREMLIN_KW_KEYS ? "select:keys" : "select:values", parts,
+                        parts[1] == 0 ? 1 : 2, out);
+}
+
+/* The value a by() modulator gives for the subject column, and its order. role tells its nested traversal apart.
+ * step->by_there and step->by_given tell a by() that gives null from one that gives nothing, unless
+ * ProductiveByStrategy makes them one. */
 static cn_status by_value(struct step_ctx *step, const struct lang_ast *by_mod, uint32_t role, uint32_t subject_col,
                           struct lower_subs *subs, plan_ref *out, bool *descending, bool *shuffle)
 {
@@ -155,10 +207,11 @@ static cn_status by_value(struct step_ctx *step, const struct lang_ast *by_mod, 
     struct plan_arena *arena = ctx->arena;
     *descending = false;
     if (shuffle != nullptr) *shuffle = false;
-    // With no subject column, *out holds the subject's expression.
+    // With no subject column, *out holds the expression of the subject.
     plan_ref subject = *out;
     if (subject_col != PLAN_COL_NONE) CN_TRY(gr_column(arena, subject_col, &subject));
-    *out = subject;
+    *out = step->by_given = subject;
+    step->by_there = 0;
     if (by_mod == nullptr) return CN_OK;
     uint64_t args = 0;
     CN_TRY(gr_args(arena, by_mod, &args));
@@ -175,11 +228,13 @@ static cn_status by_value(struct step_ctx *step, const struct lang_ast *by_mod, 
         CN_TRY(gr_enum(arena, arg, GREMLIN_ENUM_T, &member));
         if (member != 0) {
             CN_TRY(token_value(step, member, subject, out));
+            step->by_given = *out;
             continue;
         }
         CN_TRY(gr_enum(arena, arg, GREMLIN_ENUM_COLUMN, &member));
         if (member != 0) {
-            CN_TRY(call1(step, member == GREMLIN_KW_KEYS ? "select:keys" : "select:values", subject, out));
+            CN_TRY(column_value(step, member, subject, subject_col, out));
+            step->by_given = *out;
             continue;
         }
         if (gr_is_traversal(arena, arg)) {
@@ -189,8 +244,15 @@ static cn_status by_value(struct step_ctx *step, const struct lang_ast *by_mod, 
             request.extra_cols = subs->count; // the earlier sub-plans' columns, placed before this one's Apply
             plan_ref plan = 0;
             CN_TRY(gr_child(step, &request, &plan));
-            if (step->planning) subs->count++;
-            else CN_TRY(gr_sub(arena, subs, plan, PLAN_SUBQUERY_VALUE, out));
+            if (step->planning) {
+                subs->count++;
+                continue;
+            }
+            CN_TRY(gr_sub(arena, subs, plan, PLAN_SUBQUERY_VALUE, out));
+            step->by_given = *out;
+            if (step->frame->productive) continue;
+            CN_TRY(unbound_on_miss(arena, *out));
+            CN_TRY(call1(step, "by:there", *out, &step->by_there));
             continue;
         }
         bool is_string = false;
@@ -198,6 +260,9 @@ static cn_status by_value(struct step_ctx *step, const struct lang_ast *by_mod, 
         CN_TRY(gr_string_name(ctx, arg, FMT_NAME_PROPERTY, &is_string, &name));
         if (is_string) {
             CN_TRY(prop_of(ctx, subject, name, out));
+            step->by_given = *out;
+            if (step->frame->productive) continue;
+            CN_TRY(prop_given(step, *out, subject, arg, subs, &step->by_given, &step->by_there));
             continue;
         }
         return gr_unsupported(ctx, by_mod);
@@ -205,7 +270,7 @@ static cn_status by_value(struct step_ctx *step, const struct lang_ast *by_mod, 
     return CN_OK;
 }
 
-/* The i-th by() modulator, round robin over count of them, or null when there are none. */
+/* The nth by() modulator, round robin over their count, or null when there are none. */
 static cn_status by_at(struct step_ctx *step, uint32_t nth, struct lang_ast *out, const struct lang_ast **by_mod)
 {
     uint32_t count = 0;
@@ -233,7 +298,7 @@ static cn_status spawned(struct step_ctx *step)
     return CN_OK;
 }
 
-/* V(ids...) and E(ids...): a Scan, or per traverser in the middle of a traversal. */
+/* V(ids...) and E(ids...): a Scan, which runs per traverser in the middle of a traversal. */
 static cn_status lower_scan(struct step_ctx *step)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -269,7 +334,7 @@ static cn_status lower_scan(struct step_ctx *step)
         frame->row.n_cols = 1;
         CN_TRY(gr_set_current(ctx, frame, 0, kind));
     } else {
-        struct plan_join join = {.mark_col = PLAN_COL_NONE};
+        struct plan_join join = {0};
         plan_ref node = 0;
         CN_TRY(gr_node(ctx->arena, PLAN_OP_JOIN, frame->current, sizeof join, &join, &node));
         CN_TRY(plan_node_child_add(ctx->arena, node, scan));
@@ -306,7 +371,7 @@ static cn_status lower_inject(struct step_ctx *step)
     plan_ref values = 0;
     CN_TRY(gr_node(ctx->arena, PLAN_OP_VALUES, 0, sizeof record, &record, &values));
     if (frame->current == 0 || frame->row.cur_col == PLAN_COL_NONE) {
-        // The traversal's start, or a branch of g.union() that has no traverser: the values alone.
+        // The start of the traversal, or a branch of g.union() that has no traverser: only the values.
         bool start = frame->current == 0;
         frame->current = values;
         frame->row = (struct lower_row){.n_cols = 1,
@@ -318,7 +383,7 @@ static cn_status lower_inject(struct step_ctx *step)
         CN_TRY(gr_set_current(ctx, frame, 0, CUR_VALUE));
         return start ? spawned(step) : CN_OK;
     }
-    // In the middle of a traversal the injected values come before the traversers, but a nested traversal's own
+    // In the middle of a traversal, the injected values come before the traversers, but a nested traversal's own
     // traverser comes first; the row restarts.
     plan_ref items = 0, cur = 0, branches = 0;
     struct plan_node *first = nullptr;
@@ -367,7 +432,8 @@ static cn_status next_step(struct step_ctx *step, struct lang_ast *next)
     return gremlin_ast_get(step->ctx->arena, ref, next);
 }
 
-/* A barrier or seeded shuffle observes edge insertion order within each traverser, outgoing before incoming. */
+/* A barrier or seeded shuffle observes edge insertion order within each traverser, with outgoing edges before incoming
+ * ones. */
 static cn_status ordered_expand(struct step_ctx *step, struct plan_expand expand)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -390,13 +456,13 @@ static cn_status ordered_expand(struct step_ctx *step, struct plan_expand expand
         CN_TRY(call1(step, "outV", edge, &source));
         CN_TRY(gr_column(arena, 0, &near));
         CN_TRY(gr_expr2(arena, PLAN_EXPR_COMPARE, PLAN_CMP_EQ, source, near, &side.expr));
-        CN_TRY(gr_new(arena, &side, sizeof side, &key));
+        CN_TRY(plan_arena_new(arena, &side, sizeof side, &key));
         CN_TRY(plan_list_append(arena, &sort.keys, key));
     }
     struct plan_sort_key id = {0};
     plan_ref key = 0;
     CN_TRY(call1(step, "id", edge, &id.expr));
-    CN_TRY(gr_new(arena, &id, sizeof id, &key));
+    CN_TRY(plan_arena_new(arena, &id, sizeof id, &key));
     CN_TRY(plan_list_append(arena, &sort.keys, key));
     CN_TRY(gr_node(arena, PLAN_OP_SORT, plan, sizeof sort, &sort, &plan));
     struct plan_project project = {0};
@@ -454,7 +520,7 @@ static uint8_t direction_of(uint16_t member)
     return PLAN_DIR_OUT;
 }
 
-/* outV(), inV(), bothV(), otherV() and toV(direction): an edge's end nodes. */
+/* outV(), inV(), bothV(), otherV() and toV(direction): the end nodes of an edge. */
 static cn_status lower_edge_ends(struct step_ctx *step, uint8_t direction, bool other)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -496,8 +562,9 @@ static cn_status label_any(struct step_ctx *step, plan_ref arg, plan_ref *any)
     return gr_expr2(ctx->arena, PLAN_EXPR_OR, 0, *any, label, any);
 }
 
-/* A label test on a set of labels: a name or P.eq / P.within pass an element with one of the names as a label, P.neq /
- * P.without pass one with none of them. Other predicates leave found false and compare the joined label text. */
+/* A label test on a set of labels: a name or P.eq / P.within passes an element with one of the names as a label, and
+ * P.neq / P.without passes one with none of them. Other predicates leave found false and compare the joined label
+ * text. */
 static cn_status label_membership(struct step_ctx *step, plan_ref column, plan_ref pred, plan_ref *test, bool *found)
 {
     struct plan_arena *arena = step->ctx->arena;
@@ -538,8 +605,8 @@ static cn_status label_membership(struct step_ctx *step, plan_ref column, plan_r
     return CN_OK;
 }
 
-/* has() in its forms: key, key and value or predicate or traversal, label key and value, T and value. A property
- * test also needs the property to exist: a missing value never passes a predicate. */
+/* has() in its forms: key; key and a value, predicate or traversal; label, key and value; T and value. A property test
+ * also needs the property to exist: a missing value never passes a predicate. */
 static cn_status lower_has(struct step_ctx *step)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -585,7 +652,7 @@ static cn_status lower_has(struct step_ctx *step)
         CN_TRY(gr_name_or_null(ctx, key, FMT_NAME_PROPERTY, &name));
         if (name != 0) {
             CN_TRY(prop_of(ctx, cur, name, &subject));
-            // A stored null is a property too. Test for the property independently of its value.
+            // A stored null is a property too, so the test for the property does not depend on its value.
             plan_ref lookup[2] = {cur, 0}, props = 0, size = 0, zero = 0;
             CN_TRY(gr_value(step, key, 0, &subs, &lookup[1]));
             CN_TRY(gr_call_expr(ctx, &step->call, "values", lookup, 2, &props));
@@ -728,7 +795,7 @@ static cn_status lower_is(struct step_ctx *step)
     return gr_filter(step->ctx, step->frame, test, &subs);
 }
 
-/* filter(t), not(t), and(t...), or(t...), where(t): existence of the nested traversals' results. */
+/* filter(t), not(t), and(t...), or(t...), where(t): whether the nested traversals have results. */
 static cn_status lower_exists_filter(struct step_ctx *step)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -740,7 +807,7 @@ static cn_status lower_exists_filter(struct step_ctx *step)
         plan_ref arg = 0, plan = 0, exists = 0;
         CN_TRY(arg_of(step, i, &arg));
         struct lower_request request = gr_request_of(arg, (uint32_t)i, HAND_SUB);
-        // The i earlier tests' mark columns come before this one's row.
+        // The mark columns of the i earlier tests come before this one's row.
         request.extra_cols = (uint32_t)i;
         request.plain = (step->call.flags & GREMLIN_CALL_SYNTHETIC) != 0;
         CN_TRY(gr_child(step, &request, &plan));
@@ -758,7 +825,7 @@ static cn_status lower_exists_filter(struct step_ctx *step)
     return gr_filter(ctx, step->frame, test, &subs);
 }
 
-/* The column of a label: an as() tag, else nothing. */
+/* The column of a label: that of an as() tag, or none. */
 static cn_status label_col(struct step_ctx *step, plan_ref arg, uint32_t *col)
 {
     plan_ref name = 0;
@@ -780,19 +847,17 @@ static cn_status unknown_label(struct step_ctx *step, plan_ref arg)
 static cn_status select_key(struct step_ctx *step, plan_ref arg, struct lower_subs *subs, uint32_t *col, plan_ref *out,
                             plan_ref *present);
 
-static cn_status by_present_and(struct step_ctx *step, plan_ref value)
+/* Adds the last by_value()'s test to *all, 0 while none has one. */
+static cn_status by_there_and(struct step_ctx *step, plan_ref *all)
 {
-    plan_ref there = 0;
-    CN_TRY(gr_expr2(step->ctx->arena, PLAN_EXPR_IS_NULL, 1, value, 0, &there));
-    if (step->by_present == 0) {
-        step->by_present = there;
-        return CN_OK;
-    }
-    return gr_expr2(step->ctx->arena, PLAN_EXPR_AND, 0, step->by_present, there, &step->by_present);
+    if (step->by_there != 0 && *all != 0)
+        return gr_expr2(step->ctx->arena, PLAN_EXPR_AND, 0, *all, step->by_there, all);
+    if (*all == 0) *all = step->by_there;
+    return CN_OK;
 }
 
-/* A name no step label or side effect before the step has, read at run time as TinkerPop's Scoping does: the current
- * map's entry, else the side-effect collection a later step of a repeat() body adds to. */
+/* A name that no step label or side effect before the step has is read at run time, as TinkerPop's Scoping does: the
+ * current map's entry, or else the side-effect collection to which a later step of a repeat() body adds. */
 static cn_status scope_value(struct step_ctx *step, plan_ref arg, struct lower_subs *subs, plan_ref *out)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -823,8 +888,8 @@ static cn_status where_subject(struct step_ctx *step, plan_ref arg, uint32_t *co
     return select_bindings(step, name, GREMLIN_KW_FIRST, col, out, &listed);
 }
 
-/* A where() predicate's argument: the value of the step label it names through the next by(), else the side-effect
- * collection of that name. */
+/* The argument of a where() predicate: the value of the step label that it names, through the next by(), or else the
+ * side-effect collection of that name. */
 static cn_status where_arg(struct step_ctx *step, plan_ref arg, struct lower_subs *subs, plan_ref *out,
                            bool *collection)
 {
@@ -835,7 +900,7 @@ static cn_status where_arg(struct step_ctx *step, plan_ref arg, struct lower_sub
         CN_TRY(gr_name_of(step->ctx, arg, 0, &name));
         for (plan_ref ref = step->frame->effects; ref != 0;) {
             struct lower_effect effect;
-            CN_TRY(gr_read(step->ctx->arena, ref, &effect, sizeof effect));
+            CN_TRY(plan_arena_read(step->ctx->arena, ref, &effect, sizeof effect));
             if (gr_name_equal(step->ctx, effect.name, name)) {
                 *collection = true;
                 plan_ref unused = 0;
@@ -852,11 +917,11 @@ static cn_status where_arg(struct step_ctx *step, plan_ref arg, struct lower_sub
     CN_TRY(by_at(step, nth, &by_ast, &by_mod));
     if (by_mod != nullptr) CN_TRY(where_subject(step, arg, &col, out));
     CN_TRY(by_value(step, by_mod, ROLE_BY + nth, col, subs, out, &descending, nullptr));
-    return by_mod == nullptr || step->frame->productive ? CN_OK : by_present_and(step, *out);
+    return by_there_and(step, &step->by_present);
 }
 
-/* where(P) and where(label, P): the current value or a label's value against the labels P names, each through the
- * next by() in turn. */
+/* where(P) and where(label, P): the current value or a label's value is compared with the labels that P names, each
+ * through the next by() in turn. */
 static cn_status lower_where_predicate(struct step_ctx *step)
 {
     struct lower_frame *frame = step->frame;
@@ -872,15 +937,18 @@ static cn_status lower_where_predicate(struct step_ctx *step)
         CN_TRY(arg_of(step, 0, &label));
         CN_TRY(label_col(step, label, &left_col));
         if (left_col == PLAN_COL_NONE && by_mod != nullptr) return unknown_label(step, label);
-        if (left_col == PLAN_COL_NONE) CN_TRY(scope_value(step, label, &subs, &left));
-        else if (by_mod != nullptr) CN_TRY(where_subject(step, label, &left_col, &left));
+        if (left_col == PLAN_COL_NONE)
+            CN_TRY(scope_value(step, label, &subs, &left));
+        else if (by_mod != nullptr)
+            CN_TRY(where_subject(step, label, &left_col, &left));
         CN_TRY(arg_of(step, 1, &pred));
     } else {
         CN_TRY(arg_of(step, 0, &pred));
     }
-    if (left == 0 || by_mod != nullptr) CN_TRY(by_value(step, by_mod, ROLE_BY, left_col, &subs, &left, &descending, nullptr));
+    if (left == 0 || by_mod != nullptr)
+        CN_TRY(by_value(step, by_mod, ROLE_BY, left_col, &subs, &left, &descending, nullptr));
     step->by_present = 0;
-    if (by_mod != nullptr && !frame->productive) CN_TRY(by_present_and(step, left));
+    if (by_mod != nullptr) CN_TRY(by_there_and(step, &step->by_present));
     step->pred_args = 0;
     step->pred_arg = where_arg;
     cn_status status = gr_predicate(step, left, pred, &subs, &test);
@@ -891,10 +959,8 @@ static cn_status lower_where_predicate(struct step_ctx *step)
     return gr_filter(step->ctx, frame, test, &subs);
 }
 
-/* A where() traversal that may start at as('a') (from that label) and end at as('b') (equal to that label), as a
- * test. */
-static cn_status where_test(struct step_ctx *step, plan_ref arg, uint32_t role, struct lower_subs *subs,
-                            plan_ref *test)
+/* A where() traversal as a test; it may start at as('a') (from that label) and end at as('b') (equal to that label). */
+static cn_status where_test(struct step_ctx *step, plan_ref arg, uint32_t role, struct lower_subs *subs, plan_ref *test)
 {
     struct lower_ctx *ctx = step->ctx;
     struct plan_arena *arena = ctx->arena;
@@ -925,14 +991,15 @@ static cn_status where_test(struct step_ctx *step, plan_ref arg, uint32_t role, 
     CN_TRY(gr_child(step, &request, &plan));
     if (step->planning) return CN_OK;
     if (end_col == PLAN_COL_NONE) return gr_sub(arena, subs, plan, PLAN_SUBQUERY_EXISTS, test);
-    // The end label is compared out here: a reducing step such as count() restarts the traversal's row without it.
+    // The end label is compared out here, because a reducing step such as count() restarts the traversal's row without
+    // it.
     plan_ref values = 0, end_value = 0;
     CN_TRY(gr_sub(arena, subs, plan, PLAN_SUBQUERY_COLLECT, &values));
     CN_TRY(gr_column(arena, end_col, &end_value));
     return gr_expr2(arena, PLAN_EXPR_IN, 0, end_value, values, test);
 }
 
-/* and(), or() or not() as a where() traversal's only step: its own traversals are where() traversals too. */
+/* and(), or() or not() as the only step of a where() traversal: its own traversals are where() traversals too. */
 static cn_status where_connective(struct lower_ctx *ctx, plan_ref arg, struct lang_ast *call)
 {
     struct plan_arena *arena = ctx->arena;
@@ -950,8 +1017,8 @@ static cn_status where_connective(struct lower_ctx *ctx, plan_ref arg, struct la
     CN_TRY(gremlin_ast_get(arena, ref, &step));
     if (step.op == GREMLIN_KW_AND || step.op == GREMLIN_KW_OR || step.op == GREMLIN_KW_NOT) *call = step;
     if (end == steps) return CN_OK;
-    // The joined step replaces the traversal's last one, so the planning and the building passes find its
-    // traversals at the same places.
+    // The joined step replaces the traversal's last one, so the planning and the building passes find its traversals at
+    // the same places.
     plan_ref receiver = 0, kids = 0;
     uint64_t n = 0;
     if (from > 0) CN_TRY(plan_list_get(arena, list, from - 1, &receiver));
@@ -973,7 +1040,7 @@ struct where_work {
     plan_ref parent; /* the and/or/not expression the node's test joins, 0 for the step's own test */
 };
 
-/* A where() traversal's test, with and(), or() and not() walked through a work list, each leaf traversal one
+/* The test of a where() traversal: and(), or() and not() are walked through a work list, and each leaf traversal is one
  * sub-plan. */
 static cn_status where_tree(struct step_ctx *step, plan_ref node, struct lower_subs *subs, plan_ref *out)
 {
@@ -982,10 +1049,10 @@ static cn_status where_tree(struct step_ctx *step, plan_ref node, struct lower_s
     plan_ref queue = 0, test = 0;
     uint32_t leaves = 0;
     struct where_work root = {.node = node};
-    CN_TRY(gr_new(arena, &root, sizeof root, &queue));
+    CN_TRY(plan_arena_new(arena, &root, sizeof root, &queue));
     while (queue != 0) {
         struct where_work work;
-        CN_TRY(gr_read(arena, queue, &work, sizeof work));
+        CN_TRY(plan_arena_read(arena, queue, &work, sizeof work));
         queue = work.below;
         struct lang_ast call;
         CN_TRY(where_connective(step->ctx, work.node, &call));
@@ -998,20 +1065,23 @@ static cn_status where_tree(struct step_ctx *step, plan_ref node, struct lower_s
             CN_TRY(gr_bool(ctx, call.op != GREMLIN_KW_OR, &item));
         } else if (args == 1 && call.op != GREMLIN_KW_NOT) {
             CN_TRY(gr_arg(arena, &call, 0, &work.node));
-            CN_TRY(gr_new(arena, &work, sizeof work, &queue));
+            CN_TRY(plan_arena_new(arena, &work, sizeof work, &queue));
             continue;
         } else {
-            uint8_t kind = call.op == GREMLIN_KW_AND ? PLAN_EXPR_AND : call.op == GREMLIN_KW_OR ? PLAN_EXPR_OR
-                                                                                               : PLAN_EXPR_NOT;
+            uint8_t kind = call.op == GREMLIN_KW_AND  ? PLAN_EXPR_AND
+                           : call.op == GREMLIN_KW_OR ? PLAN_EXPR_OR
+                                                      : PLAN_EXPR_NOT;
             CN_TRY(gr_expr(arena, kind, 0, 0, 0, &item));
             for (uint64_t i = args; i-- > 0;) {
                 struct where_work child = {.below = queue, .parent = item};
                 CN_TRY(gr_arg(arena, &call, i, &child.node));
-                CN_TRY(gr_new(arena, &child, sizeof child, &queue));
+                CN_TRY(plan_arena_new(arena, &child, sizeof child, &queue));
             }
         }
-        if (work.parent == 0) test = item;
-        else if (item != 0) CN_TRY(gr_expr_child(arena, work.parent, item));
+        if (work.parent == 0)
+            test = item;
+        else if (item != 0)
+            CN_TRY(gr_expr_child(arena, work.parent, item));
     }
     *out = test;
     return CN_OK;
@@ -1028,7 +1098,7 @@ static cn_status lower_where_traversal(struct step_ctx *step)
     return gr_filter(step->ctx, step->frame, test, &subs);
 }
 
-/* Whether a by() names no selector, only an order: the element itself is its key. */
+/* Whether a by() names no selector, only an order: the element itself is then its key. */
 static cn_status by_is_identity(struct step_ctx *step, const struct lang_ast *by_mod, bool *identity)
 {
     struct plan_arena *arena = step->ctx->arena;
@@ -1067,7 +1137,10 @@ static cn_status dedup_rounds(struct step_ctx *step, plan_ref keys)
         }
     }
     char text[32];
-    int len = snprintf(text, sizeof text, "\x01" "dedup@%llu", (unsigned long long)step->call.offset);
+    int len = snprintf(text, sizeof text,
+                       "\x01"
+                       "dedup@%llu",
+                       (unsigned long long)step->call.offset);
     CN_TRY(gr_name(ctx, (const uint8_t *)text, (uint32_t)len, 0, &name));
     CN_TRY(gr_cstring(ctx, text, &args[0]));
     CN_TRY(gr_cstring(ctx, "list", &args[1]));
@@ -1098,10 +1171,13 @@ static cn_status lower_dedup(struct step_ctx *step)
     const struct lang_ast *by_mod = nullptr;
     CN_TRY(by_at(step, 0, &by_ast, &by_mod));
     struct plan_distinct record = {0};
-    bool descending = false, identity = false;
+    bool descending = false;
+    plan_ref there = 0;
     if (args == 0) {
         plan_ref key = 0;
+        bool identity = false;
         CN_TRY(by_value(step, by_mod, ROLE_BY, frame->row.cur_col, &subs, &key, &descending, nullptr));
+        CN_TRY(by_there_and(step, &there));
         CN_TRY(by_is_identity(step, by_mod, &identity));
         if (identity) CN_TRY(call1(step, "value:key", key, &key));
         CN_TRY(plan_list_append(ctx->arena, &record.keys, key));
@@ -1113,25 +1189,26 @@ static cn_status lower_dedup(struct step_ctx *step)
         CN_TRY(label_col(step, label, &col));
         if (col == PLAN_COL_NONE) return unknown_label(step, label);
         CN_TRY(by_value(step, by_mod, ROLE_BY + (uint32_t)i, col, &subs, &key, &descending, nullptr));
+        CN_TRY(by_there_and(step, &there));
         CN_TRY(plan_list_append(ctx->arena, &record.keys, key));
     }
     BUILDING(step);
-    CN_TRY(gr_place(ctx, &frame->current, &frame->row.n_cols, &subs));
-    // A by() that gives an element no key drops it, as order() does, unless ProductiveByStrategy keeps it.
-    if (by_mod != nullptr && !identity && !frame->productive) {
-        uint64_t n_keys = 0;
-        CN_TRY(plan_list_count(ctx->arena, record.keys, &n_keys));
-        for (uint64_t i = 0; i < n_keys; i++) {
-            plan_ref key = 0, present = 0;
-            CN_TRY(plan_list_get(ctx->arena, record.keys, i, &key));
-            CN_TRY(gr_expr2(ctx->arena, PLAN_EXPR_IS_NULL, 1, key, 0, &present));
-            CN_TRY(gr_filter(ctx, frame, present, nullptr));
+    // A by() that gives an element nothing drops it, like order() does.
+    if (there != 0)
+        CN_TRY(gr_filter(ctx, frame, there, &subs));
+    else
+        CN_TRY(gr_place(ctx, &frame->current, &frame->row.n_cols, &subs));
+    if (ctx->seed != 0) {
+        CN_TRY(reorder_rows(step, false, record.keys));
+    } else {
+        CN_TRY(gr_node(ctx->arena, PLAN_OP_DISTINCT, frame->current, sizeof record, &record, &frame->current));
+        if (frame->row.order != 0) {
+            // Distinct gives its rows in the order of its keys.
+            struct plan_sort order;
+            CN_TRY(plan_arena_read(ctx->arena, frame->row.order, &order, sizeof order));
+            CN_TRY(gr_node(ctx->arena, PLAN_OP_SORT, frame->current, sizeof order, &order, &frame->current));
         }
     }
-    if (ctx->seed != 0)
-        CN_TRY(reorder_rows(step, false, record.keys));
-    else
-        CN_TRY(gr_node(ctx->arena, PLAN_OP_DISTINCT, frame->current, sizeof record, &record, &frame->current));
     frame->row.bulk = 0; // one traverser per value goes on, however many were merged
     return frame->hand == HAND_BODY ? dedup_rounds(step, record.keys) : CN_OK;
 }
@@ -1172,7 +1249,7 @@ static cn_status lower_limits(struct step_ctx *step)
             CN_TRY(gr_call_expr(ctx, &step->call, name, call_args, argc, &value));
             return gr_project(ctx, frame, value, &subs, CUR_VALUE);
         }
-        // tail(n): the last n traversers, collected then unrolled.
+        // tail(n): the last n traversers, collected and then unrolled.
         plan_ref item = 0, items = 0, list = 0;
         CN_TRY(gr_agg_item(ctx, &step->call, "tail", call_args, 2, &item));
         CN_TRY(plan_list_append(ctx->arena, &items, item));
@@ -1228,15 +1305,15 @@ static cn_status lower_quantifier(struct step_ctx *step)
                    : step->call.op == GREMLIN_KW_ANY ? PLAN_QUANT_ANY
                                                      : PLAN_QUANT_NONE;
     CN_TRY(gr_cur(ctx, step->frame, &cur));
-    // A traverser that is not a list is filtered out, which list:only gives as null.
+    // A traverser that is not a list is filtered out: list:only gives null for it.
     plan_ref list = 0;
     CN_TRY(gr_call_expr(ctx, &step->call, "list:only", &cur, 1, &list));
     CN_TRY(gr_expr2(arena, PLAN_EXPR_QUANTIFIER, oper, list, test, &quant));
     return gr_filter(ctx, step->frame, quant, &subs);
 }
 
-/* The collection steps whose registry rows take a last flag: 1 when their argument is a nested traversal, whose error
- * messages differ from a literal argument's. */
+/* The collection steps whose registry rows take a last flag: it is 1 when their argument is a nested traversal, whose
+ * error messages differ from those of a literal argument. */
 static bool takes_traversal_flag(uint16_t keyword)
 {
     return keyword == GREMLIN_KW_COMBINE || keyword == GREMLIN_KW_DIFFERENCE || keyword == GREMLIN_KW_DISJUNCT ||
@@ -1245,7 +1322,7 @@ static bool takes_traversal_flag(uint16_t keyword)
 
 static cn_status seed_args(struct step_ctx *step, plan_ref *args, uint32_t *argc);
 
-/* Value functions: a registry entry named after the step over the current value and the step's arguments. */
+/* Value functions: a registry entry named after the step, over the current value and the step's arguments. */
 static cn_status lower_function(struct step_ctx *step, const char *name_override, uint8_t kind, bool flat)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -1268,7 +1345,7 @@ static cn_status lower_function(struct step_ctx *step, const char *name_override
         CN_TRY(gr_int(ctx, traversal_arg ? 1 : 0, &expr));
         CN_TRY(plan_list_append(ctx->arena, &call_args, expr));
     }
-    // with() modulators pass their key and value: valueMap().with(WithOptions.tokens).
+    // with() modulators: the key and value: valueMap().with(WithOptions.tokens).
     uint32_t withs = 0;
     CN_TRY(count_modulators(step, GREMLIN_KW_WITH, &withs));
     for (uint32_t with_index = 0; with_index < withs; with_index++) {
@@ -1309,14 +1386,14 @@ static cn_status lower_function(struct step_ctx *step, const char *name_override
     return gr_project(ctx, frame, value, &subs, kind);
 }
 
-/* count, sum, min, max, mean, fold: an Aggregate, or with Scope.local a function of the current list. */
+/* count, sum, min, max, mean, fold: an Aggregate or, with Scope.local, a function of the current list. */
 static cn_status lower_reduce(struct step_ctx *step)
 {
     struct lower_ctx *ctx = step->ctx;
     struct lower_frame *frame = step->frame;
     if (has_scope_local(step)) {
         if (step->call.op != GREMLIN_KW_COUNT && step->call.op != GREMLIN_KW_FOLD) {
-            // sum, min, max and mean of an empty list give none, as the global forms do.
+            // sum, min, max and mean of an empty list give no result, as the global forms do.
             struct lower_subs subs = {0};
             plan_ref cur = 0, size = 0, zero = 0, some = 0;
             CN_TRY(gr_cur(ctx, frame, &cur));
@@ -1353,7 +1430,7 @@ static cn_status lower_reduce(struct step_ctx *step)
         CN_TRY(gr_call_expr(ctx, &step->call, "operator", times, 3, &args[0]));
     }
     plan_ref item = 0, items = 0;
-    // sum, min, max and mean of no traverser give none: a row count goes first, and an empty input is dropped.
+    // sum, min, max and mean of no traverser give no result: a row count goes first, and an empty input is dropped.
     bool counted = step->call.op != GREMLIN_KW_COUNT && step->call.op != GREMLIN_KW_FOLD;
     if (counted) {
         plan_ref one = 0;
@@ -1374,8 +1451,8 @@ static cn_status lower_reduce(struct step_ctx *step)
 
 static cn_status labels_map(struct step_ctx *step, uint16_t pop, plan_ref *out);
 
-/* format(text): %{name} reads the element's property or the map's key, else the step label's value, and %{_} takes the
- * by() values in turn. A traverser with a name that has no value is dropped. */
+/* format(text): %{name} reads the element's property or the map's key, or else the step label's value, and %{_} takes
+ * the by() values in turn. A traverser is dropped when one of its names has no value. */
 static cn_status lower_format(struct step_ctx *step)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -1417,7 +1494,7 @@ static cn_status lower_format(struct step_ctx *step)
     return gr_filter(ctx, frame, kept, nullptr);
 }
 
-/* sample(n) and sample(n).by(weight): n traversers drawn without replacement, then unrolled as tail(n) is. */
+/* sample(n) and sample(n).by(weight): n traversers drawn without replacement, then unrolled as for tail(n). */
 static cn_status lower_sample(struct step_ctx *step)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -1433,13 +1510,15 @@ static cn_status lower_sample(struct step_ctx *step)
     CN_TRY(by_at(step, 0, &by_ast, &by_mod));
     if (by_mod != nullptr) {
         CN_TRY(by_value(step, by_mod, ROLE_BY, frame->row.cur_col, &subs, &args[2], &descending, nullptr));
+        args[2] = step->by_given;
         argc = 3;
     }
     BUILDING(step);
-    // Under SeedStrategy the weight comes before the seed, 1 without a by().
+    // Under SeedStrategy, the weight comes before the seed; it is 1 without a by().
     if (ctx->seed != 0 && argc == 2) CN_TRY(gr_int(ctx, 1, &args[argc++]));
     CN_TRY(seed_args(step, args, &argc));
-    // Whole rows are sampled, so each kept traverser keeps its path, labels and the element its edge came from.
+    // Whole rows are sampled, so each kept traverser keeps its path, its labels and the element from which its edge
+    // came.
     struct lower_row row = frame->row;
     uint8_t keep_lost = frame->keep_lost;
     CN_TRY(gr_expr(ctx->arena, PLAN_EXPR_LIST, 0, 0, 0, &args[0]));
@@ -1475,8 +1554,8 @@ static cn_status group_traversal(struct step_ctx *step, const struct lang_ast *v
  * min, max, mean or fold); the steps after it apply once to that reduction. An order() or sample() before steps
  * emits the key's elements one by one, so those steps see each element of the key's list (unwind). Without a
  * reducing step, a key keeps the value of the last traverser that gave one. */
-static cn_status group_reduction(struct lower_ctx *ctx, plan_ref traversal, uint64_t *from, uint64_t *end,
-                                 uint64_t *at, const char **reducer, bool *unwind, bool *cardinality)
+static cn_status group_reduction(struct lower_ctx *ctx, plan_ref traversal, uint64_t *from, uint64_t *end, uint64_t *at,
+                                 const char **reducer, bool *unwind, bool *cardinality)
 {
     struct plan_arena *arena = ctx->arena;
     static const struct {
@@ -1497,7 +1576,8 @@ static cn_status group_reduction(struct lower_ctx *ctx, plan_ref traversal, uint
         CN_TRY(gremlin_ast_get(arena, ref, &call));
         CN_TRY(gr_args(arena, &call, &args));
         if (call.op == GREMLIN_KW_SAMPLE || (call.op == GREMLIN_KW_ORDER && args == 0)) {
-            // order() followed by by() orders by that by(), and a local sample() works per list: neither emits elements.
+            // order() followed by by() orders by that by(), and a local sample() works on each list: neither emits
+            // elements.
             plan_ref next = 0;
             struct lang_ast follow;
             bool local = false, modulated = false;
@@ -1514,7 +1594,7 @@ static cn_status group_reduction(struct lower_ctx *ctx, plan_ref traversal, uint
                 modulated = follow.op == GREMLIN_KW_BY;
             }
             if (call.op == GREMLIN_KW_ORDER && i + 1 < *end) {
-                // Sorting does not change cardinality, including that of the list a fold produces.
+                // Sorting does not change cardinality, including that of the list that a fold produces.
                 uint64_t count_args = 0;
                 bool folded = follow.op == GREMLIN_KW_FOLD && i + 3 == *end;
                 if (folded) {
@@ -1555,8 +1635,8 @@ static cn_status group_reduction(struct lower_ctx *ctx, plan_ref traversal, uint
     return CN_OK;
 }
 
-/* Whether a step of the value traversal before its reduction works across traversers (dedup, order, limit, range,
- * tail, skip, sample): TinkerPop runs it over all of a key's traversers, so it cannot run per element. */
+/* Whether a step of the value traversal before its reduction works across traversers (dedup, order, limit, range, tail,
+ * skip, sample): TinkerPop runs it over all the traversers of a key, so it cannot run per element. */
 static cn_status group_spans(struct lower_ctx *ctx, plan_ref traversal, uint64_t from, uint64_t to, bool *spans)
 {
     struct plan_arena *arena = ctx->arena;
@@ -1584,7 +1664,7 @@ static cn_status group_spans(struct lower_ctx *ctx, plan_ref traversal, uint64_t
     return CN_OK;
 }
 
-/* The map of key to value: the key in column 0 and the value given. */
+/* The map of key to value: the key is in column 0, and value is given. */
 static cn_status group_emit(struct step_ctx *step, plan_ref value)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -1595,7 +1675,7 @@ static cn_status group_emit(struct step_ctx *step, plan_ref value)
     return gr_aggregate(ctx, step->frame, 0, map_items, nullptr);
 }
 
-/* Seeded steps draw in traversal order. Groups use hash order, dedup keeps the first row for each key. */
+/* Seeded steps draw in traversal order. Groups use hash order, and dedup keeps the first row for each key. */
 static cn_status reorder_rows(struct step_ctx *step, bool shuffle, plan_ref distinct)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -1613,8 +1693,10 @@ static cn_status reorder_rows(struct step_ctx *step, bool shuffle, plan_ref dist
     }
     if (shuffle) {
         plan_ref key = 0;
-        if (row.track_path) CN_TRY(gr_path_expr(ctx, &row, &key));
-        else CN_TRY(gr_cur(ctx, frame, &key));
+        if (row.track_path)
+            CN_TRY(gr_path_expr(ctx, &row, &key));
+        else
+            CN_TRY(gr_cur(ctx, frame, &key));
         CN_TRY(gr_expr_child(arena, list, key));
     }
     CN_TRY(gr_agg_item(ctx, &step->call, "fold", &list, 1, &item));
@@ -1648,8 +1730,8 @@ static cn_status reorder_rows(struct step_ctx *step, bool shuffle, plan_ref dist
     return CN_OK;
 }
 
-/* The steps after a group() value's reducing step, run once on each key's reduction: the key is column 0 and the
- * reduction column 1, and a key whose steps give nothing is no group. */
+/* The steps after the reducing step of a group() value, run once on each key's reduction: the key is column 0 and the
+ * reduction column 1, and a key whose steps give nothing forms no group. */
 static cn_status group_rest(struct step_ctx *step, plan_ref traversal, uint64_t skip, bool unwind)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -1693,8 +1775,8 @@ static cn_status group_regroups(struct lower_ctx *ctx, plan_ref traversal, bool 
     return CN_OK;
 }
 
-/* The key of a value traversal that is values(key) then its reduction, or 0: the property is read in place, where a
- * sub-plan run per traverser would cost a plan start for each. */
+/* The key of a value traversal that is values(key) followed by its reduction, or 0. The property is then read in place,
+ * where a sub-plan run per traverser would cost a plan start for each. */
 static cn_status group_property(struct lower_ctx *ctx, plan_ref traversal, uint64_t from, uint64_t at, plan_ref *key)
 {
     plan_ref list = 0, ref = 0;
@@ -1710,9 +1792,9 @@ static cn_status group_property(struct lower_ctx *ctx, plan_ref traversal, uint6
     return CN_OK;
 }
 
-/* group().by(key).by(a traversal that groups again): each key's rows are folded whole, labels included, and in a
- * second round the value traversal runs once over each key's rows, as TinkerPop's inner group() sees every traverser
- * of the key. */
+/* group().by(key).by(a traversal that groups again): the rows of each key are folded whole, labels included. In a
+ * second round, the value traversal runs once over the rows of each key, as TinkerPop's inner group() sees every
+ * traverser of the key. */
 static cn_status group_rows(struct step_ctx *step, const struct lang_ast *key_by, plan_ref traversal)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -1725,7 +1807,7 @@ static cn_status group_rows(struct step_ctx *step, const struct lang_ast *key_by
         // The value traversal starts from the rows as they were before the fold.
         struct lower_row folded;
         plan_ref plan = 0, apply = 0;
-        CN_TRY(gr_read(arena, frame->stage_row, &folded, sizeof folded));
+        CN_TRY(plan_arena_read(arena, frame->stage_row, &folded, sizeof folded));
         frame->row = folded;
         CN_TRY(gr_child(step, &request, &plan));
         BUILDING(step);
@@ -1735,7 +1817,8 @@ static cn_status group_rows(struct step_ctx *step, const struct lang_ast *key_by
         CN_TRY(plan_node_child_add(arena, apply, plan));
         CN_TRY(gr_node_flags(arena, apply, PLAN_NODE_ONE_ROW_PER_CHUNK, PLAN_JOIN_INNER));
         frame->current = apply;
-        // The Apply's rows: the key, the folded rows, the rows' columns the branch hands back, then its value.
+        // The Apply's rows: the key, the folded rows, the columns of the rows that the branch hands back, then its
+        // value.
         CN_TRY(gr_column(arena, 0, &key_column));
         CN_TRY(plan_list_append(arena, &keys, key_column));
         CN_TRY(gr_column(arena, 2 + folded.n_cols, &value));
@@ -1752,17 +1835,13 @@ static cn_status group_rows(struct step_ctx *step, const struct lang_ast *key_by
     BUILDING(step);
     uint32_t element_col = frame->row.cur_col;
     uint8_t element_kind = frame->row.cur_kind;
+    if (step->by_there != 0) CN_TRY(gr_filter(ctx, frame, step->by_there, &key_subs));
     CN_TRY(gr_project(ctx, frame, key, &key_subs, CUR_VALUE));
     CN_TRY(gr_column(arena, frame->row.cur_col, &key_column));
-    if (!frame->productive) {
-        plan_ref key_test = 0;
-        CN_TRY(gr_expr2(arena, PLAN_EXPR_IS_NULL, 1, key_column, 0, &key_test));
-        CN_TRY(gr_filter(ctx, frame, key_test, nullptr));
-    }
     struct lower_row folded = frame->row;
     folded.cur_col = element_col;
     folded.cur_kind = element_kind;
-    CN_TRY(gr_new(arena, &folded, sizeof folded, &frame->stage_row));
+    CN_TRY(plan_arena_new(arena, &folded, sizeof folded, &frame->stage_row));
     CN_TRY(gr_expr(arena, PLAN_EXPR_LIST, 0, 0, 0, &row));
     for (uint32_t col = 0; col < folded.n_cols; col++) {
         plan_ref column = 0;
@@ -1777,7 +1856,7 @@ static cn_status group_rows(struct step_ctx *step, const struct lang_ast *key_by
     return CN_OK;
 }
 
-/* group() and groupCount(): per key the reduction of its values, then one map of key to reduction. A value
+/* group() and groupCount(): the reduction of the values of each key, then one map of key to reduction. A value
  * traversal with steps after its reducing step takes a second round, in which those steps run on the reductions. */
 static cn_status lower_group(struct step_ctx *step)
 {
@@ -1804,19 +1883,19 @@ static cn_status lower_group(struct step_ctx *step)
     if (value_arg != 0 && !effect) CN_TRY(group_regroups(ctx, value_arg, &regroups));
     bool whole = false;
     if (value_arg != 0) CN_TRY(group_reduction(ctx, value_arg, &from, &end, &at, &reducer, &unwind, &cardinality));
-    // Count over each whole group: an empty branch counts zero, a null traverser counts one.
-    if (regroups || (!effect && at > from && strcmp(reducer, "count") == 0))
-        return group_rows(step, key_by, value_arg);
+    // A count over each whole group: an empty branch counts as zero, and a null traverser as one.
+    if (regroups || (!effect && at > from && strcmp(reducer, "count") == 0)) return group_rows(step, key_by, value_arg);
     if (value_arg != 0 && !effect) CN_TRY(group_spans(ctx, value_arg, from, at < end ? at + 1 : end, &whole));
     if (whole && (frame->row.tags != 0 || frame->stage_row != 0)) return group_rows(step, key_by, value_arg);
     if (frame->stage == 1) return group_rest(step, value_arg, whole ? 0 : at + 1 - from, whole || unwind);
     if (whole) {
-        // The key's elements are folded first, and the whole value traversal runs once over each key's list.
+        // The key's elements are folded first, and the whole value traversal then runs once over the list of each key.
         reducer = "fold";
         value_arg = 0;
         value_by = nullptr;
     }
     CN_TRY(by_value(step, key_by, ROLE_BY, frame->row.cur_col, &key_subs, &key, &descending, nullptr));
+    const plan_ref key_there = step->by_there;
     bool after = whole || (!cardinality && at + 1 < end);
     if (after && effect) return gr_unsupported(ctx, value_by);
     if (value_arg != 0 && at == from) {
@@ -1831,7 +1910,7 @@ static cn_status lower_group(struct step_ctx *step)
         value_by = nullptr;
     }
     plan_ref value_plan = 0;
-    // group('x') lets every traverser pass, so its value traversal is a sub-plan collecting a list per traverser.
+    // group('x') lets every traverser pass, so its value traversal is a sub-plan that collects a list per traverser.
     if (value_arg != 0) {
         struct lower_request request = gr_request_of(value_arg, ROLE_BY + 1, effect ? HAND_SUB : HAND_BRANCH);
         request.trim = end - at;
@@ -1839,19 +1918,15 @@ static cn_status lower_group(struct step_ctx *step)
         CN_TRY(gr_child(step, &request, &value_plan));
     }
     BUILDING(step);
-    // Keys first, as a column, so the value traversal's rows keep them.
+    // Keys come first, as a column, so the rows of the value traversal keep them.
     uint32_t element_col = frame->row.cur_col;
     uint8_t element_kind = frame->row.cur_kind;
+    // A traverser with its by() key being nothing is not a member of any group; group('x') still lets it pass.
+    if (key_there != 0 && !effect) CN_TRY(gr_filter(ctx, frame, key_there, &key_subs));
     CN_TRY(gr_project(ctx, frame, key, &key_subs, CUR_VALUE));
     uint32_t key_col = frame->row.cur_col;
-    // A traverser whose by() key is nothing is no group's member, unless ProductiveByStrategy keeps the null key.
-    if (!frame->productive && key_by != nullptr) {
-        plan_ref key_test = 0, key_value = 0;
-        CN_TRY(gr_column(arena, key_col, &key_value));
-        CN_TRY(gr_expr2(arena, PLAN_EXPR_IS_NULL, 1, key_value, 0, &key_test));
-        CN_TRY(gr_filter(ctx, frame, key_test, nullptr));
-    }
     plan_ref cur_value = 0;
+    bool folds = strcmp(reducer, "fold") == 0, lists = effect && value_plan != 0;
     if (value_plan != 0) {
         // The value traversal starts from the element, not from its key.
         frame->row.cur_col = element_col;
@@ -1861,35 +1936,41 @@ static cn_status lower_group(struct step_ctx *step)
             CN_TRY(gr_sub(arena, &value_subs, value_plan, PLAN_SUBQUERY_COLLECT, &cur_value));
             CN_TRY(gr_place(ctx, &frame->current, &frame->row.n_cols, &value_subs));
         } else {
-            // A fold of no values is still the key's list: the element with nothing from the value traversal.
-            uint8_t join = strcmp(reducer, "fold") == 0 ? PLAN_JOIN_LEFT : PLAN_JOIN_INNER;
-            CN_TRY(gr_apply(ctx, frame, value_plan, join));
+            // A fold of no values is still the key's list, so an element for which the value traversal gives nothing
+            // keeps its row.
+            CN_TRY(gr_apply(ctx, frame, value_plan, folds ? PLAN_JOIN_LEFT : PLAN_JOIN_INNER));
             CN_TRY(gr_cur(ctx, frame, &cur_value));
         }
     } else if (value_by != nullptr) {
         struct lower_subs value_subs = {0};
         CN_TRY(by_value(step, value_by, ROLE_BY + 1, element_col, &value_subs, &value, &descending, nullptr));
         CN_TRY(gr_place(ctx, &frame->current, &frame->row.n_cols, &value_subs));
-        cur_value = value;
-    } else if (prop_key != 0) {
-        plan_ref prop = 0;
-        CN_TRY(col_prop(ctx, element_col, prop_key, &prop));
-        CN_TRY(gr_project(ctx, frame, prop, nullptr, CUR_VALUE));
-        CN_TRY(gr_cur(ctx, frame, &cur_value));
-        if (strcmp(reducer, "fold") != 0) {
-            // As values() does, an element without the property gives the reducer nothing.
-            plan_ref present = 0;
-            CN_TRY(gr_expr2(arena, PLAN_EXPR_IS_NULL, 1, cur_value, 0, &present));
-            CN_TRY(gr_filter(ctx, frame, present, nullptr));
+        cur_value = step->by_given;
+        if (effect && step->by_there != 0) {
+            // The pair has a list of the value, or an empty one.
+            plan_ref some = 0, none = 0;
+            CN_TRY(gr_expr2(arena, PLAN_EXPR_LIST, 0, value, 0, &some));
+            CN_TRY(gr_expr(arena, PLAN_EXPR_LIST, 0, 0, 0, &none));
+            CN_TRY(gr_expr2(arena, PLAN_EXPR_CASE, PLAN_CASE_SEARCHED, step->by_there, some, &cur_value));
+            CN_TRY(gr_expr_child(arena, cur_value, none));
+            lists = true;
         }
+    } else if (prop_key != 0) {
+        // As values(), an element without the property is nothing to the reducer.
+        plan_ref prop = 0, element = 0, given = 0, present = 0;
+        CN_TRY(col_prop(ctx, element_col, prop_key, &prop));
+        CN_TRY(gr_column(arena, element_col, &element));
+        CN_TRY(prop_given(step, prop, element, prop_key, &key_subs, &given, &present));
+        if (!folds) CN_TRY(gr_filter(ctx, frame, present, nullptr));
+        CN_TRY(gr_project(ctx, frame, folds ? given : prop, nullptr, CUR_VALUE));
+        CN_TRY(gr_cur(ctx, frame, &cur_value));
     } else {
         CN_TRY(gr_column(arena, element_col, &cur_value));
     }
     plan_ref keys = 0, items = 0, item = 0, key_column = 0;
     CN_TRY(gr_column(arena, key_col, &key_column));
     CN_TRY(plan_list_append(arena, &keys, key_column));
-    // fold:by drops the null of a by() that gave the element nothing; fold keeps a null value.
-    const char *agg = strcmp(reducer, "fold") == 0 ? "fold:by" : reducer;
+    const char *agg = reducer;
     bool bulk = frame->row.bulk != 0;
     if (bulk) {
         // Only a count per key reaches here with merged traversers: each row counts for its bulk.
@@ -1904,6 +1985,10 @@ static cn_status lower_group(struct step_ctx *step)
         CN_TRY(arg_of(step, 0, &arg));
         CN_TRY(gr_name_of(ctx, arg, 0, &name));
         CN_TRY(gr_expr2(arena, PLAN_EXPR_LIST, 0, key_column, cur_value, &pair));
+        if (key_there != 0) {
+            CN_TRY(gr_expr2(arena, PLAN_EXPR_CASE, PLAN_CASE_SEARCHED, key_there, pair, &pair));
+            CN_TRY(unbound_on_miss(arena, pair));
+        }
         struct plan_side_effect record = {.name = name, .expr = pair};
         CN_TRY(gr_node(arena, PLAN_OP_SIDE_EFFECT, frame->current, sizeof record, &record, &frame->current));
         // The collection is complete before the next step reads it, as TinkerPop's side-effect barrier makes it.
@@ -1911,12 +1996,12 @@ static cn_status lower_group(struct step_ctx *step)
         frame->row.cur_col = element_col;
         frame->row.cur_kind = element_kind;
         struct lower_effect added = {.below = frame->effects, .name = name};
-        // cap() reduces the pairs by key: groupCount counts them, group folds them through by()'s reducer, and
+        // cap() reduces the pairs by key: groupCount counts them, group folds them through the reducer of by(), and
         // "group[]:" marks values that are lists of the value traversal's results.
-        const char *form = bulk ? "group:" : count ? "groupCount" : value_plan != 0 ? "group[]:" : "group:";
-        // With merged traversers the pairs are (key, bulk), and cap() sums the bulks of a key.
+        const char *form = bulk ? "group:" : count ? "groupCount" : lists ? "group[]:" : "group:";
+        // With merged traversers, the pairs are (key, bulk), and cap() sums the bulks of a key.
         (void)snprintf(added.kind, sizeof added.kind, "%s%s", form, bulk ? "sum" : count ? "" : reducer);
-        return gr_new(arena, &added, sizeof added, &frame->effects);
+        return plan_arena_new(arena, &added, sizeof added, &frame->effects);
     }
     CN_TRY(gr_aggregate(ctx, frame, keys, items, nullptr));
     if (after) {
@@ -1931,8 +2016,8 @@ static cn_status lower_group(struct step_ctx *step)
 /* One by() of a step whose registry function reads the items of a value (order(local), path().by()): its selector,
  * a property key, "" for the item itself or "~id", "~label", "~key", "~value", "~keys", "~values" for a token, and
  * its order, "asc", "desc" or "shuffle". */
-static cn_status by_selector(struct step_ctx *step, const struct lang_ast *by_mod, uint32_t role, struct lower_subs *subs,
-                             plan_ref *selector, plan_ref *order)
+static cn_status by_selector(struct step_ctx *step, const struct lang_ast *by_mod, uint32_t role,
+                             struct lower_subs *subs, plan_ref *selector, plan_ref *order)
 {
     struct lower_ctx *ctx = step->ctx;
     struct plan_arena *arena = ctx->arena;
@@ -1969,6 +2054,12 @@ static cn_status by_selector(struct step_ctx *step, const struct lang_ast *by_mo
     return gr_cstring(ctx, direction, order);
 }
 
+/* The one-based column of what the current list was before order(local), or of the current value itself. */
+static uint32_t listed_col(const struct lower_row *row)
+{
+    return row->order_result == row->cur_col + 1 ? row->order_source : row->cur_col + 1;
+}
+
 /* order() and order(local) with by() modulators. */
 static cn_status lower_order(struct step_ctx *step)
 {
@@ -1990,7 +2081,7 @@ static cn_status lower_order(struct step_ctx *step)
             CN_TRY(plan_list_append(ctx->arena, &list, selector));
             CN_TRY(plan_list_append(ctx->arena, &list, order));
         }
-        // Without a by(), the items themselves in ascending order.
+        // Without a by(), the items themselves, in ascending order.
         if (bys == 0) {
             plan_ref item_key = 0, asc = 0;
             CN_TRY(gr_cstring(ctx, "", &item_key));
@@ -2001,7 +2092,11 @@ static cn_status lower_order(struct step_ctx *step)
         BUILDING(step);
         const char *order_fn = frame->step_end < frame->end ? "order:entries" : "order:local";
         CN_TRY(gr_call_list(ctx, &step->call, order_fn, list, &value));
-        return gr_project(ctx, frame, value, &subs, CUR_VALUE);
+        const uint32_t source = listed_col(&frame->row);
+        CN_TRY(gr_project(ctx, frame, value, &subs, CUR_VALUE));
+        frame->row.order_source = source;
+        frame->row.order_result = frame->row.cur_col + 1;
+        return CN_OK;
     }
     uint32_t bys = 0;
     CN_TRY(count_modulators(step, GREMLIN_KW_BY, &bys));
@@ -2018,12 +2113,8 @@ static cn_status lower_order(struct step_ctx *step)
         bool identity = false;
         CN_TRY(by_is_identity(step, by_mod, &identity));
         if (identity) CN_TRY(call1(step, "value:key", expr, &expr));
-        // An element whose by() gives no value is left out of the order, unless ProductiveByStrategy keeps it.
-        if (!identity && !frame->productive) {
-            plan_ref present = 0;
-            CN_TRY(gr_expr2(ctx->arena, PLAN_EXPR_IS_NULL, 1, expr, 0, &present));
-            CN_TRY(gr_filter(ctx, frame, present, &subs));
-        }
+        // An element whose by() gives no value is left out of the order.
+        if (step->by_there != 0) CN_TRY(gr_filter(ctx, frame, step->by_there, &subs));
         if (shuffle) {
             if (ctx->seed != 0 && bys == 1) return reorder_rows(step, true, 0);
             plan_ref none = 0;
@@ -2032,11 +2123,13 @@ static cn_status lower_order(struct step_ctx *step)
         }
         struct plan_sort_key key = {.expr = expr, .descending = descending};
         plan_ref key_ref = 0;
-        CN_TRY(gr_new(ctx->arena, &key, sizeof key, &key_ref));
+        CN_TRY(plan_arena_new(ctx->arena, &key, sizeof key, &key_ref));
         CN_TRY(plan_list_append(ctx->arena, &record.keys, key_ref));
     }
     BUILDING(step);
     CN_TRY(gr_place(ctx, &frame->current, &frame->row.n_cols, &subs));
+    frame->row.order = 0;
+    if (shuffle_key == 0) CN_TRY(plan_arena_new(ctx->arena, &record, sizeof record, &frame->row.order));
     return gr_node(ctx->arena, PLAN_OP_SORT, frame->current, sizeof record, &record, &frame->current);
 }
 
@@ -2063,7 +2156,7 @@ static cn_status path_by(struct step_ctx *step, uint32_t bys, struct lower_subs 
     return gr_call_list(ctx, &step->call, step->call.op == GREMLIN_KW_TREE ? "tree:by" : "path:by", list, path);
 }
 
-/* path(): the path list, its elements through by() modulators round robin. */
+/* path(): the path list, with its elements read through the by() modulators round robin. */
 static cn_status lower_path(struct step_ctx *step)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -2107,11 +2200,11 @@ static cn_status lower_path(struct step_ctx *step)
         CN_TRY(gr_expr2(arena, PLAN_EXPR_IS_NULL, 1, cur, 0, &kept));
         return gr_filter(ctx, frame, kept, nullptr);
     }
-    plan_ref reversed = 0;
+    plan_ref reversed = 0, there = 0;
     uint64_t n = 0;
     for (plan_ref ref = frame->row.path_cols; ref != 0; n++) {
         struct lower_step_col col;
-        CN_TRY(gr_read(arena, ref, &col, sizeof col));
+        CN_TRY(plan_arena_read(arena, ref, &col, sizeof col));
         CN_TRY(plan_list_append(arena, &reversed, col.col));
         ref = col.below;
     }
@@ -2124,14 +2217,16 @@ static cn_status lower_path(struct step_ctx *step)
         CN_TRY(plan_list_get(arena, reversed, i - 1, &col));
         CN_TRY(by_at(step, (uint32_t)(n - i), &by_ast, &by_mod));
         CN_TRY(by_value(step, by_mod, ROLE_BY + (uint32_t)(n - i), (uint32_t)col, &subs, &item, &descending, nullptr));
+        CN_TRY(by_there_and(step, &there));
         CN_TRY(gr_expr_child(arena, path, item));
     }
     BUILDING(step);
+    if (there != 0) CN_TRY(gr_filter(ctx, frame, there, &subs));
     CN_TRY(call1(step, "path", path, &path));
     return gr_project(ctx, frame, path, &subs, CUR_VALUE);
 }
 
-/* withSideEffect(name, init, operator) folds the collected values into init by the operator; with no operator, a
+/* withSideEffect(name, init, operator) folds the collected values into init with the operator; with no operator, a
  * collection init takes them all. */
 static cn_status cap_reduce(struct step_ctx *step, plan_ref name, plan_ref *value)
 {
@@ -2139,7 +2234,7 @@ static cn_status cap_reduce(struct step_ctx *step, plan_ref name, plan_ref *valu
     bool whole = false;
     for (plan_ref ref = step->frame->effects; ref != 0;) {
         struct lower_effect effect;
-        CN_TRY(gr_read(ctx->arena, ref, &effect, sizeof effect));
+        CN_TRY(plan_arena_read(ctx->arena, ref, &effect, sizeof effect));
         bool named = gr_name_equal(ctx, effect.name, name);
         whole = whole || (named && effect.whole);
         if (effect.init != 0 && named) {
@@ -2153,8 +2248,8 @@ static cn_status cap_reduce(struct step_ctx *step, plan_ref name, plan_ref *valu
     return CN_OK;
 }
 
-/* The value of select's key: a tag, a side-effect collection, or the current map's entry. A key that is none of those
- * is a traverser without it, so *present is the test that keeps the traverser. */
+/* The value of a select key: a tag, a side-effect collection, or the current map's entry. When the key is none of
+ * those, the traverser does not have it, so *present is the test that keeps the traverser. */
 static cn_status select_key(struct step_ctx *step, plan_ref arg, struct lower_subs *subs, uint32_t *col, plan_ref *out,
                             plan_ref *present)
 {
@@ -2165,9 +2260,9 @@ static cn_status select_key(struct step_ctx *step, plan_ref arg, struct lower_su
         CN_TRY(gr_column(ctx->arena, *col, out));
         for (plan_ref ref = step->frame->row.tags; ref != 0;) {
             struct lower_tag tag;
-            CN_TRY(gr_read(ctx->arena, ref, &tag, sizeof tag));
+            CN_TRY(plan_arena_read(ctx->arena, ref, &tag, sizeof tag));
             if (tag.col == *col) {
-                if (tag.absent) CN_TRY(gr_expr2(ctx->arena, PLAN_EXPR_IS_NULL, 1, *out, 0, present));
+                if (tag.absent) CN_TRY(call1(step, "by:there", *out, present));
                 break;
             }
             ref = tag.below;
@@ -2178,7 +2273,7 @@ static cn_status select_key(struct step_ctx *step, plan_ref arg, struct lower_su
     CN_TRY(gr_name_of(ctx, arg, 0, &name));
     for (plan_ref ref = step->frame->effects; ref != 0;) {
         struct lower_effect effect;
-        CN_TRY(gr_read(ctx->arena, ref, &effect, sizeof effect));
+        CN_TRY(plan_arena_read(ctx->arena, ref, &effect, sizeof effect));
         if (gr_name_equal(ctx, effect.name, name)) {
             plan_ref args[2] = {0, 0};
             CN_TRY(gr_value(step, arg, ROLE_EXISTS, subs, &args[0]));
@@ -2210,7 +2305,7 @@ static cn_status select_key(struct step_ctx *step, plan_ref arg, struct lower_su
 }
 
 /* select(Pop.all, label) and select(Pop.mixed, label) over a label bound more than once: every binding in path order,
- * as one list, which Pop.mixed gives for a single binding only as the value. select(Pop.first, label): the oldest. */
+ * as one list. For a single binding, Pop.mixed gives only the value. select(Pop.first, label): the oldest. */
 static cn_status select_bindings(struct step_ctx *step, plan_ref name, uint16_t pop, uint32_t *col, plan_ref *out,
                                  bool *listed)
 {
@@ -2220,7 +2315,7 @@ static cn_status select_bindings(struct step_ctx *step, plan_ref name, uint16_t 
     bool history = false;
     for (plan_ref ref = step->frame->row.tags; ref != 0;) {
         struct lower_tag tag;
-        CN_TRY(gr_read(ctx->arena, ref, &tag, sizeof tag));
+        CN_TRY(plan_arena_read(ctx->arena, ref, &tag, sizeof tag));
         if (gr_name_equal(ctx, tag.name, name)) {
             CN_TRY(plan_list_append(ctx->arena, &newest_first, ref));
             history |= tag.history != 0;
@@ -2232,7 +2327,7 @@ static cn_status select_bindings(struct step_ctx *step, plan_ref name, uint16_t 
         plan_ref ref = 0;
         struct lower_tag tag;
         CN_TRY(plan_list_get(ctx->arena, newest_first, count - 1, &ref));
-        CN_TRY(gr_read(ctx->arena, ref, &tag, sizeof tag));
+        CN_TRY(plan_arena_read(ctx->arena, ref, &tag, sizeof tag));
         if (!tag.history) {
             *col = tag.col;
             return gr_column(ctx->arena, tag.col, out);
@@ -2246,7 +2341,7 @@ static cn_status select_bindings(struct step_ctx *step, plan_ref name, uint16_t 
         plan_ref ref = 0, column = 0;
         struct lower_tag tag;
         CN_TRY(plan_list_get(ctx->arena, newest_first, i, &ref));
-        CN_TRY(gr_read(ctx->arena, ref, &tag, sizeof tag));
+        CN_TRY(plan_arena_read(ctx->arena, ref, &tag, sizeof tag));
         if (tag.history) {
             CN_TRY(gr_column(ctx->arena, tag.history - 1, &column));
             CN_TRY(gr_expr2(ctx->arena, PLAN_EXPR_ARITH, PLAN_ARITH_ADD, *out, column, out));
@@ -2279,8 +2374,8 @@ static cn_status select_bindings(struct step_ctx *step, plan_ref name, uint16_t 
     return CN_OK;
 }
 
-/* Every step label as a map from its name to its binding by pop, as select(pop, label) reads it; the newest with no
- * pop. */
+/* Every step label, as a map from its name to its binding by pop, as select(pop, label) reads it; with no pop, the
+ * newest binding. */
 static cn_status labels_map(struct step_ctx *step, uint16_t pop, plan_ref *out)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -2288,7 +2383,7 @@ static cn_status labels_map(struct step_ctx *step, uint16_t pop, plan_ref *out)
     CN_TRY(gr_expr(arena, PLAN_EXPR_MAP, 0, 0, 0, out));
     for (plan_ref ref = step->frame->row.tags; ref != 0;) {
         struct lower_tag tag;
-        CN_TRY(gr_read(arena, ref, &tag, sizeof tag));
+        CN_TRY(plan_arena_read(arena, ref, &tag, sizeof tag));
         ref = tag.below;
         uint32_t col = PLAN_COL_NONE;
         CN_TRY(gr_tag_find(ctx, &step->frame->row, tag.name, &col));
@@ -2305,7 +2400,7 @@ static cn_status labels_map(struct step_ctx *step, uint16_t pop, plan_ref *out)
     return CN_OK;
 }
 
-/* select(keys...), select(Pop, keys...), select(Column), select(traversal), each key's value through by(). */
+/* select(keys...), select(Pop, keys...), select(Column), select(traversal), with each key's value read through by(). */
 static cn_status lower_select(struct step_ctx *step)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -2328,7 +2423,7 @@ static cn_status lower_select(struct step_ctx *step)
                 CN_TRY(plan_list_append(arena, &labels, value));
                 for (plan_ref item = frame->row.tags; item != 0;) {
                     struct lower_tag tag;
-                    CN_TRY(gr_read(arena, item, &tag, sizeof tag));
+                    CN_TRY(plan_arena_read(arena, item, &tag, sizeof tag));
                     if (tag.position) {
                         plan_ref index = 0;
                         CN_TRY(gr_column(arena, tag.position - 1, &index));
@@ -2341,11 +2436,7 @@ static cn_status lower_select(struct step_ctx *step)
             }
             return gr_project(ctx, frame, value, nullptr, CUR_VALUE);
         }
-        plan_ref parts[2] = {cur, 0};
-        if (frame->row.unfold_result == frame->row.cur_col + 1 && frame->row.unfold_source != 0)
-            CN_TRY(gr_column(arena, frame->row.unfold_source - 1, &parts[1]));
-        CN_TRY(gr_call_expr(ctx, &step->call, member == GREMLIN_KW_KEYS ? "select:keys" : "select:values",
-                            parts, parts[1] == 0 ? 1 : 2, &value));
+        CN_TRY(column_value(step, member, cur, frame->row.cur_col, &value));
         return gr_project(ctx, frame, value, nullptr, CUR_VALUE);
     }
     if (gr_slot(&step->call, 0) == GREMLIN_SLOT_TRAVERSAL_POP) first = 1;
@@ -2354,7 +2445,8 @@ static cn_status lower_select(struct step_ctx *step)
     plan_ref key_arg = 0;
     CN_TRY(arg_of(step, first, &key_arg));
     if (gr_is_traversal(arena, key_arg)) {
-        // A key computed per traverser: the current map's entry, else the step label's, as TinkerPop's Scoping.
+        // A key computed per traverser: the current map's entry, or else the step label's value, as in TinkerPop's
+        // Scoping.
         plan_ref key = 0, cur = 0, labels = 0, value = 0, present = 0;
         CN_TRY(gr_value(step, key_arg, 0, &subs, &key));
         struct lang_ast by_ast;
@@ -2376,8 +2468,10 @@ static cn_status lower_select(struct step_ctx *step)
             CN_TRY(gr_expr2(arena, PLAN_EXPR_INDEX, 0, maps[i], key, &entry));
             CN_TRY(gr_expr_child(arena, value, has));
             CN_TRY(gr_expr_child(arena, value, entry));
-            if (present == 0) present = has;
-            else CN_TRY(gr_expr2(arena, PLAN_EXPR_OR, 0, present, has, &present));
+            if (present == 0)
+                present = has;
+            else
+                CN_TRY(gr_expr2(arena, PLAN_EXPR_OR, 0, present, has, &present));
         }
         CN_TRY(gr_place(ctx, &frame->current, &frame->row.n_cols, &subs));
         CN_TRY(gr_filter(ctx, frame, present, nullptr));
@@ -2387,6 +2481,7 @@ static cn_status lower_select(struct step_ctx *step)
         frame->row.path_cols = history;
         subs = (struct lower_subs){0};
         CN_TRY(by_value(step, by_mod, ROLE_BY, frame->row.cur_col, &subs, &value, &descending, nullptr));
+        if (step->by_there != 0) CN_TRY(gr_filter(ctx, frame, step->by_there, &subs));
         return gr_project(ctx, frame, value, &subs, CUR_VALUE);
     }
     if (args - first == 1) {
@@ -2403,32 +2498,16 @@ static cn_status lower_select(struct step_ctx *step)
         const struct lang_ast *by_mod = nullptr;
         CN_TRY(by_at(step, 0, &by_ast, &by_mod));
         uint8_t kind = CUR_VALUE;
-        for (plan_ref ref = frame->row.tags; ref != 0 && col != PLAN_COL_NONE;) {
-            struct lower_tag tag;
-            CN_TRY(gr_read(arena, ref, &tag, sizeof tag));
-            if (tag.col == col) {
-                kind = tag.kind;
-                break;
-            }
-            ref = tag.below;
-        }
+        if (col != PLAN_COL_NONE) CN_TRY(col_kind(ctx, &frame->row, col, &kind));
         if (present != 0 && !step->planning) CN_TRY(gr_filter(ctx, frame, present, nullptr));
         plan_ref by_arg = 0;
         uint64_t by_args = 0;
         if (by_mod != nullptr) CN_TRY(gr_args(arena, by_mod, &by_args));
         if (by_args == 1) CN_TRY(gr_arg(arena, by_mod, 0, &by_arg));
-        if (col == PLAN_COL_NONE && by_arg != 0 && gr_is_traversal(arena, by_arg)) {
-            // A computed key: by()'s traversal starts from the key's value.
-            struct lower_request request = gr_request_of(by_arg, ROLE_BY, HAND_SUB);
-            request.start_expr = value;
-            plan_ref plan = 0;
-            CN_TRY(gr_child(step, &request, &plan));
-            if (!step->planning) CN_TRY(gr_sub(arena, &subs, plan, PLAN_SUBQUERY_VALUE, &value));
-            kind = CUR_VALUE;
-        } else if (by_mod != nullptr) {
+        if (by_mod != nullptr) {
             bool descending = false;
-            if (col == PLAN_COL_NONE) {
-                // A computed key: projected first, so by() has a column to start from.
+            if (col == PLAN_COL_NONE && (by_arg == 0 || !gr_is_traversal(arena, by_arg))) {
+                // A computed key is projected first, so that by() has a column to start from.
                 BUILDING(step);
                 CN_TRY(gr_project(ctx, frame, value, &subs, CUR_VALUE));
                 subs = (struct lower_subs){0};
@@ -2438,15 +2517,11 @@ static cn_status lower_select(struct step_ctx *step)
             kind = CUR_VALUE;
         }
         BUILDING(step);
-        CN_TRY(gr_project(ctx, frame, value, &subs, kind));
-        if (by_mod == nullptr || frame->productive) return CN_OK;
         // A by() that yields nothing for the traverser leaves it out.
-        plan_ref cur = 0, by_present = 0;
-        CN_TRY(gr_cur(ctx, frame, &cur));
-        CN_TRY(gr_expr2(arena, PLAN_EXPR_IS_NULL, 1, cur, 0, &by_present));
-        return gr_filter(ctx, frame, by_present, nullptr);
+        if (by_mod != nullptr && step->by_there != 0) CN_TRY(gr_filter(ctx, frame, step->by_there, &subs));
+        return gr_project(ctx, frame, value, &subs, kind);
     }
-    plan_ref map = 0, present = 0;
+    plan_ref map = 0, present = 0, there = 0;
     CN_TRY(gr_expr(arena, PLAN_EXPR_MAP, 0, 0, 0, &map));
     for (uint64_t i = first; i < args; i++) {
         plan_ref arg = 0, value = 0, name = 0, entry = 0, key_present = 0;
@@ -2462,14 +2537,17 @@ static cn_status lower_select(struct step_ctx *step)
             CN_TRY(gr_expr2(arena, PLAN_EXPR_LIST, 0, value, 0, &value));
             col = PLAN_COL_NONE;
         }
-        if (present == 0) present = key_present;
-        else if (key_present != 0) CN_TRY(gr_expr2(arena, PLAN_EXPR_AND, 0, present, key_present, &present));
+        if (present == 0)
+            present = key_present;
+        else if (key_present != 0)
+            CN_TRY(gr_expr2(arena, PLAN_EXPR_AND, 0, present, key_present, &present));
         struct lang_ast by_ast;
         const struct lang_ast *by_mod = nullptr;
         CN_TRY(by_at(step, (uint32_t)(i - first), &by_ast, &by_mod));
         if (by_mod != nullptr) {
             bool descending = false;
             CN_TRY(by_value(step, by_mod, ROLE_BY + (uint32_t)i, col, &subs, &value, &descending, nullptr));
+            CN_TRY(by_there_and(step, &there));
         }
         CN_TRY(gr_name_of(ctx, arg, FMT_NAME_PROPERTY, &name));
         CN_TRY(gr_expr(arena, PLAN_EXPR_PROP, 0, PLAN_ID_ANY, name, &entry));
@@ -2478,27 +2556,12 @@ static cn_status lower_select(struct step_ctx *step)
     }
     BUILDING(step);
     if (present != 0) CN_TRY(gr_filter(ctx, frame, present, nullptr));
-    CN_TRY(gr_project(ctx, frame, map, &subs, CUR_VALUE));
-    uint32_t bys = 0;
-    CN_TRY(count_modulators(step, GREMLIN_KW_BY, &bys));
-    if (frame->productive || bys == 0) return CN_OK;
     // A by() that yields nothing for one key leaves the traverser out.
-    plan_ref cur = 0, all = 0;
-    CN_TRY(gr_cur(ctx, frame, &cur));
-    for (uint64_t i = first; i < args; i++) {
-        plan_ref arg = 0, key = 0, entry = 0, there = 0;
-        struct lower_subs none = {0};
-        CN_TRY(arg_of(step, i, &arg));
-        CN_TRY(gr_value(step, arg, ROLE_EXISTS, &none, &key));
-        CN_TRY(gr_expr2(arena, PLAN_EXPR_INDEX, 0, cur, key, &entry));
-        CN_TRY(gr_expr2(arena, PLAN_EXPR_IS_NULL, 1, entry, 0, &there));
-        if (all == 0) all = there;
-        else CN_TRY(gr_expr2(arena, PLAN_EXPR_AND, 0, all, there, &all));
-    }
-    return gr_filter(ctx, frame, all, nullptr);
+    if (there != 0) CN_TRY(gr_filter(ctx, frame, there, &subs));
+    return gr_project(ctx, frame, map, &subs, CUR_VALUE);
 }
 
-/* project(keys...).by(...): a map of each key to its by() value of the current traverser. */
+/* project(keys...).by(...): a map of each key to its by() value for the current traverser. */
 static cn_status lower_project_step(struct step_ctx *step)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -2508,35 +2571,22 @@ static cn_status lower_project_step(struct step_ctx *step)
     uint64_t args = arg_count(step);
     uint32_t bys = 0;
     CN_TRY(count_modulators(step, GREMLIN_KW_BY, &bys));
-    plan_ref map = 0, keep = 0;
-    CN_TRY(gr_expr(arena, PLAN_EXPR_MAP, 0, 0, 0, &map));
-    CN_TRY(plan_list_append(arena, &keep, map));
+    plan_ref pairs = 0, map = 0;
     for (uint64_t i = 0; i < args; i++) {
-        plan_ref arg = 0, value = 0, name = 0, entry = 0, ref = 0;
+        plan_ref arg = 0, value = 0, key = 0, ref = 0;
         struct lang_ast by_mod;
         bool found = false, descending = false;
         CN_TRY(arg_of(step, i, &arg));
         if (i < bys) CN_TRY(modulator(step, GREMLIN_KW_BY, (uint32_t)i, &ref, &by_mod, &found));
-        uint64_t by_args = 0;
-        if (found) CN_TRY(gr_args(arena, &by_mod, &by_args));
-        if (by_args == 0) {
-            plan_ref key = 0;
-            CN_TRY(gr_value(step, arg, 0, &subs, &key));
-            CN_TRY(plan_list_append(arena, &keep, key));
-        }
+        CN_TRY(gr_value(step, arg, 0, &subs, &key));
         CN_TRY(by_value(step, found ? &by_mod : nullptr, ROLE_BY + (uint32_t)i, frame->row.cur_col, &subs, &value,
                         &descending, nullptr));
-        CN_TRY(gr_name_of(ctx, arg, FMT_NAME_PROPERTY, &name));
-        CN_TRY(gr_expr(arena, PLAN_EXPR_PROP, 0, PLAN_ID_ANY, name, &entry));
-        CN_TRY(gr_expr_child(arena, entry, value));
-        CN_TRY(gr_expr_child(arena, map, entry));
+        CN_TRY(plan_list_append(arena, &pairs, key));
+        CN_TRY(plan_list_append(arena, &pairs, step->by_given));
     }
     BUILDING(step);
-    // A by() with no value leaves its key out, unless ProductiveByStrategy keeps the null.
-    plan_ref kept = 0;
-    if (!frame->productive) CN_TRY(gr_call_list(ctx, &step->call, "project:map", keep, &kept));
-    else kept = map;
-    return gr_project(ctx, frame, kept, &subs, CUR_VALUE);
+    CN_TRY(gr_call_list(ctx, &step->call, "project:map", pairs, &map));
+    return gr_project(ctx, frame, map, &subs, CUR_VALUE);
 }
 
 static bool is_math_function(const char *word, size_t len)
@@ -2550,8 +2600,8 @@ static bool is_math_function(const char *word, size_t len)
     return false;
 }
 
-/* A window of a string literal's decoded text, read at any offset: the scanner reads it in pieces, so the text has
- * no length limit. */
+/* A window over the decoded text of a string literal, read at any offset: the scanner reads it in pieces, so the text
+ * has no length limit. */
 struct math_bytes {
     struct lang_scanner *scan;
     struct lang_token token;
@@ -2560,7 +2610,7 @@ struct math_bytes {
     uint8_t win[256];
 };
 
-/* The byte at at, or -1 past the end. */
+/* byte at at, -1 past end. */
 static cn_status math_byte_at(struct math_bytes *text, uint64_t at, int *out)
 {
     if (at < text->win_at || at - text->win_at >= text->win_len) {
@@ -2599,12 +2649,12 @@ static cn_status math_word_read(const struct base_src *src, uint64_t off, uint8_
 static cn_status math_var_known(struct lower_ctx *ctx, plan_ref vars, plan_ref name, bool *known)
 {
     struct plan_expr map, entry;
-    CN_TRY(gr_read(ctx->arena, vars, &map, sizeof map));
+    CN_TRY(plan_arena_read(ctx->arena, vars, &map, sizeof map));
     *known = false;
     for (uint32_t i = 0; i < map.child_count && !*known; i++) {
         plan_ref child = 0;
         CN_TRY(plan_list_get(ctx->arena, map.children, i, &child));
-        CN_TRY(gr_read(ctx->arena, child, &entry, sizeof entry));
+        CN_TRY(plan_arena_read(ctx->arena, child, &entry, sizeof entry));
         *known = gr_name_equal(ctx, entry.aux, name);
     }
     return CN_OK;
@@ -2616,7 +2666,7 @@ static cn_status math_effect_init(struct step_ctx *step, plan_ref name, plan_ref
     *init = 0;
     for (plan_ref ref = step->frame->effects; ref != 0;) {
         struct lower_effect effect;
-        CN_TRY(gr_read(step->ctx->arena, ref, &effect, sizeof effect));
+        CN_TRY(plan_arena_read(step->ctx->arena, ref, &effect, sizeof effect));
         if (gr_name_equal(step->ctx, effect.name, name)) {
             *init = effect.init;
             return CN_OK;
@@ -2626,9 +2676,9 @@ static cn_status math_effect_init(struct step_ctx *step, plan_ref name, plan_ref
     return CN_OK;
 }
 
-/* math(expression).by(...): the registry's math over the expression, given as the string constant it is, and a map of
- * its variables: _ the current value and every other variable a label, each through the next by() in order of first
- * use. */
+/* math(expression).by(...): the registry's math over the expression, passed as the string constant that it is, and a
+ * map of its variables. _ is the current value and every other variable is a label, each read through the next by() in
+ * order of first use. */
 static cn_status lower_math(struct step_ctx *step)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -2660,7 +2710,7 @@ static cn_status lower_math(struct step_ctx *step)
             at++;
             continue;
         }
-        // Function names are short: only a word's first bytes are kept to tell them.
+        // Function names are short, so only the first bytes of a word are kept to recognize them.
         char head[8];
         const uint64_t word_at = at;
         uint64_t word_len = 0;
@@ -2686,7 +2736,7 @@ static cn_status lower_math(struct step_ctx *step)
         if (!(word_len == 1 && head[0] == '_')) {
             CN_TRY(gr_tag_find(ctx, &frame->row, name, &col));
             if (col == PLAN_COL_NONE) CN_TRY(math_effect_init(step, name, &init));
-            // Not a label: on a map traverser, such as a project() result, the variable is the map's key.
+            // Not a label: on a map traverser, such as a project() result, the variable is a key of the map.
             from_map = col == PLAN_COL_NONE && init == 0 && frame->row.cur_kind == CUR_VALUE;
             if (col == PLAN_COL_NONE && init == 0 && !from_map) {
                 char shown[64], message[128];
@@ -2709,12 +2759,8 @@ static cn_status lower_math(struct step_ctx *step)
             bool descending = false;
             CN_TRY(by_at(step, used, &by_ast, &by_mod));
             CN_TRY(by_value(step, by_mod, ROLE_BY + used, col, &subs, &value, &descending, nullptr));
-            // A traverser whose by() gives no value is left out, unless ProductiveByStrategy keeps it.
-            if (!step->planning && !frame->productive) {
-                plan_ref present = 0;
-                CN_TRY(gr_expr2(arena, PLAN_EXPR_IS_NULL, 1, value, 0, &present));
-                CN_TRY(gr_filter(ctx, frame, present, &subs));
-            }
+            // A traverser whose by() gives no value is left out.
+            if (!step->planning && step->by_there != 0) CN_TRY(gr_filter(ctx, frame, step->by_there, &subs));
             used++;
         }
         CN_TRY(gr_expr(arena, PLAN_EXPR_PROP, 0, PLAN_ID_ANY, name, &entry));
@@ -2729,7 +2775,8 @@ static cn_status lower_math(struct step_ctx *step)
 }
 /* Branching */
 
-/* The step labels a branch's own as() steps set, added to *names once each: the branch hands their columns back. */
+/* The step labels that a branch's own as() steps set, each added to *names once: the branch hands their columns
+ * back. */
 static cn_status branch_names(struct lower_ctx *ctx, plan_ref arg, plan_ref *names)
 {
     struct plan_arena *arena = ctx->arena;
@@ -2762,7 +2809,7 @@ static cn_status branch_names(struct lower_ctx *ctx, plan_ref arg, plan_ref *nam
     return CN_OK;
 }
 
-/* The handed-back label columns after the branch row, as tags; absent when a branch may not set them. */
+/* The handed-back label columns after the branch row, as tags; absent is set when a branch may not set them. */
 static cn_status adopt_names(struct lower_ctx *ctx, struct lower_frame *frame, plan_ref names, bool absent)
 {
     uint64_t count = 0;
@@ -2772,15 +2819,15 @@ static cn_status adopt_names(struct lower_ctx *ctx, struct lower_frame *frame, p
         CN_TRY(plan_list_get(ctx->arena, names, i, &name));
         CN_TRY(gr_tag_add(ctx, &frame->row, name, frame->row.n_cols++, CUR_VALUE));
         struct lower_tag tag;
-        CN_TRY(gr_read(ctx->arena, frame->row.tags, &tag, sizeof tag));
+        CN_TRY(plan_arena_read(ctx->arena, frame->row.tags, &tag, sizeof tag));
         tag.absent = absent;
-        CN_TRY(gr_write(ctx->arena, frame->row.tags, &tag, sizeof tag));
+        CN_TRY(plan_arena_write(ctx->arena, frame->row.tags, &tag, sizeof tag));
     }
     return CN_OK;
 }
 
-/* A branch with no steps: the Argument, the prefix filter, then the branch row, and null for the labels other
- * branches hand back. */
+/* A branch with no steps, the Argument, the prefix filter and the branch row, unbound for the other labels that
+ * branches hand back: */
 static cn_status identity_branch(struct lower_ctx *ctx, const struct lower_row *row, plan_ref prefix, uint32_t keep,
                                  plan_ref names, plan_ref *out)
 {
@@ -2817,11 +2864,11 @@ static cn_status identity_branch(struct lower_ctx *ctx, const struct lower_row *
     for (uint64_t i = 0; i < count; i++) {
         plan_ref name = 0;
         uint32_t col = PLAN_COL_NONE;
-        val_ref null_value = {.tag = FMT_TAG_NULL};
+        val_ref unset = {.tag = FMT_TAG_UNBOUND};
         CN_TRY(plan_list_get(arena, names, i, &name));
         CN_TRY(gr_tag_find(ctx, row, name, &col));
         if (col == PLAN_COL_NONE)
-            CN_TRY(gr_const(ctx, 0, &null_value, &expr));
+            CN_TRY(gr_const(ctx, 0, &unset, &expr));
         else
             CN_TRY(gr_column(arena, col, &expr));
         CN_TRY(plan_list_append(arena, &items, expr));
@@ -2830,64 +2877,98 @@ static cn_status identity_branch(struct lower_ctx *ctx, const struct lower_row *
     return gr_node(arena, PLAN_OP_PROJECT, *out, sizeof record, &record, out);
 }
 
-/* Whether a branch keeps state across traversers: a step that counts, reduces, orders, dedups, collects or limits them
- * at its top level, or in a branch of a union() or choice there. */
+/* A branch to look at, in the branch that contains it. */
+struct branch_visit {
+    plan_ref below, parent, arg;
+};
+
+static cn_status branch_push(struct plan_arena *arena, plan_ref parent, plan_ref arg, plan_ref *pending)
+{
+    struct branch_visit visit = {.below = *pending, .parent = parent, .arg = arg};
+    return plan_arena_new(arena, &visit, sizeof visit, pending);
+}
+
+/* Whether a branch has state that is carried across traversers: step that counts, reduces, orders, dedups, collects, or
+ * limits at its top level or in a branch of a union() or choice. Each branch keeps its answer, so the levels of a nest
+ * that ask one after another look at each branch once. */
 static cn_status branch_stateful(struct lower_ctx *ctx, plan_ref arg, bool *out)
 {
     struct plan_arena *arena = ctx->arena;
-    plan_ref list = 0;
-    uint64_t from = 0, end = 0;
-    if (*out || !gr_is_traversal(arena, arg)) return CN_OK;
-    CN_TRY(gr_chain(arena, arg, &list, &from, &end));
-    for (uint64_t i = from; i < end && !*out; i++) {
-        plan_ref ref = 0, first = 0;
-        struct lang_ast call;
-        CN_TRY(plan_list_get(arena, list, i, &ref));
-        CN_TRY(gremlin_ast_get(arena, ref, &call));
-        uint64_t args = 0;
-        uint16_t scope = 0;
-        CN_TRY(gr_args(arena, &call, &args));
-        if (args > 0) CN_TRY(gr_arg(arena, &call, 0, &first));
-        if (first != 0) CN_TRY(gr_enum(arena, first, GREMLIN_ENUM_SCOPE, &scope));
-        switch (call.op) {
-        case GREMLIN_KW_COUNT:
-        case GREMLIN_KW_SUM:
-        case GREMLIN_KW_MAX:
-        case GREMLIN_KW_MIN:
-        case GREMLIN_KW_MEAN:
-        case GREMLIN_KW_ORDER:
-        case GREMLIN_KW_DEDUP:
-        case GREMLIN_KW_LIMIT:
-        case GREMLIN_KW_RANGE:
-        case GREMLIN_KW_TAIL:
-        case GREMLIN_KW_SKIP:
-        case GREMLIN_KW_SAMPLE: *out = scope != GREMLIN_KW_LOCAL; break;
-        case GREMLIN_KW_FOLD:
-        case GREMLIN_KW_GROUP:
-        case GREMLIN_KW_GROUPCOUNT:
-        case GREMLIN_KW_AGGREGATE:
-        case GREMLIN_KW_BARRIER:
-        case GREMLIN_KW_CAP:
-        case GREMLIN_KW_TREE: *out = true; break;
-        case GREMLIN_KW_UNION:
-        case GREMLIN_KW_CHOOSE:
-        case GREMLIN_KW_BRANCH:
-        case GREMLIN_KW_OPTION:
-            for (uint64_t a = 0; a < args && !*out; a++) {
-                plan_ref nested = 0;
-                CN_TRY(gr_arg(arena, &call, a, &nested));
-                CN_TRY(branch_stateful(ctx, nested, out));
+    plan_ref pending = 0;
+    CN_TRY(branch_push(arena, 0, arg, &pending));
+    while (pending != 0 && !*out) {
+        plan_ref at = pending, list = 0;
+        uint64_t from = 0, end = 0;
+        struct branch_visit visit;
+        struct lang_ast branch;
+        CN_TRY(plan_arena_read(arena, at, &visit, sizeof visit));
+        pending = visit.below;
+        if (!gr_is_traversal(arena, visit.arg)) continue;
+        CN_TRY(gremlin_ast_get(arena, visit.arg, &branch));
+        *out = (branch.flags & GREMLIN_BRANCH_STATEFUL) != 0;
+        if ((branch.flags & GREMLIN_BRANCH_SEEN) == 0) {
+            branch.flags |= GREMLIN_BRANCH_SEEN;
+            CN_TRY(gremlin_ast_put(arena, visit.arg, &branch));
+            CN_TRY(gr_chain(arena, visit.arg, &list, &from, &end));
+        }
+        for (uint64_t i = from; i < end && !*out; i++) {
+            plan_ref ref = 0, first = 0;
+            struct lang_ast call;
+            CN_TRY(plan_list_get(arena, list, i, &ref));
+            CN_TRY(gremlin_ast_get(arena, ref, &call));
+            uint64_t args = 0;
+            uint16_t scope = 0;
+            CN_TRY(gr_args(arena, &call, &args));
+            if (args > 0) CN_TRY(gr_arg(arena, &call, 0, &first));
+            if (first != 0) CN_TRY(gr_enum(arena, first, GREMLIN_ENUM_SCOPE, &scope));
+            switch (call.op) {
+            case GREMLIN_KW_COUNT:
+            case GREMLIN_KW_SUM:
+            case GREMLIN_KW_MAX:
+            case GREMLIN_KW_MIN:
+            case GREMLIN_KW_MEAN:
+            case GREMLIN_KW_ORDER:
+            case GREMLIN_KW_DEDUP:
+            case GREMLIN_KW_LIMIT:
+            case GREMLIN_KW_RANGE:
+            case GREMLIN_KW_TAIL:
+            case GREMLIN_KW_SKIP:
+            case GREMLIN_KW_SAMPLE: *out = scope != GREMLIN_KW_LOCAL; break;
+            case GREMLIN_KW_FOLD:
+            case GREMLIN_KW_GROUP:
+            case GREMLIN_KW_GROUPCOUNT:
+            case GREMLIN_KW_AGGREGATE:
+            case GREMLIN_KW_BARRIER:
+            case GREMLIN_KW_CAP:
+            case GREMLIN_KW_TREE: *out = true; break;
+            case GREMLIN_KW_UNION:
+            case GREMLIN_KW_CHOOSE:
+            case GREMLIN_KW_BRANCH:
+            case GREMLIN_KW_OPTION:
+                for (uint64_t a = 0; a < args; a++) {
+                    plan_ref nested = 0;
+                    CN_TRY(gr_arg(arena, &call, a, &nested));
+                    CN_TRY(branch_push(arena, at, nested, &pending));
+                }
+                break;
+            default: break;
             }
-            break;
-        default: break;
+        }
+        // The branches seen by now that are not around this one were looked at to their end.
+        while (*out && at != 0) {
+            CN_TRY(plan_arena_read(arena, at, &visit, sizeof visit));
+            CN_TRY(gremlin_ast_get(arena, visit.arg, &branch));
+            branch.flags |= GREMLIN_BRANCH_STATEFUL;
+            CN_TRY(gremlin_ast_put(arena, visit.arg, &branch));
+            at = visit.parent;
         }
     }
     return CN_OK;
 }
 
-/* The branches of a step together: every traverser's row in one list, which each branch unrolls, so a branch that
- * keeps state sees all of them, as in TinkerPop. No traverser, no branch run. The row comes back in its places, the
- * branch's columns after it. */
+/* Runs the branches of a step together: the rows of all traversers go into one list, which each branch unrolls, so a
+ * branch that keeps state sees all of them, as in TinkerPop. With no traverser, no branch runs. The columns of the row
+ * come back in their places, with the branch's columns after them. */
 static cn_status apply_together(struct lower_ctx *ctx, struct lower_frame *frame, plan_ref branches, uint64_t count,
                                 plan_ref names)
 {
@@ -2921,7 +3002,7 @@ static cn_status apply_together(struct lower_ctx *ctx, struct lower_frame *frame
     CN_TRY(gr_node(arena, PLAN_OP_APPLY, frame->current, sizeof record, &record, &apply));
     CN_TRY(plan_node_child_add(arena, apply, inner));
     CN_TRY(gr_node_flags(arena, apply, PLAN_NODE_ONE_ROW_PER_CHUNK, PLAN_JOIN_INNER));
-    // The list column goes; the row's columns are back in their places.
+    // The list column goes, and the row's columns are back in their places.
     plan_ref kept = 0;
     for (uint32_t col = 1; col <= n + width; col++) {
         plan_ref column = 0;
@@ -2931,11 +3012,12 @@ static cn_status apply_together(struct lower_ctx *ctx, struct lower_frame *frame
     struct plan_project narrow = {.items = kept};
     CN_TRY(gr_node(arena, PLAN_OP_PROJECT, apply, sizeof narrow, &narrow, &frame->current));
     frame->row.n_cols = n + width - (uint32_t)labels;
-    CN_TRY(gr_adopt_branch(ctx, &frame->row, n, CUR_VALUE));
+    gr_adopt_branch(&frame->row, n);
     return adopt_names(ctx, frame, names, true);
 }
 
-/* Branch plans run per traverser, their rows in branch order; together, over all traversers at once. */
+/* Branch plans run per traverser, with their rows in branch order or, when together is set, over all traversers at
+ * once. */
 static cn_status apply_branches(struct lower_ctx *ctx, struct lower_frame *frame, plan_ref branches, uint64_t count,
                                 bool together, plan_ref names)
 {
@@ -2990,14 +3072,14 @@ static cn_status lower_union(struct step_ctx *step)
     return apply_branches(step->ctx, step->frame, branches, args, together, names);
 }
 
-/* local(t), flatMap(t), map(t): t per traverser; map() keeps its first result. */
+/* local(t), flatMap(t), map(t): t runs per traverser; map() keeps its first result. */
 static cn_status lower_per_traverser(struct step_ctx *step)
 {
     struct lower_ctx *ctx = step->ctx;
     plan_ref arg = 0, plan = 0;
     CN_TRY(arg_of(step, 0, &arg));
     struct lower_request request = gr_request_of(arg, 0, HAND_BRANCH);
-    // local() passes its traversers on, so the labels its own steps set stay on them; map() and flatMap() do not.
+    // local() passes its traversers on, so the labels that its own steps set stay on them; map() and flatMap() do not.
     if (step->call.op == GREMLIN_KW_LOCAL) CN_TRY(branch_names(ctx, arg, &request.hand_names));
     CN_TRY(gr_child(step, &request, &plan));
     BUILDING(step);
@@ -3017,9 +3099,9 @@ static cn_status lower_per_traverser(struct step_ctx *step)
     return adopt_names(ctx, step->frame, request.hand_names, false);
 }
 
-/* The branches of a choice step and the tests they filter on. Test i is column base + i: the nested traversals'
- * columns first, then the projected tests. Branch prefixes name these columns in the planning pass, before any of
- * them exists. */
+/* The branches of a choice step and the tests by which they filter. Test i is column base + i: the columns of the
+ * nested traversals come first, then the projected tests. Branch prefixes name these columns in the planning pass,
+ * before any of them exists. */
 struct choice {
     struct lower_subs subs;
     plan_ref tests;
@@ -3039,7 +3121,7 @@ static cn_status choice_coalesce(struct step_ctx *step, struct choice *choice)
     uint64_t args = arg_count(step);
     // Branch i runs when the branches before it have no result.
     uint64_t n = args;
-    // Every branch's row counts the checks' columns, which gr_place puts before the Apply.
+    // The row of every branch counts the columns of the checks, which gr_place puts before the Apply.
     uint32_t checks = (uint32_t)(args > 0 ? args - 1 : 0);
     plan_ref none_before = 0;
     for (uint64_t i = 0; i < n; i++) {
@@ -3071,8 +3153,8 @@ static cn_status choice_coalesce(struct step_ctx *step, struct choice *choice)
     return CN_OK;
 }
 
-/* optional(t): t's results, or the current traverser when t has none. A left join runs t once, so a write in t
- * happens once. */
+/* optional(t): t's results, or the current traverser when t has none. A left join runs t once, so a write in t happens
+ * once. */
 static cn_status lower_optional(struct step_ctx *step)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -3087,8 +3169,10 @@ static cn_status lower_optional(struct step_ctx *step)
     if (frame->row.track_path) CN_TRY(gr_path_expr(ctx, &frame->row, &original));
     CN_TRY(gr_apply(ctx, frame, plan, PLAN_JOIN_LEFT));
     CN_TRY(gr_column(ctx->arena, frame->row.cur_col, &found));
-    plan_ref args[2] = {found, fallback};
-    CN_TRY(gr_call_expr(ctx, &step->call, "coalesce", args, 2, &kept));
+    plan_ref args[2] = {0}, there = 0;
+    CN_TRY(call1(step, "by:there", found, &there));
+    CN_TRY(gr_expr2(ctx->arena, PLAN_EXPR_CASE, PLAN_CASE_SEARCHED, there, found, &kept));
+    CN_TRY(gr_expr_child(ctx->arena, kept, fallback));
     CN_TRY(gr_project(ctx, frame, kept, nullptr, CUR_VALUE));
     if (frame->row.track_path) {
         uint32_t current = frame->row.cur_col;
@@ -3103,7 +3187,8 @@ static cn_status lower_optional(struct step_ctx *step)
     return CN_OK;
 }
 
-/* choose(test, then[, else]): a traversal's existence or a predicate on the current value. */
+/* choose(test, then[, else]): the test is the existence of a traversal's results, or a predicate on the current
+ * value. */
 static cn_status choice_test(struct step_ctx *step, struct choice *choice)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -3112,7 +3197,8 @@ static cn_status choice_test(struct step_ctx *step, struct choice *choice)
     uint64_t args = arg_count(step);
     plan_ref arg0 = 0;
     CN_TRY(arg_of(step, 0, &arg0));
-    // choose(test, then[, else]): a traversal's existence or a predicate on the current value.
+    // choose(test, then[, else]): the test is the existence of a traversal's results, or a predicate on the current
+    // value.
     plan_ref test = 0, plan = 0, column = 0, negated = 0;
     if (gr_is_traversal(arena, arg0)) {
         struct lower_request check = gr_request_of(arg0, ROLE_EXISTS, HAND_SUB);
@@ -3138,7 +3224,7 @@ static cn_status choice_test(struct step_ctx *step, struct choice *choice)
         CN_TRY(arg_of(step, i, &arg));
         struct lower_request request = gr_request_of(arg, (uint32_t)i, HAND_BRANCH);
         request.hand_names = choice->names;
-        // The test column is placed before the Apply, so each branch's row counts it.
+        // The test column is placed before the Apply, so the row of each branch counts it.
         request.extra_cols = 1;
         request.together = choice->together;
         request.prefix = i == 1 ? column : negated;
@@ -3156,7 +3242,7 @@ static cn_status choice_test(struct step_ctx *step, struct choice *choice)
     return CN_OK;
 }
 
-/* Whether the picked value in value_col matches an option's key: its traversal's mark in key_col, a predicate, or
+/* Whether the picked value in value_col matches an option's key: the mark of its traversal in key_col, a predicate, or
  * equality with a value. */
 static cn_status option_test(struct step_ctx *step, plan_ref key, uint16_t pick, uint32_t i, uint32_t value_col,
                              uint32_t key_col, plan_ref *out)
@@ -3165,7 +3251,9 @@ static cn_status option_test(struct step_ctx *step, plan_ref key, uint16_t pick,
     if (key_col != PLAN_COL_NONE) return gr_column(arena, key_col, out);
     plan_ref value = 0;
     CN_TRY(gr_column(arena, value_col, &value));
-    if (pick == GREMLIN_KW_UNPRODUCTIVE) return gr_expr2(arena, PLAN_EXPR_IS_NULL, 0, value, 0, out);
+    plan_ref present = 0;
+    CN_TRY(call1(step, "by:there", value, &present));
+    if (pick == GREMLIN_KW_UNPRODUCTIVE) return gr_expr2(arena, PLAN_EXPR_NOT, 0, present, 0, out);
     struct lang_ast key_ast;
     CN_TRY(gremlin_ast_get(arena, key, &key_ast));
     plan_ref test = 0;
@@ -3176,14 +3264,11 @@ static cn_status option_test(struct step_ctx *step, plan_ref key, uint16_t pick,
         CN_TRY(gr_value(step, key, ROLE_OPTION + 500 + i, nullptr, &constant));
         CN_TRY(gr_expr2(arena, PLAN_EXPR_COMPARE, PLAN_CMP_EQ, value, constant, &test));
     }
-    // An absent value matches no option: the test is false, not unknown, so the options after it still see it.
-    plan_ref absent = 0, present = 0;
-    CN_TRY(gr_expr2(arena, PLAN_EXPR_IS_NULL, 0, value, 0, &absent));
-    CN_TRY(gr_expr2(arena, PLAN_EXPR_NOT, 0, absent, 0, &present));
-    return gr_expr2(arena, PLAN_EXPR_AND, 0, test, present, out);
+    // An absent value matches no option: the test is false, not unknown, so the options after it still see the value.
+    return gr_expr2(arena, PLAN_EXPR_AND, 0, present, test, out);
 }
 
-/* choose(t).option(key, branch) and branch(t).option(...): t's value against each option's key. */
+/* choose(t).option(key, branch) and branch(t).option(...): the value of t against the key of each option. */
 static cn_status choice_options(struct step_ctx *step, struct choice *choice)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -3192,12 +3277,12 @@ static cn_status choice_options(struct step_ctx *step, struct choice *choice)
     uint16_t keyword = step->call.op;
     plan_ref arg0 = 0;
     CN_TRY(arg_of(step, 0, &arg0));
-    // choose(t).option(key, branch) and branch(t).option(...): t's value against each option's key.
+    // choose(t).option(key, branch) and branch(t).option(...): the value of t against the key of each option.
     plan_ref plan = 0, picked = 0;
     uint16_t function = 0;
     uint32_t options = 0, keyed = 0;
     CN_TRY(count_modulators(step, GREMLIN_KW_OPTION, &options));
-    // A traversal key is an EXISTS sub-plan on the picked value, one column each after the picker's.
+    // A traversal key is an EXISTS sub-plan on the picked value, with one column each after the picker's.
     for (uint32_t i = 0; i < options; i++) {
         plan_ref ref = 0, key = 0;
         struct lang_ast option;
@@ -3225,7 +3310,10 @@ static cn_status choice_options(struct step_ctx *step, struct choice *choice)
     } else if (gr_is_traversal(arena, arg0)) {
         struct lower_request check = gr_request_of(arg0, ROLE_EXISTS, HAND_SUB);
         CN_TRY(gr_child(step, &check, &plan));
-        if (!step->planning) CN_TRY(gr_sub(arena, &choice->subs, plan, PLAN_SUBQUERY_VALUE, &picked));
+        if (!step->planning) {
+            CN_TRY(gr_sub(arena, &choice->subs, plan, PLAN_SUBQUERY_VALUE, &picked));
+            CN_TRY(unbound_on_miss(arena, picked));
+        }
         choice->expected_subs = 1;
     } else {
         return gr_unsupported(ctx, &step->call);
@@ -3269,8 +3357,8 @@ static cn_status choice_options(struct step_ctx *step, struct choice *choice)
             CN_TRY(option_test(step, key, pick, i, value_col, col, &again));
             struct lang_ast key_ast;
             CN_TRY(gremlin_ast_get(arena, key, &key_ast));
-            // choose(): a predicate or Pick.unproductive option takes a traverser only if no earlier one of those did.
-            // branch() and equal keys run every matching option.
+            // choose(): a predicate or Pick.unproductive option takes a traverser only if no earlier option of those
+            // kinds did. branch() and equal keys run every matching option.
             bool first_match = keyword == GREMLIN_KW_CHOOSE &&
                                (pick == GREMLIN_KW_UNPRODUCTIVE ||
                                 (key_ast.kind == GREMLIN_AST_CALL && (key_ast.flags & GREMLIN_CALL_PARENS)));
@@ -3297,22 +3385,22 @@ static cn_status choice_options(struct step_ctx *step, struct choice *choice)
         if (!step->planning) CN_TRY(plan_list_append(arena, &choice->branches, plan));
         choice->count++;
     }
-    // Pick.none, or for choose() the identity: traversers whose value matches no option.
+    // Pick.none or, for choose(), the identity: traversers whose value matches no option.
     plan_ref unmatched = 0;
     if (matched != 0)
         CN_TRY(gr_expr2(arena, PLAN_EXPR_NOT, 0, matched, 0, &unmatched));
     else
         CN_TRY(gr_bool(ctx, true, &unmatched));
-    // An absent key (no value from the picker) is Pick.unproductive's, never Pick.none's.
-    plan_ref value = 0, absent = 0;
+    // An absent key (no value from the picker) belongs to Pick.unproductive, never to Pick.none.
+    plan_ref value = 0, present = 0, absent = 0;
     CN_TRY(gr_column(arena, value_col, &value));
-    CN_TRY(gr_expr2(arena, PLAN_EXPR_IS_NULL, 0, value, 0, &absent));
+    CN_TRY(call1(step, "by:there", value, &present));
+    CN_TRY(gr_expr2(arena, PLAN_EXPR_NOT, 0, present, 0, &absent));
     if (has_none) {
         struct lang_ast option;
-        plan_ref body = 0, present = 0, prefix = 0;
+        plan_ref body = 0, prefix = 0;
         CN_TRY(gremlin_ast_get(arena, none, &option));
         CN_TRY(gr_arg(arena, &option, 1, &body));
-        CN_TRY(gr_expr2(arena, PLAN_EXPR_NOT, 0, absent, 0, &present));
         CN_TRY(gr_expr2(arena, PLAN_EXPR_AND, 0, unmatched, present, &prefix));
         struct lower_request request = gr_request_of(body, ROLE_OPTION + 999, HAND_BRANCH);
         request.hand_names = choice->names;
@@ -3335,7 +3423,7 @@ static cn_status choice_options(struct step_ctx *step, struct choice *choice)
     return CN_OK;
 }
 
-/* choose(), branch(), coalesce(): each branch filtered by a test computed before the Apply. */
+/* choose(), branch(), coalesce(): each branch is filtered by a test computed before the Apply. */
 static cn_status lower_choice(struct step_ctx *step)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -3363,10 +3451,11 @@ static cn_status lower_choice(struct step_ctx *step)
     return apply_branches(ctx, frame, choice.branches, choice.count, choice.together, choice.names);
 }
 
-/* repeat(): the row narrowed to the Repeat's shape S. A traversal until() or emit() is a mark column after S,
- * computed on the input and again at the end of the body, so the Repeat tests a column; each place lowers the
- * traversal on its own. */
-/* repeat(name, ...) and loops(name): the tag of a named loop's counter, kept apart from step labels of that name. */
+/* repeat(): the row is narrowed to the Repeat's shape S. A traversal until() or emit() is a mark column after S,
+ * computed on the input and again at the end of the body, so the Repeat tests a column; each place lowers the traversal
+ * on its own. */
+/* repeat(name, ...) and loops(name): the tag of a named loop's counter, kept apart from step labels of the same
+ * name. */
 static cn_status loop_tag_name(struct step_ctx *step, uint64_t index, plan_ref *out)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -3375,7 +3464,7 @@ static cn_status loop_tag_name(struct step_ctx *step, uint64_t index, plan_ref *
     void *from = nullptr, *to = nullptr;
     CN_TRY(arg_of(step, index, &arg));
     CN_TRY(gr_name_of(ctx, arg, 0, &name_ref));
-    CN_TRY(gr_read(ctx->arena, name_ref, &name, sizeof name));
+    CN_TRY(plan_arena_read(ctx->arena, name_ref, &name, sizeof name));
     if (name.is_lob) return gr_unsupported(ctx, &step->call);
     CN_TRY(plan_arena_alloc(ctx->arena, (uint32_t)name.len + 1, &text));
     CN_TRY(plan_arena_pin(ctx->arena, text, &to));
@@ -3389,10 +3478,10 @@ static cn_status loop_tag_name(struct step_ctx *step, uint64_t index, plan_ref *
     CN_TRY(status);
     name.len++;
     name.bytes = text;
-    return gr_new(ctx->arena, &name, sizeof name, out);
+    return plan_arena_new(ctx->arena, &name, sizeof name, out);
 }
 
-/* The step labels a repeat() body binds with as(), each once. */
+/* The step labels that a repeat() body binds with as(), each once. */
 static cn_status body_labels(struct step_ctx *step, plan_ref body, plan_ref *names)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -3455,8 +3544,8 @@ static cn_status repeat_test(struct step_ctx *step, plan_ref modulator_ref, uint
     return gr_column(ctx->arena, col, out);
 }
 
-/* Bulk: a repeat() merges the equal traversers of each round into one row with a count, when every step from it to
- * the step that reads the counts leaves the same result as one row per traverser would. TinkerPop gets there with
+/* Bulk: a repeat() merges the equal traversers of each round into one row with a count, when every step from it to the
+ * step that reads the counts gives the same result as one row per traverser would. TinkerPop does this with
  * LazyBarrierStrategy; here it is decided per repeat(), since merged rows come out in key order and only the steps
  * below take any order. */
 enum : uint8_t { BULK_STOP, BULK_CARRY, BULK_END };
@@ -3484,8 +3573,8 @@ static cn_status by_counts(struct lower_ctx *ctx, const struct lang_ast *by_mod,
     return CN_OK;
 }
 
-/* What the step at list[index] with its modulators up to step_end is to bulked rows. *element: the current value is
- * a node or a relationship, which is all a merge compares; in a body only steps that keep it so carry. */
+/* What the step at list[index], with its modulators up to step_end, is to bulked rows. *element: the current value is a
+ * node or a relationship, which is all that a merge compares; in a body, only steps that keep it so carry bulk. */
 static cn_status bulk_role(struct lower_ctx *ctx, plan_ref list, uint64_t index, uint64_t step_end, bool body,
                            bool *element, uint8_t *role)
 {
@@ -3532,7 +3621,7 @@ static cn_status bulk_role(struct lower_ctx *ctx, plan_ref list, uint64_t index,
         return CN_OK;
     case GREMLIN_KW_SELECT:
     case GREMLIN_KW_VALUES: {
-        // Labels and keys given as strings; the values they give are compared by no later merge.
+        // Labels and keys given as strings; no later merge compares the values that they give.
         bool strings = args > 0 && mods == 0;
         for (uint64_t i = 0; i < args && strings; i++) {
             plan_ref arg = 0;
@@ -3570,12 +3659,10 @@ static cn_status bulk_role(struct lower_ctx *ctx, plan_ref list, uint64_t index,
     case GREMLIN_KW_CAP:
     case GREMLIN_KW_TOLIST:
     case GREMLIN_KW_TOBULKSET:
-    case GREMLIN_KW_ITERATE:
-        *role = BULK_END;
-        return CN_OK;
+    case GREMLIN_KW_ITERATE: *role = BULK_END; return CN_OK;
     case GREMLIN_KW_GROUP:
     case GREMLIN_KW_GROUPCOUNT: {
-        // Counted per key: groupCount(), or group() whose second by() is count(). With a name the traversers go on.
+        // Counted per key: groupCount(), or group() whose second by() is count(). With a name, the traversers go on.
         bool counts = call.op == GREMLIN_KW_GROUPCOUNT && mods <= 1;
         if (call.op == GREMLIN_KW_GROUP && mods == 2) {
             plan_ref by_ref = 0;
@@ -3608,7 +3695,7 @@ static cn_status bulk_body(struct lower_ctx *ctx, plan_ref traversal, bool *carr
     return CN_OK;
 }
 
-/* Whether the repeat() being lowered merges its traversers: its row is nodes and relationships only, its body
+/* Whether the repeat() being lowered merges its traversers: its row holds only nodes and relationships, its body
  * carries bulk, and the steps after it carry bulk up to one that reads it or to the end of the statement. */
 static cn_status repeat_bulks(struct step_ctx *step, plan_ref body, bool *bulks)
 {
@@ -3624,7 +3711,7 @@ static cn_status repeat_bulks(struct step_ctx *step, plan_ref body, bool *bulks)
         return CN_OK;
     for (plan_ref ref = row->tags; ref != 0;) {
         struct lower_tag tag;
-        CN_TRY(gr_read(arena, ref, &tag, sizeof tag));
+        CN_TRY(plan_arena_read(arena, ref, &tag, sizeof tag));
         if (tag.kind != CUR_NODE && tag.kind != CUR_RELATIONSHIP) return CN_OK;
         ref = tag.below;
     }
@@ -3709,7 +3796,8 @@ static cn_status lower_repeat(struct step_ctx *step)
     CN_TRY(repeat_test(step, times, 3, 0, 0, 0, false, nullptr, nullptr, &record.times));
     BUILDING(step);
     if (frame->body_kind != row.cur_kind && row.cur_kind != CUR_VALUE) {
-        // The body hands back another kind than it starts from, so the loop's current column holds any value.
+        // The body hands back another kind than the one from which it starts, so the loop's current column holds any
+        // value.
         plan_ref wide = 0, expr = 0, any = 0;
         uint64_t n = 0;
         CN_TRY(plan_list_count(arena, items, &n));
@@ -3737,9 +3825,9 @@ static cn_status lower_repeat(struct step_ctx *step)
     return CN_OK;
 }
 
-/* match(patterns...): and() opened into its patterns. A pattern that starts at as() binds: one per round, each from a
- * label bound before it and the first from the incoming traverser; the others (where(), not(), or()) test the row once
- * every label is bound, each as a where() traversal. */
+/* match(patterns...): and() is opened into its patterns. A pattern that starts at as() binds: one per round, each from
+ * a label bound before it, and the first from the incoming traverser. The others (where(), not(), or()) test the row
+ * once every label is bound, each as a where() traversal. */
 static cn_status pattern_labels(struct step_ctx *step, plan_ref pattern, plan_ref *start, plan_ref *end_label)
 {
     struct plan_arena *arena = step->ctx->arena;
@@ -3759,7 +3847,7 @@ static cn_status pattern_labels(struct step_ctx *step, plan_ref pattern, plan_re
     return CN_OK;
 }
 
-/* The patterns of match(), and() opened, binding ones first, then the tests. */
+/* The patterns of match(), with and() opened: the binding ones first, then the tests. */
 static cn_status match_patterns(struct step_ctx *step, plan_ref *binding, plan_ref *tests)
 {
     struct plan_arena *arena = step->ctx->arena;
@@ -3767,14 +3855,14 @@ static cn_status match_patterns(struct step_ctx *step, plan_ref *binding, plan_r
     for (uint64_t i = arg_count(step); i-- > 0;) {
         struct where_work work = {.below = queue};
         CN_TRY(arg_of(step, i, &work.node));
-        CN_TRY(gr_new(arena, &work, sizeof work, &queue));
+        CN_TRY(plan_arena_new(arena, &work, sizeof work, &queue));
     }
     while (queue != 0) {
         struct where_work work;
         struct lang_ast call;
         plan_ref start = 0, end_label = 0;
         uint64_t args = 0;
-        CN_TRY(gr_read(arena, queue, &work, sizeof work));
+        CN_TRY(plan_arena_read(arena, queue, &work, sizeof work));
         queue = work.below;
         CN_TRY(where_connective(step->ctx, work.node, &call));
         if (call.op == GREMLIN_KW_AND) {
@@ -3782,7 +3870,7 @@ static cn_status match_patterns(struct step_ctx *step, plan_ref *binding, plan_r
             for (uint64_t i = args; i-- > 0;) {
                 struct where_work child = {.below = queue};
                 CN_TRY(gr_arg(arena, &call, i, &child.node));
-                CN_TRY(gr_new(arena, &child, sizeof child, &queue));
+                CN_TRY(plan_arena_new(arena, &child, sizeof child, &queue));
             }
             continue;
         }
@@ -3820,8 +3908,9 @@ static cn_status match_bound(struct step_ctx *step, plan_ref tags, plan_ref done
     return CN_OK;
 }
 
-/* The binding patterns in the order they run: next the first whose start is bound; else the first whose start no
- * other pattern ends at, which the incoming traverser binds, as TinkerPop picks match()'s start label. */
+/* The binding patterns in the order in which they run: next is the first whose start is bound, or else the first whose
+ * start is not the end of any other pattern. The incoming traverser binds that one, as TinkerPop picks the start label
+ * of match(). */
 static cn_status match_order(struct step_ctx *step, plan_ref tags, plan_ref binding, plan_ref *ordered)
 {
     struct plan_arena *arena = step->ctx->arena;
@@ -3902,7 +3991,7 @@ static cn_status lower_match(struct step_ctx *step)
             CN_TRY(gr_tag_add(ctx, &frame->row, name, frame->row.cur_col, CUR_VALUE));
         } else if (end_label != 0) {
             // A bound end label keeps the rows that reach it; a count() in the pattern restarts the pattern's row
-            // without it, so the test is out here.
+            // without the label, so the test is out here.
             CN_TRY(gr_cur(ctx, frame, &reached));
             CN_TRY(gr_column(arena, end_col, &label_value));
             CN_TRY(gr_expr2(arena, PLAN_EXPR_COMPARE, PLAN_CMP_EQ, reached, label_value, &test));
@@ -3924,18 +4013,18 @@ static cn_status lower_match(struct step_ctx *step)
         return CN_OK;
     }
     BUILDING(step);
-    // The result: a map of the labels the patterns start or end at, bound before match() or by it.
+    // The result: a map of the labels at which the patterns start or end, bound before match() or by it.
     plan_ref map = 0, added = 0, queue = 0;
     for (uint64_t i = 0; i < n_tests; i++) {
         struct where_work work = {.below = queue};
         CN_TRY(plan_list_get(arena, tests, i, &work.node));
-        CN_TRY(gr_new(arena, &work, sizeof work, &queue));
+        CN_TRY(plan_arena_new(arena, &work, sizeof work, &queue));
     }
     while (queue != 0) {
         struct where_work work;
         struct lang_ast call;
         uint64_t args = 0;
-        CN_TRY(gr_read(arena, queue, &work, sizeof work));
+        CN_TRY(plan_arena_read(arena, queue, &work, sizeof work));
         queue = work.below;
         CN_TRY(where_connective(step->ctx, work.node, &call));
         if (call.op != 0) CN_TRY(gr_args(arena, &call, &args));
@@ -3943,7 +4032,7 @@ static cn_status lower_match(struct step_ctx *step)
         for (uint64_t i = 0; i < args; i++) {
             struct where_work child = {.below = queue};
             CN_TRY(gr_arg(arena, &call, i, &child.node));
-            CN_TRY(gr_new(arena, &child, sizeof child, &queue));
+            CN_TRY(plan_arena_new(arena, &child, sizeof child, &queue));
         }
     }
     uint64_t n_sources = 0;
@@ -3982,10 +4071,10 @@ static cn_status add_effect(struct step_ctx *step, plan_ref name, const char *ki
 {
     struct lower_effect effect = {.below = step->frame->effects, .name = name};
     (void)snprintf(effect.kind, sizeof effect.kind, "%s", kind);
-    return gr_new(step->ctx->arena, &effect, sizeof effect, &step->frame->effects);
+    return plan_arena_new(step->ctx->arena, &effect, sizeof effect, &step->frame->effects);
 }
 
-/* aggregate('x'), aggregate(local, 'x'), subgraph('x'), tree('x'): a SideEffect; global aggregate is a barrier. */
+/* aggregate('x'), aggregate(local, 'x'), subgraph('x'), tree('x'): a SideEffect; a global aggregate is a barrier. */
 static cn_status lower_side_effect_step(struct step_ctx *step)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -4006,16 +4095,17 @@ static cn_status lower_side_effect_step(struct step_ctx *step)
     } else {
         CN_TRY(by_at(step, 0, &by_ast, &by_mod));
         CN_TRY(by_value(step, by_mod, ROLE_BY, frame->row.cur_col, &subs, &value, &descending, nullptr));
+        value = step->by_given;
     }
     BUILDING(step);
     CN_TRY(gr_name_of(ctx, arg, 0, &name));
     if (step->call.op == GREMLIN_KW_SUBGRAPH) kind = "subgraph";
     CN_TRY(gr_place(ctx, &frame->current, &frame->row.n_cols, &subs));
-    struct plan_side_effect record = {.name = name, .expr = value, .keep_null = frame->productive};
+    struct plan_side_effect record = {.name = name, .expr = value};
     CN_TRY(gr_node(ctx->arena, PLAN_OP_SIDE_EFFECT, frame->current, sizeof record, &record, &frame->current));
     CN_TRY(add_effect(step, name, kind));
     if (step->call.op != GREMLIN_KW_AGGREGATE) return CN_OK;
-    // At the top of the query the barrier adds every traverser at once; inside local() it adds one at a time.
+    // At the top of the query, the barrier adds every traverser at once; inside local(), it adds one at a time.
     struct lower_effect *added = nullptr;
     CN_TRY(plan_arena_pin(ctx->arena, frame->effects, (void **)&added));
     added->whole = !local && frame->attach == 0;
@@ -4025,7 +4115,8 @@ static cn_status lower_side_effect_step(struct step_ctx *step)
     return gr_node(ctx->arena, PLAN_OP_BARRIER, frame->current, 0, nullptr, &frame->current);
 }
 
-/* cap(names...): after every traverser, the collections' values, one or a map of them. */
+/* cap(names...): once every traverser has passed, the value of the collection, or a map of the values when there are
+ * several. */
 static cn_status lower_cap(struct step_ctx *step)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -4046,7 +4137,7 @@ static cn_status lower_cap(struct step_ctx *step)
         bool found = false, bulk_set = false;
         for (plan_ref ref = frame->effects; ref != 0;) {
             struct lower_effect effect;
-            CN_TRY(gr_read(arena, ref, &effect, sizeof effect));
+            CN_TRY(plan_arena_read(arena, ref, &effect, sizeof effect));
             if (gr_name_equal(ctx, effect.name, name)) {
                 if (!found) memcpy(kind, effect.kind, sizeof kind);
                 found = true;
@@ -4111,30 +4202,30 @@ static cn_status sack_row(struct step_ctx *step, uint32_t list_col, plan_ref sac
     return gr_node(ctx->arena, PLAN_OP_PROJECT, frame->current, sizeof record, &record, &frame->current);
 }
 
-/* Whether a column tells traversers apart at a barrier: the current value, the path, the loop count and the labels.
- * The steps' working columns do not. */
+/* Whether a column tells traversers apart at a barrier: the current value, the path, the loop count and the labels do,
+ * and the working columns of the steps do not. */
 static cn_status merge_key(struct lower_ctx *ctx, const struct lower_frame *frame, uint32_t col, bool *key)
 {
     const struct lower_row *row = &frame->row;
     *key = col == row->cur_col || col == row->path_col || col == row->loops_col || col < frame->keep_cols;
     for (plan_ref ref = row->tags; ref != 0 && !*key;) {
         struct lower_tag tag;
-        CN_TRY(gr_read(ctx->arena, ref, &tag, sizeof tag));
+        CN_TRY(plan_arena_read(ctx->arena, ref, &tag, sizeof tag));
         *key = tag.col == col;
         ref = tag.below;
     }
     for (plan_ref ref = row->path_cols; ref != 0 && !*key;) {
         struct lower_step_col step;
-        CN_TRY(gr_read(ctx->arena, ref, &step, sizeof step));
+        CN_TRY(plan_arena_read(ctx->arena, ref, &step, sizeof step));
         *key = step.col == col;
         ref = step.below;
     }
     return CN_OK;
 }
 
-/* barrier(): with withSack()'s merge operator, equal traversers merge, their sacks merged by it, and go on once per
- * traverser merged, or once under withBulk(false). barrier(normSack): each sack becomes its share of the traversers,
- * a BigDecimal when the sack is one, else a double. */
+/* barrier(): with the merge operator of withSack(), equal traversers merge and their sacks are merged by it; they go on
+ * once per traverser merged, or once under withBulk(false). barrier(normSack): each sack becomes its share of the
+ * traversers, a BigDecimal when the sack is one, otherwise a double. */
 static cn_status lower_barrier(struct step_ctx *step)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -4162,7 +4253,7 @@ static cn_status lower_barrier(struct step_ctx *step)
     plan_ref keys = 0, items = 0, item = 0, row = 0, sack = 0, list = 0;
     CN_TRY(gr_column(arena, frame->row.sack_col, &sack));
     if (norm) {
-        // Every row in one list, then back one by one, so each knows how many there are.
+        // Every row goes into one list, then comes back one by one, so each knows how many there are.
         CN_TRY(gr_expr(arena, PLAN_EXPR_LIST, 0, 0, 0, &row));
         for (uint32_t col = 0; col < n; col++) {
             plan_ref column = 0;
@@ -4229,7 +4320,7 @@ static cn_status lower_barrier(struct step_ctx *step)
     CN_TRY(gr_expr_child(arena, rest, to));
     const plan_ref reduce_args[3] = {frame->sack_merge, first, rest};
     CN_TRY(gr_call_expr(ctx, &step->call, "cap:reduce", reduce_args, 3, &merged));
-    // The row back in its places: the keys in order, the merged sack, null for the working columns.
+    // The row comes back in its places: the keys in order, the merged sack, and null for the working columns.
     plan_ref back = 0;
     for (uint32_t col = 0, at = 0; col < n; col++) {
         plan_ref column = merged;
@@ -4297,13 +4388,11 @@ static cn_status lower_sack(struct step_ctx *step)
         CN_TRY(gr_value(step, arg, ROLE_OPTION, &subs, &args[0]));
         CN_TRY(gr_call_expr(ctx, &step->call, "operator", args, 3, &updated));
     }
-    CN_TRY(gr_place(ctx, &frame->current, &frame->row.n_cols, &subs));
-    if (by_mod != nullptr && !frame->productive) {
-        // A by() that yields nothing for the traverser leaves it out.
-        plan_ref by_present = 0;
-        CN_TRY(gr_expr2(arena, PLAN_EXPR_IS_NULL, 1, value, 0, &by_present));
-        CN_TRY(gr_filter(ctx, frame, by_present, nullptr));
-    }
+    // A by() that yields nothing for the traverser leaves it out.
+    if (step->by_there != 0)
+        CN_TRY(gr_filter(ctx, frame, step->by_there, &subs));
+    else
+        CN_TRY(gr_place(ctx, &frame->current, &frame->row.n_cols, &subs));
     struct plan_project record = {.keep_input = 1};
     CN_TRY(plan_list_append(arena, &record.items, updated));
     CN_TRY(gr_node(arena, PLAN_OP_PROJECT, frame->current, sizeof record, &record, &frame->current));
@@ -4318,7 +4407,7 @@ static cn_status write_effect(struct lower_ctx *ctx, plan_ref node, uint8_t kind
     return plan_effect_add(ctx->arena, node, true, kind, PLAN_ID_ANY);
 }
 
-/* The value argument of a property(T.label, v) step, when call is one: found is false for any other property step. */
+/* The value argument of a property(T.label, v) step, when call is one; *found is false for any other property step. */
 static cn_status label_property(struct plan_arena *arena, const struct lang_ast *call, bool *found, uint64_t *index)
 {
     uint64_t args = 0, first = 0;
@@ -4335,7 +4424,8 @@ static cn_status label_property(struct plan_arena *arena, const struct lang_ast 
     return CN_OK;
 }
 
-/* The value of the last property(T.label, v) in the run of properties right after addV(): the new vertex's label. */
+/* The value of the last property(T.label, v) in the run of properties right after addV(): the label of the new
+ * vertex. */
 static cn_status add_label_arg(struct step_ctx *step, plan_ref *arg, uint64_t *index)
 {
     struct plan_arena *arena = step->ctx->arena;
@@ -4356,7 +4446,7 @@ static cn_status add_label_arg(struct step_ctx *step, plan_ref *arg, uint64_t *i
     return CN_OK;
 }
 
-/* The value of a withSideEffect() named by arg, when the query has one of that name; found is false otherwise. */
+/* The value of a withSideEffect() named by arg, when the query has one of that name; *found is false otherwise. */
 static cn_status effect_value(struct step_ctx *step, plan_ref arg, struct lower_subs *subs, plan_ref *out, bool *found)
 {
     plan_ref name = 0;
@@ -4364,7 +4454,7 @@ static cn_status effect_value(struct step_ctx *step, plan_ref arg, struct lower_
     CN_TRY(gr_name_of(step->ctx, arg, 0, &name));
     for (plan_ref ref = step->frame->effects; ref != 0;) {
         struct lower_effect effect;
-        CN_TRY(gr_read(step->ctx->arena, ref, &effect, sizeof effect));
+        CN_TRY(plan_arena_read(step->ctx->arena, ref, &effect, sizeof effect));
         if (gr_name_equal(step->ctx, effect.name, name)) {
             uint32_t col = PLAN_COL_NONE;
             plan_ref unused = 0;
@@ -4411,8 +4501,10 @@ static cn_status lower_add(struct step_ctx *step)
         plan_ref arg = 0;
         uint64_t at = 0;
         CN_TRY(add_label_arg(step, &arg, &at));
-        if (arg != 0) CN_TRY(gr_value(step, arg, (uint32_t)at, &subs, &row_label));
-        else row_label = label_value;
+        if (arg != 0)
+            CN_TRY(gr_value(step, arg, (uint32_t)at, &subs, &row_label));
+        else
+            row_label = label_value;
     }
     // from() and to(): a label, a nested traversal, or the current element.
     plan_ref ends[2] = {0, 0};
@@ -4470,12 +4562,12 @@ static cn_status lower_add(struct step_ctx *step)
         CN_TRY(gr_expr(arena, PLAN_EXPR_LABEL, 0, PLAN_ID_ANY, name, &label));
         CN_TRY(plan_list_append(arena, &item.labels, label));
     } else if (edge) {
-        // A relationship type from a nested traversal is known only at run time: the write names it per row.
+        // A relationship type from a nested traversal is known only at run time, so the write names it per row.
         CN_TRY(plan_list_append(arena, &item.labels, label_value));
     }
     CN_TRY(gr_expr(arena, PLAN_EXPR_MAP, 0, 0, 0, &item.properties));
     plan_ref item_ref = 0;
-    CN_TRY(gr_new(arena, &item, sizeof item, &item_ref));
+    CN_TRY(plan_arena_new(arena, &item, sizeof item, &item_ref));
     struct plan_writes record = {.graph = ctx->graph};
     CN_TRY(plan_list_append(arena, &record.items, item_ref));
     CN_TRY(gr_node(arena, PLAN_OP_CREATE, frame->current, sizeof record, &record, &frame->current));
@@ -4485,7 +4577,7 @@ static cn_status lower_add(struct step_ctx *step)
             .op = PLAN_WRITE_LABEL, .target_col = item.out_col, .key = PLAN_ID_ANY, .key_expr = row_label};
         plan_ref write_ref = 0;
         struct plan_writes labels = {.graph = ctx->graph};
-        CN_TRY(gr_new(arena, &write, sizeof write, &write_ref));
+        CN_TRY(plan_arena_new(arena, &write, sizeof write, &write_ref));
         CN_TRY(plan_list_append(arena, &labels.items, write_ref));
         CN_TRY(gr_node(arena, PLAN_OP_SET_LABELS, frame->current, sizeof labels, &labels, &frame->current));
         CN_TRY(write_effect(ctx, frame->current, PLAN_EFFECT_LABEL));
@@ -4520,22 +4612,23 @@ static cn_status property_map(struct lower_ctx *ctx, plan_ref literal, plan_ref 
         CN_TRY(gremlin_ast_get(arena, value, &val));
         uint16_t mode = card;
         if (val.kind == GREMLIN_AST_CALL && (val.flags & GREMLIN_CALL_PARENS) &&
-            (val.op == GREMLIN_KW_SINGLE || val.op == GREMLIN_KW_LIST || val.op == GREMLIN_KW_SET)) mode = val.op;
-        struct plan_write_item item = {.op = PLAN_WRITE_PROPERTY, .target_col = col, .key = PLAN_ID_ANY,
-                                       .cardinality = cardinality(mode)};
+            (val.op == GREMLIN_KW_SINGLE || val.op == GREMLIN_KW_LIST || val.op == GREMLIN_KW_SET))
+            mode = val.op;
+        struct plan_write_item item = {
+            .op = PLAN_WRITE_PROPERTY, .target_col = col, .key = PLAN_ID_ANY, .cardinality = cardinality(mode)};
         CN_TRY(gr_map_key(ctx, key, &item.name));
         if (!item.name)
             return gremlin_error(ctx->parser, CN_ERR_TYPE, GREMLIN_DETAIL_ARGUMENTS, CN_DIAG_OTHER, val.offset,
                                  "a property key must be a string or token");
         CN_TRY(prop_of(ctx, map, item.name, &item.value));
-        CN_TRY(gr_new(arena, &item, sizeof item, &ref));
+        CN_TRY(plan_arena_new(arena, &item, sizeof item, &ref));
         CN_TRY(plan_list_append(arena, items, ref));
     }
     if (count) return CN_OK;
-    struct plan_write_item item = {.op = PLAN_WRITE_PROPS_MERGE, .target_col = col, .value = map,
-                                   .cardinality = cardinality(card)};
+    struct plan_write_item item = {
+        .op = PLAN_WRITE_PROPS_MERGE, .target_col = col, .value = map, .cardinality = cardinality(card)};
     plan_ref ref = 0;
-    CN_TRY(gr_new(arena, &item, sizeof item, &ref));
+    CN_TRY(plan_arena_new(arena, &item, sizeof item, &ref));
     return plan_list_append(arena, items, ref);
 }
 
@@ -4570,11 +4663,12 @@ static cn_status lower_property(struct step_ctx *step)
         uint16_t member = 0;
         CN_TRY(gr_enum(arena, key, GREMLIN_ENUM_T, &member));
         if (member == GREMLIN_KW_LABEL) {
-            // The label of the vertex that addV() makes; any other place has no label to set.
+            // The label of the vertex that addV() makes; anywhere else there is no label to set.
             if (!after_add(step)) return gr_unsupported(ctx, &step->call);
             continue;
         }
-        // A value after addV() is read from the traverser addV was given: the new vertex is not its input.
+        // A value after addV() is read from the traverser that addV() was given, because the new vertex is not its
+        // input.
         if (after_add(step))
             CN_TRY(gr_value_from(step, value_arg, (uint32_t)i, frame->add_col, &subs, &value));
         else
@@ -4582,7 +4676,7 @@ static cn_status lower_property(struct step_ctx *step)
         bool computed = member == 0 && gr_is_traversal(arena, key);
         if (computed) CN_TRY(gr_value(step, key, (uint32_t)i, &subs, &key_value));
         if (member == GREMLIN_KW_ID && (meta || after_add(step))) {
-            // The new vertex's user-supplied id (06-model.md): the store keeps it unique.
+            // The new vertex's user-supplied id (06-model.md); the store keeps it unique.
             CN_TRY(gr_name(ctx, (const uint8_t *)"@id", 3, FMT_NAME_PROPERTY, &name));
             CN_TRY(gr_id_given(step, &value));
         } else if (member != 0) {
@@ -4592,14 +4686,16 @@ static cn_status lower_property(struct step_ctx *step)
             CN_TRY(gr_name_of(ctx, key, FMT_NAME_PROPERTY, &name));
         }
         struct plan_write_item item = {.op = PLAN_WRITE_PROPERTY,
-                                       .cardinality = meta ? PLAN_PROP_META : !card && after_add(step) ? PLAN_PROP_LIST : cardinality(card),
+                                       .cardinality = meta                       ? PLAN_PROP_META
+                                                      : !card && after_add(step) ? PLAN_PROP_LIST
+                                                                                 : cardinality(card),
                                        .target_col = frame->row.cur_col,
                                        .key = PLAN_ID_ANY,
                                        .name = name,
                                        .key_expr = computed ? key_value : 0,
                                        .value = value};
         plan_ref item_ref = 0;
-        CN_TRY(gr_new(arena, &item, sizeof item, &item_ref));
+        CN_TRY(plan_arena_new(arena, &item, sizeof item, &item_ref));
         CN_TRY(plan_list_append(arena, &record.items, item_ref));
     }
     BUILDING(step);
@@ -4624,8 +4720,10 @@ static cn_status lower_drop(struct step_ctx *step)
     return gr_filter(ctx, frame, never, nullptr);
 }
 
-/* An option of mergeV() or mergeE() that may be given once: the second one is an error. seen has a bit per kind. */
-static cn_status merge_option_once(struct step_ctx *step, const struct lang_ast *option, uint16_t member, uint32_t *seen)
+/* An option of mergeV() or mergeE() that may be given only once: a second one is an error. seen has one bit per
+ * kind. */
+static cn_status merge_option_once(struct step_ctx *step, const struct lang_ast *option, uint16_t member,
+                                   uint32_t *seen)
 {
     static const char *const names[] = {"onCreate", "onMatch", "outV", "inV"};
     static const uint16_t kinds[] = {GREMLIN_KW_ONCREATE, GREMLIN_KW_ONMATCH, GREMLIN_KW_OUTV, GREMLIN_KW_INV};
@@ -4642,8 +4740,8 @@ static cn_status merge_option_once(struct step_ctx *step, const struct lang_ast 
     return CN_OK;
 }
 
-/* A map literal of a merge whose string key is in the hidden namespace ("~id" written as text, not T.id): TinkerPop
- * refuses it, as merge:props refuses one that reaches it as a token. */
+/* A map literal of a merge with a string key in the hidden namespace ("~id" written as text, not T.id): TinkerPop
+ * refuses it, just as merge:props refuses one that reaches it as a token. */
 static cn_status merge_hidden_literal(struct step_ctx *step, plan_ref value)
 {
     struct plan_arena *arena = step->ctx->arena;
@@ -4686,7 +4784,7 @@ static cn_status merge_text(struct lower_ctx *ctx, const char *text, plan_ref *o
     return gr_const(ctx, 0, &value, out);
 }
 
-/* name(column a, column b) projected as a new column of the frame. */
+/* Projects name(column a, column b) as a new column of the frame. */
 static cn_status merge_project(struct step_ctx *step, const char *name, uint32_t a, uint32_t b, plan_ref extra,
                                uint32_t *col)
 {
@@ -4703,8 +4801,8 @@ static cn_status merge_project(struct step_ctx *step, const char *name, uint32_t
     return CN_OK;
 }
 
-/* The label of the element to create, checked against the search: onCreate may not change its values, and an edge
- * names both ends, each a vertex of the graph. Evaluated only when the Merge creates. */
+/* The label of the element to create, checked against the search: onCreate may not change its values, and an edge names
+ * both ends, each a vertex of the graph. It is evaluated only when the Merge creates. */
 static cn_status merge_label(struct step_ctx *step, bool edge, uint32_t search, uint32_t create, plan_ref *out)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -4731,12 +4829,12 @@ static cn_status merge_label(struct step_ctx *step, bool edge, uint32_t search, 
 static cn_status merge_write(struct plan_arena *arena, const struct plan_write_item *write, plan_ref *list)
 {
     plan_ref ref = 0;
-    CN_TRY(gr_new(arena, write, sizeof *write, &ref));
+    CN_TRY(plan_arena_new(arena, write, sizeof *write, &ref));
     return plan_list_append(arena, list, ref);
 }
 
 /* property:hidden of the onMatch map. A constant map is projected before the Merge, so a hidden key is refused whether
- * or not the Merge matches; a traversal's map is checked only when a match writes it. */
+ * or not the Merge matches; the map of a traversal is checked only when a match writes it. */
 static cn_status merge_hidden(struct step_ctx *step, uint32_t col, bool eager, plan_ref *out)
 {
     plan_ref matched = 0;
@@ -4748,8 +4846,8 @@ static cn_status merge_hidden(struct step_ctx *step, uint32_t col, bool eager, p
     return gr_column(step->ctx->arena, step->frame->row.cur_col, out);
 }
 
-/* The search of a merge: the elements of the graph that match the search map in search_col, as elem_col, in the write
- * partition when a PartitionStrategy names one; partition_map is the entry a created element takes. */
+/* The search of a merge: the elements of the graph that match the search map in search_col, given as elem_col, in the
+ * write partition when a PartitionStrategy names one; partition_map is the entry that a created element takes. */
 static cn_status merge_search(struct step_ctx *step, bool edge, uint32_t elem_col, uint32_t search_col,
                               struct lower_subs *subs, plan_ref *out, plan_ref *partition_map)
 {
@@ -4790,8 +4888,8 @@ static cn_status merge_search(struct step_ctx *step, bool edge, uint32_t elem_co
     return gr_node(arena, PLAN_OP_FILTER, *out, sizeof filter, &filter, out);
 }
 
-/* The onMatch traversal of a merge, in the round after the Merge: it starts from the matched element, so it runs only
- * where the Merge's mark after the element says it matched, and its map is merged into the element. */
+/* The onMatch traversal of a merge, in the round after the Merge. It starts from the matched element, so it runs only
+ * where the Merge's mark after the element says that it matched, and its map is merged into the element. */
 static cn_status merge_on_match(struct step_ctx *step)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -4824,7 +4922,8 @@ static cn_status merge_on_match(struct step_ctx *step)
     const struct plan_write_item write = {
         .op = PLAN_WRITE_PROPS_MERGE, .target_col = frame->row.cur_col, .value = hidden};
     CN_TRY(merge_write(arena, &write, &record.items));
-    // Read and write per traverser, so a later traverser's onMatch reads what an earlier one wrote, as TinkerPop's.
+    // Reads and writes per traverser, so that a later traverser's onMatch reads what an earlier one wrote, as in
+    // TinkerPop.
     plan_ref inner = 0;
     uint32_t n_cols = frame->row.n_cols;
     CN_TRY(plan_node_new(arena, PLAN_OP_ARGUMENT, &inner));
@@ -4902,7 +5001,7 @@ static cn_status lower_merge(struct step_ctx *step)
         CN_TRY(gr_node(arena, PLAN_OP_VALUES, 0, sizeof one, &one, &frame->current));
         frame->row.n_cols = 0;
     }
-    // Each value is a column of the input, the first of them placing the sub-plans of all.
+    // Each value is a column of the input; the first of them places the sub-plans of all.
     uint32_t cols[M_COUNT];
     bool placed = false;
     for (uint32_t k = 0; k < M_COUNT; k++) {
@@ -4944,12 +5043,12 @@ static cn_status lower_merge(struct step_ctx *step)
     // The scan runs under an Argument of the input row, and its element takes the next column of that row.
     uint32_t elem_col = frame->row.n_cols;
     CN_TRY(merge_search(step, edge, elem_col, search_col, &subs, &match, &partition_map));
-    // The Merge's match row is the element alone: its writes read the input row, then this row.
+    // The Merge's match row is only the element: its writes read the input row, then this row.
     struct plan_project project = {0};
     CN_TRY(gr_column(arena, elem_col, &element));
     CN_TRY(plan_list_append(arena, &project.items, element));
     CN_TRY(gr_node(arena, PLAN_OP_PROJECT, match, sizeof project, &project, &match));
-    // With an onMatch traversal the Merge marks the rows it created, after the element, for the onMatch round.
+    // With an onMatch traversal, the Merge marks the rows that it created, after the element, for the onMatch round.
     struct plan_merge record = {
         .graph = ctx->graph, .created_col = frame->row.n_cols + 1, .flags = match_later ? PLAN_MERGE_MARK : 0};
     struct plan_create_item item = {.element = edge ? PLAN_ELEMENT_RELATIONSHIP : PLAN_ELEMENT_NODE,
@@ -4963,7 +5062,7 @@ static cn_status lower_merge(struct step_ctx *step)
     CN_TRY(merge_label(step, edge, search_col, create_col, &label));
     if (edge) CN_TRY(plan_list_append(arena, &item.labels, label));
     plan_ref item_ref = 0;
-    CN_TRY(gr_new(arena, &item, sizeof item, &item_ref));
+    CN_TRY(plan_arena_new(arena, &item, sizeof item, &item_ref));
     CN_TRY(plan_list_append(arena, &record.pattern, item_ref));
     if (!edge) {
         const struct plan_write_item write = {
@@ -4987,8 +5086,8 @@ static cn_status lower_merge(struct step_ctx *step)
     return CN_OK;
 }
 
-/* The parts of a call()'s parameters: a map literal's entries, with() entries, a statement parameter holding the map,
- * and the traversal giving it. The plan refs are 0 when absent. */
+/* The parts of a call()'s parameters: the entries of a map literal, the with() entries, a statement parameter that
+ * holds the map, and the traversal that gives it. The plan refs are 0 when absent. */
 struct call_params {
     plan_ref literal_keys, literal_values;
     plan_ref with_keys, with_values;
@@ -4996,7 +5095,7 @@ struct call_params {
     plan_ref traversal;
 };
 
-/* The last entry of keys/values named like wanted; 0 when none is. */
+/* The last entry of keys/values with the same name as wanted, or 0 when there is none. */
 static cn_status call_entry(struct lower_ctx *ctx, plan_ref keys, plan_ref values, plan_ref wanted, plan_ref *out)
 {
     *out = 0;
@@ -5010,9 +5109,10 @@ static cn_status call_entry(struct lower_ctx *ctx, plan_ref keys, plan_ref value
     return CN_OK;
 }
 
-/* The values that may give the argument named wanted, the first non-null one winning: the traversal's, the parameter
- * map's and the map literal's entry of that name (prop is the name as a property key, read as null when the map lacks
- * it). A with() entry gives it alone, and sets fixed. *n is the number of values in list (at most 3). */
+/* The values that may give the argument named wanted, where the first non-null one wins: the entry of that name in the
+ * traversal's map, in the parameter map and in the map literal (prop is the name as a property key, read as null when
+ * the map lacks it). A with() entry alone gives the argument, and sets fixed. *n is the number of values in list (at
+ * most 3). */
 static cn_status call_given(struct lower_ctx *ctx, const struct call_params *params, plan_ref wanted, plan_ref prop,
                             plan_ref *list, uint32_t *n, bool *fixed)
 {
@@ -5035,12 +5135,13 @@ static cn_status call_given(struct lower_ctx *ctx, const struct call_params *par
     return CN_OK;
 }
 
-/* call(name, params) and with(key, value): the procedure name of the CALL namespace, once per traverser, each of its
- * rows a traverser holding its one output, or a map of its outputs. The name is --list when none is given. The
- * parameters are a map (a literal, or a statement parameter), a traversal giving a map (after the map or alone) and
- * with() entries, which win over the traversal and the map. A procedure that names its arguments takes each by name,
- * a missing one as null; an argument named id that the call does not give is the traverser's element id, as a
- * TinkerPop service reads the traverser. A procedure that names none takes the values in the order written. */
+/* call(name, params) and with(key, value): runs the procedure name of the CALL namespace once per traverser; each of
+ * its rows is a traverser that holds its one output, or a map of its outputs. The name is --list when none is given.
+ * The parameters are a map (a literal, or a statement parameter), a traversal that gives a map (after the map or alone)
+ * and with() entries, which win over the traversal and the map. A procedure that names its arguments takes each by
+ * name, with a missing one as null; an argument named id that the call does not give is the traverser's element id, as
+ * a TinkerPop service reads the traverser. A procedure that names none takes the values in the order in which they are
+ * written. */
 static cn_status lower_call(struct step_ctx *step)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -5074,7 +5175,7 @@ static cn_status lower_call(struct step_ctx *step)
         CN_TRY(gr_value(step, arg, 0, &subs, &value));
         if (step->planning) continue;
         struct plan_expr expr;
-        CN_TRY(gr_read(arena, value, &expr, sizeof expr));
+        CN_TRY(plan_arena_read(arena, value, &expr, sizeof expr));
         if (expr.kind == PLAN_EXPR_PARAM) {
             dynamic = value;
             continue;
@@ -5085,7 +5186,7 @@ static cn_status lower_call(struct step_ctx *step)
             plan_ref entry_ref = 0, entry_value = 0;
             struct plan_expr entry;
             CN_TRY(plan_list_get(arena, expr.children, k, &entry_ref));
-            CN_TRY(gr_read(arena, entry_ref, &entry, sizeof entry));
+            CN_TRY(plan_arena_read(arena, entry_ref, &entry, sizeof entry));
             CN_TRY(plan_list_get(arena, entry.children, 0, &entry_value));
             CN_TRY(plan_list_append(arena, &literal_keys, entry.aux));
             CN_TRY(plan_list_append(arena, &literal_values, entry_value));
@@ -5118,14 +5219,14 @@ static cn_status lower_call(struct step_ctx *step)
     CN_TRY(plan_list_count(arena, literal_values, &literal_count));
     supplied += literal_count;
     struct plan_name text;
-    CN_TRY(gr_read(arena, name, &text, sizeof text));
+    CN_TRY(plan_arena_read(arena, name, &text, sizeof text));
     struct lang_name key = {.len = text.len, .u.inline_bytes = text.bytes};
     const struct func_entry *entry = nullptr;
     struct plan_procedure_call record = {.graph = ctx->graph};
-    cn_status status = ctx->binder == nullptr || ctx->binder->funcs == nullptr
-                           ? CN_ERR_NOT_FOUND
-                           : bind_func_lookup(ctx->binder, CN_LANG_OPENCYPHER, &key, (uint32_t)supplied, &entry,
-                                              &record.func);
+    cn_status status =
+        ctx->binder == nullptr || ctx->binder->funcs == nullptr
+            ? CN_ERR_NOT_FOUND
+            : bind_func_lookup(ctx->binder, CN_LANG_OPENCYPHER, &key, (uint32_t)supplied, &entry, &record.func);
     if (status == CN_ERR_NOT_FOUND)
         return gr_refuse(ctx, CN_ERR_SEMANTIC, &step->call, "%s() names no procedure with these parameters");
     CN_TRY(status);
@@ -5135,8 +5236,10 @@ static cn_status lower_call(struct step_ctx *step)
                              "%s() passes its parameters by position, not by name");
         for (uint64_t i = 0; i < supplied; i++) {
             plan_ref value = 0;
-            if (i < literal_count) CN_TRY(plan_list_get(arena, literal_values, i, &value));
-            else CN_TRY(plan_list_get(arena, with_values, i - literal_count, &value));
+            if (i < literal_count)
+                CN_TRY(plan_list_get(arena, literal_values, i, &value));
+            else
+                CN_TRY(plan_list_get(arena, with_values, i - literal_count, &value));
             CN_TRY(plan_list_append(arena, &record.args, value));
         }
     }
@@ -5161,8 +5264,10 @@ static cn_status lower_call(struct step_ctx *step)
             val_ref null_value = {.tag = FMT_TAG_NULL};
             CN_TRY(gr_const(ctx, step->call.offset, &null_value, &list[n++]));
         }
-        if (n == 1) given = list[0];
-        else CN_TRY(gr_call_expr(ctx, &step->call, "coalesce", list, n, &given));
+        if (n == 1)
+            given = list[0];
+        else
+            CN_TRY(gr_call_expr(ctx, &step->call, "coalesce", list, n, &given));
         CN_TRY(plan_list_append(arena, &record.args, given));
     }
     if (frame->current == 0) {
@@ -5232,7 +5337,8 @@ static cn_status set_filter_strategy(struct step_ctx *step, plan_ref arg)
     return CN_OK;
 }
 
-/* Under SeedStrategy, the seed and the step's stream number end a coin() or sample(local) call's arguments. */
+/* Under SeedStrategy, the seed and the step's stream number are the last arguments of a coin() or sample(local)
+ * call. */
 static cn_status seed_args(struct step_ctx *step, plan_ref *args, uint32_t *argc)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -5245,7 +5351,7 @@ static cn_status seed_args(struct step_ctx *step, plan_ref *args, uint32_t *argc
     return gr_int(ctx, ctx->seeded++, &args[(*argc)++]);
 }
 
-/* withStrategies(ReservedKeysVerificationStrategy(throwException: true)): a reserved key is an error to set. Keys
+/* withStrategies(ReservedKeysVerificationStrategy(throwException: true)): setting a reserved key is an error. The keys
  * default to id and label. */
 static cn_status reserved_key(struct step_ctx *step, plan_ref key)
 {
@@ -5321,7 +5427,7 @@ static cn_status lower_source(struct step_ctx *step)
         if (args > 1) {
             struct lower_effect effect;
             plan_ref init_arg = 0;
-            CN_TRY(gr_read(ctx->arena, frame->effects, &effect, sizeof effect));
+            CN_TRY(plan_arena_read(ctx->arena, frame->effects, &effect, sizeof effect));
             CN_TRY(arg_of(step, 1, &init_arg));
             CN_TRY(gr_value(step, init_arg, 0, nullptr, &effect.init));
             if (args > 2) {
@@ -5329,7 +5435,7 @@ static cn_status lower_source(struct step_ctx *step)
                 CN_TRY(arg_of(step, 2, &reducer_arg));
                 CN_TRY(gr_value(step, reducer_arg, 0, nullptr, &effect.reducer));
             }
-            CN_TRY(gr_write(ctx->arena, frame->effects, &effect, sizeof effect));
+            CN_TRY(plan_arena_write(ctx->arena, frame->effects, &effect, sizeof effect));
         }
         return CN_OK;
     }
@@ -5382,7 +5488,7 @@ static bool needs_computer(uint16_t keyword)
            keyword == GREMLIN_KW_PEERPRESSURE || keyword == GREMLIN_KW_SHORTESTPATH;
 }
 
-/* Value-function steps: the registry name is the step's own, with ":local" for Scope.local. */
+/* Value-function steps: the registry name is the step's own name, with ":local" for Scope.local. */
 static bool is_function_step(uint16_t keyword)
 {
     switch (keyword) {
@@ -5451,10 +5557,13 @@ static cn_status lower_as(struct step_ctx *step)
         plan_ref arg = 0, name = 0;
         CN_TRY(arg_of(step, i, &arg));
         CN_TRY(gr_name_of(step->ctx, arg, 0, &name));
-        struct lower_tag tag = {.below = frame->row.tags, .name = name, .col = frame->row.cur_col,
-                                .kind = frame->row.cur_kind, .position = position};
+        struct lower_tag tag = {.below = frame->row.tags,
+                                .name = name,
+                                .col = frame->row.cur_col,
+                                .kind = frame->row.cur_kind,
+                                .position = position};
         if (position) CN_TRY(gr_value(step, arg, 0, nullptr, &tag.label));
-        CN_TRY(gr_new(step->ctx->arena, &tag, sizeof tag, &frame->row.tags));
+        CN_TRY(plan_arena_new(step->ctx->arena, &tag, sizeof tag, &frame->row.tags));
     }
     return CN_OK;
 }
@@ -5469,7 +5578,7 @@ static cn_status lower_constant(struct step_ctx *step)
     return gr_project(step->ctx, step->frame, value, &subs, CUR_VALUE);
 }
 
-/* by(unfold()): the by() operand is the unfold step alone, applied to each value of the map. */
+/* by(unfold()): the by() operand is only the unfold step, applied to each value of the map. */
 static bool is_bare_unfold(struct plan_arena *arena, const struct lang_ast *by_mod)
 {
     uint64_t args = 0;
@@ -5534,10 +5643,14 @@ static cn_status lower_value_map(struct step_ctx *step)
         plan_ref value = 0;
         CN_TRY(gr_arg(ctx->arena, &with, 1, &value));
         CN_TRY(gr_enum(ctx->arena, value, GREMLIN_ENUM_WITH_VALUE, &member));
-        if (member == GREMLIN_KW_IDS) tokens |= 1;
-        else if (member == GREMLIN_KW_LABELS) tokens |= 2;
-        else if (member == GREMLIN_KW_TOKENS) tokens |= 3;
-        else return gr_unsupported(ctx, &with);
+        if (member == GREMLIN_KW_IDS)
+            tokens |= 1;
+        else if (member == GREMLIN_KW_LABELS)
+            tokens |= 2;
+        else if (member == GREMLIN_KW_TOKENS)
+            tokens |= 3;
+        else
+            return gr_unsupported(ctx, &with);
     }
     uint32_t bys = 0;
     CN_TRY(count_modulators(step, GREMLIN_KW_BY, &bys));
@@ -5571,7 +5684,7 @@ static cn_status lower_unfold(struct step_ctx *step)
     CN_TRY(gr_cur(step->ctx, step->frame, &cur));
     CN_TRY(call1(step, "path:elements", cur, &cur));
     CN_TRY(call1(step, "unfold", cur, &list));
-    step->frame->row.unfold_source = step->frame->row.cur_col + 1;
+    step->frame->row.unfold_source = listed_col(&step->frame->row);
     CN_TRY(gr_unwind(step->ctx, step->frame, list, nullptr));
     step->frame->row.unfold_result = step->frame->row.cur_col + 1;
     return CN_OK;
@@ -5583,7 +5696,8 @@ static cn_status lower_simple(struct step_ctx *step, uint16_t oper, const void *
     return gr_node(step->ctx->arena, oper, step->frame->current, bytes, record, &step->frame->current);
 }
 
-/* The path, or with from() and to() its part from the step one labels to the step the other labels, both included. */
+/* The path or, with from() and to(), its part from the step that one labels to the step that the other labels, both
+ * included. */
 static cn_status path_segment(struct step_ctx *step, plan_ref *out)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -5602,7 +5716,7 @@ static cn_status path_segment(struct step_ctx *step, plan_ref *out)
         CN_TRY(gr_name_of(ctx, label, 0, &name));
         for (plan_ref item = row->tags; item != 0;) {
             struct lower_tag tag;
-            CN_TRY(gr_read(arena, item, &tag, sizeof tag));
+            CN_TRY(plan_arena_read(arena, item, &tag, sizeof tag));
             if (tag.position && gr_name_equal(ctx, tag.name, name)) {
                 CN_TRY(gr_column(arena, tag.position - 1, &bounds[k + 1]));
                 break;
@@ -5870,7 +5984,7 @@ cn_status gr_step(struct step_ctx *step)
     return lower_navigation(step);
 }
 
-/* The terminal method: next() and next(n) limit the rows, hasNext() tests for one, toSet() drops duplicates. */
+/* The terminal method: next() and next(n) limit the rows, hasNext() tests for one, and toSet() drops duplicates. */
 cn_status gr_terminal(struct lower_ctx *ctx, struct lower_frame *frame, const struct lang_ast *call)
 {
     struct plan_arena *arena = ctx->arena;

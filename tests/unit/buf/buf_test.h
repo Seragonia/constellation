@@ -6,9 +6,6 @@
 #include "buf_internal.h"
 #include "cn_test.h"
 
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-
 enum : uint32_t { BUF_TEST_SEED = 0x5EED5EED, BUF_TEST_TASKS_MAX = 32, BUF_TEST_FILL_AT = 64 };
 
 struct buf_test {
@@ -19,12 +16,12 @@ struct buf_test {
 };
 
 struct buf_test_file {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     os_file *file;
     uint8_t slot;
 };
 
-/* The scheduler's tables and worker scratch, and buf's pool and slot-table slabs, frame-table directory and the
+/* The scheduler's tables and worker scratch, then buf's pool and slot-table slabs, its frame-table directory and the
  * rounding of its two tables. */
 static inline uint64_t buf_test_fixed_bytes(uint32_t, uint32_t n_workers, uint32_t, void *)
 {
@@ -71,7 +68,7 @@ static enum sch_turn_result buf_test_turn(void *state, struct sch_wait_desc *, c
     return SCH_DONE;
 }
 
-/* Runs body as n_tasks worker tasks, given their index, and returns once all ended; false if any failed. */
+/* Runs body as n_tasks worker tasks, each given its index, and returns once all have ended. false if any failed. */
 static inline bool buf_test_run(struct buf_test *test, uint32_t n_tasks, buf_test_body *body, void *arg)
 {
     struct buf_test_call calls[BUF_TEST_TASKS_MAX];
@@ -96,12 +93,12 @@ static inline bool buf_test_file_open(struct buf_test *test, struct buf_test_fil
 {
     *file = (struct buf_test_file){0};
 #ifdef BUF_TEST_SIM
-    snprintf(file->path, MAX_PATH, "C:\\%s.db", name);
+    snprintf(file->path, CN_TEST_PATH, "C:\\%s.db", name);
 #else
-    char cwd[MAX_PATH];
-    GetCurrentDirectoryA(MAX_PATH, cwd);
-    snprintf(file->path, MAX_PATH, "%s\\buf_%s_%lu.db", cwd, name, GetCurrentProcessId());
-    DeleteFileA(file->path);
+    char cwd[CN_TEST_PATH];
+    cn_test_cwd(cwd, sizeof cwd);
+    snprintf(file->path, CN_TEST_PATH, "%s/buf_%s_%lu.db", cwd, name, cn_test_pid());
+    cn_test_remove(file->path);
 #endif
     return os_file_open(file->path, OS_READ | OS_WRITE | OS_CREATE_NEW | OS_DIRECT, &file->file, nullptr) == CN_OK &&
            buf_file_attach(test->pool, file->file, temp, seed, &file->slot) == CN_OK;
@@ -113,7 +110,7 @@ static inline void buf_test_file_close(struct buf_test_file *file)
     if (file->file != nullptr) os_file_close(file->file);
     file->file = nullptr;
 #ifndef BUF_TEST_SIM
-    DeleteFileA(file->path);
+    cn_test_remove(file->path);
 #endif
 }
 
@@ -179,7 +176,7 @@ static inline cn_status buf_test_new(struct buf_test *test, const struct buf_tes
     return CN_OK;
 }
 
-/* The page's frame, or nullptr; the caller knows nothing else changes it meanwhile. */
+/* The page's frame, or nullptr. The caller knows that nothing else changes it meanwhile. */
 static inline buf_frame *buf_test_lookup(buf_pool *pool, uint8_t file, uint64_t page_id)
 {
     uint32_t bucket = buf_bucket(pool, file, page_id);
@@ -189,12 +186,13 @@ static inline buf_frame *buf_test_lookup(buf_pool *pool, uint8_t file, uint64_t 
     return frame;
 }
 
-/* Whether eviction takes the page's frame now; an evicted frame goes back to the free list. */
+/* Whether eviction takes the page's frame now. An evicted frame goes back to the free list. */
 static inline bool buf_test_evicts(buf_pool *pool, uint8_t file, uint64_t page_id)
 {
     buf_frame *frame = buf_test_lookup(pool, file, page_id);
     uint32_t bucket = 0;
-    if (frame == nullptr || !buf_grab(pool, frame, &bucket) || !buf_evict_grabbed(pool, bucket, frame)) return false;
+    if (frame == nullptr || !buf_grab(pool, frame, &bucket) || !buf_evict_grabbed(pool, bucket, frame, false))
+        return false;
     buf_frame_free(pool, frame);
     return true;
 }
@@ -206,42 +204,26 @@ static inline struct buf_stats buf_test_stats(struct buf_test *test)
     return stats;
 }
 
-/* Runs this binary on test id alone with CN_BUF_CHILD=mode; returns its exit code, nonzero when it trapped. */
+/* Runs this binary on test id alone with CN_BUF_CHILD=mode. Returns its exit code, which is nonzero when it trapped. */
 static inline uint32_t buf_test_child(const char *id, const char *mode)
 {
-    char exe[MAX_PATH], line[MAX_PATH + 64];
-    GetModuleFileNameA(nullptr, exe, MAX_PATH);
-    snprintf(line, sizeof(line), "\"%s\" %s", exe, id);
-    SetEnvironmentVariableA("CN_BUF_CHILD", mode);
-    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX); // a trapping child opens no dialog
-    STARTUPINFOA startup = {.cb = sizeof(startup)};
-    PROCESS_INFORMATION child = {0};
-    DWORD code = UINT32_MAX;
-    if (CreateProcessA(exe, line, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child)) {
-        WaitForSingleObject(child.hProcess, INFINITE);
-        GetExitCodeProcess(child.hProcess, &code);
+    cn_test_set_env("CN_BUF_CHILD", mode);
+    uint32_t code = UINT32_MAX;
+    unsigned long pid = 0;
+    if (cn_test_child_wait(id, UINT32_MAX, &code, &pid)) {
         // The child traps before closing its files; remove them by its pid.
-        char pattern[MAX_PATH];
-        snprintf(pattern, sizeof(pattern), "buf_*_%lu.db", child.dwProcessId);
-        WIN32_FIND_DATAA found;
-        HANDLE find = FindFirstFileA(pattern, &found);
-        for (bool more = find != INVALID_HANDLE_VALUE; more; more = FindNextFileA(find, &found)) {
-            DeleteFileA(found.cFileName);
-        }
-        if (find != INVALID_HANDLE_VALUE) FindClose(find);
-        CloseHandle(child.hProcess);
-        CloseHandle(child.hThread);
+        char suffix[32];
+        snprintf(suffix, sizeof suffix, "_%lu.db", pid);
+        cn_test_remove_matching(".", "buf_", suffix);
     }
-    SetEnvironmentVariableA("CN_BUF_CHILD", nullptr);
+    cn_test_set_env("CN_BUF_CHILD", nullptr);
     return code;
 }
 
 /* The child mode of this process, or "" in a normal run. */
 static inline const char *buf_test_mode(void)
 {
-    static char mode[32];
-    if (GetEnvironmentVariableA("CN_BUF_CHILD", mode, sizeof(mode)) == 0) mode[0] = 0;
-    return mode;
+    return cn_test_env("CN_BUF_CHILD");
 }
 
 #endif

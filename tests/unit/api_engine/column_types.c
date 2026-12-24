@@ -1,7 +1,7 @@
 /* cn_result_column's declared type: the plan's type of the column, or CN_TYPE_ANY. */
 #include "engine_test.h"
 
-/* The declared type of each column of the statement's result, and the sum of its first column's integers. */
+/* The declared type of each column of the statement's result, and the sum of the integers in its first column. */
 static bool column_types(cn_conn conn, const char *text, uint32_t n, const uint32_t *want, int64_t want_sum)
 {
     cn_stmt stmt;
@@ -48,10 +48,11 @@ static bool column_types(cn_conn conn, const char *text, uint32_t n, const uint3
     return cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK && ok;
 }
 
-/* Items of one type give that type, null aside; mixed items, an unknown parameter and a computed list give any. */
+/* Items of one type give that type, leaving null aside. Mixed items, an unknown parameter and a computed list give
+ * any. */
 CN_TEST(u_api_engine_column_types)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     scratch_path(path, sizeof path, "column_types");
@@ -68,5 +69,5 @@ CN_TEST(u_api_engine_column_types)
     CN_CHECK(column_types(conn, "UNWIND range(1, 2) AS i UNWIND range(1, i) AS j RETURN j, i", 2,
                           (uint32_t[]){CN_TYPE_INT64, CN_TYPE_INT64}, 4));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }

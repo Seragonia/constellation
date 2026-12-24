@@ -1,4 +1,4 @@
-/* Threads with committed stacks, address parking and ranked mutexes. */
+/* Threads with committed stacks, address parking, and ranked mutexes. */
 #include "os_internal.h"
 
 enum { OS_PAGE = 4096 };
@@ -11,7 +11,6 @@ struct os_mutex_state {
 // os_mutex is a byte array, so the lock sits at the first 8-aligned byte inside it.
 static_assert(sizeof(struct os_mutex_state) + 7 <= sizeof(os_mutex));
 
-// cppcheck-suppress constParameterCallback ; the lock is written through the result
 static struct os_mutex_state *os_mutex_state(os_mutex *mutex)
 {
     return (struct os_mutex_state *)(mutex->bytes + ((8 - (uintptr_t)mutex->bytes % 8) % 8));
@@ -20,8 +19,8 @@ static struct os_mutex_state *os_mutex_state(os_mutex *mutex)
 static DWORD WINAPI os_thread_main(void *param)
 {
     struct os_thread_slot *slot = param;
-    // Commit the whole reservation below this frame now, so a short commit fails the start instead of a later
-    // stack growth; the lowest page stays reserved so an overflow faults inside the reservation.
+    // Commits the whole reservation below this frame now, so that a short commit fails the start instead of a later
+    // stack growth. The lowest page stays reserved, so an overflow faults inside the reservation.
     MEMORY_BASIC_INFORMATION stack = {0};
     os_count(OS_CALL_OTHER);
     cn_status committed = CN_ERR_OS_COMMIT;
@@ -29,8 +28,9 @@ static DWORD WINAPI os_thread_main(void *param)
         const uint8_t *frame_page = (uint8_t *)&stack - (uintptr_t)&stack % OS_PAGE;
         uint8_t *bottom = (uint8_t *)stack.AllocationBase + OS_PAGE;
         committed = os_mem_commit(bottom, (uint64_t)(frame_page - bottom));
-        // The commit also clears the guard page, whose faults are what move the TEB stack limit down; left at the first
-        // pages, the limit makes an exception raised deeper in the stack, such as an ASan shadow fault, corrupt it.
+        // The commit also clears the guard page, whose faults are what move the TEB stack limit down. If the limit
+        // stayed at the first pages, an exception raised deeper in the stack, such as an ASan shadow fault, would
+        // corrupt the stack.
         if (committed == CN_OK) ((NT_TIB *)NtCurrentTeb())->StackLimit = bottom;
     }
     if (committed != CN_OK) {
@@ -84,8 +84,8 @@ void os_thread_join(uint32_t index)
     slot->handle = nullptr;
 }
 
-// WaitOnAddress compares the word after registering the waiter, so a wake between the caller's check and the
-// wait is never lost.
+// WaitOnAddress compares the word after registering the waiter, so a wake between the caller's check and the wait is
+// never lost.
 uint32_t os_thread_slot(void)
 {
     return os_tls.counters == nullptr ? OS_THREAD_HOST : os_tls.slot;
@@ -111,12 +111,6 @@ void os_park_latch(_Atomic uint32_t *addr, uint32_t expected)
     os_park_any(addr, expected, INFINITE);
 }
 
-void os_unpark_one(_Atomic uint32_t *addr)
-{
-    os_count(OS_CALL_WAKE);
-    WakeByAddressSingle((void *)addr);
-}
-
 void os_unpark_all(_Atomic uint32_t *addr)
 {
     os_count(OS_CALL_WAKE);
@@ -136,7 +130,7 @@ void os_mutex_lock(os_mutex *mutex)
 {
     struct os_mutex_state *state = os_mutex_state(mutex);
     CN_ASSERT(state->rank >= 1);
-    // Ranks only increase: holding this rank or a higher one is a wrong order or a recursive acquire.
+    // Ranks only increase, so holding this rank or a higher one is a wrong order or a recursive acquire.
     CN_ASSERT(((os_tls.held_ranks | os_tls.held_latches) >> state->rank) == 0);
     if (!TryAcquireSRWLockExclusive(&state->lock)) {
         uint64_t start = os_now_monotonic_ns();

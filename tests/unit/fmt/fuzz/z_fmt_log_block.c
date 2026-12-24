@@ -1,5 +1,5 @@
-/* libFuzzer: log block check after resealing, then every record of the payload; a header and each record that decode
- * must encode back to their bytes. */
+/* libFuzzer: the log block check after resealing, then every record of the payload. A header and each record that
+ * decode must encode back to their bytes. */
 #include "fmt.h"
 
 // NOLINTNEXTLINE(readability-identifier-naming,misc-use-internal-linkage): libFuzzer names its entry point

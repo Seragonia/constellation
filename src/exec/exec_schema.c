@@ -4,8 +4,8 @@
 #include "exec_internal.h"
 #include "sort.h"
 
-/* CREATE and DROP of indexes and constraints (07-mvcc.md, "Index and constraint builds"); full-text and vector
- * builds run through their kind's exec_index_kind. */
+/* CREATE and DROP of indexes and constraints (07-mvcc.md, "Index and constraint builds"); full-text and vector builds
+ * run through the exec_index_kind of their kind. */
 
 enum : uint32_t { KEY_CATALOG = 11, KEY_HEAD = 18, VALUE_BUF = FMT_INLINE_VALUE_MAX + 64 };
 enum : uint8_t {
@@ -49,12 +49,7 @@ struct exec_schema {
     uint8_t spec[sizeof (struct cat_entry){0}.body];
     alignas(8) uint8_t search[EXEC_INDEX_BUILD_BYTES];
 };
-static_assert(sizeof(struct exec_schema) <= MEM_SLAB_BYTES);
-
-size_t exec_schema_bytes(void)
-{
-    return sizeof(struct exec_schema);
-}
+static_assert(sizeof(struct exec_schema) <= EXEC_SCHEMA_BYTES);
 
 static const struct exec_index_kind *index_kinds[CAT_INDEX_VEC + 1];
 
@@ -73,14 +68,14 @@ static void catalog_key(uint8_t key[KEY_CATALOG], uint8_t kind, uint64_t id)
     key[0] = FMT_KS_CATALOG >> 8;
     key[1] = FMT_KS_CATALOG & 0xFF;
     key[2] = kind;
-    for (uint32_t i = 0; i < 8; i++) key[3 + i] = (uint8_t)(id >> (56 - 8 * i));
+    base_put_be64(key + 3, id);
 }
 
 static cn_status named_error(struct exec_ctx *ctx, cn_status code, uint32_t detail, const char *message,
                              const val_ref *name)
 {
     base_error_set(ctx->run.error, code, detail, message);
-    // The diagnostic carries a name held inline; one stored as a large value is named by the statement.
+    // The diagnostic carries a name that is held inline; a name stored as a large value is identified by the statement.
     if (name->tag == FMT_TAG_STRING)
         base_error_set_diag(ctx->run.error, CN_DIAG_OTHER, (cn_slice){name->u.s.ptr, name->u.s.len});
     return code;
@@ -97,8 +92,8 @@ static bool entry_exists(struct exec_ctx *ctx, uint8_t kind, uint64_t id, cn_sta
     return false;
 }
 
-/* The name's catalog id, and whether an object of a kind in kinds (a bit per CAT_ kind) holds it now; st->cat is
- * then that kind. */
+/* Finds the catalog id of the name and whether an object of a kind in kinds (one bit per CAT_ kind) holds it now;
+ * st->cat is then set to that kind. */
 static cn_status name_taken(struct exec_ctx *ctx, struct exec_schema *st, const val_ref *name, uint32_t kinds_in,
                             bool *taken)
 {
@@ -138,24 +133,18 @@ static cn_status drop_step(struct exec_ctx *ctx, struct exec_schema *st, const v
     }
     uint8_t key[KEY_CATALOG];
     catalog_key(key, st->cat, st->id);
-    // shortcut: the dropped object's KS_KEY or KS_FT_* trees stay until a purge of unreferenced indexes exists.
     return store_del(ctx->txn, &st->ws, ctx->wait, (cn_slice){key, sizeof key});
 }
 
-/* A new version of the graph's catalog entry, same body: every writer of the graph checks that entry, so one that
- * overlaps the build conflicts and its retry sees the new object. */
+/* Writes a new version of the graph's catalog entry with the same body. Every writer of the graph checks that entry, so
+ * one that overlaps the build conflicts, and its retry sees the new object. */
 static cn_status graph_touch(struct exec_ctx *ctx, struct exec_schema *st)
 {
     uint32_t len = 0;
     bool is_lob = false;
     CN_TRY(store_catalog_read(ctx->txn, CAT_GRAPH, st->catalog_id, st->value, sizeof st->value, &len, &is_lob));
-    val_ref body = {.tag = FMT_TAG_LOB_REF};
-    if (is_lob) {
-        CN_TRY(store_row_lob(ctx->txn, (cn_slice){st->value, len}, (lob_loc *)(void *)body.u.raw));
-    } else {
-        base_cursor cur = {st->value, st->value + len};
-        if (!val_decode(&cur, &body) || cur.p != cur.end) return CN_ERR_CORRUPT_PAGE;
-    }
+    val_ref body;
+    CN_TRY(store_row_value(ctx->txn, (cn_slice){st->value, len}, is_lob, &body));
     uint8_t key[KEY_CATALOG];
     catalog_key(key, CAT_GRAPH, st->catalog_id);
     return store_put(ctx->txn, &st->ws, ctx->wait, (cn_slice){key, sizeof key}, &body);
@@ -166,8 +155,7 @@ static struct store_owner owner_at(const struct exec_schema *st, const uint8_t *
     struct store_owner owner = {.kind = st->element == CAT_ELEM_REL ? FMT_TAG_RELATIONSHIP : FMT_TAG_NODE,
                                 .graph = st->graph};
     uint64_t cols[4] = {0};
-    for (uint32_t c = 0; c < (st->element == CAT_ELEM_REL ? 4u : 1u); c++)
-        for (uint32_t i = 0; i < 8; i++) cols[c] = cols[c] << 8 | tail[8 * c + i];
+    for (uint32_t c = 0; c < (st->element == CAT_ELEM_REL ? 4u : 1u); c++) cols[c] = base_be64(tail + 8 * (size_t)c);
     owner.node = cols[0];
     owner.type = cols[1];
     owner.dst = cols[2];
@@ -188,7 +176,7 @@ static void owner_text(const struct store_owner *owner, char *out, size_t cap)
         snprintf(out, cap, "node %llu", (unsigned long long)owner->node);
 }
 
-/* One element of the scan: its entry, when it holds every property, goes to the sorter. */
+/* One element of the scan: if it holds every property, its entry goes to the sorter. */
 static cn_status scan_owner(struct exec_ctx *ctx, struct exec_schema *st, const struct store_owner *owner,
                             const val_ref *numeric)
 {
@@ -202,8 +190,8 @@ static cn_status scan_owner(struct exec_ctx *ctx, struct exec_schema *st, const 
     }
     if (numeric) {
         uint32_t high_len;
-        CN_TRY(store_index_range(ctx->txn, st->graph, st->key_index, numeric, 1, st->entry, &st->entry_len,
-                                 st->row, &high_len));
+        CN_TRY(store_index_range(ctx->txn, st->graph, st->key_index, numeric, 1, st->entry, &st->entry_len, st->row,
+                                 &high_len));
         base_wcursor tail = {st->entry + st->entry_len, st->entry + sizeof st->entry};
         if (!base_wr_u64be(&tail, owner->node)) return CN_ERR_INTERNAL;
         st->entry_len += 8;
@@ -212,8 +200,7 @@ static cn_status scan_owner(struct exec_ctx *ctx, struct exec_schema *st, const 
         CN_TRY(store_key_entry(ctx->txn, st->key_index, st->props, st->n_props, owner, st->entry, &st->entry_len,
                                &present, &cut));
     }
-    if (!present)
-        return st->cat == CAT_CONSTRAINT && st->kind == CAT_CONSTRAINT_NODE_KEY ? CN_ERR_CONSTRAINT : CN_OK;
+    if (!present) return st->cat == CAT_CONSTRAINT && st->kind == CAT_CONSTRAINT_NODE_KEY ? CN_ERR_CONSTRAINT : CN_OK;
     st->n_cut += cut;
     for (;;) {
         bool stored = false;
@@ -223,7 +210,8 @@ static cn_status scan_owner(struct exec_ctx *ctx, struct exec_schema *st, const 
     }
 }
 
-/* Every element of the label (nodes) or type (relationships): KS_LABEL's range of the label, or KS_OUT filtered. */
+/* Every element of the label (nodes) or type (relationships), read from the label's KS_LABEL range or from KS_OUT with
+ * a filter. */
 static cn_status scan(struct exec_ctx *ctx, struct exec_schema *st)
 {
     const struct sort_spec spec = {
@@ -267,7 +255,7 @@ static cn_status scan(struct exec_ctx *ctx, struct exec_schema *st)
     return status == CN_EOF ? CN_OK : status;
 }
 
-/* Adjacent sorted entries with one value component hold equal tuples unless a cut hides a difference. */
+/* Adjacent sorted entries with the same value component hold equal tuples, unless truncation hides a difference. */
 static cn_status unique_check(struct exec_ctx *ctx, struct exec_schema *st, const val_ref *name)
 {
     const uint32_t tail = owner_bytes(st);
@@ -286,7 +274,7 @@ static cn_status unique_check(struct exec_ctx *ctx, struct exec_schema *st, cons
     return named_error(ctx, CN_ERR_CONSTRAINT, EXEC_DETAIL_UNIQUE, text, name);
 }
 
-/* The sorted entries into the KS_KEY tree; a CN_WAIT keeps the row for the next call. */
+/* Loads the sorted entries into the KS_KEY tree; a CN_WAIT keeps the row for the next call. */
 static cn_status build(struct exec_ctx *ctx, struct exec_schema *st, const val_ref *name)
 {
     static const uint8_t null_value = FMT_TAG_NULL;
@@ -314,7 +302,7 @@ static cn_status build(struct exec_ctx *ctx, struct exec_schema *st, const val_r
     }
 }
 
-/* The KS_CATALOG value: the state byte, then the descriptor's body. */
+/* KS_CATALOG: state byte then descriptor body. */
 static cn_status descriptor_value(const struct exec_schema *st, uint8_t body[1 + sizeof st->desc.body], uint32_t *len)
 {
     base_wcursor out = {body, body + 1 + sizeof st->desc.body};
@@ -345,7 +333,7 @@ static void search_close(struct exec_schema *st)
     st->searching = false;
 }
 
-/* A full-text or vector index's build over the existing elements, from the descriptor it will commit. */
+/* Builds a full-text or vector index over the existing elements, from the descriptor that it will commit. */
 static cn_status search_build(struct exec_ctx *ctx, struct exec_schema *st)
 {
     const struct exec_index_kind *kind = index_kinds[st->kind];
@@ -356,6 +344,8 @@ static cn_status search_build(struct exec_ctx *ctx, struct exec_schema *st)
         st->desc = (struct cat_entry){.id = st->id, .kind = st->cat, .len = (uint16_t)(len - 1)};
         memcpy(st->desc.body, body + 1, len - 1);
         CN_TRY(store_cat_index_decode(&st->desc, &st->index));
+        // Its trees and streams beside a sorter can take a statement's whole smallest grant.
+        mem_grant_fill(ctx->run.runtime, ctx->run.account, MEM_STATEMENT_MIN_SLABS + MEM_PARKED_FLOOR_SLABS);
         CN_TRY(kind->build_open(st->search, ctx, &st->index));
         st->searching = true;
     }
@@ -371,7 +361,7 @@ static cn_status search_build(struct exec_ctx *ctx, struct exec_schema *st)
     return CN_OK;
 }
 
-/* A full-text or vector index's spec bytes from its OPTIONS, within the descriptor's room. */
+/* Makes the spec bytes of a full-text or vector index from its OPTIONS, within the room of the descriptor. */
 static cn_status search_spec(struct exec_ctx *ctx, struct exec_schema *st, const val_ref *options)
 {
     const uint32_t head = 8 * 3 + 4 + 8 * st->n_props + 2;
@@ -380,16 +370,16 @@ static cn_status search_spec(struct exec_ctx *ctx, struct exec_schema *st, const
 
 static void stat_key(uint8_t *key, uint64_t graph, uint64_t index)
 {
-    uint32_t n = 0;
-    key[n++] = FMT_KS_STATDELTA >> 8;
-    key[n++] = FMT_KS_STATDELTA & 0xFF;
-    for (uint32_t i = 0; i < 8; i++) key[n++] = (uint8_t)(graph >> (56 - 8 * i));
-    key[n++] = STAT_INDEX_KEYS;
-    for (uint32_t i = 0; i < 8; i++) key[n++] = (uint8_t)(index >> (56 - 8 * i));
-    memset(key + n, 0, 16);
+    key[0] = FMT_KS_STATDELTA >> 8;
+    key[1] = FMT_KS_STATDELTA & 0xFF;
+    base_put_be64(key + 2, graph);
+    key[10] = STAT_INDEX_KEYS;
+    base_put_be64(key + 11, index);
+    memset(key + 19, 0, 16);
 }
 
-/* args: [name, label, kind, element, if_not_exists, prop...], then the options for a full-text or vector index. */
+/* args: [name, label, kind, element, if_not_exists, prop...], followed by the options for a full-text or vector
+ * index. */
 static cn_status create_step(struct exec_ctx *ctx, struct exec_schema *st, const val_ref *args, uint32_t n_args)
 {
     for (;;) {
@@ -441,7 +431,8 @@ static cn_status create_step(struct exec_ctx *ctx, struct exec_schema *st, const
         case ST_SETTLE: status = txn_build_settle(ctx->txn, &st->mark, ctx->wait); break;
         case ST_KEY_INDEX:
             if (st->cat == CAT_CONSTRAINT && st->kind == CAT_CONSTRAINT_NOT_NULL) break;
-            // Full-text and approximate vector indexes key their trees by this id, new for each creation.
+            // The trees of full-text and approximate vector indexes are keyed by this id, which is new for each
+            // creation.
             status = txn_seq_take(ctx->txn, FMT_SEQ_CATALOG, 0, 1, ctx->wait, &st->key_index);
             break;
         case ST_SEARCH:
@@ -466,7 +457,7 @@ static cn_status create_step(struct exec_ctx *ctx, struct exec_schema *st, const
             break;
         case ST_BUILD: status = build(ctx, st, &args[0]); break;
         case ST_END:
-            // No rows: no tree to publish; the first write makes the keyspace's entries.
+            // With no rows there is no tree to publish; the first write makes the entries of the keyspace.
             if (st->prev_len == 0) {
                 status = store_tree_build_abort(&st->build, ctx->wait);
                 if (status == CN_OK) st->building = false;
@@ -515,7 +506,7 @@ cn_status exec_schema_step(struct exec_ctx *ctx, struct exec_schema *st, uint16_
 
 void exec_schema_reset(struct exec_schema *st)
 {
-    // A cancelled build that meets a pending freeze leaves its staged pages to the reclaim after the next open.
+    // A build which was cancelled when there was a pending freeze leaves its staged pages to the rollback.
     struct sch_wait_desc wait = {0};
     if (st->building) (void)store_tree_build_abort(&st->build, &wait);
     if (st->sorting) sort_close(&st->sorter);

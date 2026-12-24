@@ -87,13 +87,11 @@ static inline struct lang_scan_table lang_test_table(uint32_t flags, uint8_t ide
 }
 
 static const struct lang_op lang_test_op_list[] = {
-    {K_OR, 2, 1, 0, 1, {0}, 0},          {K_XOR, 2, 2, 0, 1, {0}, 0},         {K_AND, 2, 3, 0, 1, {0}, 0},
-    {K_NOT, 1, 4, 0, 0, {0}, 0},         {T_EQ, 2, 5, 0, 1, {0}, 0},          {T_NE, 2, 5, 0, 1, {0}, 0},
-    {T_LT, 2, 5, 0, 1, {0}, 0},          {T_LE, 2, 5, 0, 1, {0}, 0},          {T_GT, 2, 5, 0, 1, {0}, 0},
-    {T_GE, 2, 5, 0, 1, {0}, 0},          {K_STARTS_WITH, 2, 6, 0, 0, {0}, 0}, {K_IS_NULL, 3, 6, 0, 0, {0}, 0},
-    {K_IS_NOT_NULL, 3, 6, 0, 0, {0}, 0}, {T_PLUS, 2, 7, 0, 0, {0}, 0},        {T_MINUS, 2, 7, 0, 0, {0}, 0},
-    {T_STAR, 2, 8, 0, 0, {0}, 0},        {T_SLASH, 2, 8, 0, 0, {0}, 0},       {T_CARET, 2, 9, 1, 0, {0}, 0},
-    {T_MINUS, 1, 10, 0, 0, {0}, 0},      {T_PLUS, 1, 10, 0, 0, {0}, 0},
+    {K_OR, 2, 1, 1, {0}},          {K_XOR, 2, 2, 1, {0}},   {K_AND, 2, 3, 1, {0}},         {K_NOT, 1, 4, 0, {0}},
+    {T_EQ, 2, 5, 1, {0}},          {T_NE, 2, 5, 1, {0}},    {T_LT, 2, 5, 1, {0}},          {T_LE, 2, 5, 1, {0}},
+    {T_GT, 2, 5, 1, {0}},          {T_GE, 2, 5, 1, {0}},    {K_STARTS_WITH, 2, 6, 0, {0}}, {K_IS_NULL, 3, 6, 0, {0}},
+    {K_IS_NOT_NULL, 3, 6, 0, {0}}, {T_PLUS, 2, 7, 0, {0}},  {T_MINUS, 2, 7, 0, {0}},       {T_STAR, 2, 8, 0, {0}},
+    {T_SLASH, 2, 8, 0, {0}},       {T_CARET, 2, 9, 0, {0}}, {T_MINUS, 1, 10, 0, {0}},      {T_PLUS, 1, 10, 0, {0}},
 };
 static const struct lang_optable lang_test_ops = {lang_test_op_list,
                                                   sizeof lang_test_op_list / sizeof lang_test_op_list[0], 0};
@@ -123,7 +121,7 @@ static inline const char *lang_test_op_text(uint16_t token)
     }
 }
 
-/* A text whose byte at off is gen(off, arg); generated so tests need no large buffers. */
+/* A text whose byte at off is gen(off, arg), generated so that tests need no large buffers. */
 struct lang_test_gen {
     uint8_t (*gen)(uint64_t off, uint64_t arg);
     uint64_t arg;
@@ -169,8 +167,8 @@ struct lang_test_frame {
     struct lang_ast ast;
 };
 
-/* The scanner, parser and texts live here, not on the stack: a scanner holds its 4 KB window. Tests keep a static
- * lang_test. */
+/* The scanner, parser and texts live here and not on the stack, because a scanner holds its 4 KB window. Tests keep a
+ * static lang_test. */
 struct lang_test {
     struct tmp_test base;
     struct plan_arena arena;
@@ -193,7 +191,7 @@ static inline void lang_test_close_body(void *arg, uint32_t, int *)
     plan_arena_close(&((struct lang_test *)arg)->arena);
 }
 
-/* Closes the arena on a worker and stops; false when an extent is still in use. */
+/* Closes the arena on a worker and stops. False when an extent is still in use. */
 static inline bool lang_test_stop(struct lang_test *t)
 {
     bool ok = buf_test_run(&t->base.base, 1, lang_test_close_body, t) && tmp_test_balanced(&t->base, 0);
@@ -201,7 +199,8 @@ static inline bool lang_test_stop(struct lang_test *t)
     return ok;
 }
 
-/* Prints a tree: leaves as their text, (l op r), (op x), (x op), chains as [a op b op c], other nodes as {k: ...}. */
+/* Prints a tree: leaves as their text, operations as (l op r), (op x) and (x op), chains as [a op b op c], and other
+ * nodes as {k: ...}. */
 static inline cn_status lang_test_render(struct lang_test *t, plan_ref root, struct lang_test_text *out)
 {
     struct plan_arena *arena = &t->arena;

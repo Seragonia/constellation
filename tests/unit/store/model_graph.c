@@ -1,5 +1,5 @@
-/* The graph model's identity and scan rules over a real delta, transaction manager and store: rel_id allocation and
- * element lookup, label and type scans against a reference model, and the type scan under racing deleters. */
+/* The identity and scan rules of the graph model over a real delta, transaction manager and store: rel_id allocation
+ * and element lookup, label and type scans against a reference model, and the type scan under racing deleters. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,13 +14,13 @@ enum : uint64_t { G = 100 };
 static struct txn_test graph_test;
 
 /* Commits of the bodies and of the interning task go one at a time, as ckpt's commit queue sends them. */
-static SRWLOCK commit_lock = SRWLOCK_INIT;
+static atomic_flag commit_lock = ATOMIC_FLAG_INIT;
 
 static cn_status publish_locked(struct txn_test *test, struct txn *txn)
 {
-    AcquireSRWLockExclusive(&commit_lock);
+    while (atomic_flag_test_and_set_explicit(&commit_lock, memory_order_acquire)) cn_test_yield();
     const cn_status status = txn_test_publish(test, txn);
-    ReleaseSRWLockExclusive(&commit_lock);
+    atomic_flag_clear_explicit(&commit_lock, memory_order_release);
     return status;
 }
 
@@ -29,7 +29,8 @@ static cn_status test_commit(struct ckpt *ckpt, struct txn *txn, struct sch_wait
     return publish_locked((struct txn_test *)(void *)ckpt, txn);
 }
 
-/* The fixture's sequences are not atomic; two workers creating relationships at once need ckpt's guarantee. */
+/* The sequences of the fixture are not atomic, and two workers that create relationships at once need ckpt's
+ * guarantee. */
 static _Atomic uint64_t seq_next[16];
 
 static cn_status seq_take(struct ckpt *, uint16_t seq, uint64_t, uint64_t n, struct sch_wait_desc *, uint64_t *first)
@@ -40,7 +41,7 @@ static cn_status seq_take(struct ckpt *, uint16_t seq, uint64_t, uint64_t n, str
 
 static void spin(const struct sch_wait_desc *wait)
 {
-    while (atomic_load_explicit(wait->word, memory_order_acquire) == wait->value) SwitchToThread();
+    while (atomic_load_explicit(wait->word, memory_order_acquire) == wait->value) cn_test_yield();
 }
 
 static struct txn *begin_stmt(struct txn_test *test)
@@ -173,7 +174,7 @@ struct cols {
 static struct cols got[ROWS_MAX];
 static struct store_iter iter;
 
-/* The visible rows of tag whose key starts with lead[0..n) (lead[0] the graph), in key order, into got. */
+/* The visible rows of tag whose key starts with lead[0..n) (lead[0] is the graph), in key order, into got. */
 static cn_status scan(struct txn_test *test, struct txn *txn, uint16_t tag, const uint64_t *lead, uint32_t n,
                       uint32_t *n_rows)
 {
@@ -206,7 +207,7 @@ static cn_status scan(struct txn_test *test, struct txn *txn, uint16_t tag, cons
 
 static struct fmt_block block;
 
-/* The same range read as packed blocks gives the key columns of got[0..n_rows), the rows scan just made. */
+/* The same range read as packed blocks gives the key columns of got[0..n_rows), the rows that scan has just made. */
 static bool blocks_equal(struct txn_test *test, struct txn *txn, uint16_t tag, const uint64_t *lead, uint32_t n,
                          uint32_t n_rows)
 {
@@ -254,7 +255,7 @@ static uint64_t bulk_nodes[BULK_SIDE];
 static uint64_t race_ids[2][RACE_TXNS * PER_TXN];
 static uint64_t all_ids[ROWS_MAX];
 
-/* The KS_TREEDIR rows and owner publication a checkpoint commit installs, as ckpt's leader would. */
+/* The KS_TREEDIR rows and the owner publication that a checkpoint commit installs, as ckpt's leader would. */
 static bool install_published(struct txn_test *test, struct txn *txn, uint64_t want)
 {
     uint64_t owner = 0, n = 0;
@@ -298,8 +299,9 @@ static cn_status build_end(struct store_tree_build *build, struct store_tree_ref
     return status;
 }
 
-/* A fast-path load of graph G's relationships: the all-pairs graph of the bulk nodes, numbered in KS_OUT order from
- * one take of the rel_id sequence, written as base trees of KS_OUT, KS_IN and KS_RTYPE and published by the commit. */
+/* A fast-path load of the relationships of graph G: the all-pairs graph of the bulk nodes, numbered in KS_OUT order
+ * from one take of the rel_id sequence, written as base trees of KS_OUT, KS_IN and KS_RTYPE and published by the
+ * commit. */
 static bool bulk_load(struct txn_test *test)
 {
     struct txn *txn = begin_stmt(test);
@@ -312,7 +314,7 @@ static bool bulk_load(struct txn_test *test)
         store_tree_build_open(txn, FMT_KS_IN, G, 0, &in_tree) != CN_OK ||
         store_tree_build_open(txn, FMT_KS_RTYPE, G, 0, &rtype_tree) != CN_OK)
         return false;
-    // Ids come in KS_OUT order; KS_IN lists the same pairs by target.
+    // Ids come in KS_OUT order. KS_IN lists the same pairs by target.
     for (uint32_t src = 0; src < BULK_SIDE; src++)
         for (uint32_t dst = 0; dst < BULK_SIDE; dst++) {
             const uint64_t rel = bulk_first + (uint64_t)src * BULK_SIDE + dst;
@@ -333,7 +335,8 @@ static bool bulk_load(struct txn_test *test)
            store_tree_publish(txn, refs, 3) == CN_OK && install_published(test, txn, 3) && end_commit(test, txn);
 }
 
-/* How many KS_OUT rows of G, or of src's range when src is not 0, carry rel_id; the last one's columns in *hit. */
+/* How many KS_OUT rows of G, or of the range of src when src is not 0, carry rel_id. The columns of the last one go to
+ * *hit. */
 static uint32_t rel_hits(struct txn_test *test, struct txn *txn, uint64_t src, uint64_t rel_id, struct cols *hit)
 {
     uint32_t n = 0, hits = 0;
@@ -369,7 +372,7 @@ static void identity_setup(void *arg, uint32_t, int *failed)
     for (uint32_t i = 0; i < 6; i++) CN_CHECK(ids[i] >= REL_SEQ_START && (i == 0 || ids[i] != ids[i - 1]));
     CN_CHECK(end_commit(test, txn));
 
-    // Two open transactions add the same parallel relationship; neither waits for nor conflicts with the other.
+    // Two open transactions add the same parallel relationship. Neither waits for the other nor conflicts with it.
     struct txn *one = begin_stmt(test), *two = begin_stmt(test);
     CN_CHECK(one != nullptr && two != nullptr);
     uint64_t id_one = 0, id_two = 0;
@@ -397,7 +400,7 @@ static void identity_check(void *arg, uint32_t, int *failed)
     CN_CHECK(bulk_load(test));
     struct txn *txn = begin_stmt(test);
     CN_CHECK(txn != nullptr);
-    // The bulk ids and later inserts beside a bulk relationship never meet.
+    // The bulk ids and those of later inserts beside a bulk relationship never meet.
     uint64_t later = 0;
     CN_CHECK(relate(txn, bulk_nodes[0], bulk_type, bulk_nodes[1], &later) == CN_OK);
     CN_CHECK(later >= bulk_first + BULK_RELS);
@@ -407,15 +410,15 @@ static void identity_check(void *arg, uint32_t, int *failed)
     for (uint32_t i = 0; i < n; i++) all_ids[i] = got[i].c[3];
     qsort(all_ids, n, sizeof all_ids[0], u64_cmp);
     for (uint32_t i = 1; i < n; i++) CN_CHECK(all_ids[i] != all_ids[i - 1]);
-    // Each racing create's id is one of them; KS_IN and KS_RTYPE hold every relationship once too.
+    // The id of each racing create is one of them, and KS_IN and KS_RTYPE hold every relationship once too.
     for (uint32_t worker = 0; worker < 2; worker++)
         for (uint32_t i = 0; i < RACE_TXNS * PER_TXN; i++)
             CN_CHECK(bsearch(&race_ids[worker][i], all_ids, n, sizeof all_ids[0], u64_cmp) != nullptr);
     CN_CHECK(scan(test, txn, FMT_KS_IN, (const uint64_t[]){G}, 1, &n) == CN_OK && n == total);
     CN_CHECK(scan(test, txn, FMT_KS_RTYPE, (const uint64_t[]){G}, 1, &n) == CN_OK && n == total);
 
-    // An id finds its relationship once, over the whole graph or in its source's range; the element id's key is one
-    // point read of KS_OUT, from the base tree or the delta.
+    // An id finds its relationship once, over the whole graph or in the range of its source. The key of the element id
+    // is one point read of KS_OUT, from the base tree or the delta.
     const struct cols want[3] = {{{bulk_nodes[2], bulk_type, bulk_nodes[7], bulk_first + 27}},
                                  {{bulk_nodes[0], bulk_type, bulk_nodes[1], later}},
                                  {{node_a, knows, node_b, race_ids[1][5]}}};
@@ -443,7 +446,7 @@ static void identity_check(void *arg, uint32_t, int *failed)
     }
     CN_CHECK(end_commit(test, txn));
 
-    // A deleted relationship's id is never handed out again.
+    // The id of a deleted relationship is never handed out again.
     txn = begin_stmt(test);
     CN_CHECK(txn != nullptr);
     CN_CHECK(unrelate(txn, bulk_nodes[0], bulk_type, bulk_nodes[1], later) == CN_OK);
@@ -501,7 +504,7 @@ struct mrel {
     uint32_t src, dst, type; /* model indices */
     uint64_t id;
 };
-/* One state of the graph; the relationships' endpoints and ids live in rels, which only grows. */
+/* One state of the graph. The endpoints and ids of the relationships live in rels, which only grows. */
 struct model {
     uint16_t mask[NODES + 1];
     bool node_alive[NODES + 1];
@@ -527,8 +530,8 @@ static uint32_t rand_below(uint32_t n)
     return (uint32_t)((rng >> 33) % n);
 }
 
-/* Each node has one clustered label (a contiguous id range) and a scattered mix of ten others; three nodes share a
- * set, so the 3,000 nodes hold 1,000 distinct sets. */
+/* Each node has one clustered label (a contiguous id range) and a scattered mix of ten others. Three nodes share a set,
+ * so the 3,000 nodes hold 1,000 distinct sets. */
 static uint16_t initial_mask(uint32_t node)
 {
     const uint32_t set = (node - 1) / 3, cluster = set / 250, rest = set % 250;
@@ -546,8 +549,8 @@ static uint64_t label_set(struct txn *txn, uint16_t mask)
     return set_ids[mask];
 }
 
-/* The label scans, the type scans and whole-graph scans of KS_RTYPE, KS_OUT and KS_IN at txn's view equal model, as
- * rows and, for the keyspaces without a value, as packed blocks. */
+/* The label scans, the type scans and the whole-graph scans of KS_RTYPE, KS_OUT and KS_IN at the view of txn equal
+ * model, as rows and, for the keyspaces without a value, as packed blocks. */
 static bool scans_equal(struct txn_test *test, struct txn *txn, const struct model *model)
 {
     uint32_t n = 0, n_want = 0;
@@ -625,7 +628,7 @@ static bool drop_rel(struct txn *txn, struct model *model, uint32_t rel)
            CN_OK;
 }
 
-/* A relationship that is the last of its type from its source; RELS_MAX when none is left. */
+/* A relationship that is the last of its type from its source, or RELS_MAX when none is left. */
 static uint32_t last_of_type(const struct model *model)
 {
     const uint32_t start = rand_below(model->n_rels);
@@ -681,7 +684,7 @@ static void scan_build(struct txn_test *test, int *failed)
         names[i] = (val_ref){.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)text[i], len}};
     }
     CN_CHECK(intern_names(txn, FMT_NAME_LABEL, names, LABELS, label_ids) == CN_OK);
-    // New ids come in submission order, so a mask's labels are already ascending.
+    // New ids come in submission order, so the labels of a mask are already ascending.
     for (uint32_t i = 1; i < LABELS; i++) CN_CHECK(label_ids[i] > label_ids[i - 1]);
     for (uint32_t i = 1; i <= NODES; i++) {
         work.mask[i] = initial_mask(i);
@@ -694,7 +697,7 @@ static void scan_build(struct txn_test *test, int *failed)
             CN_CHECK(txn != nullptr);
         }
     }
-    // A tenth of the relationships leave ten nodes with groups of one type; the rest spread over all types.
+    // A tenth of the relationships leave ten nodes with groups of one type, and the rest spread over all types.
     for (uint32_t k = 0; k < INIT_RELS; k++) {
         const bool grouped = k < INIT_RELS / 10;
         const uint32_t src = grouped ? 1 + k % 10 : 1 + (k * 7919) % NODES;
@@ -727,7 +730,7 @@ static void scan_body(void *arg, uint32_t, int *failed)
         struct txn *txn = begin_stmt(test);
         CN_CHECK(txn != nullptr);
         for (uint32_t op = 0; op < OPS; op++) CN_CHECK(random_op(txn, &work));
-        // The writer sees its own changes; an older snapshot still sees what it saw.
+        // The writer sees its own changes, and an older snapshot still sees what it saw.
         CN_CHECK(scans_equal(test, txn, &work));
         CN_CHECK(scans_equal(test, snaps[round - 1].txn, &snaps[round - 1].model));
         if (round % 4 == 2) {
@@ -765,12 +768,13 @@ enum : uint32_t { EVENTS = 6, ORDERS = 90 };
 
 static uint8_t orders[ORDERS][EVENTS];
 
-/* Every order of the six events (install, then commit, of three transactions) that keeps each install first. */
+/* Every order of the six events (install, then commit, of three transactions) that keeps each install before its
+ * commit. */
 static uint32_t orders_fill(void)
 {
     uint32_t n = 0;
     uint8_t events[EVENTS] = {0, 1, 2, 3, 4, 5};
-    // Heap's algorithm, iteratively; event 2w is writer w's install, 2w + 1 its commit.
+    // Heap's algorithm, iteratively: event 2w is the install of writer w, and 2w + 1 is its commit.
     uint32_t counter[EVENTS] = {0};
     for (uint32_t level = 0;;) {
         bool ok = true;
@@ -792,8 +796,8 @@ static uint32_t orders_fill(void)
     return n;
 }
 
-/* The type scan of type at the view of txn: node is listed once per relationship, exactly as KS_OUT holds want visible
- * relationships of type from node, want being what the events so far leave visible. */
+/* The type scan of type at the view of txn lists node once per relationship, exactly as KS_OUT holds want visible
+ * relationships of type from node. want is what the events so far leave visible. */
 static bool type_scan_is(struct txn_test *test, struct txn *txn, uint64_t type, uint64_t node, uint32_t want)
 {
     uint32_t n = 0;
@@ -830,7 +834,7 @@ static void race_body(void *arg, uint32_t, int *failed)
         CN_CHECK(relate(txn, node, type, ends[0], &rel[0]) == CN_OK &&
                  relate(txn, node, type, ends[1], &rel[1]) == CN_OK);
         CN_CHECK(end_commit(test, txn));
-        // Writers 0 and 1 delete the two relationships, writer 2 creates a third; all begin before any event.
+        // Writers 0 and 1 delete the two relationships, and writer 2 creates a third. All begin before any event.
         struct txn *writer[3];
         bool installed[3] = {false}, committed[3] = {false};
         for (uint32_t who = 0; who < 3; who++) {
@@ -854,7 +858,7 @@ static void race_body(void *arg, uint32_t, int *failed)
             const uint32_t now = !committed[0] + !committed[1] + committed[2];
             CN_CHECK(type_scan_is(test, reader, type, node, now));
             txn_rollback(reader);
-            // A writer still open sees the start state and its own change only.
+            // A writer still open sees only the start state and its own change.
             for (uint32_t other = 0; other < 3; other++)
                 if (!committed[other])
                     CN_CHECK(
@@ -865,8 +869,8 @@ static void race_body(void *arg, uint32_t, int *failed)
 }
 
 /* Two transactions delete the last two relationships of a type from v while a third creates one, in all 90 orders of
- * their installs and commits: the type scan lists v exactly when a relationship of the type from v is visible, at a
- * new snapshot and in each open writer, and no writer conflicts. */
+ * their installs and commits. The type scan lists v exactly when a relationship of the type from v is visible, at a new
+ * snapshot and in each open writer, and no writer conflicts. */
 CN_TEST(u_model_label_type_race)
 {
     struct txn_test *test = &graph_test;

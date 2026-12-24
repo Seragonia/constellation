@@ -4,32 +4,56 @@
 
 #include <stddef.h>
 
-/* One runtime per process. g_open_lock serializes opens and the runtime's end; g_live is the runtime calls may use;
- * g_calls counts calls inside it, so its end waits for them. */
+/* One runtime per process. g_open_lock orders the opens and the end of the runtime. g_live is the runtime while it can
+ * be used, and g_calls counts the calls inside it, whose end the runtime's end waits for. */
 static struct api_runtime g_runtime;
 static bool g_cli_mode; /* set by api_runtime_cli_enable; the runtime then has the CLI's account */
 static _Atomic(struct api_runtime *) g_live;
 static _Atomic uint32_t g_calls;
-static _Atomic uint32_t g_open_lock, g_open_next; /* the ticket served, the next ticket */
+static _Atomic uint32_t g_owner;     /* the process of the runtime, from before its start until after its end, else 0 */
+static _Atomic uint64_t g_open_lock; /* the process id << 32, the next ticket << 16, the ticket served */
+static _Atomic uint32_t g_open_turn; /* advanced by each unlock, for the waiters to park on */
 _Atomic uint64_t api_gen_floor;
 static thread_local bool t_ends_runtime;
 thread_local uint32_t api_t_callback_depth;
 
 enum : uint32_t { API_BUSY_DEFAULT_MS = 30000, API_THREADS_MAX = 64 };
 
-/* A ticket lock: a thread that closes and reopens in a loop holds the lock nearly always, so a lock taken by whoever
- * wakes first kept another thread's open waiting for good. */
+static uint64_t api_open_word(uint32_t process, uint16_t next, uint16_t served)
+{
+    return (uint64_t)process << 32 | (uint32_t)next << 16 | served;
+}
+
+/* A ticket lock: a thread that closes and opens in a loop would nearly always win a lock taken by whoever wakes first,
+ * and another thread's open would never get it. Tickets of another process are those a fork copied: their threads are
+ * not in this one, so the lock is free. */
 static void api_open_lock(void)
 {
-    uint32_t mine = atomic_fetch_add_explicit(&g_open_next, 1, memory_order_relaxed);
-    for (uint32_t serving; (serving = atomic_load_explicit(&g_open_lock, memory_order_acquire)) != mine;)
-        os_park(&g_open_lock, serving, 10);
+    const uint32_t process = os_process_id();
+    uint64_t word = atomic_load_explicit(&g_open_lock, memory_order_relaxed), taken = 0;
+    uint16_t mine = 0;
+    do {
+        const uint64_t own = word >> 32 == process ? word : 0;
+        mine = (uint16_t)(own >> 16);
+        taken = api_open_word(process, (uint16_t)(mine + 1), (uint16_t)own);
+    } while (
+        !atomic_compare_exchange_weak_explicit(&g_open_lock, &word, taken, memory_order_acquire, memory_order_relaxed));
+    for (;;) {
+        const uint32_t turn = atomic_load_explicit(&g_open_turn, memory_order_acquire);
+        if ((uint16_t)atomic_load_explicit(&g_open_lock, memory_order_acquire) == mine) return;
+        os_park(&g_open_turn, turn, 10);
+    }
 }
 
 static void api_open_unlock(void)
 {
-    atomic_fetch_add_explicit(&g_open_lock, 1, memory_order_release);
-    os_unpark_all(&g_open_lock);
+    uint64_t word = atomic_load_explicit(&g_open_lock, memory_order_relaxed), given = 0;
+    do {
+        given = api_open_word((uint32_t)(word >> 32), (uint16_t)(word >> 16), (uint16_t)(word + 1));
+    } while (
+        !atomic_compare_exchange_weak_explicit(&g_open_lock, &word, given, memory_order_release, memory_order_relaxed));
+    atomic_fetch_add_explicit(&g_open_turn, 1, memory_order_release);
+    os_unpark_all(&g_open_turn);
 }
 
 static cn_status api_entry_check(void)
@@ -48,18 +72,66 @@ struct api_runtime *api_runtime_live(void)
     return atomic_load_explicit(&g_live, memory_order_seq_cst);
 }
 
+bool api_forked(void)
+{
+    const uint32_t owner = atomic_load_explicit(&g_owner, memory_order_relaxed);
+    return owner != 0 && owner != os_process_id();
+}
+
 cn_status api_enter(struct api_runtime **out)
 {
     *out = nullptr;
     CN_TRY(api_entry_check());
     atomic_fetch_add_explicit(&g_calls, 1, memory_order_seq_cst);
     struct api_runtime *runtime = atomic_load_explicit(&g_live, memory_order_seq_cst);
-    if (runtime == nullptr || runtime->pid != os_process_id()) {
+    if (runtime == nullptr || api_forked()) {
         atomic_fetch_sub_explicit(&g_calls, 1, memory_order_seq_cst);
         return runtime == nullptr ? CN_ERR_HANDLE_CLOSED : CN_ERR_FORKED;
     }
     *out = runtime;
     return CN_OK;
+}
+
+const char *api_enter_text(cn_status status)
+{
+    return status == CN_ERR_MISUSE   ? "an engine thread or a callback called the API"
+           : status == CN_ERR_FORKED ? "the process forked after its databases opened"
+                                     : "the database of this handle is closed";
+}
+
+/* A pool block of the OS layer: one slab, granted to the runtime's OS account before it is committed. */
+static void *api_os_block_take(void *ctx)
+{
+    struct api_runtime *runtime = ctx;
+    if (!mem_grant_grow(runtime->mem, runtime->os_account, 1)) return nullptr;
+    mem_slab slab;
+    if (mem_slab_get(runtime->mem, runtime->os_account, &slab) == CN_OK) return slab.ptr;
+    (void)mem_grant_shrink(runtime->mem, runtime->os_account, 1);
+    return nullptr;
+}
+
+static void api_os_block_give(void *ctx, void *block)
+{
+    struct api_runtime *runtime = ctx;
+    mem_slab_put(runtime->mem, runtime->os_account, (mem_slab){block});
+    (void)mem_grant_shrink(runtime->mem, runtime->os_account, 1);
+}
+
+/* The OS layer's pools take their blocks from the arena while the runtime lives. */
+static cn_status api_os_account_open(struct api_runtime *runtime)
+{
+    cn_status status = mem_account_open(runtime->mem, 0, 0, &runtime->os_account);
+    if (status != CN_OK) return status;
+    const struct os_block_source source = {
+        .take = api_os_block_take, .give = api_os_block_give, .ctx = runtime, .block_bytes = MEM_SLAB_BYTES};
+    os_pool_source(&source);
+    return CN_OK;
+}
+
+static void api_os_account_close(struct api_runtime *runtime)
+{
+    os_pool_source(nullptr);
+    mem_account_close(runtime->mem, runtime->os_account);
 }
 
 static void api_runtime_end(struct api_runtime *runtime)
@@ -71,11 +143,13 @@ static void api_runtime_end(struct api_runtime *runtime)
     api_table_deinit(runtime);
     api_gen_floor = runtime->gen_max;
     if (runtime->cli_account != 0) mem_account_close(runtime->mem, runtime->cli_account);
+    api_os_account_close(runtime);
     mem_runtime_deinit(runtime->mem);
     os_mutex_deinit(&runtime->lock);
     memset(runtime, 0, sizeof *runtime);
     g_cli_mode = false;
     os_runtime_release();
+    atomic_store_explicit(&g_owner, 0, memory_order_relaxed);
 }
 
 void api_leave(void)
@@ -84,7 +158,7 @@ void api_leave(void)
         atomic_load_explicit(&g_live, memory_order_seq_cst) == nullptr)
         os_unpark_all(&g_calls);
     if (!t_ends_runtime) return;
-    // This thread closed the last database: once no call is inside the runtime, it ends.
+    // This thread closed the last database: the runtime ends once no call is inside it.
     t_ends_runtime = false;
     for (uint32_t calls = 0; (calls = atomic_load_explicit(&g_calls, memory_order_seq_cst)) != 0;)
         os_park(&g_calls, calls, 10);
@@ -96,6 +170,14 @@ cn_status api_error_out(cn_error *out, const struct base_error *error)
 {
     if (out != nullptr) memcpy(out, error, sizeof *error);
     return error->code;
+}
+
+cn_status api_error_end(cn_error *out, struct base_error *error, cn_status status, const char *message)
+{
+    // The grant statuses never reach the host.
+    if (status == CN_ERR_NO_GRANT || status == CN_ERR_NO_FRAME) status = CN_ERR_MEMORY_LIMIT;
+    if (status != CN_OK && error->code != status) base_error_set(error, status, 0, message);
+    return api_error_out(out, error);
 }
 
 cn_status api_out_begin(void *out, uint32_t *struct_size)
@@ -129,7 +211,7 @@ static char *api_u64_text(char *end, uint64_t value)
     return end;
 }
 
-/* The caller's options with defaults applied; an unknown nonzero tail is CN_ERR_MISUSE. */
+/* The caller's options with defaults applied. An unknown nonzero tail is CN_ERR_MISUSE. */
 static cn_status api_options_resolve(const cn_open_options *input, bool in_memory, cn_open_options *out,
                                      struct base_error *error)
 {
@@ -172,6 +254,8 @@ static cn_status api_options_resolve(const cn_open_options *input, bool in_memor
     if (out->threads > API_THREADS_MAX) return base_error_set(error, CN_ERR_ARGUMENT, 0, "threads above 64");
     if (out->temp_dir == nullptr && out->temp_dir_len != 0)
         return base_error_set(error, CN_ERR_ARGUMENT, 0, "temp_dir_len without temp_dir");
+    if (out->temp_dir != nullptr && out->temp_dir_len == 0)
+        return base_error_set(error, CN_ERR_ARGUMENT, 0, "temp_dir is empty: pass null for the automatic one");
     if (out->busy_timeout_ms == 0) out->busy_timeout_ms = API_BUSY_DEFAULT_MS;
     if (out->memory_limit == 0 || out->threads == 0) {
         uint64_t physical_bytes = 0;
@@ -193,7 +277,7 @@ static cn_status api_options_resolve(const cn_open_options *input, bool in_memor
 /* The pool object, its slot table, the frame-table directory and the last partial slab of its two tables. */
 enum : uint64_t { API_BUF_FIXED_BYTES = 5ull * MEM_SLAB_BYTES, API_DB_FIXED_BYTES = 2ull * MEM_SLAB_BYTES };
 
-/* The tables one open database takes from MEM_ACC_FIXED: the space map's state and one slab of recovery that no
+/* The tables one open database takes from MEM_ACC_FIXED: the space map's state and one slab of recovery, which no
  * sizing call counts, then recovery, transactions and the store. */
 static uint64_t api_db_fixed_bytes(uint32_t arena_slabs, uint32_t, uint32_t statements_max, void *)
 {
@@ -202,7 +286,7 @@ static uint64_t api_db_fixed_bytes(uint32_t arena_slabs, uint32_t, uint32_t stat
            store_fixed_bytes(API_CLAIM_SLOTS, api_cat_entries(arena_slabs));
 }
 
-/* The runtime's tables and the pool object, plus one open database's tables. */
+/* The runtime's tables and the pool object, plus the tables of one open database. */
 static uint64_t api_fixed_bytes(uint32_t arena_slabs, uint32_t n_workers, uint32_t statements_max, void *)
 {
     return api_table_bytes(arena_slabs, statements_max) + sch_fixed_bytes(n_workers, statements_max) +
@@ -231,12 +315,34 @@ static enum sch_turn_result account_turn(void *state, struct sch_wait_desc *, cn
     return SCH_DONE;
 }
 
-cn_status api_account_open(struct api_runtime *runtime, uint32_t min_slabs, uint32_t want_slabs, mem_account *out)
+cn_status api_account_open(struct api_runtime *runtime, uint32_t busy_timeout_ms, const struct api_conn *conn,
+                           uint32_t min_slabs, uint32_t want_slabs, mem_account *out)
 {
     cn_status status = buf_account_open(runtime->pool, min_slabs, want_slabs, out);
-    if (status != CN_ERR_MEMORY_LIMIT || sch_on_worker()) return status;
-    struct account_job job = {.pool = runtime->pool, .min_slabs = min_slabs, .want_slabs = want_slabs, .out = out};
-    return api_task_run(runtime->sch, account_turn, &job);
+    if (sch_on_worker()) return status;
+    if (status == CN_ERR_MEMORY_LIMIT) {
+        struct account_job job = {.pool = runtime->pool, .min_slabs = min_slabs, .want_slabs = want_slabs, .out = out};
+        status = api_task_run(runtime->sch, account_turn, &job);
+    }
+    if (status != CN_ERR_NO_GRANT && status != CN_ERR_MEMORY_LIMIT) return status;
+    // Running statements hold the slabs, or an admission waits for them: queue like a statement, which asks the holders
+    // to give slabs back and fails at once only if no release could ever serve the account.
+    struct mem_admission queue = {0};
+    bool swept = false;
+    const uint64_t since = os_now_monotonic_ns(), deadline = since + (uint64_t)busy_timeout_ms * 1000000;
+    for (;;) {
+        status = mem_admit(runtime->mem, min_slabs, want_slabs, 0, &queue, out);
+        if (status != CN_WAIT) return status;
+        if (conn != nullptr && swept && mem_admit_blocked(runtime->mem, &queue, min_slabs, conn)) status = CN_ERR_BUSY;
+        if (conn != nullptr && (atomic_load_explicit(&conn->cancel, memory_order_acquire) & API_CANCELLED))
+            status = CN_ERR_CANCELLED;
+        if (busy_timeout_ms != UINT32_MAX && os_now_monotonic_ns() >= deadline) status = CN_ERR_BUSY;
+        if (status != CN_WAIT) {
+            mem_admit_cancel(runtime->mem, &queue);
+            return status;
+        }
+        swept = api_admission_wait(runtime, conn, &queue, since);
+    }
 }
 
 static cn_status api_runtime_start(const cn_open_options *options, struct base_error *error)
@@ -257,15 +363,17 @@ static cn_status api_runtime_start(const cn_open_options *options, struct base_e
         os_runtime_release();
         return status;
     }
-    if (g_cli_mode) {
+    status = api_os_account_open(runtime);
+    if (status == CN_OK && g_cli_mode) {
         status = mem_account_open(runtime->mem, API_CLI_SLABS, API_CLI_SLABS, &runtime->cli_account);
-        if (status != CN_OK) {
-            mem_runtime_deinit(runtime->mem);
-            memset(runtime, 0, sizeof *runtime);
-            os_runtime_release();
-            return base_error_set(error, status == CN_ERR_NO_GRANT ? CN_ERR_MEMORY_LIMIT : status, 0,
-                                  "the CLI's memory account could not open");
-        }
+        if (status != CN_OK) api_os_account_close(runtime);
+    }
+    if (status != CN_OK) {
+        mem_runtime_deinit(runtime->mem);
+        memset(runtime, 0, sizeof *runtime);
+        os_runtime_release();
+        return base_error_set(error, status == CN_ERR_NO_GRANT ? CN_ERR_MEMORY_LIMIT : status, 0,
+                              "the runtime's memory accounts could not open");
     }
     os_mutex_init(&runtime->lock, OS_RANK_TXN_TABLES);
     status = sch_runtime_start(runtime->mem, options->threads, &runtime->sch);
@@ -281,13 +389,13 @@ static cn_status api_runtime_start(const cn_open_options *options, struct base_e
     }
     if (status != CN_OK) {
         os_mutex_deinit(&runtime->lock);
+        api_os_account_close(runtime);
         mem_runtime_deinit(runtime->mem);
         memset(runtime, 0, sizeof *runtime);
         os_runtime_release();
         return base_error_set(error, status == CN_ERR_NO_GRANT ? CN_ERR_MEMORY_LIMIT : status, 0,
                               "the engine runtime could not start");
     }
-    runtime->pid = os_process_id();
     runtime->threads = options->threads;
     runtime->scope = options->limit_scope;
     runtime->limit = options->memory_limit;
@@ -336,7 +444,12 @@ static cn_status api_open_locked(const char *path, uint64_t path_len, const cn_o
     struct api_runtime *runtime = atomic_load_explicit(&g_live, memory_order_relaxed);
     bool first = runtime == nullptr;
     if (first) {
-        CN_TRY(api_runtime_start(options, error));
+        atomic_store_explicit(&g_owner, os_process_id(), memory_order_relaxed);
+        const cn_status started = api_runtime_start(options, error);
+        if (started != CN_OK) {
+            atomic_store_explicit(&g_owner, 0, memory_order_relaxed);
+            return started;
+        }
         runtime = &g_runtime;
     } else if (runtime->limit != options->memory_limit || runtime->threads != options->threads ||
                runtime->scope != options->limit_scope) {
@@ -362,7 +475,7 @@ static cn_status api_open_locked(const char *path, uint64_t path_len, const cn_o
         base_error_set(error, status, 0, "64 databases are open in this process");
     }
     if (status == CN_OK) {
-        *database = (struct api_db){.busy_timeout_ms = options->busy_timeout_ms, .file_access = options->file_access};
+        *database = (struct api_db){0};
         database->recovery.struct_size = sizeof database->recovery;
         status = api_engine_open(runtime->mem, runtime->sch, runtime->pool, path, path_len, options, &database->engine,
                                  &database->recovery, error);
@@ -394,7 +507,6 @@ static cn_status api_open_locked(const char *path, uint64_t path_len, const cn_o
 }
 
 static cn_status api_db_begin(cn_db handle, struct api_runtime **runtime, struct api_db **database);
-static void api_db_end(struct api_runtime *runtime, cn_db handle);
 
 cn_status cn_open(const char *path, uint64_t path_len, const cn_open_options *options, cn_db *out, cn_error *err)
 {
@@ -409,6 +521,10 @@ cn_status cn_open(const char *path, uint64_t path_len, const cn_open_options *op
     status = api_entry_check();
     if (status != CN_OK) {
         base_error_set(&error, status, 0, "the API was called from an engine worker or a callback");
+        return api_error_out(err, &error);
+    }
+    if (api_forked()) {
+        base_error_set(&error, CN_ERR_FORKED, 0, "the engine was started before a fork");
         return api_error_out(err, &error);
     }
     if (path == nullptr && path_len != 0) {
@@ -430,14 +546,12 @@ cn_status cn_open(const char *path, uint64_t path_len, const cn_open_options *op
     while (status == CN_OK) {
         api_open_lock();
         const struct api_runtime *runtime = atomic_load_explicit(&g_live, memory_order_relaxed);
-        if (runtime != nullptr && runtime->pid != os_process_id())
-            base_error_set(&error, CN_ERR_FORKED, 0, "the engine was started before a fork");
-        else
-            api_open_locked(in_memory ? nullptr : path, in_memory ? 0 : path_len, &resolved, out, &alias, &error);
+        api_open_locked(in_memory ? nullptr : path, in_memory ? 0 : path_len, &resolved, out, &alias, &error);
         bool others = runtime != nullptr && runtime->db_count != 0;
         api_open_unlock();
         uint32_t delay = 1;
-        if (error.code == CN_ERR_LOCKED || error.code == CN_ERR_FILE_ACCESS_DENIED) {
+        if (error.code == CN_ERR_LOCKED ||
+            (error.code == CN_ERR_FILE_ACCESS_DENIED && error.detail != CN_DETAIL_NOT_REGULAR)) {
             delay = backoff;
             if (backoff < 250) backoff += 25;
         } else if (error.code != CN_ERR_MEMORY_LIMIT || !others) {
@@ -457,7 +571,7 @@ cn_status cn_open(const char *path, uint64_t path_len, const cn_open_options *op
     struct api_db *database = nullptr;
     if (!alias && error.code == CN_OK && api_db_begin(*out, &runtime, &database) == CN_OK) {
         api_health_start(*out, database);
-        api_db_end(runtime, *out);
+        api_object_end(runtime, out->v);
     }
     return api_error_out(err, &error);
 }
@@ -487,30 +601,14 @@ void api_db_destroy(struct api_runtime *runtime, struct api_db *database)
         api_open_unlock();
         return;
     }
-    // The last database: the runtime ends when this thread leaves its call; the open lock stays held until then.
+    // The last database: the runtime ends when this thread leaves its call, and the open lock stays held until then.
     atomic_store_explicit(&g_live, nullptr, memory_order_seq_cst);
     t_ends_runtime = true;
 }
 
-/* Enters the runtime and takes a reference on db; api_db_end undoes both. */
 static cn_status api_db_begin(cn_db handle, struct api_runtime **runtime, struct api_db **database)
 {
-    *database = nullptr;
-    CN_TRY(api_enter(runtime));
-    void *object = nullptr;
-    cn_status status = api_acquire(*runtime, handle.v, CN_KIND_DB, &object);
-    if (status != CN_OK) {
-        api_leave();
-        return status;
-    }
-    *database = object;
-    return CN_OK;
-}
-
-static void api_db_end(struct api_runtime *runtime, cn_db handle)
-{
-    api_release(runtime, api_slot_of(handle.v));
-    api_leave();
+    return api_object_begin(handle.v, CN_KIND_DB, nullptr, runtime, (void **)database, nullptr);
 }
 
 cn_status cn_db_recovery_info(cn_db handle, cn_recovery_info *out)
@@ -519,7 +617,7 @@ cn_status cn_db_recovery_info(cn_db handle, cn_recovery_info *out)
     struct api_db *database = nullptr;
     CN_TRY(api_db_begin(handle, &runtime, &database));
     cn_status status = api_out_copy(out, &database->recovery, sizeof database->recovery);
-    api_db_end(runtime, handle);
+    api_object_end(runtime, handle.v);
     return status;
 }
 
@@ -532,11 +630,12 @@ cn_status cn_db_health(cn_db handle, struct cn_db_health *out)
     api_engine_health(database->engine, &health);
     api_health_read(handle, database, &health);
     cn_status status = api_out_copy(out, &health, sizeof health);
-    api_db_end(runtime, handle);
+    api_object_end(runtime, handle.v);
     return status;
 }
 
-static_assert(sizeof(cn_event) == sizeof(struct base_event) && offsetof(cn_event, counters) == offsetof(struct base_event, counters));
+static_assert(sizeof(cn_event) == sizeof(struct base_event) &&
+              offsetof(cn_event, counters) == offsetof(struct base_event, counters));
 static_assert(BASE_EVENT_STMT_END == CN_EVENT_STMT_END && BASE_EVENT_GRANT_WAIT == CN_EVENT_GRANT_WAIT &&
               BASE_EVENT_SPILL == CN_EVENT_SPILL && BASE_EVENT_COMMIT == CN_EVENT_COMMIT &&
               BASE_EVENT_CHECKPOINT == CN_EVENT_CHECKPOINT);
@@ -550,7 +649,7 @@ cn_status cn_events_read(cn_db handle, cn_event *out, uint32_t cap, uint32_t *n,
     *lost = 0;
     CN_TRY(api_db_begin(handle, &runtime, &database));
     base_events_read(database->engine->events, (struct base_event *)(void *)out, cap, n, lost);
-    api_db_end(runtime, handle);
+    api_object_end(runtime, handle.v);
     return CN_OK;
 }
 
@@ -560,7 +659,7 @@ cn_status api_db_delta(cn_db handle, uint64_t *bytes, uint64_t *cap, uint64_t *t
     struct api_db *database = nullptr;
     CN_TRY(api_db_begin(handle, &runtime, &database));
     api_engine_delta(database->engine, bytes, cap, tasks);
-    api_db_end(runtime, handle);
+    api_object_end(runtime, handle.v);
     return CN_OK;
 }
 
@@ -570,7 +669,7 @@ cn_status api_db_pages(cn_db handle, uint64_t *file_pages, uint64_t *free_pages)
     struct api_db *database = nullptr;
     CN_TRY(api_db_begin(handle, &runtime, &database));
     api_engine_pages(database->engine, file_pages, free_pages);
-    api_db_end(runtime, handle);
+    api_object_end(runtime, handle.v);
     return CN_OK;
 }
 
@@ -580,7 +679,17 @@ cn_status api_db_funcs(cn_db handle, struct exec_funcs **out)
     struct api_db *database = nullptr;
     CN_TRY(api_db_begin(handle, &runtime, &database));
     *out = database->engine->funcs;
-    api_db_end(runtime, handle);
+    api_object_end(runtime, handle.v);
+    return CN_OK;
+}
+
+cn_status api_db_opt_flags(cn_db handle, uint32_t flags)
+{
+    struct api_runtime *runtime = nullptr;
+    struct api_db *database = nullptr;
+    CN_TRY(api_db_begin(handle, &runtime, &database));
+    atomic_store_explicit(&database->engine->opt_flags, flags, memory_order_relaxed);
+    api_object_end(runtime, handle.v);
     return CN_OK;
 }
 
@@ -590,7 +699,7 @@ cn_status api_db_ckpt(cn_db handle, struct ckpt **out)
     struct api_db *database = nullptr;
     CN_TRY(api_db_begin(handle, &runtime, &database));
     *out = database->engine->ckpt;
-    api_db_end(runtime, handle);
+    api_object_end(runtime, handle.v);
     return CN_OK;
 }
 
@@ -600,7 +709,7 @@ cn_status api_db_maint_busy(cn_db handle, bool *busy)
     struct api_db *database = nullptr;
     CN_TRY(api_db_begin(handle, &runtime, &database));
     *busy = api_engine_maint_busy(database->engine);
-    api_db_end(runtime, handle);
+    api_object_end(runtime, handle.v);
     return CN_OK;
 }
 
@@ -621,7 +730,7 @@ cn_status cn_db_open_handles(cn_db handle, uint32_t *counts, uint32_t cap)
         if (top == root && entry->kind < cap) counts[entry->kind]++;
     }
     os_mutex_unlock(&runtime->lock);
-    api_db_end(runtime, handle);
+    api_object_end(runtime, handle.v);
     return CN_OK;
 }
 
@@ -640,7 +749,7 @@ cn_status cn_fs_grant(cn_db handle, const char *dir, uint64_t len, uint32_t righ
         return api_error_out(err, &error);
     }
     (void)io_fs_grant(&database->engine->fs, dir, len, rights, &error);
-    api_db_end(runtime, handle);
+    api_object_end(runtime, handle.v);
     return api_error_out(err, &error);
 }
 
@@ -650,7 +759,7 @@ cn_status cn_fs_revoke_all(cn_db handle)
     struct api_db *database = nullptr;
     CN_TRY(api_db_begin(handle, &runtime, &database));
     io_fs_revoke_all(&database->engine->fs);
-    api_db_end(runtime, handle);
+    api_object_end(runtime, handle.v);
     return CN_OK;
 }
 
@@ -668,13 +777,12 @@ cn_status cn_memory_stats(cn_db handle, struct cn_memory_stats *out)
         .arena_bytes = stats.arena_bytes,
         .arena_committed = stats.arena_committed,
         .engine_peak = stats.engine_peak,
+        .image_bytes = stats.image_bytes,
         .stack_bytes = (uint64_t)runtime->threads * MEM_STACK_BYTES,
         .cache_bytes = (uint64_t)stats.used_slabs[MEM_ACC_CACHE] * MEM_SLAB_BYTES,
-        .plan_cache_bytes = (uint64_t)stats.used_slabs[MEM_ACC_PLANCACHE] * MEM_SLAB_BYTES,
         .statement_bytes = (uint64_t)stats.used_slabs[MEM_ACC_FIRST_DYNAMIC] * MEM_SLAB_BYTES,
         .result_bytes = atomic_load_explicit(&runtime->result_slabs, memory_order_relaxed) * MEM_SLAB_BYTES,
         .commit_failures = stats.commit_failures,
-        .os_cap_hits = stats.os_cap_hits,
         .admissions_waiting = stats.admissions_waiting,
         .creation_unverified = database->engine->creation_unverified,
     };
@@ -692,11 +800,11 @@ cn_status cn_memory_stats(cn_db handle, struct cn_memory_stats *out)
         filled.oldest_txn_age_ms = ages.rw_ns / 1000000;
         filled.durable_pins = ages.pins;
     }
-    for (mem_account account = MEM_ACC_RES_COMMIT; account < MEM_ACC_PLANCACHE; account++)
+    for (mem_account account = MEM_ACC_RES_COMMIT; account < MEM_ACC_FIRST_DYNAMIC; account++)
         filled.reserve_bytes += (uint64_t)stats.used_slabs[account] * MEM_SLAB_BYTES;
     if (os_process_memory(&filled.process_private_bytes, &filled.process_peak_bytes) != CN_OK)
         filled.process_private_bytes = filled.process_peak_bytes = 0;
     cn_status status = api_out_copy(out, &filled, sizeof filled);
-    api_db_end(runtime, handle);
+    api_object_end(runtime, handle.v);
     return status;
 }

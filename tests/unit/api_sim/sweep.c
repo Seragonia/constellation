@@ -12,8 +12,8 @@
 
 enum phase : uint32_t { FIRST_OPEN, LATER_OPEN, CONNECT, PREPARE, EXECUTE, NEXT, PHASES };
 
-/* The classes of calls a fault can target: os_sim's, then mem's and sch's failure points where those layers have
- * them. A class with no hook makes no call. */
+/* The classes of calls that a fault can target: os_sim's, then the failure points of mem and sch where those layers
+ * have them. A class with no hook makes no call. */
 enum : uint32_t { CLASS_MEM = OS_SIM_CALLS, CLASS_SCH, CLASSES };
 
 static const char statement[] = "UNWIND range(1, 2000) AS i CREATE (:N {i: i}) RETURN i";
@@ -30,8 +30,8 @@ struct run {
     bool opened[2], connected, prepared, executed;
 };
 
-static const cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
-                                        .struct_size = sizeof options, .memory_limit = 32ull << 20, .threads = 2};
+static const cn_open_options options = {
+    .flags = CN_OPEN_ALLOW_UNVERIFIED_FS, .struct_size = sizeof options, .memory_limit = 32ull << 20, .threads = 2};
 
 static uint64_t calls_of(uint32_t call_class)
 {
@@ -45,7 +45,7 @@ static uint64_t calls_of(uint32_t call_class)
     return 0;
 }
 
-/* Fails call number nth of the class with the status the real layer would give. */
+/* Fails call number nth of the class with the status that the real layer would give. */
 static void arm(uint32_t call_class, uint64_t nth)
 {
     if (call_class == OS_SIM_CALL_RESERVE || call_class == OS_SIM_CALL_COMMIT || call_class == OS_SIM_CALL_THREAD)
@@ -124,8 +124,8 @@ static cn_status call(enum phase phase, struct run *run)
     }
 }
 
-/* What a failed call must leave as it found: open files and directories, and after a failed first open the committed
- * memory, the runtime's threads and the process marker. */
+/* What a failed call must leave as it found it: open files and directories and, after a failed first open, the
+ * committed memory, the runtime's threads and the process marker. */
 struct held {
     uint64_t files;
     uint32_t dirs;
@@ -153,8 +153,9 @@ static void close_all(struct run *run, int *failed)
     *run = (struct run){.query = run->query, .limit = run->limit};
 }
 
-/* After the call failed: a halted database is opened again, which recovers it, and the statement runs; a failed
- * cn_result_next leaves the connection to run the statement again; any other failed call succeeds when made again. */
+/* After the call failed: a halted database is opened again, which recovers it, and the statement runs. A failed
+ * cn_result_next leaves the connection able to run the statement again. Any other failed call succeeds when it is made
+ * again. */
 static cn_status again(enum phase phase, struct run *run, int *failed)
 {
     struct cn_db_health health = {.struct_size = sizeof health};
@@ -176,8 +177,8 @@ static cn_status again(enum phase phase, struct run *run, int *failed)
 }
 
 /* For each class and each position n in it, from 1 until the phase makes fewer than n calls of the class: reset, run
- * the phases before, fail call n of the class inside the phase, check what a failure left and that the call then
- * succeeds, and that the run closes clean. *fired counts the faults that fired. */
+ * the earlier phases, and fail call n of the class inside the phase. Then check what the failure left, that the call
+ * then succeeds, and that the run closes clean. *fired counts the faults that fired. */
 static void sweep(enum phase phase, const char *query, uint64_t limit, uint32_t *fired, int *failed)
 {
     *fired = 0;
@@ -206,8 +207,8 @@ static void sweep(enum phase phase, const char *query, uint64_t limit, uint32_t 
                     printf("  phase %u, class %u, call %llu: status %u, then %u; files %llx dirs %x committed %llu "
                            "threads %u claimed %d\n",
                            (unsigned)phase, call_class, (unsigned long long)n, (unsigned)status, (unsigned)next,
-                           (unsigned long long)after.files, after.dirs, (unsigned long long)after.committed,
-                           after.live, (int)after.claimed);
+                           (unsigned long long)after.files, after.dirs, (unsigned long long)after.committed, after.live,
+                           (int)after.claimed);
                 if (!clean || next != CN_OK) close_all(&run, failed);
                 CN_CHECK(clean && next == CN_OK);
             }
@@ -230,7 +231,8 @@ CN_TEST(f_api_open_sweep)
     }
 }
 
-/* cn_connect and cn_result_next of a spooled result call no OS: their faults come from mem's and sch's points. */
+/* cn_connect and cn_result_next of a spooled result make no OS call, so their faults come from the points of mem and
+ * sch. */
 CN_TEST(f_api_call_sweep)
 {
 #if defined(MEM_TEST_FAULTS) && defined(SCH_TEST_FAULTS)
@@ -245,6 +247,115 @@ CN_TEST(f_api_call_sweep)
     }
 }
 
+#ifdef SCH_TEST_FAULTS
+static int64_t count_rows(struct run *run)
+{
+    cn_batch batch;
+    cn_value value = {0};
+    if (call(EXECUTE, run) != CN_OK) return -1;
+    if (cn_result_next(run->result, &batch, nullptr) == CN_OK) {
+        (void)cn_batch_value(batch, 0, 0, &value);
+        (void)cn_batch_release(batch);
+    }
+    (void)cn_result_close(run->result);
+    return value.type == CN_TYPE_INT64 ? value.u.i64 : -1;
+}
+
+/* A commit, a rollback and a disconnect that find the scheduler full: only the commit may refuse, saying that the
+ * transaction is still open, and the same call then ends it. */
+CN_TEST(f_api_txn_end_full)
+{
+    static const char create[] = "CREATE (:N)";
+    static const char count[] = "MATCH (n:N) RETURN count(n)";
+    enum : uint32_t { ROLLBACK, COMMIT, DISCONNECT, ENDS };
+    for (uint32_t way = 0; way < ENDS; way++) {
+        const bool commit = way == COMMIT;
+        bool hit = true;
+        for (uint64_t n = 1; hit && !*failed; n++) {
+            static cn_error error;
+            os_sim_reset(60 + n);
+            struct run run = {.query = create, .limit = options.memory_limit};
+            CN_CHECK(open_db(0, &run) == CN_OK && call(CONNECT, &run) == CN_OK && call(PREPARE, &run) == CN_OK);
+            CN_CHECK(cn_begin(run.conn, 0, nullptr) == CN_OK);
+            CN_CHECK(call(EXECUTE, &run) == CN_OK && drain(run.result) == CN_OK &&
+                     cn_result_close(run.result) == CN_OK);
+            const uint64_t base = sch_test_calls();
+            sch_test_fail_nth(base + n);
+            if (way == DISCONNECT) CN_CHECK(cn_stmt_close(run.stmt) == CN_OK);
+            cn_status status = commit            ? cn_commit(run.conn, nullptr, &error)
+                               : way == ROLLBACK ? cn_rollback(run.conn)
+                                                 : cn_disconnect(run.conn);
+            hit = sch_test_calls() >= base + n;
+            sch_test_fail_nth(0);
+            if (status != CN_OK) {
+                CN_CHECK(commit && status == CN_ERR_BUSY);
+                CN_CHECK(strstr(cn_error_message(&error), "still open") != nullptr);
+                CN_CHECK(cn_commit(run.conn, nullptr, nullptr) == CN_OK);
+            }
+            struct cn_memory_stats stats = {.struct_size = sizeof stats};
+            os_sim.clock_ns += 5000000;
+            CN_CHECK(cn_memory_stats(run.db[0], &stats) == CN_OK && stats.oldest_txn_age_ms == 0);
+            if (way == DISCONNECT)
+                CN_CHECK(call(CONNECT, &run) == CN_OK);
+            else
+                CN_CHECK(cn_stmt_close(run.stmt) == CN_OK);
+            CN_CHECK(cn_begin(run.conn, 0, nullptr) == CN_OK && cn_rollback(run.conn) == CN_OK);
+            run.query = count;
+            CN_CHECK(call(PREPARE, &run) == CN_OK && count_rows(&run) == (int64_t)commit);
+            run.executed = false;
+            close_all(&run, failed);
+        }
+    }
+}
+#endif
+
+#ifdef SCH_TEST_FAULTS
+enum : uint32_t { LONG_TEXT = 40000 };
+
+/* A builder or template call that finds the scheduler full says so, and what it reported done is what the statement
+ * runs. */
+CN_TEST(f_api_builder_full)
+{
+    static char text[LONG_TEXT]; // its end is past the piece kept in memory
+    memset(text, ' ', sizeof text);
+    memcpy(text, "RETURN 1", 8);
+    memcpy(text + sizeof text - 3, "+ 1", 3);
+    for (uint32_t template = 0; template < 2; template++) {
+        bool hit = true;
+        for (uint64_t n = 1; hit && !*failed; n++) {
+            static cn_error error;
+            os_sim_reset(80 + n);
+            struct run run = {.limit = options.memory_limit};
+            cn_stmt_builder builder = {0};
+            CN_CHECK(open_db(0, &run) == CN_OK && call(CONNECT, &run) == CN_OK);
+            const uint64_t base = sch_test_calls();
+            sch_test_fail_nth(base + n);
+            cn_status status = template ? cn_template_add_begin(run.db[0], "t", 1, CN_LANG_OPENCYPHER, &builder, &error)
+                                        : cn_prepare_begin(run.conn, CN_LANG_OPENCYPHER, 0, &builder, &error);
+            CN_CHECK((status == CN_OK) == (builder.v != 0));
+            if (status == CN_OK)
+                status = template ? cn_template_add_append(builder, text, sizeof text, &error)
+                                  : cn_prepare_append(builder, text, sizeof text, &error);
+            if (status != CN_OK && builder.v != 0) CN_CHECK(cn_stmt_builder_abort(builder) == CN_OK);
+            if (status == CN_OK)
+                status = template ? cn_template_add_end(builder, &error) : cn_prepare_end(builder, &run.stmt, &error);
+            hit = sch_test_calls() >= base + n;
+            sch_test_fail_nth(0);
+            CN_CHECK(status == CN_OK || (status == cn_error_code(&error) && cn_error_message(&error)[0] != 0));
+            if (template)
+                CN_CHECK(cn_template_prepare(run.conn, "t", 1, &run.stmt, nullptr) ==
+                         (status == CN_OK ? CN_OK : CN_ERR_ARGUMENT));
+            if (status == CN_OK) {
+                run.prepared = true;
+                CN_CHECK(count_rows(&run) == 2);
+                run.executed = false;
+            }
+            close_all(&run, failed);
+        }
+    }
+}
+#endif
+
 CN_TEST(f_api_check_after_recovery_crash)
 {
     static const char create[] = "CREATE (:N)";
@@ -255,7 +366,8 @@ CN_TEST(f_api_check_after_recovery_crash)
             os_sim_reset(51);
             struct run run = {0};
             CN_CHECK(open_db(0, &run) == CN_OK && call(CONNECT, &run) == CN_OK);
-            CN_CHECK(cn_prepare(run.conn, CN_LANG_OPENCYPHER, create, sizeof create - 1, 0, &run.stmt, nullptr) == CN_OK);
+            CN_CHECK(cn_prepare(run.conn, CN_LANG_OPENCYPHER, create, sizeof create - 1, 0, &run.stmt, nullptr) ==
+                     CN_OK);
             for (uint32_t row = 0; row < 50; row++) {
                 CN_CHECK(call(EXECUTE, &run) == CN_OK && drain(run.result) == CN_OK);
                 CN_CHECK(cn_result_close(run.result) == CN_OK);
@@ -291,8 +403,7 @@ CN_TEST(f_api_check_after_recovery_crash)
 CN_TEST(f_api_spill_sweep)
 {
     static const char *const queries[] = {
-        "UNWIND range(1, 20000) AS i RETURN i % 8000 AS g, count(*) ORDER BY g LIMIT 1",
-        join};
+        "UNWIND range(1, 20000) AS i RETURN i % 8000 AS g, count(*) ORDER BY g LIMIT 1", join};
     static cn_error error;
     cn_db database;
     cn_open_options opts = options;

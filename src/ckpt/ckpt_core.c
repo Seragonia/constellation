@@ -11,7 +11,6 @@ struct put_job {
     uint64_t owner; /* nonzero: published in the same edit */
 };
 
-// cppcheck-suppress constParameterCallback ; the buf_with_reserve body signature
 static cn_status put_body(void *arg)
 {
     const struct put_job *job = arg;
@@ -58,8 +57,8 @@ cn_status ckpt_edit_put_lob(struct ckpt *ckp, struct sm_edit *edit, mem_account 
     return edit_run(ckp, edit, SM_RELEASE, account, &job, nullptr);
 }
 
-cn_status ckpt_edit_put_owned(struct ckpt *ckp, struct sm_edit *edit, mem_account account, bt_tree *tree,
-                              cn_slice key, cn_slice val, uint64_t owner)
+cn_status ckpt_edit_put_owned(struct ckpt *ckp, struct sm_edit *edit, mem_account account, bt_tree *tree, cn_slice key,
+                              cn_slice val, uint64_t owner)
 {
     struct put_job job = {ckp, edit, tree, key, val, BT_PUT_UPSERT, owner};
     return edit_run(ckp, edit, SM_MAINTENANCE, account, &job, nullptr);
@@ -88,7 +87,8 @@ void ckpt_halt(struct ckpt *ckp, cn_status status)
 {
     cn_status ok = CN_OK;
     if (status == CN_OK || !atomic_compare_exchange_strong(&ckp->halted, &ok, status)) return;
-    // The log is halted by the leader, which reads halted before every batch; the file slot and new writers here.
+    // The leader halts the log, since it reads halted before every batch. The file slot and new writers are halted
+    // here.
     buf_file_halt(ckp->deps.buf, ckp->deps.db_slot, status);
     if (ckp->txn != nullptr) txn_begin_gate_set(ckp->txn, TXN_GATE_CKPT, true, status);
 }

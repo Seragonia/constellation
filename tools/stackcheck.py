@@ -1,22 +1,44 @@
-"""Sum stack frames along the longest call path of the project and fail above the stack limit."""
+"""Bound the stack use of the engine: the frames along its heaviest path of direct calls must fit the stack limit."""
 
+import json
 import re
+import shlex
+import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import NamedTuple
 
+ROOT = Path(__file__).resolve().parents[1]
 STACK_LIMIT_BYTES = 196_608
-SU_SUFFIX = ".su"
-IR_SUFFIX = ".ll"
+JOBS = 4
 FRAME_KINDS = frozenset({"static", "bounded", "dynamic"})
 IR_NAME = r'("[^"]*"|[-A-Za-z$._][-A-Za-z0-9$._]*)'
-DEFINE_RE = re.compile(rf"^define\b.*?@{IR_NAME}\(")
+DEFINE_RE = re.compile(rf"^define\b(.*?)@{IR_NAME}\(")
 CALL_RE = re.compile(rf"\b(?:call|invoke)\b[^@\n]*?@{IR_NAME}\(")
+OBJECT_RE = re.compile(r" -o (\S*?CMakeFiles[\\/](\S+?)\.dir\S+)\.(?:obj|o)(?= )")
 
 
 class Frame(NamedTuple):
     size: int
     dynamic: bool
+
+
+class Unit(NamedTuple):
+    """One compiled source file: its path below src, its .su text and its .ll text."""
+
+    source: str
+    su_text: str
+    ir_text: str
+
+
+class Bounded(NamedTuple):
+    """A function that is on the stack at most `times` times, because of the source text `check` in `file`."""
+
+    function: str
+    times: int
+    file: str
+    check: str
 
 
 class Result(NamedTuple):
@@ -25,9 +47,59 @@ class Result(NamedTuple):
     problems: list
 
 
+ARROW = "src/api/api_arrow.c"
+ARROW_IN = "src/api/api_arrow_in.c"
+# A list or map is a union, a list and an entries struct at most, and a path at the end four more.
+ARROW_FIELDS = 3 * 256 + 4
+
+# The functions that call themselves, by their names in the Windows release build. Without them no cycle may be left.
+BOUNDED = (
+    Bounded("api/api_arrow.c:observe", 256, "src/api/api_stmt.h", "API_ARROW_DEPTH = 256,"),
+    Bounded("api/api_arrow.c:slot_field", 256, ARROW, "if (depth == API_ARROW_DEPTH) return fail("),
+    Bounded("api/api_arrow.c:put_items", 256, ARROW, "if (depth == API_ARROW_DEPTH) return fail("),
+    Bounded("api/api_arrow.c:fields_index", ARROW_FIELDS, ARROW, "if (depth == API_ARROW_DEPTH) return fail("),
+    Bounded("api/api_arrow.c:schema_tree", ARROW_FIELDS, ARROW, "if (depth == API_ARROW_DEPTH) return fail("),
+    Bounded("api/api_arrow.c:array_tree", ARROW_FIELDS, ARROW, "if (depth == API_ARROW_DEPTH) return fail("),
+    Bounded("api/api_arrow_in.c:node_build", 256, ARROW_IN, "if (depth == API_ARROW_DEPTH)\n"),
+    Bounded("api/api_arrow_in.c:content", 256, ARROW_IN, "if (depth == API_ARROW_DEPTH)\n"),
+    # The null of a union or of a struct, whose members are scalars and lists.
+    Bounded("api/api_arrow.c:put_null", 2, ARROW, "return put_null(state, kid);"),
+    # A merge sort: each call halves the list.
+    Bounded("api/api_json.c:sort_members", 64, "src/api/api_json.c", "fast = fast->next->next;"),
+    # A database closes its children, and none of them is a database.
+    Bounded("api_handle_close", 2, "src/api/api_handle.c", "if (kind == CN_KIND_DB) close_children("),
+    # Only the read of a batch waits for memory; a result that the wait destroys reads none.
+    Bounded("api_result_destroy", 1, "src/api/api_stmt.c", "if (op == API_OP_NEXT) {"),
+    Bounded("api_texts_alloc", 2, "src/api/api_value_text.c", "if (size > MEM_CHUNK_ALLOC_MAX) {"),
+    Bounded("bt/bt_build.c:cell_push", 16, "src/bt/bt_build.c", "LEVELS_MAX = MEM_SLAB_BYTES / PS,"),
+    Bounded("bt/bt_build.c:walk_level", 16, "src/bt/bt_build.c", "tree->ref.height > LEVELS_MAX) return"),
+    # Its values are no overflow bodies.
+    Bounded("exec_ov_body_drop", 1, "src/exec/exec_lobs.c", "if (entry.flags & LOB_BODY) exec_ov_body_drop("),
+    # An element's id and a property's value hold no element and no property.
+    Bounded(
+        "exec/exec_fn_gremlin.c:as_text_into", 2, "src/exec/exec_fn_gremlin.c", "CN_TRY(as_text_into(ctx, out, &item));"
+    ),
+    # The labels and properties of an element hold no element.
+    Bounded("cli/cli_main.c:put_json_scalar", 2, "src/cli/cli_main.c", "return put_json_element(out, batch, value);"),
+    Bounded("exec/exec_fn_sparql.c:rounding", 2, "src/exec/exec_fn_sparql.c", "return rounding(ctx, &integer_value,"),
+    # The containers inside it go on its own stack.
+    Bounded("exec/exec_tree.c:put_container", 1, "src/exec/exec_tree.c", "status = json_push(&levels, &item, out);"),
+    Bounded("io/io_conv_jsonld.c:expand_item", 2, "src/io/io_conv_jsonld.c", "inner.flags &= (uint8_t)~E_GWRAP;"),
+    # The value of a variable holds no variable, and nested_expr walks nested lists itself.
+    Bounded("lang/graphql/lower.c:variable_expr", 1, "src/lang/graphql/parse.c", "if (top->is_const || "),
+    Bounded("lang/graphql/lower.c:nested_expr", 2, "src/lang/graphql/lower.c", "node.kind == GQL_LIST || node.kind =="),
+    # A repeat() inside a repeat() body ends the search.
+    Bounded("lang/gremlin/lower_step.c:bulk_body", 1, "src/lang/gremlin/lower_step.c", "if (body) return CN_OK;"),
+    # The filters of an EXISTS that wait for the outer row hold no EXISTS.
+    Bounded("sparql_place", 2, "src/lang/sparql/expr.c", "if (nested) CN_TRY(sparql_finish_group("),
+    Bounded("lang/sparql/pattern.c:path_search", 2, "src/lang/sparql/pattern.c", "if (var_subject && ends[1].kind != "),
+    Bounded("sm/sm.c:search_page", 4, "src/fmt/fmt.h", "FMT_SM_HEIGHT_MAX = 4,"),
+)
+
+
 def read_frames(text):
     """Parse the lines of one .su file: location, size in bytes, and frame kind separated by tabs."""
-    frames = []
+    frames = {}
     for line in text.splitlines():
         if not line.strip():
             continue
@@ -35,147 +107,198 @@ def read_frames(text):
         _file, _line, name = location.rsplit(":", 2)
         if kind not in FRAME_KINDS:
             raise ValueError(f"unknown frame kind {kind!r} for {name}")
-        frames.append((name, Frame(int(size), kind == "dynamic")))
+        frames[name] = Frame(int(size), kind == "dynamic")
     return frames
 
 
 def read_calls(text):
-    """Return the functions defined in one .ll file and the direct calls each one makes."""
-    defined = set()
+    """Return the direct callees of each function defined in one .ll file, and which of them only this file sees."""
     calls = {}
+    internal = set()
     current = None
     for line in text.splitlines():
         if current is None:
             match = DEFINE_RE.match(line)
             if match:
-                current = match.group(1).strip('"')
-                defined.add(current)
-                calls.setdefault(current, set())
+                current = match[2].strip('"')
+                calls[current] = set()
+                if {"internal", "private"} & set(match[1].split()):
+                    internal.add(current)
         elif line.startswith("}"):
             current = None
         else:
-            for raw_callee in CALL_RE.findall(line):
-                callee = raw_callee.strip('"')
-                if not callee.startswith("llvm."):
-                    calls[current].add(callee)
-    return defined, calls
+            callees = (callee.strip('"') for callee in CALL_RE.findall(line))
+            calls[current].update(callee for callee in callees if not callee.startswith("llvm."))
+    return calls, internal
 
 
-def merge_frame(previous, frame):
-    """Keep the larger size when one name has several records, as its copies in other units may differ."""
-    if previous is None:
-        return frame
-    return Frame(max(previous.size, frame.size), previous.dynamic or frame.dynamic)
+def components(graph):
+    """Strongly connected components of the graph, each after every component it calls (Tarjan's algorithm)."""
+    index = {}
+    low = {}
+    waiting = []
+    found = []
+    done = set()
+    for root in sorted(graph):
+        if root in index:
+            continue
+        index[root] = low[root] = len(index)
+        waiting.append(root)
+        walk = [(root, iter(sorted(graph[root])))]
+        while walk:
+            node, callees = walk[-1]
+            callee = next(callees, None)
+            if callee is None:
+                walk.pop()
+                if walk:
+                    caller = walk[-1][0]
+                    low[caller] = min(low[caller], low[node])
+                if low[node] == index[node]:
+                    start = waiting.index(node)
+                    found.append(sorted(waiting[start:]))
+                    done.update(waiting[start:])
+                    del waiting[start:]
+            elif callee not in index:
+                index[callee] = low[callee] = len(index)
+                waiting.append(callee)
+                walk.append((callee, iter(sorted(graph[callee]))))
+            elif callee not in done:
+                low[node] = min(low[node], index[callee])
+    return found
 
 
-def longest_path(graph, weights):
-    """Return (total bytes, path, nodes left out by a cycle) for the heaviest path of an acyclic graph."""
-    indegree = dict.fromkeys(graph, 0)
-    for callees in graph.values():
-        for callee in callees:
-            indegree[callee] += 1
-    ready = [node for node, degree in indegree.items() if degree == 0]
-    order = []
-    while ready:
-        node = ready.pop()
-        order.append(node)
-        for callee in graph[node]:
-            indegree[callee] -= 1
-            if indegree[callee] == 0:
-                ready.append(callee)
-    if len(order) < len(graph):
-        placed = set(order)
-        return 0, [], sorted(node for node in graph if node not in placed)
+def recursive(graph):
+    """The components that hold a cycle."""
+    return [members for members in components(graph) if len(members) > 1 or members[0] in graph[members[0]]]
 
+
+def weigh(members, graph, frames, times):
+    """Return the most bytes a component keeps on the stack, and its members with a cycle that no bound cuts."""
+    size = sum(frames[name].size for name in members if name in frames)
+    if len(members) == 1 and members[0] not in graph[members[0]]:
+        return size, []
+    rest = {name: graph[name] & set(members) for name in members if name not in times}
+    rest = {name: callees & rest.keys() for name, callees in rest.items()}
+    # Between two calls of bounded functions, each of the others is on the stack once at most.
+    others = sum(frames[name].size for name in rest if name in frames)
+    return size * sum(times.get(name, 0) for name in members) + others, recursive(rest)
+
+
+def heaviest_path(graph, frames, times):
+    """Return (total bytes, path, cycles without a bound); a component with a cycle is one step of the path."""
     best = {}
-    following = {}
-    for node in reversed(order):
-        callees = [callee for callee in sorted(graph[node]) if callee in best]
-        next_node = max(callees, key=best.__getitem__, default=None)
-        best[node] = weights[node] + (best[next_node] if next_node is not None else 0)
-        following[node] = next_node
-    if not best:
-        return 0, [], []
-    start = max(sorted(best), key=best.__getitem__)
+    of = {}
+    unbounded = []
+    for members in components(graph):
+        weight, cycles = weigh(members, graph, frames, times)
+        unbounded += cycles
+        callees = {of[callee] for name in members for callee in graph[name] if callee in of}
+        total, path = max((best[callee] for callee in callees), default=(0, ()), key=lambda step: step[0])
+        label = members[0] if len(members) == 1 else "{" + ", ".join(members) + "}"
+        best[members[0]] = (total + weight, (f"{label} {weight:,}", path))
+        of.update(dict.fromkeys(members, members[0]))
+    total, step = max(best.values(), default=(0, ()), key=lambda best_step: best_step[0])
     path = []
-    node = start
-    while node is not None:
-        path.append(node)
-        node = following[node]
-    return best[start], path, []
+    while step:
+        path.append(step[0])
+        step = step[1]
+    return total, path, unbounded
 
 
-def analyse(su_texts, ir_texts, limit=STACK_LIMIT_BYTES):
-    """Bound the stack from the frame records of .su texts and the call edges of .ll texts."""
+def analyse(units, bounded=(), limit=STACK_LIMIT_BYTES):
+    """Bound the stack from the frame records and the direct calls of the units."""
     frames = {}
-    for text in su_texts:
-        for name, frame in read_frames(text):
-            frames[name] = merge_frame(frames.get(name), frame)
-
-    defined = set()
     graph = {}
-    for text in ir_texts:
-        names, calls = read_calls(text)
-        defined |= names
+    problems = []
+    for unit in units:
+        calls, internal = read_calls(unit.ir_text)
+        names = {name: f"{unit.source}:{name}" for name in internal}
+        records = read_frames(unit.su_text)
         for caller, callees in calls.items():
-            graph.setdefault(caller, set()).update(callees)
+            name = names.get(caller, caller)
+            graph.setdefault(name, set()).update(names.get(callee, callee) for callee in callees)
+            if caller not in records:
+                problems.append(f"{name}: defined in the IR but has no stack record")
+                continue
+            # An inline function of a header has a copy in each unit, and their frames may differ.
+            frame = records[caller]
+            frames[name] = max(frames.get(name, frame), frame)
+            if frame.dynamic:
+                problems.append(f"{name}: frame size is dynamic (VLA or alloca)")
+    for callee in set().union(*graph.values()) - graph.keys():
+        graph[callee] = set()
 
-    problems = [f"{name}: defined in the IR but has no stack record" for name in sorted(defined - frames.keys())]
-    dynamic = [name for name, frame in sorted(frames.items()) if frame.dynamic]
-    problems += [f"{name}: frame size is dynamic (VLA or alloca)" for name in dynamic]
-
-    nodes = set(frames) | set(graph).union(*graph.values())
-    graph = {node: graph.get(node, set()) for node in nodes}
-    weights = {node: frames[node].size if node in frames else 0 for node in nodes}
-
-    total, path, cycle_members = longest_path(graph, weights)
-    if cycle_members:
-        problems.append("the call graph has a cycle, or a call into one: " + ", ".join(cycle_members))
-    elif total > limit:
-        problems.append(f"the longest path uses {total:,} bytes, above {limit:,}: {' -> '.join(path)}")
-    return Result(total, path, problems)
-
-
-def collect(paths):
-    """Return the .su and .ll files named directly or found under the named directories."""
-    su_files = []
-    ir_files = []
-    for raw in paths:
-        path = Path(raw)
-        candidates = sorted(path.rglob("*")) if path.is_dir() else [path]
-        for candidate in candidates:
-            if candidate.suffix == SU_SUFFIX:
-                su_files.append(candidate)
-            elif candidate.suffix == IR_SUFFIX:
-                ir_files.append(candidate)
-    return su_files, ir_files
+    times = {entry.function: entry.times for entry in bounded}
+    in_cycle = {name for members in recursive(graph) for name in members}
+    problems += [f"{name}: listed as bounded but in no cycle" for name in sorted(times.keys() - in_cycle)]
+    total, path, unbounded = heaviest_path(graph, frames, times)
+    problems += ["recursion without a bound: " + ", ".join(members) for members in unbounded]
+    if total > limit:
+        problems.append(f"the heaviest path uses {total:,} bytes, above {limit:,}: {' -> '.join(path)}")
+    return Result(total, path, sorted(set(problems)))
 
 
-def main(argv):
-    paths = argv[1:]
-    if not paths:
-        print("usage: stackcheck.py FILE_OR_DIRECTORY...")
+def missing_checks(bounded, root):
+    """The entries whose check is no longer in the source."""
+    return [
+        f"{entry.function}: {entry.file} no longer holds {entry.check!r}, which bounds it to {entry.times} calls"
+        for entry in bounded
+        if entry.check not in (root / entry.file).read_text(encoding="utf-8")
+    ]
+
+
+def engine_commands(commands, root):
+    """Return (source below src, .su path, command that prints the .ll) for each engine source of a compile database.
+
+    A source that several targets compile counts once, as the engine's own target builds it. The simulated OS layer
+    replaces the real one in tests only.
+    """
+    found = {}
+    for entry in commands:
+        source = Path(entry["file"])
+        if source.suffix != ".c" or not source.is_relative_to(root / "src"):
+            continue
+        name = source.relative_to(root / "src").as_posix()
+        output = OBJECT_RE.search(entry["command"])
+        if name in found or name.startswith("os_sim/") or output is None:
+            continue
+        if output[2].startswith("unit_") or output[2].endswith("_on_sim"):
+            continue
+        command = entry["command"].replace(" -fstack-usage", "")
+        command = command.replace(output[0], " -S -emit-llvm -Wno-unused-command-line-argument -o -")
+        found[name] = (name, Path(entry["directory"], output[1] + ".su"), command)
+    return list(found.values())
+
+
+def compile_unit(source, su_path, command, directory):
+    arguments = command if sys.platform == "win32" else shlex.split(command)
+    ir_text = subprocess.run(arguments, cwd=directory, check=True, capture_output=True, encoding="utf-8").stdout
+    # A file of tables alone has no frames, and the compiler writes no record for it.
+    su_text = su_path.read_text(encoding="utf-8") if su_path.exists() else ""
+    return Unit(source, su_text, ir_text)
+
+
+def main(argv, root=ROOT, bounded=BOUNDED):
+    if len(argv) != 2:
+        print("usage: stackcheck.py BUILD_DIRECTORY")
         return 2
-    su_files, ir_files = collect(paths)
-    if not su_files or not ir_files:
-        print(
-            "stackcheck: needs .su frame records (-fstack-usage) and .ll call graphs (-S -emit-llvm); "
-            f"found {len(su_files)} and {len(ir_files)}"
-        )
-        return 2
+    build = Path(argv[1])
     try:
-        su_texts = [path.read_text(encoding="utf-8") for path in su_files]
-        ir_texts = [path.read_text(encoding="utf-8") for path in ir_files]
-        result = analyse(su_texts, ir_texts)
-    except ValueError as error:
+        commands = json.loads((build / "compile_commands.json").read_text(encoding="utf-8"))
+        with ThreadPoolExecutor(JOBS) as pool:
+            units = list(pool.map(lambda job: compile_unit(*job, build), engine_commands(commands, root)))
+        if not units:
+            print(f"stackcheck: {build} compiles no engine source")
+            return 2
+        result = analyse(units, bounded)
+        problems = result.problems + missing_checks(bounded, root)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"stackcheck: {error}")
         return 2
-    for problem in result.problems:
+    for problem in problems:
         print(f"stackcheck: {problem}")
-    if result.problems:
-        return 1
-    print(f"stackcheck: longest path {result.total:,} bytes of {STACK_LIMIT_BYTES:,}: {' -> '.join(result.path)}")
-    return 0
+    print(f"stackcheck: heaviest path {result.total:,} bytes of {STACK_LIMIT_BYTES:,}: {' -> '.join(result.path)}")
+    return 1 if problems else 0
 
 
 if __name__ == "__main__":

@@ -1,9 +1,10 @@
-/* Value writers and statement options: a parameter value streamed in pieces is logged to a temp large value as it comes,
- * each container, streamed scalar and key as a begin record and every other byte as data, while a stack of the open
- * ones counts their items and bytes; a container's head needs both, so when the whole value ends the log is replayed
- * into one encoded builder with each head in place. The bound value is kept as its inline encoding or, above 1,000
- * bytes, as a temp large value that the statement gives back when its parameter is bound again or it is destroyed.
- * Builder work runs as worker tasks, one per call. */
+/* Value writers, statement options: a value being streamed in pieces is logged to a temp large value as it is streamed,
+ * each container being streamed, and each streamed scalar and key as a begin record, and every other byte as data; a
+ * stack of the open ones is counted for how many items and bytes. The head of a container needs both so when the whole
+ * value ends, the log is replayed into one encoded builder, with each head in place. The bound value is kept as its
+ * inline encoding, or if the value is more than 1,000 bytes, it's kept as a temp large value; the statement will give
+ * it back when the parameter is bound again or when the statement is destroyed. The builder work is done in worker
+ * tasks, one per call, or one for a whole value that the engine itself writes. */
 #include "api_cli.h"
 #include "api_stmt.h"
 #include "fmt_cursor.h"
@@ -15,13 +16,14 @@ enum : uint32_t {
     WRITER_PIECE = 2048,
     WRITER_BATCH_BYTES = 65536,
     WRITER_BATCHES_DEFAULT = 2,
+    BUILD_TURN_NS = 1000000,
 };
 
-/* Log records: a begin names the tag of what opens (0 for a map key), data carries its length and bytes, a literal
- * comes before an RDF literal's data with where its datatype id goes in it and the datatype IRI. */
+/* Log records. A begin names the tag of what opens (0 for a map key). Data carries its length and bytes. A literal
+ * comes before the data of an RDF literal, with the place its datatype id takes in that data and the datatype IRI. */
 enum : uint8_t { REC_BEGIN = 1, REC_DATA = 2, REC_LITERAL = 3, REC_KEY = 0 };
 
-/* A literal record of the bound value: the offset of the id, the IRI's length, then the IRI. */
+/* A literal record of the bound value: the offset of the id, the length of the IRI, then the IRI. */
 enum : uint32_t { LIT_HEAD = 10 };
 
 struct api_lob {
@@ -30,8 +32,8 @@ struct api_lob {
     uint32_t param;
 };
 
-/* One open container, streamed scalar or key: its begin's place in the log, its items (a map counts entries) and body
- * bytes so far, and for a map whether the next item is a key. */
+/* One open container, streamed scalar or key: the place of its begin in the log, its items (a map counts entries) and
+ * body bytes so far, and for a map whether the next item is a key. */
 struct api_wframe {
     uint64_t ordinal;
     uint64_t count;
@@ -97,14 +99,14 @@ static cn_status wlog_open(struct api_writer *w)
     return CN_OK;
 }
 
-/* A temp large value takes its bytes whole: only a database one waits on a freeze. */
+/* A temp large value takes its bytes whole, because only a database one waits on a freeze. */
 static cn_status lob_put(struct lob_writer *lob, cn_slice bytes)
 {
     cn_status status = lob_write(lob, bytes);
     return status == CN_WAIT ? CN_ERR_INTERNAL : status;
 }
 
-/* n bytes of the value, logged as data and counted in the open frame. */
+/* Logs n bytes of the value as data and counts them in the open frame. */
 static cn_status log_data(struct api_writer *w, const uint8_t *bytes, uint64_t n)
 {
     uint8_t head[11] = {REC_DATA};
@@ -159,13 +161,12 @@ static cn_status frame_begin(struct api_writer *w, uint8_t tag, bool key)
     return CN_OK;
 }
 
-/* The head of a frame as the replay writes it: a key's is a string head without its tag. */
+/* The head of a frame as the replay writes it. A key's head is a string head without its tag. */
 static bool frame_head(uint8_t tag, bool key, const struct api_whead *head, uint8_t *bytes, uint32_t *len)
 {
     const bool content = tag == FMT_TAG_STRING || tag == FMT_TAG_BYTES || tag == FMT_TAG_IRI;
-    struct fmt_value_head encoded = {.count = content ? head->body_len : head->count,
-                                     .byte_len = head->body_len,
-                                     .tag = key ? FMT_TAG_STRING : tag};
+    struct fmt_value_head encoded = {
+        .count = content ? head->body_len : head->count, .byte_len = head->body_len, .tag = key ? FMT_TAG_STRING : tag};
     base_wcursor cur = {bytes, bytes + 24};
     if (!fmt_value_head_encode(&encoded, &cur)) return false;
     *len = (uint32_t)(cur.p - bytes);
@@ -204,8 +205,8 @@ static cn_status frame_end(struct api_writer *w)
     return CN_OK;
 }
 
-/* The replayed value: the first bytes in staged, moved to an encoded builder of the root's tag once they pass an inline
- * value. A pass for the literal records only counts the bytes. */
+/* The replayed value: its first bytes in staged, moved to an encoded builder of the root's tag once they exceed an
+ * inline value. A pass for the literal records only counts the bytes. */
 struct root_out {
     struct api_writer *w;
     struct val_builder builder;
@@ -253,7 +254,8 @@ static cn_status log_take(struct log_in *in, uint8_t *dst, uint32_t n)
     for (uint32_t done = 0; done < n;) {
         if (in->at == in->len) {
             in->at = 0;
-            cn_status status = lob_read(in->w->ctx.pool, nullptr, &in->w->log_loc, in->off, in->buf, sizeof in->buf, &in->len);
+            cn_status status =
+                lob_read(in->w->ctx.pool, nullptr, &in->w->log_loc, in->off, in->buf, sizeof in->buf, &in->len);
             if (status == CN_EOF) return done == 0 ? CN_EOF : CN_ERR_CORRUPT_TEMP;
             CN_TRY(status);
             in->off += in->len;
@@ -278,7 +280,8 @@ static cn_status log_leb(struct log_in *in, uint64_t *n)
     }
 }
 
-/* A literal record replayed: its id's place in the whole encoding and its IRI, added to the bound value's records. */
+/* Replays a literal record: the place of its id in the whole encoding and its IRI are added to the bound value's
+ * records. */
 static cn_status replay_literal(struct api_writer *w, struct log_in *in, const struct root_out *out)
 {
     uint64_t id_at = 0, len = 0;
@@ -298,8 +301,7 @@ static cn_status replay_literal(struct api_writer *w, struct log_in *in, const s
         w->lits_open = true;
     }
     uint8_t head[LIT_HEAD];
-    const uint64_t at = out->pos + id_at;
-    for (uint32_t i = 0; i < 8; i++) head[i] = (uint8_t)(at >> (8 * i));
+    base_put_le64(head, out->pos + id_at);
     head[8] = (uint8_t)len;
     head[9] = (uint8_t)(len >> 8);
     CN_TRY(lob_put(&w->lits, (cn_slice){head, sizeof head}));
@@ -313,11 +315,12 @@ static cn_status replay_literal(struct api_writer *w, struct log_in *in, const s
     return CN_OK;
 }
 
-/* Not inlined: its piece buffer stays out of root_finish, whose frame holds the log reader. */
+/* Not inlined, so that its piece buffer stays out of root_finish, whose frame holds the log reader. */
 [[gnu::noinline]] static cn_status replay(struct api_writer *w, struct log_in *in, struct root_out *out)
 {
     uint64_t ordinal = 0;
     for (;;) {
+        if (atomic_load_explicit(w->ctx.cancel, memory_order_acquire) != 0) return CN_ERR_CANCELLED;
         uint8_t record[2];
         cn_status status = log_take(in, record, 1);
         if (status == CN_EOF) return ordinal == w->begun ? CN_OK : CN_ERR_CORRUPT_TEMP;
@@ -360,8 +363,8 @@ static void log_close(struct api_writer *w)
     w->begun = 0;
 }
 
-/* A second pass over the log once the value is built, so the literal records take the slab the builder gave back:
- * each record with the place of its id in the whole encoding. */
+/* A second pass over the log once the value is built, so that the literal records take the slab the builder gave back.
+ * Each record carries the place of its id in the whole encoding. */
 [[gnu::noinline]] static cn_status literals_replay(struct api_writer *w)
 {
     struct root_out out = {.w = w, .lits = true};
@@ -389,15 +392,15 @@ static cn_status stage_lob(struct api_writer *w, const lob_loc *loc)
     return CN_OK;
 }
 
-/* The whole value is logged: replayed with its heads and staged for the bind, inline when it fits, checked as a value
- * either way. A failure leaves the writer unusable. */
+/* The whole value is logged: it is replayed with its heads and staged for the bind, inline when it fits, and checked as
+ * a value either way. A failure leaves the writer unusable. */
 static cn_status root_finish(struct api_writer *w)
 {
     struct root_out out = {.w = w};
     static_assert(sizeof(struct log_in) <= 4096);
     struct log_in in = {.w = w};
     w->staged_len = 0;
-    // Ended before the replay: its slab goes back for the builder's.
+    // The log is ended before the replay, so its slab goes back and can serve the builder.
     cn_status status = lob_write_end(&w->log, &w->log_loc);
     w->log_open = false;
     w->log_ended = status == CN_OK;
@@ -482,7 +485,7 @@ static cn_status writer_bytes(struct api_writer *w, const uint8_t *bytes, uint64
     if (w->key_open) return log_data(w, bytes, n);
     if (n > w->remaining) return CN_ERR_ARGUMENT;
     CN_TRY(log_data(w, bytes, n));
-    // A declared length of UINT64_MAX is unknown: the value ends at cn_value_writer_end.
+    // A declared length of UINT64_MAX means unknown: the value ends at cn_value_writer_end.
     if (w->remaining == UINT64_MAX) return CN_OK;
     w->remaining -= n;
     if (w->remaining != 0) return CN_OK;
@@ -505,7 +508,7 @@ static cn_status writer_begin(struct api_writer *w, uint32_t event)
     return frame_begin(w, event == CN_VE_MAP_BEGIN ? FMT_TAG_MAP : FMT_TAG_LIST, false);
 }
 
-/* Ends the key, the container or the whole value; *bind is set when the whole value is staged. */
+/* Ends the key, the container or the whole value. *bind is set when the whole value is staged. */
 static cn_status writer_end(struct api_writer *w, bool *bind)
 {
     *bind = false;
@@ -545,7 +548,7 @@ static cn_status writer_discard(struct api_writer *w)
     return CN_OK;
 }
 
-/* A builder or temp failure makes the writer unusable; a refused argument or call leaves it as it was. */
+/* A builder or temp failure makes the writer unusable. A refused argument or call leaves it as it was. */
 static cn_status writer_fail(struct api_writer *w, cn_status status)
 {
     if (status != CN_OK && status != CN_ERR_ARGUMENT && status != CN_ERR_MISUSE && status != CN_ERR_UNSUPPORTED)
@@ -559,7 +562,9 @@ static cn_status writer_run(struct writer_job *job)
     if (job->op == WOP_DISCARD) return writer_discard(w);
     if (w->status != CN_OK) return w->status;
     switch (job->op) {
-    case WOP_SCALAR: status = writer_scalar(w, job->value); break;
+    case WOP_SCALAR:
+        for (uint64_t i = 0; i < job->n && status == CN_OK; i++) status = writer_scalar(w, &job->value[i]);
+        break;
     case WOP_BYTES: status = writer_bytes(w, job->bytes, job->n); break;
     case WOP_BEGIN: status = job->event == CN_VE_MAP_KEY ? writer_key_begin(w) : writer_begin(w, job->event); break;
     default: status = writer_end(w, &job->bind); break;
@@ -576,7 +581,7 @@ static enum sch_turn_result writer_turn(void *state, struct sch_wait_desc *wait,
     return SCH_DONE;
 }
 
-/* The writer and its statement, referenced and the connection's call held, for one call. */
+/* The writer and its statement, both referenced, with the connection's call held, for one call. */
 struct writer_call {
     struct api_runtime *runtime;
     struct api_writer *w;
@@ -588,14 +593,11 @@ struct writer_call {
 static cn_status writer_enter(cn_value_writer handle, struct writer_call *call)
 {
     void *object = nullptr;
-    CN_TRY(api_enter(&call->runtime));
-    cn_status status = api_acquire(call->runtime, handle.v, CN_KIND_VALUE_WRITER, &object);
-    if (status == CN_OK) {
-        call->w = object;
-        call->writer_slot = api_slot_of(handle.v);
-        status = api_acquire(call->runtime, call->w->stmt, CN_KIND_STMT, &object);
-        if (status != CN_OK) api_release(call->runtime, call->writer_slot);
-    }
+    CN_TRY(api_object_begin(handle.v, CN_KIND_VALUE_WRITER, nullptr, &call->runtime, &object, nullptr));
+    call->w = object;
+    call->writer_slot = api_slot_of(handle.v);
+    cn_status status = api_acquire(call->runtime, call->w->stmt, CN_KIND_STMT, &object);
+    if (status != CN_OK) api_release(call->runtime, call->writer_slot);
     if (status == CN_OK) {
         call->stmt = object;
         call->stmt_slot = api_slot_of(call->w->stmt);
@@ -644,6 +646,7 @@ static cn_status writer_bind(struct writer_call *call)
         CN_TRY(api_chunk_alloc(call->runtime->mem, &stmt->chunk, API_PARAM_BYTES, &room));
         param->value = room;
     }
+    api_param_unhost(param);
     api_lobs_rebind(call->runtime, stmt, w->param);
     if (node != nullptr) {
         node->loc = w->staged_lob;
@@ -678,8 +681,8 @@ static bool name_is(const struct api_param *param, const char *name, uint64_t le
     return api_pieces_equal(&param->name, (const uint8_t *)name, len);
 }
 
-static cn_status writer_open(struct api_runtime *runtime, struct api_stmt *stmt, cn_stmt handle, const char *name,
-                             uint64_t name_len, uint32_t index, cn_value_writer *out)
+static cn_status writer_open(struct api_runtime *runtime, struct api_stmt *stmt, const char *name, uint64_t name_len,
+                             uint32_t index, struct api_writer **out)
 {
     uint32_t i = index;
     if (index == API_PARAM_BY_NAME)
@@ -700,38 +703,89 @@ static cn_status writer_open(struct api_runtime *runtime, struct api_stmt *stmt,
                               .pool = stmt->engine->pool,
                               .cancel = &w->cancel,
                               .error = &w->error};
-    w->stmt = handle.v;
     w->param = i;
     w->open = true;
-    cn_status status = api_handle_new(runtime, CN_KIND_VALUE_WRITER, w, api_slot_of(handle.v), &out->v);
-    if (status != CN_OK) {
-        w->open = false;
-        out->v = 0;
+    *out = w;
+    return CN_OK;
+}
+
+struct build_job {
+    struct api_writer *w;
+    struct api_conn *conn;
+    struct sch_owner *owner;
+    api_build_step *step;
+    void *ctx;
+    uint64_t deadline_ns, host_poll_ns;
+};
+
+static uint32_t build_poll(void *ctx)
+{
+    struct build_job *job = ctx;
+    return api_poll(job->conn, job->owner, job->deadline_ns, &job->host_poll_ns, &job->w->cancel);
+}
+
+static enum sch_turn_result build_turn(void *state, struct sch_wait_desc *wait, cn_status *status)
+{
+    (void)wait;
+    const struct build_job *job = state;
+    const uint64_t until = os_now_monotonic_ns() + BUILD_TURN_NS;
+    bool done = false;
+    *status = sch_cancelled(job->owner) ? CN_ERR_CANCELLED : CN_OK;
+    t_fn_writer = job->w;
+    while (*status == CN_OK && !done && os_now_monotonic_ns() < until)
+        *status = job->step(job->ctx, &job->w->cancel, &done);
+    t_fn_writer = nullptr;
+    if (*status == CN_OK && !done) return SCH_AGAIN;
+    if (*status == CN_WAIT) *status = CN_ERR_INTERNAL;
+    if (*status != CN_OK) (void)writer_discard(job->w);
+    return SCH_DONE;
+}
+
+cn_status api_param_build(struct api_runtime *runtime, struct api_stmt *stmt, const char *name, uint64_t name_len,
+                          uint32_t index, api_build_step *step, void *ctx)
+{
+    struct api_conn *conn = stmt->conn;
+    struct writer_call call = {.runtime = runtime, .stmt = stmt};
+    CN_TRY(writer_open(runtime, stmt, name, name_len, index, &call.w));
+    const uint64_t now = os_now_monotonic_ns();
+    struct build_job job = {.w = call.w,
+                            .conn = conn,
+                            .step = step,
+                            .ctx = ctx,
+                            .deadline_ns = api_deadline_ns(now, stmt->timeout_ms),
+                            .host_poll_ns = now + (uint64_t)conn->interrupt_ms * 1000000u};
+    struct sch_request request = {.turn = build_turn, .state = &job};
+    cn_status status = sch_owner_open(runtime->sch, api_stmt_tickets(stmt), &conn->cancel, &job.owner);
+    if (status == CN_OK) {
+        request.owner = job.owner;
+        status = sch_request_run(runtime->sch, &request, api_poll_period(conn, job.deadline_ns), build_poll, &job);
+        sch_owner_close(runtime->sch, job.owner);
     }
+    if (status == CN_OK) status = writer_bind(&call);
+    if (status == CN_OK)
+        call.w->open = false;
+    else
+        writer_on_close(runtime, call.w);
     return status;
 }
 
-static cn_status value_begin(cn_stmt handle, const char *name, uint64_t name_len, uint32_t index,
-                             cn_value_writer *out)
+static cn_status value_begin(cn_stmt handle, const char *name, uint64_t name_len, uint32_t index, cn_value_writer *out)
 {
-    struct api_runtime *runtime = nullptr;
-    void *object = nullptr;
     if (out == nullptr || (name == nullptr && name_len != 0)) return CN_ERR_ARGUMENT;
     out->v = 0;
-    CN_TRY(api_enter(&runtime));
-    cn_status status = api_acquire(runtime, handle.v, CN_KIND_STMT, &object);
-    if (status != CN_OK) {
-        api_leave();
-        return status;
-    }
-    struct api_stmt *stmt = object;
-    status = api_call_begin(stmt->conn);
+    struct api_call call;
+    CN_TRY(api_call_open(&call, handle.v, CN_KIND_STMT, nullptr));
+    struct api_writer *w = nullptr;
+    cn_status status = writer_open(call.runtime, call.object, name, name_len, index, &w);
     if (status == CN_OK) {
-        status = writer_open(runtime, stmt, handle, name, name_len, index, out);
-        api_call_end(stmt->conn);
+        w->stmt = handle.v;
+        status = api_handle_new(call.runtime, CN_KIND_VALUE_WRITER, w, call.slot, &out->v);
+        if (status != CN_OK) {
+            w->open = false;
+            out->v = 0;
+        }
     }
-    api_release(runtime, api_slot_of(handle.v));
-    api_leave();
+    api_call_close(&call);
     return status;
 }
 
@@ -745,7 +799,8 @@ cn_status cn_cli_bind_value_begin_at(cn_stmt handle, uint32_t index, cn_value_wr
     return index == API_PARAM_BY_NAME ? CN_ERR_ARGUMENT : value_begin(handle, nullptr, 0, index, out);
 }
 
-/* A call on the host function's result writer runs here, on the worker: the value is staged and kept by api_host.c. */
+/* A call on the host function's result writer runs here, on the worker. The value is staged, and api_host.c keeps
+ * it. */
 static cn_status fn_writer_run(struct writer_job *job)
 {
     if (t_fn_writer == nullptr) return CN_ERR_MISUSE;
@@ -785,14 +840,19 @@ void api_fn_writer_close(struct api_writer *w)
 
 cn_status cn_value_writer_scalar(cn_value_writer handle, const cn_value *value)
 {
+    return cn_value_writer_scalars(handle, value, 1);
+}
+
+cn_status cn_value_writer_scalars(cn_value_writer handle, const cn_value *values, uint32_t n)
+{
     struct writer_call call;
-    if (value == nullptr) return CN_ERR_ARGUMENT;
+    if (values == nullptr && n != 0) return CN_ERR_ARGUMENT;
     if (handle.v == API_FN_WRITER) {
-        struct writer_job job = {.op = WOP_SCALAR, .value = value};
+        struct writer_job job = {.op = WOP_SCALAR, .value = values, .n = n};
         return fn_writer_run(&job);
     }
     CN_TRY(writer_enter(handle, &call));
-    struct writer_job job = {.op = WOP_SCALAR, .value = value};
+    struct writer_job job = {.op = WOP_SCALAR, .value = values, .n = n};
     cn_status status = writer_work(&call, &job);
     writer_leave(&call);
     return status;
@@ -883,7 +943,7 @@ static void lobs_drop(struct api_runtime *runtime, struct api_stmt *stmt, struct
     (void)api_task_run(runtime->sch, drop_turn, &job);
 }
 
-/* The temp large values of the statement's writers, given back before the statement's account is closed. */
+/* Gives back the temp large values of the statement's writers before the statement's account is closed. */
 void api_writer_stmt_destroy(struct api_runtime *runtime, struct api_stmt *stmt)
 {
     if (stmt->lobs == nullptr) return;
@@ -891,11 +951,11 @@ void api_writer_stmt_destroy(struct api_runtime *runtime, struct api_stmt *stmt)
     stmt->lobs = nullptr;
 }
 
-/* A parameter takes a new value: its old temp large values are given back now. An open result may still read them, so
- * they wait for the statement's destroy or for the next rebind after the result closes. */
+/* A parameter takes a new value, its old temp large values are now given back. An open result, or a batch that outlives
+ * it, can still read them: then they are held until the statement's destroy or a rebind after the last of those. */
 void api_lobs_rebind(struct api_runtime *runtime, struct api_stmt *stmt, uint32_t param)
 {
-    if (atomic_load_explicit(&stmt->result_open, memory_order_acquire) != 0) return;
+    if (atomic_load_explicit(&stmt->results, memory_order_acquire) != 0) return;
     struct api_lob *drop = nullptr;
     for (struct api_lob **link = &stmt->lobs; *link != nullptr;) {
         if ((*link)->param != param) {
@@ -912,50 +972,40 @@ void api_lobs_rebind(struct api_runtime *runtime, struct api_stmt *stmt, uint32_
 
 cn_status cn_stmt_set_u64(cn_stmt handle, uint32_t option, uint64_t value)
 {
-    struct api_runtime *runtime = nullptr;
-    void *object = nullptr;
-    CN_TRY(api_enter(&runtime));
-    cn_status status = api_acquire(runtime, handle.v, CN_KIND_STMT, &object);
-    if (status != CN_OK) {
-        api_leave();
-        return status;
+    struct api_call call;
+    CN_TRY(api_call_open(&call, handle.v, CN_KIND_STMT, nullptr));
+    struct api_stmt *stmt = call.object;
+    cn_status status = CN_OK;
+    switch (option) {
+    case CN_STMT_RESULT_CREDIT_BYTES:
+        if (value < WRITER_BATCH_BYTES || value > (uint64_t)WRITER_BATCH_BYTES * CN_CREDIT_BATCHES_MAX ||
+            value % WRITER_BATCH_BYTES != 0)
+            status = CN_ERR_ARGUMENT;
+        else
+            stmt->credit = (uint32_t)(value / WRITER_BATCH_BYTES);
+        break;
+    case CN_STMT_PRIORITY:
+        if (value < SCH_TICKETS_MIN || value > SCH_TICKETS_MAX)
+            status = CN_ERR_ARGUMENT;
+        else
+            stmt->tickets = (uint32_t)value;
+        break;
+    case CN_STMT_TIMEOUT_MS: stmt->timeout_ms = value; break;
+    case CN_STMT_EXPLAIN_GRANT_BYTES:
+        // 0 restores the admission preview. Any other value is whole slabs, at least the statement minimum.
+        if (value != 0 && (value % MEM_SLAB_BYTES != 0 || value < (uint64_t)MEM_STATEMENT_MIN_SLABS * MEM_SLAB_BYTES ||
+                           value / MEM_SLAB_BYTES > UINT32_MAX))
+            status = CN_ERR_ARGUMENT;
+        else
+            stmt->explain_grant_slabs = (uint32_t)(value / MEM_SLAB_BYTES);
+        break;
+    default: status = CN_ERR_ARGUMENT; break;
     }
-    struct api_stmt *stmt = object;
-    status = api_call_begin(stmt->conn);
-    if (status == CN_OK) {
-        switch (option) {
-        case CN_STMT_RESULT_CREDIT_BYTES:
-            if (value < WRITER_BATCH_BYTES || value > (uint64_t)WRITER_BATCH_BYTES * CN_CREDIT_BATCHES_MAX ||
-                value % WRITER_BATCH_BYTES != 0)
-                status = CN_ERR_ARGUMENT;
-            else
-                stmt->credit = (uint32_t)(value / WRITER_BATCH_BYTES);
-            break;
-        case CN_STMT_PRIORITY:
-            if (value < SCH_TICKETS_MIN || value > SCH_TICKETS_MAX)
-                status = CN_ERR_ARGUMENT;
-            else
-                stmt->tickets = (uint32_t)value;
-            break;
-        case CN_STMT_TIMEOUT_MS: stmt->timeout_ms = value; break;
-        case CN_STMT_EXPLAIN_GRANT_BYTES:
-            // 0 restores the admission preview; else whole slabs, at least the statement minimum.
-            if (value != 0 && (value % MEM_SLAB_BYTES != 0 || value < (uint64_t)MEM_STATEMENT_MIN_SLABS * MEM_SLAB_BYTES ||
-                               value / MEM_SLAB_BYTES > UINT32_MAX))
-                status = CN_ERR_ARGUMENT;
-            else
-                stmt->explain_grant_slabs = (uint32_t)(value / MEM_SLAB_BYTES);
-            break;
-        default: status = CN_ERR_ARGUMENT; break;
-        }
-        api_call_end(stmt->conn);
-    }
-    api_release(runtime, api_slot_of(handle.v));
-    api_leave();
+    api_call_close(&call);
     return status;
 }
 
-/* Credit and tickets of a new run: the statement's own, or the defaults. */
+/* The credit and tickets of a new run: the statement's own, or the defaults. */
 uint32_t api_stmt_credit(const struct api_stmt *stmt)
 {
     return stmt->credit != 0 ? stmt->credit : WRITER_BATCHES_DEFAULT;
@@ -966,7 +1016,7 @@ uint32_t api_stmt_tickets(const struct api_stmt *stmt)
     return stmt->tickets != 0 ? stmt->tickets : SCH_TICKETS_DEFAULT;
 }
 
-/* The statement's temp large value that a parameter's encoding names: the run's table keeps it out of its counts. */
+/* The statement's temp large value that a parameter's encoding names, which the run's table keeps out of its counts. */
 cn_status api_lob_foreign(const struct api_stmt *stmt, struct exec_lobs *lobs, const struct fmt_lob *lob)
 {
     for (const struct api_lob *node = stmt->lobs; node != nullptr; node = node->next)
@@ -974,7 +1024,7 @@ cn_status api_lob_foreign(const struct api_stmt *stmt, struct exec_lobs *lobs, c
     return CN_ERR_INTERNAL;
 }
 
-/* A writer encodes the LOB header only. Restore the owning database's temp file and lease on read. */
+/* A writer encodes only the LOB header. The read restores the owning database's temp file and lease. */
 cn_status api_writer_decode(const struct run_ctx *ctx, base_cursor *cur, val_ref *out)
 {
     if (!val_decode(cur, out)) return CN_ERR_INTERNAL;
@@ -988,7 +1038,8 @@ cn_status api_writer_decode(const struct run_ctx *ctx, base_cursor *cur, val_ref
     return CN_OK;
 }
 
-/* Test hook: the content of a bound string or bytes parameter from off, inline or temp large, and its length. */
+/* Test hook: the content of a bound string or bytes parameter from off, whether inline or temp large, and its
+ * length. */
 struct read_job {
     const struct api_param *param;
     struct run_ctx ctx;
@@ -1024,46 +1075,38 @@ static enum sch_turn_result read_turn(void *state, struct sch_wait_desc *wait, c
 cn_status api_stmt_param_read(cn_stmt handle, const char *name, uint64_t name_len, uint64_t off, uint8_t *dst,
                               uint32_t cap, uint32_t *n, uint64_t *len)
 {
-    struct api_runtime *runtime = nullptr;
-    void *object = nullptr;
-    CN_TRY(api_enter(&runtime));
-    cn_status status = api_acquire(runtime, handle.v, CN_KIND_STMT, &object);
-    if (status == CN_OK) {
-        struct api_stmt *stmt = object;
-        status = api_call_begin(stmt->conn);
-        if (status == CN_OK) {
-            uint32_t i = 0;
-            while (i < stmt->n_params && !name_is(&API_PARAM(stmt, i), name, name_len)) i++;
-            if (i == stmt->n_params || API_PARAM(stmt, i).value == nullptr) {
-                status = CN_ERR_ARGUMENT;
-            } else {
-                _Atomic uint32_t cancel = 0;
-                struct base_error error;
-                base_error_set(&error, CN_OK, 0, nullptr);
-                struct read_job job = {.param = &API_PARAM(stmt, i),
-                                       .ctx = {.runtime = runtime->mem,
-                                               .account = stmt->account,
-                                               .temp = stmt->engine->temp,
-                                               .pool = stmt->engine->pool,
-                                               .cancel = &cancel,
-                                               .error = &error},
-                                       .off = off,
-                                       .dst = dst,
-                                       .cap = cap};
-                status = api_task_run(runtime->sch, read_turn, &job);
-                *n = job.n;
-                *len = job.len;
-            }
-            api_call_end(stmt->conn);
-        }
-        api_release(runtime, api_slot_of(handle.v));
+    struct api_call call;
+    CN_TRY(api_call_open(&call, handle.v, CN_KIND_STMT, nullptr));
+    struct api_stmt *stmt = call.object;
+    cn_status status = CN_OK;
+    uint32_t i = 0;
+    while (i < stmt->n_params && !name_is(&API_PARAM(stmt, i), name, name_len)) i++;
+    if (i == stmt->n_params || API_PARAM(stmt, i).value == nullptr) {
+        status = CN_ERR_ARGUMENT;
+    } else {
+        _Atomic uint32_t cancel = 0;
+        struct base_error error;
+        base_error_set(&error, CN_OK, 0, nullptr);
+        struct read_job job = {.param = &API_PARAM(stmt, i),
+                               .ctx = {.runtime = call.runtime->mem,
+                                       .account = stmt->account,
+                                       .temp = stmt->engine->temp,
+                                       .pool = stmt->engine->pool,
+                                       .cancel = &cancel,
+                                       .error = &error},
+                               .off = off,
+                               .dst = dst,
+                               .cap = cap};
+        status = api_task_run(call.runtime->sch, read_turn, &job);
+        *n = job.n;
+        *len = job.len;
     }
-    api_leave();
+    api_call_close(&call);
     return status;
 }
 
-/* A run's interning of its literals' IRIs, kept across CN_WAIT: the next record at read, done before it. A large value
- * is then copied in one call with the ids in place, each found again without waiting. */
+/* A run's interning of the IRIs of its literals, kept across CN_WAIT: the next record is at read, with done records
+ * before it. A large value is then copied in one call with the ids in place, each found again without waiting. */
 struct api_lit_apply {
     uint64_t read, done;
 };
@@ -1080,20 +1123,19 @@ static cn_status lit_read(const struct api_run *run, const lob_loc *loc, uint64_
     return CN_OK;
 }
 
-/* The record at *read: the id's offset and the IRI's id, interned or found; *read moves past it. */
+/* The record at *read: the offset of the id and the id of the IRI, interned or found. *read moves past it. */
 static cn_status lit_next(struct api_run *run, const struct api_param *param, uint8_t *iri, uint64_t *read,
                           uint64_t *at, uint8_t id[8])
 {
     uint8_t head[LIT_HEAD];
     CN_TRY(lit_read(run, &param->literals, *read, head, sizeof head));
-    *at = 0;
-    *at |= base_le64(head);
+    *at = base_le64(head);
     const uint32_t len = head[8] | (uint32_t)head[9] << 8;
     CN_TRY(lit_read(run, &param->literals, *read + LIT_HEAD, iri, len));
     const val_ref term = {.tag = FMT_TAG_IRI, .u.s = {iri, len}};
     uint64_t value = 0;
     CN_TRY(exec_eval_term_id(&run->ctx, 0, &term, &value));
-    for (uint32_t i = 0; i < 8; i++) id[i] = (uint8_t)(value >> (8 * i));
+    base_put_le64(id, value);
     *read += LIT_HEAD + len;
     return CN_OK;
 }
@@ -1176,16 +1218,19 @@ static cn_status literals_apply(struct api_run *run, struct api_param *param, st
     mem_slab slab = {0};
     mem_runtime *mem = run->runtime->mem;
     cn_status status = mem_slab_get(mem, run->account, &slab);
-    if (status == CN_ERR_NO_GRANT && mem_grant_grow(mem, run->account, 1)) status = mem_slab_get(mem, run->account, &slab);
+    if (status == CN_ERR_NO_GRANT && mem_grant_grow(mem, run->account, 1))
+        status = mem_slab_get(mem, run->account, &slab);
     CN_TRY(status);
-    // Every IRI interned first: a wait comes back here with nothing half written.
+    // Every IRI is interned first, so a wait comes back here with nothing half written.
     while (status == CN_OK && a->done < param->n_literals) {
         uint64_t at = 0;
         uint8_t id[8];
         status = lit_next(run, param, slab.ptr, &a->read, &at, id);
         if (status == CN_OK && !large) {
-            if (at + 8 > param->value_len) status = CN_ERR_CORRUPT_TEMP;
-            else memcpy(param->value + at, id, 8);
+            if (at + 8 > param->value_len)
+                status = CN_ERR_CORRUPT_TEMP;
+            else
+                memcpy(param->value + at, id, 8);
         }
         if (status == CN_OK) a->done++;
     }
@@ -1219,7 +1264,7 @@ cn_status api_fn_writer_take(struct api_writer *w, struct api_run *run, const ui
     }
     *bytes = w->staged;
     *len = w->staged_len;
-    // The temp large value is the caller's now.
+    // The temp large value is caller's now.
     w->staged_is_lob = false;
     return CN_OK;
 }

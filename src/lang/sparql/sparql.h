@@ -1,4 +1,4 @@
-/* SPARQL 1.1 front end: queries, updates, property paths, the term scanner mode, XPath numeric typing. */
+/* The SPARQL 1.1 front end: queries, updates, property paths, the term scanner mode, and XPath numeric typing. */
 #ifndef CN_LANG_SPARQL_H
 #define CN_LANG_SPARQL_H
 #include "lang.h"

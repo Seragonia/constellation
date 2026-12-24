@@ -1,11 +1,11 @@
-/* libFuzzer: value heads, large-value and tree references, keyspace rows and cells; what decodes encodes back to the
+/* libFuzzer: value heads, large-value and tree references, keyspace rows and cells. What decodes encodes back to the
  * bytes it was read from. */
 #include "fmt.h"
 
 // NOLINTNEXTLINE(readability-identifier-naming,misc-use-internal-linkage): libFuzzer names its entry point
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 
-/* Decodes one value of type from the input and requires the encoder to write the bytes it read. */
+/* Decodes one value of type from the input and requires the encoder to write the bytes that were read. */
 #define ROUND_TRIP(codec, type)                                                                                        \
     do {                                                                                                               \
         type value;                                                                                                    \

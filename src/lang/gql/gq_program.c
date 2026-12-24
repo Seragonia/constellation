@@ -1,5 +1,5 @@
 /* The GQL program around the query: session commands, START TRANSACTION, the catalog statements, USE, and COMMIT or
- * ROLLBACK after the body. The query itself is the openCypher parser's in its GQL mode. */
+ * ROLLBACK after the body. The query itself is read by the openCypher parser in its GQL mode. */
 #include "gq_internal.h"
 
 #include <string.h>
@@ -14,17 +14,11 @@ static cn_status peek(struct gq *g, const struct lang_token **tok)
     return lang_parser_peek(g->p, tok);
 }
 
-/* A word of the program, any case: GQL's own words are names to the openCypher scanner, some are its keywords. */
+/* Whether the token is a given word of the program, in any case. GQL's own words are names to the openCypher scanner,
+ * and some are its keywords. */
 static bool is(struct gq *g, const struct lang_token *tok, const char *word)
 {
-    const size_t n = strlen(word);
-    uint8_t text[32];
-    uint64_t len = 0;
-    if ((tok->kind != LANG_TOK_NAME && tok->kind < LANG_TOK_KEYWORD) || tok->len != n || n > sizeof text) return false;
-    if (lang_token_text(g->p->scanner, tok, text, sizeof text, &len) != CN_OK || len != n) return false;
-    for (size_t i = 0; i < n; i++)
-        if ((text[i] | 0x20) != (word[i] | 0x20)) return false;
-    return true;
+    return tok->len == strlen(word) && lang_token_is(g->p->scanner, tok, word);
 }
 
 static cn_status accept(struct gq *g, const char *word, bool *taken)
@@ -50,7 +44,7 @@ static cn_status accept_kind(struct gq *g, uint16_t kind, bool *taken)
     return *taken ? lang_parser_advance(g->p) : CN_OK;
 }
 
-/* A construct the program does not support: CN_ERR_UNSUPPORTED naming it, at the current token. */
+/* A construct that the program does not support: CN_ERR_UNSUPPORTED naming it, at the current token. */
 static cn_status refuse(struct gq *g, const char *message)
 {
     const cn_status status = lang_parser_error(g->p, message);
@@ -84,7 +78,7 @@ static cn_status catalog_name(struct gq *g, plan_ref *leaf)
     return CN_OK;
 }
 
-/* A graph expression: a name, CURRENT_GRAPH (the graph in use), HOME_GRAPH (the default graph). */
+/* A graph expression: a name, CURRENT_GRAPH (the graph in use) or HOME_GRAPH (the default graph). */
 static cn_status graph_expression(struct gq *g, uint8_t *which, plan_ref *leaf)
 {
     const struct lang_token *tok = nullptr;
@@ -132,7 +126,8 @@ static cn_status session(struct gq *g)
             CN_TRY(peek(g, &tok));
             if (taken || !is(g, tok, "TABLE")) CN_TRY(expect(g, "GRAPH", "expected SCHEMA, GRAPH or TIME ZONE"));
             CN_TRY(peek(g, &tok));
-            if (tok->kind == LANG_TOK_PARAMETER) return refuse(g, "session parameters (GS03 to GS08) are not supported");
+            if (tok->kind == LANG_TOK_PARAMETER)
+                return refuse(g, "session parameters (GS03 to GS08) are not supported");
             uint8_t which = 0;
             plan_ref leaf = 0;
             CN_TRY(graph_expression(g, &which, &leaf));
@@ -152,15 +147,18 @@ static cn_status session(struct gq *g)
             return CN_OK;
         }
         CN_TRY(expect(g, "RESET", "expected SET, RESET or CLOSE"));
-        // RESET of all, the graph or the schema puts the session graph back; parameters and time zone are never set.
+        // RESET of everything, of the graph or of the schema restores the session graph; parameters and the time zone
+        // are never set.
         CN_TRY(peek(g, &tok));
         bool graph = tok->kind == LANG_TOK_END || tok->kind == CY_P_SEMICOLON || is(g, tok, "SESSION");
         if (tok->kind == CY_KW_ALL) {
             CN_TRY(lang_parser_advance(g->p));
             CN_TRY(peek(g, &tok));
             graph = is(g, tok, "CHARACTERISTICS");
-            if (!graph) CN_TRY(expect(g, "PARAMETERS", "expected PARAMETERS or CHARACTERISTICS"));
-            else CN_TRY(lang_parser_advance(g->p));
+            if (!graph)
+                CN_TRY(expect(g, "PARAMETERS", "expected PARAMETERS or CHARACTERISTICS"));
+            else
+                CN_TRY(lang_parser_advance(g->p));
         } else if (is(g, tok, "CHARACTERISTICS") || is(g, tok, "SCHEMA")) {
             graph = true;
             CN_TRY(lang_parser_advance(g->p));
@@ -266,8 +264,9 @@ static cn_status catalog_statement(struct gq *g, bool create, plan_ref *out)
     }
     if (is(g, tok, "SCHEMA")) return refuse(g, "schemas other than the root schema / (GC01) are not supported");
     CN_TRY(accept(g, "PROPERTY", &taken));
-    CN_TRY(expect(g, "GRAPH", create ? "expected GRAPH or SCHEMA after CREATE: INSERT writes nodes and edges"
-                                     : "expected GRAPH or SCHEMA after DROP"));
+    CN_TRY(expect(g, "GRAPH",
+                  create ? "expected GRAPH or SCHEMA after CREATE: INSERT writes nodes and edges"
+                         : "expected GRAPH or SCHEMA after DROP"));
     CN_TRY(peek(g, &tok));
     if (is(g, tok, "TYPE")) return refuse(g, "graph types (GG02) are not supported");
     if (!(flags & CY_FLAG_GQL_REPLACE)) CN_TRY(if_exists(g, create, &flags));
@@ -287,7 +286,7 @@ static cn_status catalog_statement(struct gq *g, bool create, plan_ref *out)
     return CN_OK;
 }
 
-/* The catalog statements in a row; a data statement after them is refused. */
+/* Consecutive catalog statements; a data statement after them is refused. */
 static cn_status catalog(struct gq *g)
 {
     const struct lang_token *tok = nullptr;

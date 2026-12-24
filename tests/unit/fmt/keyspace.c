@@ -21,15 +21,11 @@ CN_TEST(u_fmt_keyspace)
         CN_CHECK(packed || info->leaf_kind == FMT_PAGE_LEAF_SLOTTED);
         CN_CHECK(packed == (info->arity != 0) && info->key_cols <= info->arity && (packed || !info->has_value));
         CN_CHECK(info->key_cols == info->arity || tag == FMT_KS_NODE || tag == FMT_KS_OUT);
-        CN_CHECK(info->guard_col <= info->key_cols &&
-                 (info->summary == FMT_KS_SUMMARY_SIGNATURE) == (info->summary_col != 0));
+        CN_CHECK((info->summary == FMT_KS_SUMMARY_SIGNATURE) == (info->summary_col != 0));
         CN_CHECK(info->summary_col <= info->key_cols);
     }
-    CN_CHECK(rows == 41 && fmt_keyspace(0) == nullptr && fmt_keyspace(0x8008) == nullptr);
-    // Endpoint guards, value summaries and signatures, as the table lists them.
-    CN_CHECK(fmt_keyspace(FMT_KS_NODE)->guard_col == 1 && fmt_keyspace(FMT_KS_OUT)->guard_col == 1 &&
-             fmt_keyspace(FMT_KS_IN)->guard_col == 1 && fmt_keyspace(FMT_KS_LABEL)->guard_col == 2 &&
-             fmt_keyspace(FMT_KS_RTYPE)->guard_col == 2 && fmt_keyspace(FMT_KS_SPOG)->guard_col == 0);
+    CN_CHECK(rows == 40 && fmt_keyspace(0) == nullptr && fmt_keyspace(0x8008) == nullptr);
+    // Value summaries and signatures listed on the table.
     CN_CHECK(fmt_keyspace(FMT_KS_NPROP)->summary == FMT_KS_SUMMARY_VALUE &&
              fmt_keyspace(FMT_KS_EPROP)->summary == FMT_KS_SUMMARY_NONE);
     CN_CHECK(fmt_keyspace(FMT_KS_SPOG)->summary_col == 1 && fmt_keyspace(FMT_KS_OSPG)->summary_col == 2 &&

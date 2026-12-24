@@ -27,10 +27,11 @@ static inline void io_test_stop(struct io_test *test)
     tmp_test_stop(&test->base);
 }
 
-/* Reads tests/unit/io/data/<name> into buf; returns its length, or UINT32_MAX when missing or too large. */
+/* Reads tests/unit/io/data/<name> into buf and returns the length of its contents, or UINT32_MAX if missing or too
+ * big. */
 static inline uint32_t io_test_file(const char *name, uint8_t *buf, uint32_t cap)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     snprintf(path, sizeof(path), "%s/%s", IO_TEST_DATA_DIR, name);
     FILE *file = fopen(path, "rb");
     if (file == nullptr) return UINT32_MAX;
@@ -48,7 +49,7 @@ struct io_run {
     uint32_t out_len;
 };
 
-/* Opens codec, feeds src in pieces and collects at most out_cap bytes; returns the first failing status. */
+/* Opens codec, feeds src in pieces and collects at most out_cap bytes. Returns the first failing status. */
 static inline cn_status io_test_run(struct io_test *test, uint8_t codec, bool decompress, uint64_t expect_len,
                                     const uint8_t *src, uint32_t src_len, uint8_t *out, uint32_t out_cap,
                                     struct io_run *run)

@@ -1,7 +1,7 @@
-/* Gremlin labels given as parameters: the prepare waits for the values, each execute compiles for its own. */
+/* Gremlin labels given as parameters: the prepare waits for the values, and each execute compiles for its own. */
 #include "engine_test.h"
 
-/* The count text returns with x bound as type to value, or the first failing status. */
+/* The count that text returns with x bound to value as type, or the first failing status. */
 static cn_status count_with(cn_stmt stmt, uint32_t type, const char *value, int64_t *count)
 {
     cn_result result;
@@ -21,10 +21,10 @@ static cn_status count_with(cn_stmt stmt, uint32_t type, const char *value, int6
     return status;
 }
 
-/* hasLabel(x) prepares before x has a value, and two executes with two labels give each label's count. */
+/* hasLabel(x) prepares before x has a value, and two executes with two labels each give the count of their label. */
 CN_TEST(u_api_engine_gremlin_label_param)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -56,7 +56,7 @@ CN_TEST(u_api_engine_gremlin_label_param)
     CN_CHECK(status == CN_EOF && count == 4096);
     CN_CHECK(cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }
 
 /* The int64 in the first row of a Gremlin text, or the first failing status. */
@@ -83,10 +83,10 @@ static cn_status gremlin_count(cn_conn conn, const char *text, int64_t *count)
     return status;
 }
 
-/* call() runs a procedure of the CALL namespace: once from the source, once per traverser mid-traversal. */
+/* call() runs a procedure of the CALL namespace: once from the source, and once per traverser in mid-traversal. */
 CN_TEST(u_api_engine_gremlin_call)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     int64_t count = 0;
@@ -98,14 +98,14 @@ CN_TEST(u_api_engine_gremlin_call)
              count == 3);
     CN_CHECK(gremlin_count(conn, "g.V().call('algo.estimate', ['name': 'wcc']).count()", &count) == CN_OK &&
              count == 4);
-    CN_CHECK(gremlin_count(conn, "g.call('algo.estimate').with('name', 'wcc').count()", &count) == CN_OK &&
-             count == 1);
+    CN_CHECK(gremlin_count(conn, "g.call('algo.estimate').with('name', 'wcc').count()", &count) == CN_OK && count == 1);
     CN_CHECK(gremlin_count(conn, "g.call('no.such').count()", &count) == CN_ERR_SEMANTIC);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }
 
-/* The GraphQL response of text in out, or the first failing status; the variable name is bound to value when given. */
+/* Writes the GraphQL response of text to out, or returns the first failing status. The variable name is bound to value
+ * when it is given. */
 static cn_status graphql_bound(cn_conn conn, const char *text, const char *name, const cn_value *value, char *out,
                                size_t cap)
 {
@@ -142,12 +142,12 @@ static cn_status graphql_text(cn_conn conn, const char *text, char *out, size_t 
     return graphql_bound(conn, text, nullptr, nullptr, out, cap);
 }
 
-/* GraphQL variables bound by name: an unbound one takes its default, an Int out of 32 bits is refused, and one value
- * where a list is wanted is a list of it. */
+/* GraphQL variables bound by name: an unbound one takes its default, an Int outside 32 bits is refused, and a single
+ * value where a list is wanted becomes a list of it. */
 CN_TEST(u_api_engine_graphql_variables)
 {
     static char got[2048];
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     scratch_path(path, sizeof path, "graphql_variables");
@@ -163,19 +163,20 @@ CN_TEST(u_api_engine_graphql_variables)
     age.u.i64 = 3000000000;
     CN_CHECK(graphql_bound(conn, by_age, "a", &age, got, sizeof got) == CN_ERR_SEMANTIC);
     cn_value ann = {.type = CN_TYPE_STRING, .u.bytes = {(const uint8_t *)"Ann", 3}};
-    CN_CHECK(graphql_bound(conn, "query ($n: [String]) { p(where: {name: {in: $n}}) { name } }", "n", &ann, got,
+    CN_CHECK(graphql_bound(conn, "query ($n: [String!]) { p(where: {name: {in: $n}}) { name } }", "n", &ann, got,
                            sizeof got) == CN_OK);
     CN_CHECK(strcmp(got, "{\"data\":{\"p\":[{\"name\":\"Ann\"}]}}") == 0);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }
 
-/* GraphQL nested values: a list of lists and a custom scalar written, returned as JSON and filtered; a list or object
- * where a String is wanted refused; a float literal longer than 63 bytes; a list of lists in introspection. */
+/* GraphQL nested values: a list of lists and a custom scalar are written, returned as JSON and filtered. A list or
+ * object where a String is wanted is refused. Also a float literal longer than 63 bytes, and a list of lists in
+ * introspection. */
 CN_TEST(u_api_engine_graphql_nested_values)
 {
     static char got[2048];
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     scratch_path(path, sizeof path, "graphql_nested");
@@ -199,13 +200,12 @@ CN_TEST(u_api_engine_graphql_nested_values)
                           "}) { name } }",
                           got, sizeof got) == CN_OK);
     CN_CHECK(strcmp(got, "{\"data\":{\"p\":[]}}") == 0);
-    CN_CHECK(graphql_text(conn, "{ p(where: {name: {eq: [[\"a\"]]}}) { name } }", got, sizeof got) ==
-             CN_ERR_SEMANTIC);
+    CN_CHECK(graphql_text(conn, "{ p(where: {name: {eq: [[\"a\"]]}}) { name } }", got, sizeof got) == CN_ERR_SEMANTIC);
     CN_CHECK(graphql_text(conn, "{ p(where: {name: {eq: {a: 1}}}) { name } }", got, sizeof got) == CN_ERR_SEMANTIC);
     CN_CHECK(graphql_text(conn, "{ __type(name: \"P\") { fields { type { kind ofType { kind ofType { kind } } } } } }",
                           got, sizeof got) == CN_OK);
     CN_CHECK(strstr(got, "{\"kind\":\"LIST\",\"ofType\":{\"kind\":\"LIST\",\"ofType\":{\"kind\":\"NON_NULL\"}}}") !=
              nullptr);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }

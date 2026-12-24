@@ -1,8 +1,8 @@
-/* c_gql_grammar_cov: every production's accepted program compiles; its rejected one fails with 42000 or 0A000.
- * c_gql_samples: every program of the openGQL samples compiles, or is refused by a feature id with 0A000.
- * u_gql_shapes: the plan of each GQL statement the openCypher plan does not already have.
- * u_gql_refusals: each refused feature fails with 0A000 and names its feature id.
- * x_gql_features: one accepted and one rejected program per supported feature id. */
+/* c_gql_grammar_cov: the accepted program of every production compiles, and its rejected one fails with 42000 or 0A000.
+ * c_gql_samples: every program of the openGQL samples compiles, or is refused by a feature id with 0A000. u_gql_shapes:
+ * the plan of each GQL statement that has no counterpart among the openCypher plans. u_gql_refusals: each refused
+ * feature fails with 0A000 and names its feature id. x_gql_features: one accepted and one rejected program per
+ * supported feature id. */
 #include "cn_test.h"
 #include "exec.h"
 #include "gq_internal.h"
@@ -12,7 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Compiles text as GQL with no transaction (the default graph); *root is the plan on success. */
+/* Compiles text as GQL with no transaction (the default graph). *root is the plan on success. */
 static cn_status compile(struct plan_test *test, const struct exec_funcs *funcs, const char *text, size_t len,
                          plan_ref *root)
 {
@@ -22,7 +22,7 @@ static cn_status compile(struct plan_test *test, const struct exec_funcs *funcs,
     struct base_src src = base_src_slice(&bytes);
     test->base.error = (struct base_error){0};
     cn_status status = exec_lobs_open(&ctx.lobs, &test->base.ctx);
-    if (status == CN_OK) status = lang_compile_open(&comp, &ctx, CN_LANG_GQL, &src, nullptr, 0);
+    if (status == CN_OK) status = lang_compile_open(&comp, &ctx, CN_LANG_GQL, &src, nullptr);
     bool done = false;
     while (status == CN_OK && !done) {
         status = lang_compile_step(&comp, &done);
@@ -48,7 +48,7 @@ static bool accepted(struct plan_test *test, const struct exec_funcs *funcs, con
     return false;
 }
 
-/* Fails, with 42000 for a statement that does not compile or 0A000 for a refused feature. */
+/* Whether text fails, with 42000 for a statement that does not compile or 0A000 for a refused feature. */
 static bool rejected(struct plan_test *test, const struct exec_funcs *funcs, const char *text)
 {
     plan_ref root = 0;
@@ -129,7 +129,7 @@ CN_TEST(c_gql_grammar_cov)
     CN_CHECK(run_on_worker(grammar_body));
 }
 
-/* The programs of a sample file: its blank lines separate them. */
+/* The programs of a sample file, which are separated by blank lines. */
 static void sample_programs(struct plan_test *test, const struct exec_funcs *funcs, const char *path, char *text,
                             uint32_t *programs, int *failed)
 {
@@ -207,23 +207,23 @@ static void shapes_body(struct plan_test *test, const struct exec_funcs *funcs, 
     static const struct {
         const char *text, *want;
     } shapes[] = {
-        // The catalog statements: one Catalog over the one before, under a Result of no row.
+        // The catalog statements: each Catalog is above the one before it, under a Result with no row.
         {"CREATE GRAPH g ANY DROP GRAPH IF EXISTS h", "0Result 1Catalog 2Catalog"},
         // Session and transaction commands alone: no row.
         {"SESSION SET GRAPH CURRENT_GRAPH", "0Values"},
         {"START TRANSACTION READ ONLY", "0Values"},
-        // EXCEPT DISTINCT: both branches marked, counted per row, the rows of the first only.
+        // EXCEPT DISTINCT: both branches are marked and counted per row, and only the rows of the first are kept.
         {"FOR x IN [1, 2] RETURN x EXCEPT FOR x IN [2] RETURN x",
          "0Result 1Project 2Filter 3Aggregate 4Union 5Project 6Project 7Unwind 8Argument 5Project 6Project 7Unwind "
          "8Argument"},
-        // INTERSECT ALL: as many copies as the fewer side has.
+        // INTERSECT ALL: as many copies as the side with fewer has.
         {"FOR x IN [1, 1] RETURN x INTERSECT ALL FOR x IN [1] RETURN x",
          "0Result 1Project 2Unwind 3Project 4Aggregate 5Union 6Project 7Project 8Unwind 9Argument 6Project 7Project "
          "8Unwind 9Argument"},
         // REPEATABLE ELEMENTS keeps no relationship uniqueness.
         {"MATCH REPEATABLE ELEMENTS (a)-[r]->(b)-[s]->(c) RETURN c", "0Result 1Project 2Expand 3Expand 4Scan"},
         {"MATCH (a)-[r]->(b)-[s]->(c) RETURN c", "0Result 1Project 2UniqueRels 3Expand 4Expand 5Scan"},
-        // FILTER and LET are a Filter and a Project; FINISH returns no row.
+        // FILTER and LET are a Filter and a Project. FINISH returns no row.
         {"FOR x IN [1, 2] FILTER x > 1 LET y = x + 1 RETURN y",
          "0Result 1Project 2Project 3Project 4Filter 5Project 6Unwind 7Argument"},
         {"MATCH (n) FINISH", "0Result 1Scan"},
@@ -255,7 +255,7 @@ static void refusals_body(struct plan_test *test, const struct exec_funcs *funcs
     };
     for (size_t i = 0; i < sizeof refusals / sizeof refusals[0]; i++)
         if (!refused(test, funcs, refusals[i].text, refusals[i].feature)) *failed = 1;
-    // A statement that does not compile is 42000.
+    // A statement that doesn't compile is 42000.
     if (!rejected(test, funcs, "MATCH (n RETURN n") || strcmp(code_of(test), "42000") != 0) *failed = 1;
 }
 
@@ -264,8 +264,8 @@ CN_TEST(u_gql_refusals)
     CN_CHECK(run_on_worker(refusals_body));
 }
 
-/* Forms of the standard's grammar: doubled quotes, \U with six digits, words that are not reserved here, and
- * statements it does not allow. */
+/* Forms of the standard's grammar: doubled quotes, \U with six digits, words that are not reserved here, and statements
+ * that it does not allow. */
 static void forms_body(struct plan_test *test, const struct exec_funcs *funcs, int *failed)
 {
     static const char *const accepts[] = {
@@ -340,13 +340,18 @@ static void features_body(struct plan_test *test, const struct exec_funcs *funcs
         {"GQ12", "FOR x IN [1, 2] RETURN x OFFSET 1", "FOR x IN [1, 2] RETURN x OFFSET"},
         {"GQ13", "FOR x IN [1, 2] RETURN x LIMIT 1", "FOR x IN [1, 2] RETURN x LIMIT"},
         {"GQ15", "FOR x IN [1, 2] RETURN x, count(*) AS c GROUP BY x", "FOR x IN [1] RETURN x GROUP BY"},
+        {"GQ15", "MATCH (n) RETURN n, n.a AS a, 1 AS o, count(*) AS c GROUP BY n",
+         "MATCH (n) RETURN n.a AS a, n.b AS b, count(*) AS c GROUP BY a"},
+        {"GQ15", "RETURN count(*) AS c, 1 AS o GROUP BY ()", "FOR x IN [1] RETURN x GROUP BY ()"},
+        {"GQ15", "FOR x IN [1] RETURN x GROUP BY x", "FOR x IN [1] RETURN x, count(*) AS c GROUP BY c"},
         {"GQ20", "RETURN 1 AS x NEXT RETURN x + 1 AS y", "RETURN 1 AS x NEXT NEXT RETURN x"},
         {"GT01", "START TRANSACTION MATCH (n) RETURN n COMMIT", "START TRANSACTION COMMIT ROLLBACK"},
         {"GT02", "START TRANSACTION READ WRITE", "START TRANSACTION READ"},
         {"GS16", "SESSION RESET ALL CHARACTERISTICS", "SESSION RESET ALL"},
         {"GE07", "RETURN true XOR false AS x", "RETURN true XOR AS x"},
         {"GF12", "RETURN cardinality([1, 2]) AS n", "RETURN cardinality() AS n"},
-        {"GF13", "RETURN char_length('ab') AS n, path_length(null) AS p, stddev_samp(1) AS s", "RETURN char_length() AS n"},
+        {"GF13", "RETURN char_length('ab') AS n, path_length(null) AS p, stddev_samp(1) AS s",
+         "RETURN char_length() AS n"},
         {"GL01", "RETURN 0x1F AS n", "RETURN 0xG AS n"},
         {"GL01", "RETURN 0x1F AS n", "RETURN 0X1F AS n"},
         {"GL02", "RETURN 0o17 AS n", "RETURN 0o8 AS n"},

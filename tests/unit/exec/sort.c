@@ -6,8 +6,8 @@ enum : uint32_t { ROWS = 20, COLS = 40, TEXT_LEN = 990 };
 
 static struct exec_test fixture;
 
-/* ROWS rows of COLS 990-byte strings, more than a row holds inline, so the batch moves cells to temp large values;
- * column 0 is the row number, or 0 in every row when same_key. */
+/* ROWS rows of COLS 990-byte strings, more than a row holds inline, so the batch moves cells to temp large values.
+ * Column 0 is the row number, or 0 in every row when same_key. */
 static plan_ref wide_input(bool same_key)
 {
     static uint32_t tags[COLS + 1];
@@ -54,8 +54,8 @@ static void drop_body(void *, uint32_t, int *failed)
     static char got[ROWS * COLS * (TEXT_LEN + 1)];
     uint32_t batches = 0;
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
-    /* Every row out, also when the stage's last spool read ended in the input slab; then one row kept by TopK and by
-     * unique: the records the sorter dropped give their temp large values back. */
+    /* Every row comes out, also when the last spool read of the stage ended in the input slab. Then one row is kept by
+     * TopK and by unique, and the records that the sorter dropped give their temp large values back. */
     for (uint8_t keep = KEEP_ALL; keep <= KEEP_UNIQUE; keep++) {
         plan_ref root = sort_plan(keep);
         uint64_t before = exec_lobs_live(fixture.ctx.lobs);
@@ -75,8 +75,8 @@ CN_TEST(u_exec_sort_drop_refs)
     CN_CHECK(ok);
 }
 
-/* Nodes 1 to 4 with properties (1: 5, 9, 9, 1) and (2: their id), sorted by property 1 descending, then property 2:
- * each key reads the store, whose point reads reuse the worker's decode scratch. */
+/* Nodes 1 to 4 with properties (1: 5, 9, 9, 1) and (2: their id), sorted by property 1 descending, then property 2.
+ * Each key reads the store, whose point reads reuse the worker's decode scratch. */
 static void store_keys_body(void *, uint32_t, int *failed)
 {
     enum : uint64_t { GRAPH = 1 };
@@ -147,12 +147,12 @@ static void distinct_body(void *, uint32_t, int *failed)
     char got[128];
     uint32_t batches = 0;
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
-    /* Each key once, at its first row, in key order; with both columns every row stays. */
+    /* Each key once, at its first row, in key order. With both columns every row stays. */
     CN_CHECK(exec_test_rows(&fixture, distinct_plan(1), 16, got, sizeof got, &batches) == CN_OK);
     CN_CHECK(strcmp(got, "1,b;2,d;3,a;") == 0);
     CN_CHECK(exec_test_rows(&fixture, distinct_plan(2), 16, got, sizeof got, &batches) == CN_OK);
     CN_CHECK(strcmp(got, "1,b;1,e;1.0,f;2,d;3,a;3,c;") == 0);
-    /* No keys: the whole row is the key. */
+    /* No keys: whole row is the key. */
     CN_CHECK(exec_test_rows(&fixture, distinct_plan(0), 16, got, sizeof got, &batches) == CN_OK);
     CN_CHECK(strcmp(got, "1,b;1,e;1.0,f;2,d;3,a;3,c;") == 0);
     CN_CHECK(exec_test_close(&fixture));
@@ -172,7 +172,7 @@ enum : uint8_t { TOPK_ASC, TOPK_DESC, TOPK_TWO };
 static char topk_full[TOPK_TEXT_ROWS * (TOPK_TEXT + 16)];
 static char topk_part[TOPK_TEXT_ROWS * (TOPK_TEXT + 16)];
 
-/* TOPK_ROWS rows of (i * 7919 % TOPK_MOD, i): many equal keys, the id breaks no tie. */
+/* TOPK_ROWS rows of (i * 7919 % TOPK_MOD, i): many keys are equal, and the id breaks no tie. */
 static plan_ref topk_ints(void)
 {
     static plan_ref cells[TOPK_ROWS * 2];
@@ -184,8 +184,8 @@ static plan_ref topk_ints(void)
     return exec_test_values(&fixture, TOPK_ROWS, 2, cells, tags);
 }
 
-/* TOPK_TEXT_ROWS rows of (key, id). Four in five keys are 600 bytes with a 500-byte common prefix, so they compare
- * past the sorter's prefix; the rest are short keys ("z" then three digits) that sort after them. */
+/* TOPK_TEXT_ROWS rows of (key, id). Four in five keys are 600 bytes with a 500-byte common prefix, so they compare past
+ * the sorter's prefix. The rest are short keys ("z" then three digits) that sort after them. */
 static plan_ref topk_text(void)
 {
     static plan_ref cells[TOPK_TEXT_ROWS * 2];
@@ -227,7 +227,7 @@ static uint32_t topk_count(const char *s)
     return n;
 }
 
-/* The TopK output is the first limit rows of the full Sort's output, rows and order alike. */
+/* The TopK output is the first limit rows of the full Sort's output, in rows and order alike. */
 static void topk_match(int *failed, plan_ref (*input)(void), uint32_t rows, uint8_t order)
 {
     uint32_t batches = 0;
@@ -260,7 +260,7 @@ CN_TEST(u_exec_topk_heap)
 }
 
 /* A TopK over integer vectors keeps the same rows, in the same order, as over the same data in cell columns.
- * VEC_HEAP_SLOTS is HEAP_SLOTS of exec_ops.c: the largest limit a sort keeps in its heap. */
+ * VEC_HEAP_SLOTS is HEAP_SLOTS of exec_ops.c: the largest limit that a sort keeps in its heap. */
 enum : uint32_t {
     VEC_ROWS = 5000,
     VEC_COLS = 4,
@@ -277,14 +277,13 @@ struct vec_case {
     bool filtered;
 };
 static const struct vec_case vec_cases[] = {
-    {VEC_TIES, 1, 0, false}, {VEC_TIES, 1, 1, false},  {VEC_FEW, 2, 1, false},   {VEC_FEW, 3, 2, false},
-    {VEC_EDGE, 2, 1, false}, {VEC_NULLS, 2, 2, false}, {VEC_NULLS, 2, 1, false},
-    {VEC_NULLS, 1, 1, false}, {VEC_EQUAL, 2, 1, false}, {VEC_ASC, 1, 0, false},
-    {VEC_DESC, 1, 0, false}, {VEC_TIES, 2, 2, true},
+    {VEC_TIES, 1, 0, false},  {VEC_TIES, 1, 1, false},  {VEC_FEW, 2, 1, false},   {VEC_FEW, 3, 2, false},
+    {VEC_EDGE, 2, 1, false},  {VEC_NULLS, 2, 2, false}, {VEC_NULLS, 2, 1, false}, {VEC_NULLS, 1, 1, false},
+    {VEC_EQUAL, 2, 1, false}, {VEC_ASC, 1, 0, false},   {VEC_DESC, 1, 0, false},  {VEC_TIES, 2, 2, true},
 };
 static plan_ref vec_cells[VEC_ROWS * VEC_COLS];
 
-/* The integer of row in column col for gen; the last column is the row number. */
+/* The integer of row in column col for gen. The last column is the row number. */
 static int64_t vec_value(uint8_t gen, uint32_t col, uint32_t row, bool *null)
 {
     static const uint32_t ties[3] = {37, 41, 13}, few[3] = {5, 97, 7};
@@ -314,7 +313,7 @@ static void vec_fill(uint8_t gen)
         }
 }
 
-/* The cells as a Values: integer vectors, or cell columns when cells. Filtered, a Filter keeps every third row. */
+/* The cells as a Values: integer vectors, or cell columns when cells. When filtered, a Filter keeps every third row. */
 static plan_ref vec_input(bool cells, bool filtered)
 {
     uint32_t tags[VEC_COLS];
@@ -324,8 +323,8 @@ static plan_ref vec_input(bool cells, bool filtered)
     if (!filtered) return root;
     plan_ref mod = exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_MOD, 0, 0, 2,
                                   exec_test_col(&fixture, VEC_COLS - 1), exec_test_int(&fixture, 3));
-    struct plan_filter params = {
-        exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_EQ, 0, 0, 2, mod, exec_test_int(&fixture, 0))};
+    struct plan_filter params = {.predicate = exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_EQ, 0, 0, 2, mod,
+                                                             exec_test_int(&fixture, 0))};
     return exec_test_node(&fixture, PLAN_OP_FILTER, root, &params, sizeof params, VEC_COLS, tags);
 }
 
@@ -346,7 +345,8 @@ static plan_ref vec_sort(plan_ref input, uint32_t first_col, uint32_t n_keys, ui
     return exec_test_result(&fixture, node, n_cols, tags);
 }
 
-/* The layouts (kind, then flags above 8 bits) of column col in the first n result batches of root; their number. */
+/* The layouts (kind, then flags above 8 bits) of column col in the first n result batches of root. Returns their
+ * number. */
 static uint32_t vec_batch_layouts(plan_ref root, uint32_t col, uint32_t *layouts, uint32_t n)
 {
     struct exec_stmt stmt;
@@ -366,7 +366,7 @@ static uint32_t vec_batch_layouts(plan_ref root, uint32_t col, uint32_t *layouts
     return got;
 }
 
-/* The cell reference is the full Sort of the cells: a TopK is its first rows (u_exec_topk_heap). */
+/* The cell reference is the full Sort of the cells, and a TopK is its first rows (u_exec_topk_heap). */
 static void vec_case_check(const struct vec_case *c, int *failed)
 {
     static char got[VEC_TEXT], want[VEC_TEXT];
@@ -404,19 +404,20 @@ static void vec_body(void *, uint32_t, int *failed)
         uint32_t batches = 0;
         plan_ref a = exec_test_values(&fixture, VEC_ROWS, 2, vec_cells, cells);
         plan_ref b = exec_test_values(&fixture, VEC_ROWS, 2, vec_cells, fixed);
-        CN_CHECK(exec_test_rows(&fixture, vec_sort(a, 0, n, 1, 0, false, 2, cells), 64, want, sizeof want,
-                                &batches) == CN_OK);
-        CN_CHECK(exec_test_rows(&fixture, vec_sort(b, 0, n, 1, 0, false, 2, cells), 64, got, sizeof got,
-                                &batches) == CN_OK && batches > 1 && strcmp(want, got) == 0);
+        CN_CHECK(exec_test_rows(&fixture, vec_sort(a, 0, n, 1, 0, false, 2, cells), 64, want, sizeof want, &batches) ==
+                 CN_OK);
+        CN_CHECK(exec_test_rows(&fixture, vec_sort(b, 0, n, 1, 0, false, 2, cells), 64, got, sizeof got, &batches) ==
+                     CN_OK &&
+                 batches > 1 && strcmp(want, got) == 0);
     }
     for (uint32_t i = 0; i < sizeof vec_cases / sizeof vec_cases[0]; i++) vec_case_check(&vec_cases[i], failed);
     CN_CHECK(exec_test_close(&fixture));
 }
 
-/* Nodes 1 to VEC_NODES with an integer property 2 * id, except node VEC_FLOAT_NODE, whose property is the float 100.5:
- * the Scan gives that property as integer vectors in its first two batches and as cell columns from the third on, and
- * the float, below the heap's largest integer, enters the heap without integer values. The TopK on it is the first
- * rows of a full Sort. */
+/* Nodes 1 to VEC_NODES with an integer property 2 * id, except node VEC_FLOAT_NODE, whose property is the float 100.5.
+ * The Scan gives that property as integer vectors in its first two batches and as cell columns from the third on. The
+ * float, below the heap's largest integer, enters the heap without integer values. The TopK on it is the first rows of
+ * a full Sort. */
 enum : uint64_t { VEC_GRAPH = 7, VEC_NUM = 61, VEC_EVERY = 63, VEC_NODES = 3000, VEC_FLOAT_NODE = 1500 };
 static uint8_t vec_txn;
 

@@ -1,12 +1,15 @@
 #include "exec_internal.h"
 
+#include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 
-/* Shared pieces of the builtin library: result values that grow past an inline value, item walks over inline and
- * large lists and maps, and the argument checks every function makes. */
+/* The shared parts of the builtin library: result values that grow past an inline value, item walks over inline and
+ * large lists and maps, and the argument checks that every function makes. */
 
 enum : uint32_t {
-    /* Content past this goes to a val_builder: an inline list or map head (tag, count, byte length) takes at most 5. */
+    /* Content longer than this goes to a val_builder: the head of an inline list or map (tag, count, byte length) takes
+     * at most 5 bytes. */
     INLINE_ROOM = FMT_INLINE_VALUE_MAX - 5,
 };
 
@@ -38,7 +41,7 @@ void fn_out_init(struct fn_out *out, struct exec_ctx *ctx, uint8_t tag)
     out->len = 0;
     out->tag = tag;
     out->large = false;
-    out->raw = false;
+    out->raw = out->refused = false;
     out->builder = (struct val_builder){0};
     out->lob = (struct lob_writer){0};
 }
@@ -49,14 +52,21 @@ static bool raw_body(uint8_t tag)
     return tag == FMT_TAG_PATH || tag == FMT_TAG_VECTOR || tag == FMT_TAG_RDF_LITERAL || tag == FMT_TAG_DECIMAL;
 }
 
+static cn_status out_done(struct fn_out *out, cn_status status)
+{
+    out->refused = out->refused || status == CN_ERR_NO_FRAME;
+    return status;
+}
+
 static cn_status out_add(struct fn_out *out, const uint8_t *bytes, uint64_t n)
 {
+    if (out->refused) return CN_ERR_MEMORY_LIMIT;
     if (!out->large && n <= INLINE_ROOM - out->len) {
         if (n > 0) memcpy(out->buf + out->len, bytes, (size_t)n);
         out->len += (uint32_t)n;
         return CN_OK;
     }
-    // A large value may be of any size (range, a string doubled in a loop): its build ends when the statement is
+    // A large value may be of any size (a range, a string doubled in a loop), so its build ends when the statement is
     // cancelled.
     const struct run_ctx *run = &out->ctx->run;
     if (run->cancel != nullptr && atomic_load(run->cancel) != 0) return CN_ERR_CANCELLED;
@@ -67,7 +77,8 @@ static cn_status out_add(struct fn_out *out, const uint8_t *bytes, uint64_t n)
             CN_TRY(lob_write_begin(&out->lob, &(struct lob_target){.ctx = &out->ctx->run}, out->tag));
             CN_TRY(lob_write(&out->lob, (cn_slice){out->buf, out->len}));
         } else {
-            // val_builder takes no set; a set's body is a list's, so it is built as one and retagged at the end.
+            // val_builder does not accept a set. The body of a set is that of a list, so it is built as a list and
+            // retagged at the end.
             uint8_t tag = out->tag == FMT_TAG_SET ? FMT_TAG_LIST : out->tag;
             CN_TRY(val_builder_init(&out->builder, &out->ctx->run, tag));
             CN_TRY(val_builder_append(&out->builder, (cn_slice){out->buf, out->len}));
@@ -79,7 +90,7 @@ static cn_status out_add(struct fn_out *out, const uint8_t *bytes, uint64_t n)
 cn_status fn_out_add(struct fn_out *out, const uint8_t *bytes, uint64_t n)
 {
     out->raw = true;
-    return out_add(out, bytes, n);
+    return out_done(out, out_add(out, bytes, n));
 }
 
 static cn_status out_sink_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
@@ -87,7 +98,7 @@ static cn_status out_sink_write(struct val_sink *sink, const uint8_t *bytes, uin
     return out_add(*(struct fn_out **)(void *)(sink + 1), bytes, n);
 }
 
-/* A large value's encoding is its tag, then the temp or database large value's bytes. */
+/* The encoding of a large value is its tag, followed by the bytes of the temp or database large value. */
 static cn_status lob_copy(struct fn_out *out, const val_ref *value)
 {
     const lob_loc *loc = (const lob_loc *)(const void *)value->u.raw;
@@ -106,15 +117,14 @@ static cn_status lob_copy(struct fn_out *out, const val_ref *value)
 cn_status fn_out_item(struct fn_out *out, const val_ref *value)
 {
     out->count++;
-    if (value->tag == FMT_TAG_LOB_REF) return lob_copy(out, value);
+    if (value->tag == FMT_TAG_LOB_REF) return out_done(out, lob_copy(out, value));
     struct {
         struct val_sink sink;
-        // cppcheck-suppress unusedStructMember ; out_sink_write reads it through the sink
         struct fn_out *out;
     } sink = {{out_sink_write}, out};
     val_ref item = *value;
     if (item.tag == FMT_TAG_UNBOUND) item.tag = FMT_TAG_NULL;
-    return val_encode(&item, &sink.sink);
+    return out_done(out, val_encode(&item, &sink.sink));
 }
 
 static cn_status count_write(struct val_sink *sink, const uint8_t *, uint32_t n)
@@ -123,7 +133,7 @@ static cn_status count_write(struct val_sink *sink, const uint8_t *, uint32_t n)
     return CN_OK;
 }
 
-/* The length of the encoding fn_out_item writes for value. */
+/* The length of the encoding that fn_out_item writes for value. */
 static cn_status item_size(const val_ref *value, uint64_t *size)
 {
     if (value->tag == FMT_TAG_LOB_REF) {
@@ -132,7 +142,6 @@ static cn_status item_size(const val_ref *value, uint64_t *size)
     }
     struct {
         struct val_sink sink;
-        // cppcheck-suppress unusedStructMember ; count_write adds to it through the sink
         uint64_t n;
     } sink = {{count_write}, 0};
     val_ref item = *value;
@@ -148,12 +157,13 @@ static cn_status list_head(struct fn_out *out, uint64_t count, uint64_t len)
     base_wcursor cur = {head, head + sizeof head};
     if (!fmt_value_head_encode(&(struct fmt_value_head){.count = count, .byte_len = len, .tag = FMT_TAG_LIST}, &cur))
         return CN_ERR_INTERNAL;
-    return out_add(out, head, (uint64_t)(cur.p - head));
+    return out_done(out, out_add(out, head, (uint64_t)(cur.p - head)));
 }
 
 cn_status fn_out_nested(struct fn_out *out, const val_ref *items, uint32_t n, uint64_t levels)
 {
-    // Built bottom up, each level would copy the one inside it: the sizes come first, then the bytes outward in.
+    // If it were built bottom up, each level would copy the one inside it. The sizes are therefore computed first, and
+    // the bytes are then written from the outside in.
     uint64_t body = 0, size = 0;
     for (uint32_t i = 0; i < n; i++) {
         CN_TRY(item_size(&items[i], &size));
@@ -181,10 +191,7 @@ cn_status fn_out_nested(struct fn_out *out, const val_ref *items, uint32_t n, ui
 
 cn_status fn_out_key(struct fn_out *out, const uint8_t *key, uint64_t n)
 {
-    uint8_t head[10];
-    base_wcursor cur = {head, head + sizeof head};
-    if (!base_wr_leb128(&cur, n)) return CN_ERR_INTERNAL;
-    CN_TRY(fn_out_add(out, head, (uint64_t)(cur.p - head)));
+    CN_TRY(fn_out_leb(out, n));
     return fn_out_add(out, key, n);
 }
 
@@ -207,6 +214,7 @@ static cn_status out_end(struct fn_out *out, val_ref *result, bool keep)
 {
     struct exec_ctx *ctx = out->ctx;
     uint8_t *bytes = nullptr;
+    if (out->refused) return CN_ERR_MEMORY_LIMIT;
     if (!out->large) {
         uint32_t head = 0;
         uint8_t head_bytes[24] = {0};
@@ -240,8 +248,8 @@ static cn_status out_end(struct fn_out *out, val_ref *result, bool keep)
         out->large = false;
         memcpy(built.u.raw, &loc, sizeof loc);
     } else {
-        // Items an expression made were checked when made; walking them again at each level of a nested list is
-        // quadratic.
+        // Items made by an expression were checked when they were made; walking them again at each level of a nested
+        // list would be quadratic.
         status = out->raw || out->builder.tag != FMT_TAG_LIST
                      ? val_builder_finish(&out->builder, &built)
                      : val_builder_finish_items(&out->builder, out->count, &built);
@@ -255,7 +263,8 @@ static cn_status out_end(struct fn_out *out, val_ref *result, bool keep)
     if (status == CN_OK && built.tag == FMT_TAG_LOB_REF) {
         status = exec_lob_ref(ctx->lobs, (const lob_loc *)(const void *)built.u.raw);
         if (status != CN_OK) lob_drop_temp(&ctx->run, (const lob_loc *)(const void *)built.u.raw);
-        // A kept value belongs to a state that outlives the evaluation; any other is the evaluation's to give back.
+        // A kept value belongs to a state that outlives the evaluation; any other value is for the evaluation to give
+        // back.
         if (status == CN_OK && !keep && exec_expr_running(ctx))
             exec_lob_made(ctx->lobs, (const lob_loc *)(const void *)built.u.raw);
         *result = built;
@@ -269,7 +278,7 @@ static cn_status out_end(struct fn_out *out, val_ref *result, bool keep)
         }
     }
     fn_out_close(out);
-    return status;
+    return out_done(out, status);
 }
 
 /* Keep just the last output and the next smallest member, even for a spilled set. */
@@ -288,8 +297,7 @@ static cn_status set_order(struct fn_out *dest, val_ref source)
         while (status == CN_OK && (status = fn_iter_next(&iter, &key, &item)) == CN_OK) {
             int8_t above = 1, below = -1;
             uint8_t rel;
-            if (dest->count)
-                status = val_compare(&item, &saved[1 - next], VAL_CMP_GREMLIN, ctx->vals, &above, &rel);
+            if (dest->count) status = val_compare(&item, &saved[1 - next], VAL_CMP_GREMLIN, ctx->vals, &above, &rel);
             if (status == CN_OK && above > 0 && found)
                 status = val_compare(&item, &saved[next], VAL_CMP_GREMLIN, ctx->vals, &below, &rel);
             if (status == CN_OK && above > 0 && below < 0) {
@@ -315,8 +323,7 @@ static cn_status set_order(struct fn_out *dest, val_ref source)
         saved[next].tag = FMT_TAG_NULL;
     }
     for (unsigned i = 0; i < 2; i++)
-        if (saved[i].tag == FMT_TAG_LOB_REF)
-            exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)saved[i].u.raw);
+        if (saved[i].tag == FMT_TAG_LOB_REF) exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)saved[i].u.raw);
     return status;
 }
 
@@ -415,7 +422,8 @@ cn_status fn_iter_open(struct fn_iter *iter, struct exec_ctx *ctx, const val_ref
 {
     *iter = (struct fn_iter){.ctx = ctx, .tag = fn_tag(value)};
     if (iter->tag != FMT_TAG_LIST && iter->tag != FMT_TAG_MAP && iter->tag != FMT_TAG_SET &&
-        iter->tag != FMT_TAG_VALUE_MAP && iter->tag != FMT_TAG_OBJECT_PATH) return CN_ERR_TYPE;
+        iter->tag != FMT_TAG_VALUE_MAP && iter->tag != FMT_TAG_OBJECT_PATH)
+        return CN_ERR_TYPE;
     if (value->tag != FMT_TAG_LOB_REF) {
         base_cursor cur = {value->u.s.ptr, value->u.s.ptr + value->u.s.len};
         uint64_t byte_len = 0;
@@ -428,7 +436,7 @@ cn_status fn_iter_open(struct fn_iter *iter, struct exec_ctx *ctx, const val_ref
     CN_TRY(mem_slab_get(ctx->run.runtime, ctx->run.account, &iter->slab));
     iter->items = iter->slab.ptr;
     cn_status status = val_items_open(iter->items, value, ctx->run.pool);
-    /* the content starts with the same count an inline head has */
+    /* the content starts with the same count as an inline head */
     uint8_t head[10];
     uint32_t got = 0;
     if (status == CN_OK)
@@ -440,8 +448,9 @@ cn_status fn_iter_open(struct fn_iter *iter, struct exec_ctx *ctx, const val_ref
     return status;
 }
 
-/* A long key or value read whole into the slab's room after the items state when it fits an inline value, else
- * copied into a result of its own: a list or map's items after its head, a string's content. */
+/* A long key or value. When it fits an inline value, it is read whole into the room of the slab after the items state;
+ * otherwise it is copied into a result of its own: the items after the head for a list or map, the content for a
+ * string. */
 static cn_status long_item(struct fn_iter *iter, bool key, val_ref *item)
 {
     uint8_t *room = (uint8_t *)iter->slab.ptr + sizeof(struct val_items) + (key ? 0 : MEM_SLAB_BYTES / 4);
@@ -499,6 +508,49 @@ void fn_iter_close(struct fn_iter *iter)
 {
     if (iter->items != nullptr) mem_slab_put(iter->ctx->run.runtime, iter->ctx->run.account, iter->slab);
     iter->items = nullptr;
+}
+
+struct fn_level_slab {
+    mem_slab self;
+    struct fn_level_slab *below;
+    struct fn_level levels[];
+};
+enum : uint64_t { FN_LEVELS = (MEM_SLAB_BYTES - sizeof(struct fn_level_slab)) / sizeof(struct fn_level) };
+
+cn_status fn_levels_push(struct fn_levels *levels, const val_ref *value)
+{
+    struct exec_ctx *ctx = levels->ctx;
+    if (levels->slab == nullptr || levels->used == FN_LEVELS) {
+        mem_slab slab;
+        CN_TRY(mem_slab_get(ctx->run.runtime, ctx->run.account, &slab));
+        struct fn_level_slab *next = slab.ptr;
+        *next = (struct fn_level_slab){.self = slab, .below = levels->slab};
+        levels->slab = next;
+        levels->used = 0;
+    }
+    struct fn_level *level = &levels->slab->levels[levels->used];
+    *level = (struct fn_level){0};
+    levels->used++;
+    return fn_iter_open(&level->iter, ctx, value);
+}
+
+struct fn_level *fn_levels_top(const struct fn_levels *levels)
+{
+    return levels->slab == nullptr ? nullptr : &levels->slab->levels[levels->used - 1];
+}
+
+void fn_levels_pop(struct fn_levels *levels)
+{
+    struct exec_ctx *ctx = levels->ctx;
+    struct fn_level *level = fn_levels_top(levels);
+    fn_item_drop(ctx, &level->key);
+    fn_item_drop(ctx, &level->item);
+    fn_iter_close(&level->iter);
+    if (--levels->used != 0) return;
+    struct fn_level_slab *below = levels->slab->below;
+    mem_slab_put(ctx->run.runtime, ctx->run.account, levels->slab->self);
+    levels->slab = below;
+    levels->used = below == nullptr ? 0 : FN_LEVELS;
 }
 
 /* Text */
@@ -607,6 +659,15 @@ cn_status fn_enc_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
     return CN_OK;
 }
 
+cn_status fn_enc_value(struct exec_ctx *ctx, const struct fn_enc_sink *enc, val_ref *out)
+{
+    uint8_t *bytes = nullptr;
+    CN_TRY(exec_func_bytes(ctx, enc->len, &bytes));
+    memcpy(bytes, enc->bytes, enc->len);
+    base_cursor cur = {bytes, bytes + enc->len};
+    return val_decode(&cur, out) ? CN_OK : CN_ERR_INTERNAL;
+}
+
 struct decimal_sink {
     struct val_sink base;
     struct fn_out result;
@@ -680,7 +741,50 @@ cn_status fn_dec_status(struct exec_ctx *ctx, cn_status status)
     return status;
 }
 
-/* A 128-bit two's-complement integer as decimal digits, with a sign when negative; text needs 41 bytes. */
+cn_status fn_dec_strip(struct exec_ctx *ctx, const val_ref *quotient, struct fn_enc_sink *held, val_ref *out)
+{
+    *held = (struct fn_enc_sink){.base = {fn_enc_write}};
+    *out = *quotient;
+    if (quotient->tag == FMT_TAG_LOB_REF) return CN_OK;
+    struct fn_enc_sink text = {{fn_enc_write}, 0, {0}};
+    cn_status status = val_dec_text(quotient, &text.base);
+    if (status == CN_ERR_UNSUPPORTED) return CN_OK;
+    CN_TRY(status);
+    uint32_t len = text.len;
+    while (text.bytes[len - 1] == '0') len--;
+    if (text.bytes[len - 1] == '.') len--;
+    const cn_slice kept = {text.bytes, len};
+    struct base_src src = base_src_slice(&kept);
+    CN_TRY(fn_dec_status(ctx, val_dec_parse(&src, &held->base)));
+    base_cursor cur = {held->bytes, held->bytes + held->len};
+    return val_decode(&cur, out) ? CN_OK : CN_ERR_INTERNAL;
+}
+
+cn_status fn_dec_trunc(struct exec_ctx *ctx, const val_ref *value, val_ref *out)
+{
+    static const val_ref one = {.tag = FMT_TAG_INTEGER, .u.i = 1};
+    struct fn_enc_sink enc = {{fn_enc_write}, 0, {0}};
+    CN_TRY(fn_dec_status(ctx, val_dec_div(value, &one, 0, VAL_ROUND_DOWN, &enc.base)));
+    return fn_enc_value(ctx, &enc, out);
+}
+
+cn_status fn_dec_int(struct exec_ctx *ctx, const val_ref *value, int64_t *whole, bool *fits)
+{
+    val_ref cut;
+    CN_TRY(fn_dec_trunc(ctx, value, &cut));
+    struct fn_enc_sink text = {{fn_enc_write}, 0, {0}};
+    CN_TRY(fn_dec_status(ctx, val_dec_text(&cut, &text.base)));
+    *fits = text.len < 21;
+    if (!*fits) return CN_OK;
+    text.bytes[text.len] = 0;
+    char *end = nullptr;
+    errno = 0;
+    *whole = strtoll((const char *)text.bytes, &end, 10);
+    *fits = errno == 0 && *end == 0;
+    return CN_OK;
+}
+
+/* Writes a 128-bit two's-complement integer as decimal digits, with a sign when it is negative; text needs 41 bytes. */
 uint32_t fn_int128_text(uint64_t lo, int64_t hi, char *text)
 {
     uint64_t mag_hi = (uint64_t)hi, mag_lo = lo;
@@ -708,7 +812,12 @@ uint32_t fn_int128_text(uint64_t lo, int64_t hi, char *text)
     return at;
 }
 
-static cn_status add_leb(struct fn_out *out, uint64_t n)
+void fn_item_drop(struct exec_ctx *ctx, const val_ref *item)
+{
+    if (item->tag == FMT_TAG_LOB_REF) exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)item->u.raw);
+}
+
+cn_status fn_out_leb(struct fn_out *out, uint64_t n)
 {
     uint8_t head[10];
     base_wcursor cur = {head, head + sizeof head};
@@ -716,21 +825,21 @@ static cn_status add_leb(struct fn_out *out, uint64_t n)
     return fn_out_add(out, head, (uint64_t)(cur.p - head));
 }
 
-/* An RDF literal with lex and the language tag lang (empty for none), its datatype the IRI type's id in graph 0,
- * interned when missing (CN_WAIT passes on). */
+/* An RDF literal with the lexical form lex and the language tag lang (empty for none). Its datatype is the id of the
+ * IRI type in graph 0, which is interned when missing (CN_WAIT passes on). */
 cn_status fn_literal_out(struct exec_ctx *ctx, const val_ref *type, const uint8_t *lex, uint64_t n, const uint8_t *lang,
                          uint64_t lang_n, val_ref *out)
 {
     uint64_t id = 0;
     CN_TRY(exec_eval_term_id(ctx, 0, type, &id));
     uint8_t datatype[8];
-    for (uint32_t i = 0; i < 8; i++) datatype[i] = (uint8_t)(id >> (8 * i));
+    base_put_le64(datatype, id);
     struct fn_out result;
     fn_out_init(&result, ctx, FMT_TAG_RDF_LITERAL);
-    cn_status status = add_leb(&result, n);
+    cn_status status = fn_out_leb(&result, n);
     if (status == CN_OK && n > 0) status = fn_out_add(&result, lex, n);
     if (status == CN_OK) status = fn_out_add(&result, datatype, 8);
-    if (status == CN_OK) status = add_leb(&result, lang_n);
+    if (status == CN_OK) status = fn_out_leb(&result, lang_n);
     if (status == CN_OK && lang_n > 0) status = fn_out_add(&result, lang, lang_n);
     if (status == CN_OK) status = fn_out_add(&result, (const uint8_t *)"", 1); /* the direction */
     if (status == CN_OK) return fn_out_end(&result, out);
@@ -738,13 +847,26 @@ cn_status fn_literal_out(struct exec_ctx *ctx, const val_ref *type, const uint8_
     return status;
 }
 
-/* An xsd literal of the local name, such as "integer", with lex. */
+struct xsd_literal {
+    val_ref type;
+    cn_slice lex;
+    val_ref *out;
+};
+
+static cn_status xsd_run(struct exec_ctx *ctx, void *arg)
+{
+    const struct xsd_literal *literal = arg;
+    return fn_literal_out(ctx, &literal->type, literal->lex.ptr, literal->lex.len, nullptr, 0, literal->out);
+}
+
+/* An xsd literal of the local name, such as "integer", with lex; an aggregate's finalize calls it outside an
+ * expression. */
 cn_status fn_xsd_out(struct exec_ctx *ctx, const char *local, const uint8_t *lex, uint64_t n, val_ref *out)
 {
     char name[96];
     int len = snprintf(name, sizeof name, "http://www.w3.org/2001/XMLSchema#%s", local);
-    const val_ref type = {.tag = FMT_TAG_IRI, .u.s = {(const uint8_t *)name, (uint64_t)len}};
-    return fn_literal_out(ctx, &type, lex, n, nullptr, 0, out);
+    struct xsd_literal literal = {{.tag = FMT_TAG_IRI, .u.s = {(const uint8_t *)name, (uint64_t)len}}, {lex, n}, out};
+    return exec_scratch_run(ctx, xsd_run, &literal);
 }
 
 /* Code points of a string. */
@@ -759,7 +881,7 @@ cn_status fn_cp_count(const struct fn_text *text, uint64_t *count)
     return status == CN_EOF ? CN_OK : status;
 }
 
-/* The byte offset of code point n, or the end. */
+/* The byte offset of code point n, or the end of the text. */
 cn_status fn_cp_offset(const struct fn_text *text, uint64_t n, uint64_t *off)
 {
     struct fn_cps cps;
@@ -787,7 +909,7 @@ cn_status fn_text_equal_at(const struct fn_text *hay, uint64_t off, const struct
     return CN_OK;
 }
 
-/* The first offset at or after from where needle occurs, or UINT64_MAX. */
+/* The first offset at or after from at which needle occurs, or UINT64_MAX. */
 cn_status fn_text_find(const struct fn_text *hay, const struct fn_text *needle, uint64_t from, uint64_t *pos)
 {
     *pos = UINT64_MAX;
@@ -815,7 +937,7 @@ cn_status fn_text_find(const struct fn_text *hay, const struct fn_text *needle, 
     return CN_OK;
 }
 
-/* text in upper or lower case into out, or only counted in bytes when out is null. */
+/* Writes text to out in upper or lower case, or only counts it in bytes when out is null. */
 cn_status fn_case_copy(struct fn_out *out, const struct fn_text *text, bool upper, uint64_t *bytes)
 {
     struct fn_cps cps;

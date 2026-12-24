@@ -1,4 +1,4 @@
-/* A seekable view of any source: the source itself when it reads at offsets, else its bytes copied into temp. */
+/* A seekable view of any source: the source itself when it reads at offsets, otherwise its bytes copied into temp. */
 #include "io_internal.h"
 
 struct io_seekable_state {
@@ -17,7 +17,6 @@ static struct io_seekable_state *seekable_state(struct io_seekable *seekable)
     return (struct io_seekable_state *)seekable->state;
 }
 
-// cppcheck-suppress constParameterPointer ; io.h fixes the signature
 cn_status io_seekable_open(struct io_seekable *seekable, struct run_ctx *ctx, struct io_source *source)
 {
     struct io_seekable_state *state = seekable_state(seekable);
@@ -64,7 +63,6 @@ static cn_status copy_read(void *ctx, uint8_t *dst, uint32_t cap, uint32_t *n)
     return status;
 }
 
-// cppcheck-suppress constParameterCallback ; io_source fixes the signature
 static cn_status copy_size(void *ctx, uint64_t *bytes)
 {
     const struct io_seekable_state *state = ctx;

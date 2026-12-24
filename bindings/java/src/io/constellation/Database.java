@@ -94,14 +94,14 @@ public final class Database extends Handle {
         }
     }
 
-    /** Pending observation events, each {version, kind, outcome, source, execId, timeNs, counters 0-3}; the last
+    /** Pending observation events, each {version, kind, outcome, source, execId, timeNs, counters 0-4}; the last
      * element of the returned array is {lost}. */
     public long[][] readEvents() {
         try {
             long[] flat = Native.readEvents(handle, 16);
-            int n = flat.length / 10;
+            int n = flat.length / 11;
             long[][] out = new long[n + 1][];
-            for (int i = 0; i < n; i++) out[i] = java.util.Arrays.copyOfRange(flat, i * 10, i * 10 + 10);
+            for (int i = 0; i < n; i++) out[i] = java.util.Arrays.copyOfRange(flat, i * 11, i * 11 + 11);
             out[n] = new long[] {flat[flat.length - 1]};
             return out;
         } finally {
@@ -122,8 +122,8 @@ public final class Database extends Handle {
 
     public Map<String, Long> memoryStats() {
         return stats(0, "scope", "limit", "arenaBytes", "arenaCommitted", "enginePeak", "imageBytes", "stackBytes",
-                "cacheBytes", "resultBytes", "planCacheBytes", "statementBytes", "reserveBytes", "commitFailures",
-                "osCapHits", "admissionsWaiting", "processPrivateBytes", "processPeakBytes", "tempBytes",
+                "cacheBytes", "resultBytes", "statementBytes", "reserveBytes", "commitFailures",
+                "admissionsWaiting", "processPrivateBytes", "processPeakBytes", "tempBytes",
                 "tempMaxBytes", "oldestViewAgeMs", "oldestViewHeldBytes", "oldestTxnAgeMs", "durablePins");
     }
 

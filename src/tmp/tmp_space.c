@@ -1,4 +1,4 @@
-/* The temp space: its limit, the free-extent stack and its trunks, temp pages and whole-extent transfers. */
+/* The temp space: its limit, the free-extent stack and its trunks, temp pages, and whole-extent transfers. */
 #include "tmp_internal.h"
 
 static_assert(sizeof(struct tmp_space) <= MEM_SLAB_BYTES);
@@ -40,7 +40,7 @@ cn_status tmp_space_open(mem_runtime *runtime, mem_account account, struct sch *
 void tmp_space_close(struct tmp_space *space)
 {
     if (space == nullptr) return;
-    // As before a new transfer: the collector lets go of the request only once it stored done.
+    // As before a new transfer: the collector lets go of the request only once it has stored done.
     if (space->trunk_io.owner != nullptr) sch_wait_io(space->sch, &space->trunk_io);
     buf_discard_file(space->pool, space->slot);
     os_mutex_deinit(&space->lock);
@@ -112,7 +112,7 @@ cn_status tmp_extent_io(struct tmp_space *space, struct base_error *error, uint8
     return base_error_set(error, status, 0, direction == OS_IO_READ ? "temp read failed" : "temp write failed");
 }
 
-/* Seeded with the trunk's sequence, unique per spill, so whatever else its place holds fails. */
+/* Seeded with the sequence of the trunk, which is unique per spill, so anything else in its place fails. */
 static uint32_t tmp_trunk_crc(const uint8_t *trunk, uint64_t seq)
 {
     uint8_t seed[8];
@@ -122,7 +122,6 @@ static uint32_t tmp_trunk_crc(const uint8_t *trunk, uint64_t seq)
     return base_crc32c(base_crc32c(0, seed, sizeof(seed)), trunk + 4, TMP_TRUNK_BYTES - 4);
 }
 
-// cppcheck-suppress constParameterCallback ; os_io fixes the completion's signature
 static void tmp_trunk_complete(os_io *req)
 {
     struct tmp_space *space = req->owner;
@@ -141,7 +140,8 @@ static void tmp_trunk_start(struct tmp_space *space, uint8_t direction, uint64_t
 {
     atomic_store_explicit(&space->trunk_state, TMP_TRUNK_BUSY, memory_order_relaxed);
     os_mutex_unlock(&space->lock);
-    // The last transfer's collector stores its done word after the handler's signal, so it may still hold the request.
+    // The collector of the last transfer stores its done word after the signal of the handler, so it may still hold the
+    // request.
     if (space->trunk_io.owner != nullptr) sch_wait_io(space->sch, &space->trunk_io);
     space->trunk_io = (os_io){.file = space->file,
                               .offset = extent * TMP_EXTENT_BYTES,
@@ -178,7 +178,8 @@ static bool tmp_trunk_load(struct tmp_space *space)
     bool read = base_rd_u32le(&cur, &crc) && base_rd_u32le(&cur, &zero) && base_rd_u64le(&cur, &next) &&
                 base_rd_u64le(&cur, &next_seq);
     CN_ASSERT(read);
-    // The CRC covers the zero word and its seed is written once, so only the trunk spilled last at this place passes.
+    // The CRC covers the zero word and its seed is written once, so only the trunk that was spilled last at this place
+    // passes.
     if (crc != tmp_trunk_crc(space->trunk, space->disk_seq)) return false;
     for (uint32_t i = 0; read && i < TMP_TRUNK_IDS; i++) read = base_rd_u64le(&cur, &space->ram[i]);
     CN_ASSERT(read);
@@ -190,9 +191,9 @@ static bool tmp_trunk_load(struct tmp_space *space)
     return true;
 }
 
-/* Holding the lock after a trunk transfer completed: applies it, and returns the error of a load that failed. A spill
- * that did not land and a trunk with bad bytes lose their extents until the space closes, which keeps every other
- * extent's owner exact. A failed read keeps the list for the next take. */
+/* Called with the lock held after a trunk transfer has completed: applies it, and returns the error of a load that
+ * failed. A spill that did not land and a trunk with bad bytes lose their extents until the space closes, which keeps
+ * the owner of every other extent exact. A failed read keeps the list for the next take. */
 static cn_status tmp_trunk_finish(struct tmp_space *space)
 {
     const os_io *req = &space->trunk_io;
@@ -229,8 +230,8 @@ cn_status tmp_extent_group(struct tmp_space *space, struct base_error *error, ui
             return base_error_set(error, loaded, 0, "temp read failed");
         }
         if (state == TMP_TRUNK_DONE) continue;
-        if (space->used >= space->limit || (space->max_bytes &&
-            space->used >= (space->max_bytes - space->database_bytes) / TMP_EXTENT_BYTES)) {
+        if (space->used >= space->limit ||
+            (space->max_bytes && space->used >= (space->max_bytes - space->database_bytes) / TMP_EXTENT_BYTES)) {
             os_mutex_unlock(&space->lock);
             return base_error_set(error, CN_ERR_TEMP_FULL, 0, "temp space limit reached");
         }
@@ -241,8 +242,9 @@ cn_status tmp_extent_group(struct tmp_space *space, struct base_error *error, ui
         // With no free extent, used equals high_water, so the file stays within the limit.
         if (space->disk_head == TMP_NONE) {
             *out = space->high_water++;
-            // A write past the end of the file makes the OS grow it within that write, which waits for the file
-            // system's own log: the file grows ahead in steps instead. A failed step leaves the write to grow it.
+            // A write past the end of the file makes the OS grow the file within that write, which waits for the file
+            // system's own log. The file therefore grows ahead in steps instead. When a step fails, the write itself
+            // grows the file.
             if (*out >= space->sized) {
                 const uint64_t room = space->limit - *out;
                 const uint64_t sized = *out + (room < TMP_GROW_EXTENTS ? room : TMP_GROW_EXTENTS);

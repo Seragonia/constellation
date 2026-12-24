@@ -1,4 +1,4 @@
-/* Gremlin lowering internals: the traverser row, the frame stack of nested traversals, and the helpers the step
+/* Gremlin lowering internals: the traverser row, the frame stack of nested traversals, and the helpers that the step
  * files share. */
 #ifndef CN_LANG_GREMLIN_LOWER_INTERNAL_H
 #define CN_LANG_GREMLIN_LOWER_INTERNAL_H
@@ -9,13 +9,21 @@
 enum : uint8_t { CUR_NODE = 1, CUR_RELATIONSHIP, CUR_VALUE };
 
 /* lower_row.gtype: a GType typeOf sees in place of the value's own, which the value format does not keep. */
-enum : uint8_t { DECLARED_BYTE = 1, DECLARED_SHORT, DECLARED_INT, DECLARED_LONG, DECLARED_GRAPH, DECLARED_SET, DECLARED_TREE };
+enum : uint8_t {
+    DECLARED_BYTE = 1,
+    DECLARED_SHORT,
+    DECLARED_INT,
+    DECLARED_LONG,
+    DECLARED_GRAPH,
+    DECLARED_SET,
+    DECLARED_TREE
+};
 
-/* What a nested traversal hands back: one value for a SUBQUERY, [current, path?, sack?, loops?] for an Apply branch,
+/* What a nested traversal hands back: one value for a SUBQUERY, [current, path?, sack?, loops?] for an Apply branch, or
  * that and the parent's tags for a repeat body. */
 enum : uint8_t { HAND_SUB = 1, HAND_BRANCH, HAND_BODY };
 
-/* An as() label, newest first; never changed once made, so frames can share the chain. */
+/* An as() label, newest first; it never changes once made, so frames can share the chain. */
 struct lower_tag {
     plan_ref below;
     plan_ref name; /* plan_name */
@@ -24,7 +32,7 @@ struct lower_tag {
     uint32_t history;  /* one-based column of earlier repeat bindings for Pop.all */
     uint32_t col;
     uint8_t kind;
-    uint8_t absent; /* set in some branches only: null where unset, and select() leaves those traversers out */
+    uint8_t absent;  /* set in some branches only: unbound where unset, and select() leaves those traversers out */
     uint8_t carried; /* a label of a repeat() body: each round's binding replaces the Repeat row's column */
     uint8_t pad;
 };
@@ -36,7 +44,7 @@ struct lower_step_col {
     uint32_t pad;
 };
 
-/* The traverser row: where the current value, the path, the sack, the loop counter, the bulk and the tags live. */
+/* The traverser row: where the current value, the path, the sack, the loop counter, the bulk and the tags are. */
 struct lower_row {
     uint32_t n_cols;
     uint32_t cur_col;
@@ -45,17 +53,20 @@ struct lower_row {
     uint32_t loops_col; /* PLAN_COL_NONE outside a repeat() body that counts */
     uint32_t gtype_col; /* while this column is current, typeOf sees gtype, which asNumber or cap made it with */
     uint32_t bulk_col;  /* while bulk is set: how many equal traversers the row stands for */
-    uint32_t unfold_source, unfold_result; /* one-based columns, to distinguish a map entry from a map */
+    /* One-based columns: what unfold() took its item from, to distinguish a map entry from a map, and what order(local)
+     * took its list from. */
+    uint32_t unfold_source, unfold_result, order_source, order_result;
     uint32_t path_result;
     uint8_t cur_kind;
     uint8_t track_path;
-    uint8_t gtype; /* 0 or DECLARED_* */
-    uint8_t bulk;  /* set from a repeat() that merges equal traversers to the step that reads their counts */
+    uint8_t gtype;      /* 0 or DECLARED_* */
+    uint8_t bulk;       /* set from a repeat() that merges equal traversers to the step that reads their counts */
     plan_ref path_cols; /* lower_step_col chain */
     plan_ref tags;      /* lower_tag chain */
+    plan_ref order;     /* the plan_sort of the last order() whose keys the row still has, or 0 */
 };
 
-/* A nested traversal a waiting step asked for, and how its frame starts and ends. */
+/* A nested traversal that a waiting step asked for, and how its frame starts and ends. */
 struct lower_request {
     plan_ref arg;        /* the nested chain's last call */
     plan_ref prefix;     /* a filter expression right after the Argument, or 0 */
@@ -68,16 +79,16 @@ struct lower_request {
     uint32_t extra_cols; /* columns the Argument receives after that row: the Repeat's mark columns */
     plan_ref loop_name;  /* repeat(name, ...): the tag loops(name) reads the body's counter by, or 0 */
     uint8_t hand;
-    uint8_t in_body;  /* the frame starts from the Repeat's row, as the body does */
-    uint8_t together; /* the Argument holds every traverser's row as one list, which the frame unrolls */
-    uint8_t plain;    /* a strategy's own filter: its traversal is not filtered by the strategies */
-    uint8_t unwind;   /* the start column is a list whose items the frame starts from, one row each */
-    uint8_t bulk;     /* the Repeat's row ends with a bulk column, which the body merges equal traversers into */
+    uint8_t in_body;     /* the frame starts from the Repeat's row, as the body does */
+    uint8_t together;    /* the Argument holds every traverser's row as one list, which the frame unrolls */
+    uint8_t plain;       /* a strategy's own filter: its traversal is not filtered by the strategies */
+    uint8_t unwind;      /* the start column is a list whose items the frame starts from, one row each */
+    uint8_t bulk;        /* the Repeat's row ends with a bulk column, which the body merges equal traversers into */
     plan_ref hand_names; /* local(): the step labels whose columns the branch hands back after its row, or 0 */
     plan_ref body_names; /* repeat(): the step labels its body binds, each a column of the Repeat's row, or 0 */
 };
 
-/* A finished nested traversal: its plan, for the request of the same arg and role. */
+/* A finished nested traversal: its plan, for the request with the same arg and role. */
 struct lower_done {
     plan_ref arg;
     plan_ref plan;
@@ -85,7 +96,7 @@ struct lower_done {
     uint32_t pad;
 };
 
-/* One chain being lowered: calls list[next, end) remain; current is the plan so far. */
+/* One chain being lowered: calls list[next, end) remain, and current is the plan so far. */
 struct lower_frame {
     plan_ref list;
     uint64_t next;
@@ -98,7 +109,7 @@ struct lower_frame {
     uint32_t hand_tags; /* a repeat body hands back this many of its tags */
     uint8_t hand;
     uint8_t waiting;
-    uint8_t keep_lost; /* a step restarted the row, so the kept columns hand back null */
+    uint8_t keep_lost;  /* a step restarted the row, so the kept columns hand back null */
     uint8_t productive; /* withStrategies(ProductiveByStrategy): a by() with no value keeps null */
     uint8_t body_kind;  /* what the waiting repeat()'s body hands back as its current value */
     uint8_t no_bulk;    /* withBulk(false): a barrier's merged traversers go on as one */
@@ -122,8 +133,8 @@ struct lower_frame {
     plan_ref sack_merge;                     /* withSack()'s merge operator, which a barrier merges sacks by, or 0 */
 };
 
-/* A side-effect collection: its name, its kind ("list", "group", ...), withSideEffect()'s initial value and
- * operator. */
+/* A side-effect collection: its name, its kind ("list", "group", ...), and the initial value and operator of
+ * withSideEffect(). */
 struct lower_effect {
     plan_ref below;
     plan_ref name;
@@ -148,8 +159,8 @@ struct lower_ctx {
     uint32_t pad;
 };
 
-/* The step being lowered: call at list[index], its modulators up to step_end. In the planning pass the step only
- * asks for its nested traversals; in the building pass it finds them finished and builds its operators. */
+/* The step being lowered: the call at list[index], with its modulators up to step_end. In the planning pass, the step
+ * only asks for its nested traversals; in the building pass, it finds them finished and builds its operators. */
 struct lower_subs;
 struct step_ctx {
     struct lower_ctx *ctx;
@@ -162,10 +173,13 @@ struct step_ctx {
     bool id_values; /* the predicate tests ids, so its values pass through id:given */
     uint8_t pad[1];
     uint32_t pred_args; /* where(): the predicate arguments resolved so far, which pick their by() */
-    /* where(): a predicate argument names a step label or a side effect; *collection when it is a collection */
+    /* where(): a predicate argument names a step label or a side effect; *collection is set when it is a collection */
     cn_status (*pred_arg)(struct step_ctx *step, plan_ref arg, struct lower_subs *subs, plan_ref *out,
                           bool *collection);
-    plan_ref by_present; /* where(): the by() values tested so far are there; a by() with no value drops the traverser */
+    plan_ref
+        by_present;    /* where(): the by() values tested so far are there; a by() with no value drops the traverser */
+    plan_ref by_there; /* the test that the last by_value() found a value, null included; 0 when there always is one */
+    plan_ref by_given; /* its value, unbound where there is none */
 };
 
 /* Nested traversals used as values or tests: each SUBQUERY expression and its sub-plan, until gr_place runs the
@@ -178,9 +192,6 @@ struct lower_subs {
 };
 
 /* arena helpers */
-cn_status gr_read(struct plan_arena *arena, plan_ref ref, void *out, uint32_t bytes);
-cn_status gr_write(struct plan_arena *arena, plan_ref ref, const void *source, uint32_t bytes);
-cn_status gr_new(struct plan_arena *arena, const void *record, uint32_t bytes, plan_ref *out);
 cn_status gr_node(struct plan_arena *arena, uint16_t oper, plan_ref input, uint32_t bytes, const void *record,
                   plan_ref *out);
 cn_status gr_node_flags(struct plan_arena *arena, plan_ref node, uint8_t flags, uint8_t join_kind);
@@ -201,27 +212,28 @@ cn_status gr_name(struct lower_ctx *ctx, const uint8_t *bytes, uint32_t len, uin
 cn_status gr_map_key(struct lower_ctx *ctx, plan_ref key, plan_ref *name);
 cn_status gr_name_of(struct lower_ctx *ctx, plan_ref ref, uint8_t kind, plan_ref *out);
 cn_status gr_name_or_null(struct lower_ctx *ctx, plan_ref ref, uint8_t kind, plan_ref *out);
-/* The parameter's index in the statement's list, added on first use, and its name record. */
+/* The parameter's index in the statement's list, to which it is added on first use, and its name record. */
 cn_status gr_param_index(struct lower_ctx *ctx, const struct lang_ast *ast, uint64_t *index, plan_ref *name);
 /* A single collection of ids, literal or bound. Other arguments leave *out at 0. */
 cn_status gr_id_list(struct step_ctx *step, plan_ref ref, struct lower_subs *subs, plan_ref *out);
 cn_status gr_raw_name(struct lower_ctx *ctx, uint64_t offset, uint64_t len, uint8_t kind, plan_ref *out);
-/* A name record of the bytes a source reads, of any length; pos places an error. */
+/* A name record of the bytes that a source reads, of any length; pos places an error. */
 cn_status gr_name_src(struct lower_ctx *ctx, const struct base_src *src, uint8_t kind, uint64_t pos, plan_ref *out);
 bool gr_name_equal(struct lower_ctx *ctx, plan_ref a_name, plan_ref b_name);
 cn_status gr_sub(struct plan_arena *arena, struct lower_subs *subs, plan_ref plan, uint8_t oper, plan_ref *out);
-/* value through id:given, which compares a user's id as an element's id compares (a string "1" is 1). */
+/* value through id:given, which compares a user's id in the way an element's id compares (a string "1" is 1). */
 cn_status gr_id_given(struct step_ctx *step, plan_ref *value);
 cn_status gr_call_expr(struct lower_ctx *ctx, const struct lang_ast *site, const char *name, const plan_ref *args,
                        uint32_t argc, plan_ref *out);
-cn_status gr_call_list(struct lower_ctx *ctx, const struct lang_ast *site, const char *name, plan_ref args, plan_ref *out);
-/* Argument, then the rows listed in its column 0 one by one, each item's n_cols values back in columns 0 to n_cols-1:
- * how a branch that runs over all traversers together starts. */
+cn_status gr_call_list(struct lower_ctx *ctx, const struct lang_ast *site, const char *name, plan_ref args,
+                       plan_ref *out);
+/* An Argument, then the rows listed in its column 0 one by one, with the n_cols values of each item back in columns 0
+ * to n_cols-1: this is how a branch that runs over all traversers together starts. */
 cn_status gr_unroll(struct lower_ctx *ctx, plan_ref input, uint32_t n_cols, plan_ref *out);
 /* After an Apply or Repeat whose inner rows are [current, path?, sack?, loops?] from column base; and their count. */
-cn_status gr_adopt_branch(struct lower_ctx *ctx, struct lower_row *row, uint32_t base, uint8_t kind);
+void gr_adopt_branch(struct lower_row *row, uint32_t base);
 uint32_t gr_branch_width(const struct lower_row *row);
-/* An ordered Union of the plans in branches, each giving width columns. */
+/* An ordered Union of the plans in branches, each of which gives width columns. */
 cn_status gr_union(struct lower_ctx *ctx, plan_ref branches, uint32_t width, plan_ref *out);
 cn_status gr_func_id(struct lower_ctx *ctx, const struct lang_ast *site, const char *name, uint32_t argc, uint32_t *id);
 
@@ -231,7 +243,7 @@ cn_status gr_args(struct plan_arena *arena, const struct lang_ast *call, uint64_
 uint8_t gr_slot(const struct lang_ast *call, uint64_t index);
 bool gr_is_traversal(struct plan_arena *arena, plan_ref ref);
 cn_status gr_enum(struct plan_arena *arena, plan_ref ref, uint8_t group, uint16_t *member);
-/* A string literal as a name record of kind; is_string false, and no record, for any other node. */
+/* A string literal as a name record of kind; for any other node, is_string is false and there is no record. */
 cn_status gr_string_name(struct lower_ctx *ctx, plan_ref ref, uint8_t kind, bool *is_string, plan_ref *out);
 cn_status gr_integer(struct lower_ctx *ctx, plan_ref ref, int64_t *out, bool *is_integer);
 cn_status gr_chain(struct plan_arena *arena, plan_ref last, plan_ref *list, uint64_t *from, uint64_t *end);
@@ -242,7 +254,7 @@ cn_status gr_value(struct step_ctx *step, plan_ref ref, uint32_t role, struct lo
 cn_status gr_value_from(struct step_ctx *step, plan_ref ref, uint32_t role, uint32_t start, struct lower_subs *subs,
                         plan_ref *out);
 cn_status gr_predicate(struct step_ctx *step, plan_ref value, plan_ref pred, struct lower_subs *subs, plan_ref *out);
-/* The DECLARED_* of an integer GType keyword, 0 for any other. */
+/* The DECLARED_* of an integer GType keyword; 0 for any other. */
 uint8_t gr_declared_gtype(uint16_t gtype);
 
 /* errors */
@@ -273,9 +285,9 @@ cn_status gr_agg_item(struct lower_ctx *ctx, const struct lang_ast *site, const 
 
 /* steps */
 uint64_t gr_step_end(struct plan_arena *arena, plan_ref list, uint64_t index, uint64_t end, uint16_t keyword);
-/* A withStrategies() call's named argument: its value node, or 0 when the call does not give it. */
+/* A named argument of a withStrategies() call: its value node, or 0 when the call does not give it. */
 cn_status gr_strategy_arg(struct lower_ctx *ctx, plan_ref strategy, const char *key, plan_ref *value);
-/* The infix and() and or() of a chain, from index from on, as the filters they stand for. */
+/* The infix and() and or() of a chain, from index from on, as the filters for which they stand. */
 cn_status gr_connective(struct lower_ctx *ctx, plan_ref *list, uint64_t from, uint64_t *end);
 /* The chain list from index `from` on, with the strategies' filters after each step that reads or adds elements. */
 cn_status gr_expand(struct lower_ctx *ctx, plan_ref subgraph, plan_ref partition, plan_ref *list, uint64_t from,

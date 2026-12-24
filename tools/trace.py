@@ -1,5 +1,5 @@
-"""Check that every requirement in the architecture registry names an executable test, and that tests define the
-ids the subsystem files list."""
+"""Check that every requirement in the architecture registry names an executable test, that every id a subsystem file
+names is defined by a test, and that every defined id is listed."""
 
 import functools
 import re
@@ -8,17 +8,21 @@ from pathlib import Path
 
 ARCHITECTURE_DIR = Path(__file__).resolve().parent.parent / "docs" / "architecture"
 CN_TEST = re.compile(r"CN_TEST\(([a-z0-9_]+)\)")
-# Java, Python and CMake-script tests carry their ids as CN_TEST markers in comments.
-TEST_MARKERS = {
-    ".c": CN_TEST,
-    ".java": re.compile(r"(?://|/\*|^\s*\*).*?CN_TEST\(([a-z0-9_]+)\)"),
-    ".py": re.compile(r"^\s*#.*?CN_TEST\(([a-z0-9_]+)\)"),
-    ".cmake": re.compile(r"^\s*#.*?CN_TEST\(([a-z0-9_]+)\)"),
+# Where a line's ids start: Java, Python and CMake tests carry theirs in comments.
+MARKED_FROM = {
+    ".c": re.compile(r"^"),
+    ".java": re.compile(r"//|/\*|^\s*\*"),
+    ".py": re.compile(r"^\s*#"),
+    ".cmake": re.compile(r"^\s*#"),
+    ".txt": re.compile(r"^\s*#"),
 }
-RECORD_ONLY = frozenset(f"R{number}" for number in range(47, 52))
+RECORD_ONLY = frozenset({"R8", "R45", "R47"})
 REQUIREMENT_ID = re.compile(r"R\d+")
 TEST_ID = re.compile(r"`([ufzsxbcm]_[a-z0-9_]+)`")
-LATER_LAYER = "later layer"
+# A conformance suite registers one entry per case file, its id followed by a variable.
+CMAKE_TEST = re.compile(
+    r"^\s*cn_(?:add|timed)_test\(([ufzsxbcm]_[a-z0-9_]+(?=[\s)])|c_[a-z0-9_]+(?=_\$))", re.MULTILINE
+)
 OWNER_IDS_COLUMN = 1
 REQUIREMENT_TESTS_COLUMN = 3
 
@@ -92,15 +96,9 @@ def owner_problems(owners, architecture_dir):
     return problems
 
 
-# Review records keep the ids of tests that later decisions removed.
-HISTORY_FILES = {"decisions.md"}
-
-
 def named_problems(architecture_dir, owners):
     problems = []
-    for path in sorted(architecture_dir.glob("*.md")):
-        if path.name in HISTORY_FILES:
-            continue
+    for path in sorted([*architecture_dir.glob("[0-9]*.md"), *architecture_dir.glob("conventions.md")]):
         lines = path.read_text(encoding="utf-8").splitlines()
         for number, line in enumerate(lines, start=1):
             for test_id in TEST_ID.findall(line):
@@ -111,91 +109,48 @@ def named_problems(architecture_dir, owners):
     return problems
 
 
-def test_files(tests_dir):
-    """Return (path, marker pattern) for each test source, in path order."""
-    paths = (path for suffix in TEST_MARKERS for path in tests_dir.rglob(f"*{suffix}"))
-    return [(path, TEST_MARKERS[path.suffix]) for path in sorted(paths)]
+def marked_ids(path, text):
+    """Return (path, line, id) for each CN_TEST name of a source."""
+    found = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        start = MARKED_FROM[path.suffix].search(line)
+        if start:
+            found += [(path, number, test_id) for test_id in CN_TEST.findall(line, start.start())]
+    return found
 
 
-def code_problems(tests_dir, owners):
-    problems = []
-    for path, marker in test_files(tests_dir):
-        text = path.read_text(encoding="utf-8")
-        for number, line in enumerate(text.splitlines(), start=1):
-            for test_id in marker.findall(line):
-                if test_id not in owners:
-                    problems.append(
-                        f"{path.as_posix()}:{number}: {test_id} is not listed in the Tests section of registry.md"
-                    )
-    return problems
-
-
-def defined_test_ids(tests_dir):
-    """Return the ids tests define: CN_TEST names, fuzz target files (z_) and model files (m_)."""
-    ids = set()
-    for path, marker in test_files(tests_dir):
-        for line in path.read_text(encoding="utf-8").splitlines():
-            ids.update(marker.findall(line))
-        if path.suffix == ".c" and path.stem.startswith("z_"):
-            ids.add(path.stem)
-    ids.update(f"m_{path.stem}" for path in (tests_dir / "models").glob("*.c"))
-    return ids
-
-
-# The module that runs each test-id word; a word missing here is reported, so no id goes unchecked.
-MODULES = "base os os_sim fmt mem sch buf tmp sm bt sort pc log txn ckpt val store plan exec opt lang alg fts vec io ld"
-MODULES += " api cli bindings"
-MODULE_OF = {m: m for m in MODULES.split()} | {
-    "lob": "bt",
-    "tree": "bt",
-    "drain": "bt",
-    "seq": "ckpt",
-    "outcome": "ckpt",
-    "recover": "ckpt",
-    "recovery": "ckpt",
-    "model": "store",
-    "check": "store",
-    "op": "exec",
-    "fn": "exec",
-    "path": "exec",
-    "job": "alg",
-    "sparql": "lang",
-    "gremlin": "lang",
-    "graphql": "lang",
-    "gql": "lang",
-    "cypher": "lang",
-    "opencypher": "lang",
-    "bind": "lang",
-    "search": "fts",
-    "stats": "opt",
-    "py": "bindings",
-    "java": "bindings",
-}
-# Words whose tests run in harnesses outside tests/*.c.
-HARNESS_WORDS = {"reuse", "sec", "tgen", "bench"}
-
-
-def undefined_problems(architecture_dir, tests_dir, src_dir):
-    """Report ids a Tests section lists that no test defines. A u_ or z_ id is checked once its module (the word after
-    the prefix) has code in src; a line that says "later layer" names ids that a layer built later runs. Other kinds
-    run in harnesses outside tests/*.c."""
-    defined = defined_test_ids(tests_dir)
-    modules = {path.name for path in src_dir.iterdir() if path.is_dir() and any(path.glob("*.c"))}
-    problems = []
-    for path in sorted(architecture_dir.glob("*.md")):
-        if path.name in HISTORY_FILES or path.name == "registry.md":
+def definitions(root):
+    """Return (path, line, id) for each id defined: CN_TEST names, the tests CMake registers, the fuzz targets (z_) and
+    the model files (m_)."""
+    found = []
+    for path in sorted((root / "tests").rglob("*")):
+        if path.suffix not in MARKED_FROM or path.suffix == ".txt":
             continue
-        section = split_sections(path.read_text(encoding="utf-8").splitlines()).get("Tests", [])
-        for number, line in section:
-            if LATER_LAYER in line:
-                continue
-            for test_id in TEST_ID.findall(line):
-                kind, word = test_id.split("_")[:2]
-                if kind in ("u", "z") and word not in MODULE_OF and word not in HARNESS_WORDS:
-                    problems.append(f"{path.name}:{number}: {test_id} names no module; add its word to MODULE_OF")
-                checked = kind == "m" or (kind in ("u", "z") and MODULE_OF.get(word) in modules)
-                if checked and test_id not in defined:
-                    problems.append(f"{path.name}:{number}: {test_id} is listed but no test defines it")
+        found += marked_ids(path, path.read_text(encoding="utf-8"))
+        if path.suffix == ".c" and path.stem.startswith("z_"):
+            found.append((path, 1, path.stem))
+        if path.suffix == ".c" and path.parent.name == "models":
+            found.append((path, 1, f"m_{path.stem}"))
+    for folder in ("src", "tests", "bindings"):
+        for path in sorted((root / folder).rglob("CMakeLists.txt")):
+            text = path.read_text(encoding="utf-8")
+            found += marked_ids(path, text)
+            for match in CMAKE_TEST.finditer(text):
+                found.append((path, text.count("\n", 0, match.start(1)) + 1, match.group(1)))
+    return found
+
+
+def definition_problems(found, owners):
+    """Report the defined ids the registry does not list, and the listed ids nothing defines."""
+    problems = [
+        f"{path.as_posix()}:{number}: {test_id} is not listed in the Tests section of registry.md"
+        for path, number, test_id in found
+        if test_id not in owners
+    ]
+    defined = {test_id for _, _, test_id in found}
+    for test_id, entries in sorted(owners.items()):
+        if test_id not in defined:
+            problems.append(f"registry.md:{entries[0][1]}: {test_id} is listed but no test defines it")
     return problems
 
 
@@ -209,12 +164,9 @@ def check(architecture_dir):
     problems = requirement_problems(sections["Requirements"])
     problems += owner_problems(owners, architecture_dir)
     problems += named_problems(architecture_dir, owners)
-    tests_dir = architecture_dir.parent.parent / "tests"
-    src_dir = architecture_dir.parent.parent / "src"
-    if tests_dir.is_dir():
-        problems += code_problems(tests_dir, owners)
-        if src_dir.is_dir():
-            problems += undefined_problems(architecture_dir, tests_dir, src_dir)
+    root = architecture_dir.parent.parent
+    if (root / "tests").is_dir():
+        problems += definition_problems(definitions(root), owners)
     return problems
 
 

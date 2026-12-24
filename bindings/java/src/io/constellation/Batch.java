@@ -5,6 +5,7 @@ import java.lang.ref.Reference;
 import java.nio.channels.Channels;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 /** One batch of rows. It stays readable until closed, also after its result and statement close. */
 public final class Batch extends Handle {
@@ -25,12 +26,7 @@ public final class Batch extends Handle {
 
     /** The cell as a Java object; throws ValueTooLargeException above max bytes of Java heap. */
     public Object getObject(int col, int row, long max) {
-        byte[] record;
-        try {
-            record = Native.value(handle, col, row);
-        } finally {
-            Reference.reachabilityFence(this);
-        }
+        byte[] record = record(col, row);
         Object v = Values.decode(record);
         if (v == Values.LARGE) {
             try (Lob lob = openChannel(col, row)) {
@@ -43,6 +39,15 @@ public final class Batch extends Handle {
         }
     }
 
+    private byte[] record(int col, int row) {
+        borrow();
+        try {
+            return Native.value(handle, col, row);
+        } finally {
+            giveBack();
+        }
+    }
+
     private <T> T typed(int col, int row, Class<T> type) {
         Object v = getObject(col, row);
         if (!type.isInstance(v))
@@ -51,7 +56,11 @@ public final class Batch extends Handle {
         return type.cast(v);
     }
 
-    public boolean isNull(int col, int row) { return getObject(col, row) == null; }
+    public boolean isNull(int col, int row) {
+        int type = Values.type(record(col, row));
+        return type == CnType.NULL || type == CnType.UNBOUND;
+    }
+
     public long getLong(int col, int row) { return typed(col, row, Long.class); }
     public double getDouble(int col, int row) { return typed(col, row, Double.class); }
     public boolean getBoolean(int col, int row) { return typed(col, row, Boolean.class); }
@@ -59,10 +68,13 @@ public final class Batch extends Handle {
     public byte[] getBytes(int col, int row) { return typed(col, row, byte[].class); }
 
     private void column(int kind, int col, Object dst, boolean[] nulls) {
+        Objects.requireNonNull(dst);
+        Objects.requireNonNull(nulls);
+        borrow();
         try {
             Native.column(handle, kind, col, dst, nulls);
         } finally {
-            Reference.reachabilityFence(this);
+            giveBack();
         }
     }
 

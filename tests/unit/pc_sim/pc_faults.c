@@ -1,5 +1,6 @@
-/* The paged containers' scenario on os_sim: every call of each class fails, short, zero, flipped, lost or misdirected
- * in turn. Each run returns the first error, the error stays sticky, and the accounting returns to its start. */
+/* The scenario of the paged containers on os_sim: every call of each class fails, or is short, zero, flipped, lost or
+ * misdirected, in turn. Each run returns the first error, the error stays sticky, and the accounting returns to its
+ * start. */
 #include "os_sim.h"
 #include "pc_test.h"
 
@@ -19,7 +20,7 @@ struct fault_run {
     uint64_t peak;
 };
 
-/* A paged array with sparse and dense sets, a stack, and a queue; reads back as it goes. Returns the first error. */
+/* A paged array with sparse and dense sets, a stack and a queue, read back along the way. Returns the first error. */
 static cn_status fault_scenario(struct pc_test *test)
 {
     struct pc_array arr = {0};
@@ -41,7 +42,7 @@ static cn_status fault_scenario(struct pc_test *test)
         uint64_t got = 0;
         status = pc_array_get(&arr, i % 3 == 0 ? i * 4099 : i, &got);
     }
-    /* A dense run written and read back across leaves; a wrong value read without an error is a silent fault. */
+    /* A dense run is written and read back across leaves. A wrong value read without an error is a silent fault. */
     static uint64_t run[FAULT_ELEMS];
     for (uint64_t i = 0; i < FAULT_ELEMS; i++) run[i] = i * 7 + 3;
     if (status == CN_OK) status = pc_array_write_run(&arr, FAULT_RUN_FIRST, FAULT_ELEMS, run);
@@ -99,10 +100,11 @@ CN_TEST(f_pc_fault_sweep)
             for (uint64_t nth = 1; nth <= clean.calls[klass]; nth++) {
                 struct fault_run run = {.klass = klass, .arm = true, .fault = faults[klass][fault], .nth = nth};
                 CN_CHECK(fault_run_once(&run, 0));
-                /* A commit fault at open is the disk path (paged mode), so it may leave the scenario untouched. */
+                /* A commit fault at open leads to the disk path (paged mode), so it may leave the scenario
+                 * untouched. */
                 CN_CHECK(run.result != CN_OK || klass == 3);
                 CN_CHECK(run.result != CN_ERR_INTERNAL);
-                /* Pages a damaged or unreadable read names may stay counted as used; nothing else may. */
+                /* Pages that a damaged or unreadable read names may stay counted as used. Nothing else may. */
                 bool damaged = klass == 0 || klass == 2 || faults[klass][fault] == OS_SIM_LOST ||
                                faults[klass][fault] == OS_SIM_MISDIRECT;
                 CN_CHECK(run.leaked == 0 || damaged);

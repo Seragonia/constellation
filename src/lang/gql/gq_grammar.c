@@ -1,15 +1,16 @@
-/* The GQL grammar as the front end implements it, one accepted and one rejected program per production. Written from
- * our parser; production names follow the openGQL grammar (Apache-2.0), whose rule text is not copied. */
+/* The GQL grammar as the front end implements it, with one accepted and one rejected program per production. It is
+ * written from this parser; production names follow the openGQL grammar (Apache-2.0), whose rule text is not copied. */
 #include "gq_internal.h"
 
 #define GQ_PROG "gql/gq_program.c"
-#define GQ_CY "opencypher/cy_parse.c"
+#define GQ_CY   "opencypher/cy_parse.c"
 
 const struct lang_production gq_grammar[GQ_PRODUCTION_COUNT] = {
     {"gqlProgram", "programActivity ('SESSION' 'CLOSE')? | 'SESSION' 'CLOSE'", "MATCH (n) RETURN n", "", GQ_PROG},
     {"sessionSetCommand", "'SESSION' 'SET' ('SCHEMA' schemaReference | 'PROPERTY'? 'GRAPH' graphExpression)",
      "SESSION SET GRAPH CURRENT_GRAPH", "SESSION SET GRAPH", GQ_PROG},
-    {"sessionResetCommand", "'SESSION' 'RESET' ('ALL'? ('PARAMETERS' | 'CHARACTERISTICS') | 'SCHEMA' | 'PROPERTY'? 'GRAPH' | 'TIME' 'ZONE')?",
+    {"sessionResetCommand",
+     "'SESSION' 'RESET' ('ALL'? ('PARAMETERS' | 'CHARACTERISTICS') | 'SCHEMA' | 'PROPERTY'? 'GRAPH' | 'TIME' 'ZONE')?",
      "SESSION RESET ALL CHARACTERISTICS", "SESSION RESET ALL", GQ_PROG},
     {"sessionCloseCommand", "'SESSION' 'CLOSE'", "SESSION CLOSE", "SESSION CLOSED", GQ_PROG},
     {"startTransactionCommand", "'START' 'TRANSACTION' ('READ' ('ONLY' | 'WRITE') (',' 'READ' ('ONLY' | 'WRITE'))*)?",
@@ -32,7 +33,9 @@ const struct lang_production gq_grammar[GQ_PRODUCTION_COUNT] = {
      "RETURN 1 AS x NEXT", GQ_CY},
     {"matchStatement", "'OPTIONAL'? 'MATCH' matchMode? pathPatternList ('WHERE' expression)?",
      "MATCH (a)-[e]->(b) RETURN a", "MATCH RETURN 1", GQ_CY},
-    {"matchMode", "'REPEATABLE' ('ELEMENT' | 'ELEMENTS') 'BINDINGS'? | 'DIFFERENT' ('EDGE' | 'EDGES' | 'RELATIONSHIP' | 'RELATIONSHIPS') 'BINDINGS'?",
+    {"matchMode",
+     "'REPEATABLE' ('ELEMENT' | 'ELEMENTS') 'BINDINGS'? | 'DIFFERENT' ('EDGE' | 'EDGES' | 'RELATIONSHIP' | "
+     "'RELATIONSHIPS') 'BINDINGS'?",
      "MATCH REPEATABLE ELEMENTS (a)-[e]->(b) RETURN a", "MATCH REPEATABLE (a) RETURN a", GQ_CY},
     {"pathPatternPrefix", "selector? pathMode? ('PATH' | 'PATHS')?",
      "MATCH p = ANY SHORTEST TRAIL PATH (a)-[]->{1,3}(b) RETURN p", "MATCH ANY SHORTEST TRAIL PATHS PATH (a) RETURN a",
@@ -40,13 +43,15 @@ const struct lang_production gq_grammar[GQ_PRODUCTION_COUNT] = {
     {"pathMode", "'WALK' | 'TRAIL' | 'SIMPLE' | 'ACYCLIC'", "MATCH ACYCLIC (a)-[]->+(b) RETURN b",
      "MATCH ACYCLIC TRAIL (a)-[]->+(b) RETURN b", GQ_CY},
     {"pathSearchPrefix",
-     "'ALL' | 'ANY' Integer? | 'ALL' 'SHORTEST' | 'ANY' 'SHORTEST' | 'SHORTEST' Integer ('GROUP' | 'GROUPS')? | 'SHORTEST' Integer? 'GROUP'",
+     "'ALL' | 'ANY' Integer? | 'ALL' 'SHORTEST' | 'ANY' 'SHORTEST' | 'SHORTEST' Integer ('GROUP' | 'GROUPS')? | "
+     "'SHORTEST' Integer? 'GROUP'",
      "MATCH SHORTEST 2 GROUPS (a)-[]->+(b) RETURN b", "MATCH SHORTEST GROUP GROUP (a)-[]->+(b) RETURN b", GQ_CY},
     {"edgePattern", "'-[' filler ']->' | '<-[' filler ']-' | '<-[' filler ']->' | '-[' filler ']-' | '->' | '<-' | '-'",
      "MATCH (a)<-[e:R]-(b)->(c) RETURN e", "MATCH (a)<-[e](b) RETURN e", GQ_CY},
     {"graphPatternQuantifier", "'*' | '+' | '?' | '{' Integer? ',' Integer? '}' | '{' Integer '}'",
      "MATCH (a)-[]->?(b) RETURN b", "MATCH (a)-[]->{,}?(b) RETURN b", GQ_CY},
-    {"labelExpression", "labelTerm ('|' labelTerm)*, labelTerm: labelFactor ('&' labelFactor)*, labelFactor: '!'? labelPrimary",
+    {"labelExpression",
+     "labelTerm ('|' labelTerm)*, labelTerm: labelFactor ('&' labelFactor)*, labelFactor: '!'? labelPrimary",
      "MATCH (n:A&!B|C) RETURN n", "MATCH (n:A&) RETURN n", GQ_CY},
     {"isLabelExpression", "('IS' | ':') labelExpression", "MATCH (n IS A|B) RETURN n", "MATCH (n IS) RETURN n", GQ_CY},
     {"filterStatement", "'FILTER' 'WHERE'? expression", "MATCH (n) FILTER WHERE n.x > 1 RETURN n",
@@ -54,7 +59,8 @@ const struct lang_production gq_grammar[GQ_PRODUCTION_COUNT] = {
     {"letStatement", "'LET' Name '=' expression (',' Name '=' expression)*", "LET x = 1, y = x + 1 RETURN y",
      "LET x RETURN x", GQ_CY},
     {"forStatement", "'FOR' Name 'IN' expression", "FOR x IN [1, 2] RETURN x", "FOR x [1, 2] RETURN x", GQ_CY},
-    {"orderByAndPageStatement", "'ORDER' 'BY' sortItem (',' sortItem)* ('OFFSET' | 'SKIP')? expression? ('LIMIT' expression)?",
+    {"orderByAndPageStatement",
+     "'ORDER' 'BY' sortItem (',' sortItem)* ('OFFSET' | 'SKIP')? expression? ('LIMIT' expression)?",
      "FOR x IN [3, 1] ORDER BY x OFFSET 1 LIMIT 1 RETURN x", "FOR x IN [3, 1] ORDER x RETURN x", GQ_CY},
     {"returnStatement", "'RETURN' ('DISTINCT' | 'ALL')? returnItems ('GROUP' 'BY' groupingElements)? orderByAndPage?",
      "FOR x IN [1] RETURN x, count(*) AS c GROUP BY x", "FOR x IN [1] RETURN x GROUP BY y", GQ_CY},

@@ -1,4 +1,4 @@
-/* Values across the boundary: batch cells as cn_value, typed column copies, scalar text and the reader that walks
+/* Values across the boundary: batch cells as cn_value, typed column copies, scalar text, and the reader that walks
  * lists, maps and paths. */
 #include <math.h>
 
@@ -21,7 +21,7 @@ static int32_t raw_i32(const uint8_t *raw, uint32_t at)
     return value;
 }
 
-/* Seconds as whole days and the nanoseconds of the day, rounding toward the past. */
+/* Splits seconds into whole days and the nanoseconds of the day, rounding toward the past. */
 static void seconds_split(int64_t seconds, uint32_t nanos, int64_t *days, int64_t *day_nanos)
 {
     int64_t day = seconds / DAY_SECONDS;
@@ -82,7 +82,8 @@ void api_value_from_val(const val_ref *value, cn_value *out)
         out->u.relationship.start = (uint64_t)raw_i64(raw, 8);
         out->u.relationship.end = (uint64_t)raw_i64(raw, 24);
         out->u.relationship.id = (uint64_t)raw_i64(raw, 32);
-        // The type, which cn_element_open needs to find it, rides past the identity in the union's last 8 bytes.
+        // The type, which cn_element_open needs to find the relationship, follows the identity in the last 8 bytes of
+        // the union.
         memcpy(out->u.raw + 32, raw + 16, 8);
         break;
     case FMT_TAG_LIST:
@@ -91,11 +92,11 @@ void api_value_from_val(const val_ref *value, cn_value *out)
     case FMT_TAG_VALUE_MAP:
     case FMT_TAG_OBJECT_PATH:
     case FMT_TAG_PATH: {
-        out->type = value->tag == FMT_TAG_LIST  ? CN_TYPE_LIST
-                    : value->tag == FMT_TAG_SET ? CN_TYPE_SET
+        out->type = value->tag == FMT_TAG_LIST                                     ? CN_TYPE_LIST
+                    : value->tag == FMT_TAG_SET                                    ? CN_TYPE_SET
                     : value->tag == FMT_TAG_MAP || value->tag == FMT_TAG_VALUE_MAP ? CN_TYPE_MAP
-                                                : CN_TYPE_PATH;
-        // Only a container's union member is a slice: other tags hold raw bytes there.
+                                                                                   : CN_TYPE_PATH;
+        // The union member is a slice only for a container. Other tags hold raw bytes there.
         base_cursor body = {value->u.s.ptr, value->u.s.ptr == nullptr ? nullptr : value->u.s.ptr + value->u.s.len};
         (void)base_rd_leb128(&body, &out->u.container.count);
         break;
@@ -140,8 +141,8 @@ void api_value_from_val(const val_ref *value, cn_value *out)
         memcpy(out->u.uuid, raw, sizeof out->u.uuid);
         break;
     case FMT_TAG_VECTOR:
-        // The body: the element kind, the dimension as u32 little-endian, then the elements.
-        // A reader's long item has no body here: its type only, read through a lob.
+        // The body: the element kind, the dimension as a little-endian u32, then the elements. A reader's long item has
+        // no body here, only its type, and is read through a lob.
         out->type = CN_TYPE_VECTOR;
         if (value->u.s.ptr == nullptr || value->u.s.len < 5) break;
         out->u.vector.element = value->u.s.ptr[0];
@@ -149,7 +150,8 @@ void api_value_from_val(const val_ref *value, cn_value *out)
         out->u.vector.data = value->u.s.ptr + 5;
         break;
     default:
-        // A small decimal or RDF literal gives its type here and its text from api_value_lend; a large one its type.
+        // A small decimal or RDF literal gives its type here and its text from api_value_lend. A large one gives only
+        // its type.
         out->type = value->tag == FMT_TAG_DECIMAL       ? CN_TYPE_DECIMAL
                     : value->tag == FMT_TAG_VECTOR      ? CN_TYPE_VECTOR
                     : value->tag == FMT_TAG_RDF_LITERAL ? CN_TYPE_RDF_TERM
@@ -157,19 +159,20 @@ void api_value_from_val(const val_ref *value, cn_value *out)
         if (value->tag == FMT_TAG_LOB_REF) {
             // A large value keeps its type: a scalar is read through a lob, a container or path through a reader.
             const uint8_t inner = ((const lob_loc *)(const void *)value->u.raw)->lob.inner_tag;
-            out->type = inner == FMT_TAG_BYTES         ? CN_TYPE_BYTES
-                        : inner == FMT_TAG_STRING      ? CN_TYPE_STRING
-                        : inner == FMT_TAG_DECIMAL     ? CN_TYPE_DECIMAL
-                        : inner == FMT_TAG_VECTOR      ? CN_TYPE_VECTOR
-                        : inner == FMT_TAG_RDF_LITERAL ? CN_TYPE_RDF_TERM
-                        : inner == FMT_TAG_LIST        ? CN_TYPE_LIST
-                        : inner == FMT_TAG_SET         ? CN_TYPE_SET
-                        : inner == FMT_TAG_MAP || inner == FMT_TAG_VALUE_MAP ? CN_TYPE_MAP
+            out->type = inner == FMT_TAG_BYTES                                  ? CN_TYPE_BYTES
+                        : inner == FMT_TAG_STRING                               ? CN_TYPE_STRING
+                        : inner == FMT_TAG_DECIMAL                              ? CN_TYPE_DECIMAL
+                        : inner == FMT_TAG_VECTOR                               ? CN_TYPE_VECTOR
+                        : inner == FMT_TAG_LIST                                 ? CN_TYPE_LIST
+                        : inner == FMT_TAG_SET                                  ? CN_TYPE_SET
+                        : inner == FMT_TAG_RDF_LITERAL || inner == FMT_TAG_IRI  ? CN_TYPE_RDF_TERM
+                        : inner == FMT_TAG_MAP || inner == FMT_TAG_VALUE_MAP    ? CN_TYPE_MAP
                         : inner == FMT_TAG_PATH || inner == FMT_TAG_OBJECT_PATH ? CN_TYPE_PATH
-                                                       : CN_TYPE_ANY;
+                                                                                : CN_TYPE_ANY;
             out->flags = CN_VALUE_LARGE;
-            // A large string or bytes value is stored as its LEB128 length, then its content: the content length is
-            // the one L with L + leb128_size(L) equal to the stored length.
+            if (out->type == CN_TYPE_RDF_TERM) out->u.term.kind = inner == FMT_TAG_IRI ? CN_RDF_IRI : CN_RDF_LITERAL;
+            // A large string or bytes value is stored as its LEB128 length, then its content. The content length is the
+            // one L for which L + leb128_size(L) equals the stored length.
             const uint64_t stored = ((const lob_loc *)(const void *)value->u.raw)->lob.len;
             for (uint64_t head = 1; head <= 10 && (inner == FMT_TAG_STRING || inner == FMT_TAG_BYTES); head++) {
                 if (stored < head) break;
@@ -301,7 +304,7 @@ static double half_value(uint16_t half)
     return half >> 15 ? -mag : mag;
 }
 
-/* A vector as the list of its elements: each element is val_text's float64 text, or its integer text for i8. */
+/* Writes a vector as the list of its elements. Each element is val_text's float64 text, or its integer text for i8. */
 static cn_status vector_text(const cn_value *value, uint8_t style, struct val_sink *sink)
 {
     const uint8_t element = (uint8_t)value->u.vector.element;
@@ -345,7 +348,7 @@ cn_status cn_value_text(const cn_value *value, uint32_t style, uint64_t offset, 
     if (value->flags == 0 && value->type == CN_TYPE_VECTOR) {
         CN_TRY(vector_text(value, style == CN_TEXT_JSON ? VAL_TEXT_JSON : VAL_TEXT_PLAIN, &sink.base));
     } else if (value->flags == 0 && (value->type == CN_TYPE_DECIMAL ||
-                              (value->type == CN_TYPE_RDF_TERM && value->u.term.kind != CN_RDF_IRI))) {
+                                     (value->type == CN_TYPE_RDF_TERM && value->u.term.kind != CN_RDF_IRI))) {
         CN_TRY(api_term_text(value, style == CN_TEXT_JSON, &sink.base));
     } else {
         if (value->type == CN_TYPE_UNBOUND)
@@ -362,18 +365,7 @@ cn_status cn_value_text(const cn_value *value, uint32_t style, uint64_t offset, 
 
 static cn_status batch_begin(cn_batch handle, struct api_runtime **runtime, struct api_batch **batch)
 {
-    void *object = nullptr;
-    CN_TRY(api_enter(runtime));
-    cn_status status = api_acquire(*runtime, handle.v, CN_KIND_BATCH, &object);
-    if (status != CN_OK) api_leave();
-    *batch = object;
-    return status;
-}
-
-static void batch_end(struct api_runtime *runtime, cn_batch handle)
-{
-    api_release(runtime, api_slot_of(handle.v));
-    api_leave();
+    return api_object_begin(handle.v, CN_KIND_BATCH, nullptr, runtime, (void **)batch, nullptr);
 }
 
 enum : uint32_t { OV_FIRST = EXEC_COLS_MAX - 1 /* the first column a wide row keeps in its overflow body */ };
@@ -385,7 +377,7 @@ struct overflow_job {
     struct exec_ov_iter iter;
 };
 
-/* Decodes the row's overflow body into the batch's table: reading every column costs one pass over it. The body may
+/* Decodes the row's overflow body into the batch's table, so reading every column costs one pass over it. The body may
  * be a temp large value, whose pages only a worker reads. */
 static enum sch_turn_result overflow_turn(void *state, struct sch_wait_desc *wait, cn_status *status)
 {
@@ -399,7 +391,7 @@ static enum sch_turn_result overflow_turn(void *state, struct sch_wait_desc *wai
         val_ref value;
         *status = exec_ov_next(&job->iter, &col, &value);
         if (*status != CN_OK) break;
-        // A short value of a large body sits in the iterator's buffer: the batch's texts keep it until release.
+        // A short value of a large body sits in the iterator's buffer, so the batch's texts keep it until release.
         const uint8_t *bytes = value.u.s.ptr;
         if (exec_tag_body(value.tag) == EXEC_BODY_BYTES && bytes >= buf && bytes < buf + sizeof job->iter.buf)
             *status = api_texts_copy(batch->vc.run, &batch->vc.texts, bytes, (uint32_t)value.u.s.len, &value.u.s.ptr);
@@ -428,7 +420,7 @@ static cn_status overflow_load(struct api_batch *batch, uint32_t row)
     return CN_OK;
 }
 
-/* The cell as val reads it; CN_ERR_ARGUMENT outside the batch. */
+/* Cell: val, CN_ERR_ARGUMENT outside batch. */
 cn_status batch_cell(struct api_batch *batch, uint32_t col, uint32_t row, bool locked, val_ref *out)
 {
     const struct exec_batch *rows = batch->slab.ptr;
@@ -453,7 +445,7 @@ cn_status cn_batch_rows(cn_batch handle, uint32_t *n)
     *n = 0;
     CN_TRY(batch_begin(handle, &runtime, &batch));
     *n = ((const struct exec_batch *)batch->slab.ptr)->rows - batch->first;
-    batch_end(runtime, handle);
+    api_object_end(runtime, handle.v);
     return CN_OK;
 }
 
@@ -473,7 +465,7 @@ cn_status cn_batch_value(cn_batch handle, uint32_t col, uint32_t row, cn_value *
         batch_unlock(batch);
         if (status != CN_OK) *out = (cn_value){0};
     }
-    batch_end(runtime, handle);
+    api_object_end(runtime, handle.v);
     return status;
 }
 
@@ -514,10 +506,10 @@ cn_status api_vc_task(const struct api_value_ctx *vc, sch_turn_fn *turn, void *s
 
 enum column_kind : uint32_t { COLUMN_INT64 = 1, COLUMN_DOUBLE, COLUMN_BOOL };
 
-/* A column as one array of its type and one validity byte per row, built once per batch in its aux slab. */
-/* A column of one 8-byte type, copied in one pass: false when the batch holds it in another form or of another type. */
-static bool column_copy(struct exec_batch *held, uint32_t first, uint32_t rows, uint32_t col, uint8_t tag, uint8_t *data,
-                        uint8_t *flags)
+/* Copies a column of one 8-byte type in one pass. False when the batch holds it in another form or with another
+ * type. */
+static bool column_copy(struct exec_batch *held, uint32_t first, uint32_t rows, uint32_t col, uint8_t tag,
+                        uint8_t *data, uint8_t *flags)
 {
     if (exec_col_kind_of(held, col) != EXEC_COL_FIXED8 || exec_col_bound(held, col) != nullptr) return false;
     const uint64_t *values = exec_col_fixed(held, col) + first;
@@ -529,11 +521,13 @@ static bool column_copy(struct exec_batch *held, uint32_t first, uint32_t rows, 
         flags[row] = valid[at / 64] >> (at % 64) & 1;
         all &= flags[row];
     }
-    // The first valid row tells the column's type; a null row reads as zero.
+    // The first valid row tells the column's type. A null row reads as zero.
     uint32_t seen = all ? 0 : rows;
     for (uint32_t row = 0; !all && row < rows; row++) {
-        if (!flags[row]) memset(data + 8 * (size_t)row, 0, 8);
-        else if (seen == rows) seen = row;
+        if (!flags[row])
+            memset(data + 8 * (size_t)row, 0, 8);
+        else if (seen == rows)
+            seen = row;
     }
     if (seen == rows) return true;
     val_ref cell;
@@ -549,27 +543,33 @@ static cn_status batch_column(cn_batch handle, uint32_t col, uint32_t kind, cons
     *data = nullptr;
     *valid = nullptr;
     CN_TRY(batch_begin(handle, &runtime, &batch));
-    struct api_run *run = batch->vc.run;
     uint32_t rows = ((const struct exec_batch *)batch->slab.ptr)->rows - batch->first;
     uint32_t width = kind == COLUMN_BOOL ? 1 : 8;
-    uint32_t need = (rows * width + rows + 7) & ~7u;
     cn_status status = CN_OK;
     val_ref cell;
     batch_lock(batch);
-    uint32_t found = 0;
-    while (found < batch->aux_cols && (batch->aux_col[found].col != col || batch->aux_col[found].kind != kind)) found++;
-    if (found == batch->aux_cols) {
+    struct api_typed *found = batch->typed, *spare = nullptr;
+    while (found != nullptr && (found->col != col || found->kind != kind)) {
+        if (found->kind == 0) spare = found;
+        found = found->next;
+    }
+    if (found == nullptr) {
         struct exec_batch *held = batch->slab.ptr;
         if (col >= held->n_cols) status = CN_ERR_ARGUMENT;
-        if (status == CN_OK && batch->aux.ptr == nullptr &&
-            mem_slab_get(runtime->mem, run->account, &batch->aux) != CN_OK)
-            status = CN_ERR_RESULT_CREDIT;
-        if (status == CN_OK && (found == API_AUX_COLS || need > MEM_SLAB_BYTES - batch->aux_used))
-            status = CN_ERR_RESULT_CREDIT;
-        uint8_t *base = status == CN_OK ? (uint8_t *)batch->aux.ptr + batch->aux_used : nullptr;
-        const bool copied = status == CN_OK && kind != COLUMN_BOOL &&
-                            column_copy(held, batch->first, rows, col,
-                                        kind == COLUMN_INT64 ? FMT_TAG_INTEGER : FMT_TAG_FLOAT, base, base + rows * width);
+        if (status == CN_OK && spare == nullptr) {
+            // Of one size for every type, so that a spare one serves any.
+            status = api_texts_alloc(batch->vc.run, &batch->vc.texts, sizeof *spare + 9ull * rows, (void **)&spare);
+            if (status == CN_OK) {
+                spare->next = batch->typed;
+                spare->kind = 0;
+                batch->typed = spare;
+            }
+        }
+        uint8_t *base = status == CN_OK ? spare->data : nullptr;
+        const bool copied =
+            status == CN_OK && kind != COLUMN_BOOL &&
+            column_copy(held, batch->first, rows, col, kind == COLUMN_INT64 ? FMT_TAG_INTEGER : FMT_TAG_FLOAT, base,
+                        base + rows * width);
         for (uint32_t row = 0; status == CN_OK && !copied && row < rows; row++) {
             uint8_t *flag = base + rows * width + row;
             status = batch_cell(batch, col, row, true, &cell);
@@ -588,20 +588,17 @@ static cn_status batch_column(cn_batch handle, uint32_t col, uint32_t kind, cons
             }
         }
         if (status == CN_OK) {
-            batch->aux_col[found].col = col;
-            batch->aux_col[found].kind = kind;
-            batch->aux_col[found].offset = batch->aux_used;
-            batch->aux_used += need;
-            batch->aux_cols++;
+            spare->col = col;
+            spare->kind = kind;
+            found = spare;
         }
     }
     if (status == CN_OK) {
-        const uint8_t *base = (const uint8_t *)batch->aux.ptr + batch->aux_col[found].offset;
-        *data = base;
-        *valid = base + rows * width;
+        *data = found->data;
+        *valid = found->data + rows * width;
     }
     batch_unlock(batch);
-    batch_end(runtime, handle);
+    api_object_end(runtime, handle.v);
     return status;
 }
 
@@ -634,7 +631,7 @@ static cn_value_event container_event(uint8_t tag, bool end)
     return end ? CN_VE_LIST_END : CN_VE_LIST_BEGIN;
 }
 
-/* Enters the container value: a frame for its items, the cursor at the first. */
+/* Enters the container value: pushes a frame for its items, with the cursor at the first. */
 static cn_status reader_push(struct api_reader *reader, const val_ref *value, cn_value_event *event)
 {
     base_cursor body = {value->u.s.ptr, value->u.s.ptr + value->u.s.len};
@@ -666,7 +663,7 @@ static bool top_is_long(const struct api_reader *reader)
     return tag_is_container(inner) && inner != FMT_TAG_PATH;
 }
 
-/* A long level is saved as where its items stand and its meta. */
+/* A long level is saved as the place where its items stand, plus its meta. */
 struct saved_level {
     struct val_items_mark mark;
     struct api_long_level meta;
@@ -703,7 +700,7 @@ static cn_status level_pop(struct api_reader *reader, uint64_t level)
     return CN_OK;
 }
 
-/* A scalar event's value; a decimal, blank node or RDF literal is lent its text after the walk, by the host. */
+/* The value of a scalar event. The host lends a decimal, blank node or RDF literal its text after the walk. */
 static void reader_scalar(struct api_reader *reader, const val_ref *value, cn_value *scalar)
 {
     api_value_from_val(value, scalar);
@@ -711,7 +708,7 @@ static void reader_scalar(struct api_reader *reader, const val_ref *value, cn_va
     reader->lent = *value;
 }
 
-/* Opens the top, a long list, set or map: its first level. */
+/* Opens the top, a long list, set or map, as its first level. */
 static cn_status long_open(struct api_reader *reader, cn_value_event *event, cn_value *scalar)
 {
     const uint8_t tag = ((const lob_loc *)(const void *)reader->top.u.raw)->lob.inner_tag;
@@ -731,7 +728,7 @@ static bool top_is_path(const struct api_reader *reader)
     return ((const lob_loc *)(const void *)reader->top.u.raw)->lob.inner_tag == FMT_TAG_PATH;
 }
 
-/* Exactly n bytes of the path's content at off: a short read is damage. */
+/* Exactly n bytes of the path's content at off. A short read means damage. */
 static cn_status path_bytes(struct api_cell_lob *lob, uint64_t off, uint8_t *dst, uint32_t n)
 {
     for (uint32_t done = 0; done < n;) {
@@ -745,7 +742,7 @@ static cn_status path_bytes(struct api_cell_lob *lob, uint64_t off, uint8_t *dst
     return CN_OK;
 }
 
-/* Starts the walk of the large path in reader->path, whose lob is set; its count is read at the first step. */
+/* Starts the walk of the large path in reader->path, whose lob is set. Its count is read at the first step. */
 static void path_begin(struct api_reader *reader, const val_ref *path, cn_value_event *event, cn_value *scalar)
 {
     reader->path_counted = false;
@@ -756,8 +753,8 @@ static void path_begin(struct api_reader *reader, const val_ref *path, cn_value_
     scalar->flags = CN_VALUE_LARGE;
 }
 
-/* The next event of a large path: a node, then per step a relationship and the node it reaches, read a step at a time
- * as the short walk reads them. Its items are 2 count + 1, the nodes at odd counts left. */
+/* The next event of a large path: a node, then for each step a relationship and the node it reaches, read a step at a
+ * time as the short walk reads them. It has 2 count + 1 items, and an odd number of items left means a node. */
 static cn_status path_step(struct api_reader *reader, cn_value_event *event, cn_value *scalar)
 {
     struct api_cell_lob *lob = &reader->path;
@@ -791,15 +788,15 @@ static cn_status path_step(struct api_reader *reader, cn_value_event *event, cn_
     return CN_OK;
 }
 
-/* The next event of the innermost long level: its end, a map key, or an item, which a long child opens as a level and
- * a short container is walked by the frames. */
+/* The next event of the innermost long level: its end, a map key, or an item. A long child is opened as a level, and a
+ * short container is walked by the frames. */
 static cn_status long_step(struct api_reader *reader, cn_value_event *event, cn_value *scalar)
 {
     const uint64_t d = reader->long_depth - 1;
     struct val_items *cur = api_reader_items(reader, d);
     struct api_long_level *m = &reader->meta[d % 2];
     const bool map = m->tag == FMT_TAG_MAP;
-    // An element's properties are a list of names and values in turn: each is an item of its own.
+    // An element's properties are a list of alternating names and values, each an item of its own.
     const bool pairs = reader->pairs && d == 0;
     if (!m->done && !(map && !pairs && m->phase == 1)) {
         cn_status status = val_items_next(cur, m->tag == FMT_TAG_VALUE_MAP ? nullptr : &reader->key, &reader->item);
@@ -881,7 +878,7 @@ static enum sch_turn_result reader_turn(void *state, struct sch_wait_desc *wait,
     return SCH_DONE;
 }
 
-/* The long part of the walk: its pages are read and its stack moved by a worker. */
+/* The long part of the walk: a worker reads its pages and moves its stack. */
 static cn_status reader_long(struct api_reader *reader, cn_value_event *event, cn_value *scalar)
 {
     struct reader_job job = {.reader = reader, .event = event, .scalar = scalar};
@@ -926,7 +923,7 @@ static cn_status reader_next(struct api_reader *reader, cn_value_event *event, c
             api_value_from_val(&reader->top, scalar); // the host sees which container it is, as a long one shows
             CN_TRY(reader_push(reader, &reader->top, event));
             if (reader->pairs) {
-                // Names and values in turn, read as a map's keys and values.
+                // Alternating names and values, read as the keys and values of a map.
                 reader->frames[0].tag = FMT_TAG_MAP;
                 *event = CN_VE_MAP_BEGIN;
                 api_value_from_val(&reader->top, scalar);
@@ -952,7 +949,7 @@ static cn_status reader_next(struct api_reader *reader, cn_value_event *event, c
     val_ref item = {.tag = FMT_TAG_NULL};
     frame->left--;
     if (frame->tag == FMT_TAG_PATH) {
-        // A node, then per step the relationship, its direction byte and the node it reaches.
+        // A node, then for each step the relationship, its direction byte and the node it reaches.
         uint32_t size = frame->phase == 0 ? 16 : 41;
         if (base_cursor_remaining(&cur) < size) return CN_ERR_INTERNAL;
         item.tag = frame->phase == 0 ? FMT_TAG_NODE : FMT_TAG_RELATIONSHIP;
@@ -1015,10 +1012,10 @@ cn_status cn_value_reader_open(cn_batch handle, uint32_t col, uint32_t row, cn_v
         status = api_handle_new(runtime, CN_KIND_VALUE_READER, reader, api_slot_of(handle.v), &out->v);
         if (status != CN_OK) {
             base_error_set(&error, status, 0, "the handle table is full");
-            api_reader_destroy(runtime, reader);
+            api_reader_destroy(reader);
         }
     }
-    batch_end(runtime, handle);
+    api_object_end(runtime, handle.v);
     return api_error_out(err, &error);
 }
 
@@ -1068,10 +1065,9 @@ struct api_reader *api_reader_claim(struct api_value_ctx *vc, struct api_reader 
     return reader;
 }
 
-void api_reader_destroy(struct api_runtime *runtime, void *object)
+void api_reader_destroy(void *object)
 {
     struct api_reader *reader = object;
-    (void)runtime;
     if (reader->stack_open || reader->element_lob) {
         (void)api_vc_task(reader->vc, reader_close_turn, reader);
         reader->stack_open = false;
@@ -1112,7 +1108,7 @@ static void fn_reader_drop(struct api_reader *reader)
     struct api_reader **at = &t_fn_readers;
     while (*at != reader) at = &(*at)->fn_next;
     *at = reader->fn_next;
-    api_reader_destroy(nullptr, reader);
+    api_reader_destroy(reader);
 }
 
 cn_status api_fn_reader_open(uint32_t arg, const val_ref *value, cn_value_reader *out)
@@ -1172,22 +1168,23 @@ cn_status cn_value_reader_next(cn_value_reader handle, cn_value_event *event, cn
     *event = 0;
     cn_value *out = scalar != nullptr ? scalar : &unused;
     struct api_reader *fn_reader = api_fn_reader(handle.v);
-    cn_status status = fn_reader != nullptr ? reader_next_lent(fn_reader, event, out, &error) : api_enter(&runtime);
+    cn_status status = fn_reader != nullptr
+                           ? reader_next_lent(fn_reader, event, out, &error)
+                           : api_object_begin(handle.v, CN_KIND_VALUE_READER, nullptr, &runtime, &object, nullptr);
     if (fn_reader == nullptr && status == CN_OK) {
-        status = api_acquire(runtime, handle.v, CN_KIND_VALUE_READER, &object);
-        if (status == CN_OK) {
-            status = reader_next_lent(object, event, out, &error);
-            api_release(runtime, api_slot_of(handle.v));
-        }
-        api_leave();
+        status = reader_next_lent(object, event, out, &error);
+        api_object_end(runtime, handle.v);
     }
     if (status != CN_OK && error.code == CN_OK)
         base_error_set(&error, status, 0,
-                       status == CN_EOF ? nullptr : "the value reader is closed or its value is damaged");
+                       status == CN_EOF                 ? nullptr
+                       : status == CN_ERR_MISUSE        ? "close the large value opened from this reader first"
+                       : status == CN_ERR_HANDLE_CLOSED ? "the value reader is closed"
+                                                        : "the value could not be read");
     return api_error_out(err, &error);
 }
 
-/* Leaves the container just begun: its end event comes next. */
+/* Leaves the container just begun, so its end event comes next. */
 static cn_status reader_skip(struct api_reader *reader)
 {
     if (reader->state == READER_LONG)
@@ -1208,12 +1205,9 @@ cn_status cn_value_reader_skip(cn_value_reader handle)
     void *object = nullptr;
     struct api_reader *fn_reader = api_fn_reader(handle.v);
     if (fn_reader != nullptr) return reader_skip(fn_reader);
-    CN_TRY(api_enter(&runtime));
-    cn_status status = api_acquire(runtime, handle.v, CN_KIND_VALUE_READER, &object);
-    if (status == CN_OK) {
-        status = reader_skip(object);
-        api_release(runtime, api_slot_of(handle.v));
-    }
-    api_leave();
+    cn_status status = api_object_begin(handle.v, CN_KIND_VALUE_READER, nullptr, &runtime, &object, nullptr);
+    if (status != CN_OK) return status;
+    status = reader_skip(object);
+    api_object_end(runtime, handle.v);
     return status;
 }

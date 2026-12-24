@@ -1,6 +1,6 @@
-/* The load's streams and their readers. KEYS and NODES are rewindable; the others are read once, in order. A synthetic
- * load's relationship streams (ld.h) are generated: a read gives the next generated record, a write is checked against
- * it, and nothing goes to temp. */
+/* The load's streams and their readers. KEYS, NODES, NAMES, REJ_TEXT and TERMV are rewindable; the others are read
+ * once, in order. A synthetic load's relationship streams (ld.h) are generated: a read gives the next generated record,
+ * a write is checked against it, and nothing goes to temp. */
 #include <string.h>
 
 #include "ld_internal.h"
@@ -11,7 +11,8 @@ cn_status ld_stream_open(struct ld_state *st, uint32_t which)
         st->synth_put[which == LD_S_IN ? 0 : 1] = 0;
         return CN_OK;
     }
-    const enum tmp_mode mode = which == LD_S_NODES || which == LD_S_KEYS || which == LD_S_NAMES || which == LD_S_REJ_TEXT
+    const enum tmp_mode mode = which == LD_S_NODES || which == LD_S_KEYS || which == LD_S_NAMES ||
+                                       which == LD_S_REJ_TEXT || which == LD_S_TERMV
                                    ? TMP_REWINDABLE
                                    : TMP_FORWARD;
     CN_TRY(tmp_stream_create(&st->exec->run, mode, &st->streams[which]));
@@ -52,24 +53,31 @@ static struct ld_chunk **tail_of(struct ld_state *st, uint32_t which)
     }
 }
 
-static void drop_head(struct ld_state *st, struct ld_chunk **tail)
+static void put_head(struct ld_state *st, struct ld_chunk **tail)
 {
     struct run_ctx *run = &st->exec->run;
     struct ld_chunk *head = (*tail)->next;
-    if (*tail == head) *tail = nullptr;
-    else (*tail)->next = head->next;
+    if (*tail == head)
+        *tail = nullptr;
+    else
+        (*tail)->next = head->next;
     mem_slab_put(run->runtime, run->account, (mem_slab){head});
-    (void)mem_grant_shrink(run->runtime, run->account, 1);
+}
+
+static void drop_head(struct ld_state *st, struct ld_chunk **tail)
+{
+    put_head(st, tail);
+    (void)mem_grant_shrink(st->exec->run.runtime, st->exec->run.account, 1);
 }
 
 cn_status ld_stream_put(struct ld_state *st, uint32_t which, const uint8_t *bytes, uint32_t n)
 {
     struct ld_chunk **tail = tail_of(st, which);
-    if (tail && n && !st->streams[which].length && n <= sizeof (*tail)->bytes) {
-        if (!*tail || n > sizeof (*tail)->bytes - (*tail)->used) {
+    if (tail && n && !st->streams[which].length && n <= sizeof(*tail)->bytes) {
+        if (!*tail || n > sizeof(*tail)->bytes - (*tail)->used) {
             if (*tail && which == LD_S_END2 && st->packed[which] && !st->wide[which] && n > 32) {
-                // Only dense batches contain multiple records, all 16 bytes.
-                uint32_t take = (uint32_t)(sizeof (*tail)->bytes - (*tail)->used);
+                // Only dense batches contain multiple records, all of 16 bytes.
+                uint32_t take = (uint32_t)(sizeof(*tail)->bytes - (*tail)->used);
                 memcpy((*tail)->bytes + (*tail)->used, bytes, take);
                 (*tail)->used += take;
                 n -= take;
@@ -97,6 +105,52 @@ spill:
     return tmp_stream_append(&st->streams[which], (cn_slice){bytes, n});
 }
 
+/* The prefix comes first, so a fresh stream takes it and then the bytes already in temp, and replaces the old one. */
+static cn_status unstage(struct ld_state *st, uint32_t which, struct ld_chunk **tail)
+{
+    struct tmp_stream *old = &st->streams[which];
+    struct tmp_stream fresh;
+    CN_TRY(tmp_stream_create(&st->exec->run, (enum tmp_mode)old->mode, &fresh));
+    tmp_stream_grow(&fresh);
+    cn_status status = CN_OK;
+    for (struct ld_chunk *chunk = (*tail)->next; status == CN_OK; chunk = chunk->next) {
+        status = tmp_stream_append(&fresh, (cn_slice){chunk->bytes + chunk->pos, chunk->used - chunk->pos});
+        if (chunk == *tail) break;
+    }
+    if (status == CN_OK && old->length) {
+        struct tmp_reader reader;
+        status = tmp_reader_open(old, &reader);
+        if (status == CN_OK) {
+            for (uint32_t n = 1; status == CN_OK && n;) {
+                uint8_t buf[2048];
+                status = tmp_stream_read(&reader, buf, sizeof buf, &n);
+                if (status == CN_OK) status = tmp_stream_append(&fresh, (cn_slice){buf, n});
+            }
+            tmp_reader_close(&reader);
+            if (status == CN_EOF) status = CN_OK;
+        }
+    }
+    if (status != CN_OK) {
+        tmp_stream_drop(&fresh);
+        return status;
+    }
+    tmp_stream_drop(old);
+    *old = fresh;
+    return CN_OK;
+}
+
+cn_status ld_stream_unstage(struct ld_state *st, uint32_t *freed)
+{
+    *freed = 0;
+    for (uint32_t which = 0; which < LD_S_COUNT; which++) {
+        struct ld_chunk **tail = tail_of(st, which);
+        if (!tail || !*tail || !st->stream_open[which] || st->streams[which].sealed) continue;
+        CN_TRY(unstage(st, which, tail));
+        for (; *tail; ++*freed) put_head(st, tail);
+    }
+    return CN_OK;
+}
+
 cn_status ld_stream_seal(struct ld_state *st, uint32_t which)
 {
     if (ld_synthetic_stream(st, which))
@@ -106,21 +160,34 @@ cn_status ld_stream_seal(struct ld_state *st, uint32_t which)
 
 cn_status ld_reader_open(struct ld_state *st, uint32_t reader, uint32_t which)
 {
-    if (ld_synthetic_stream(st, which))
+    struct ld_reader *r = &st->readers[reader];
+    if (ld_synthetic_stream(st, which)) {
         st->synth_read[reader] = 0;
-    else
-        CN_TRY(tmp_reader_open(&st->streams[which], &st->readers[reader].reader));
-    st->readers[reader].open = true;
+    } else {
+        CN_TRY(tmp_reader_open(&st->streams[which], &r->reader));
+        // A pass reads its streams in order: in slabs the grant grows by, the reader keeps reads on the disk ahead of
+        // it.
+        struct run_ctx *run = &st->exec->run;
+        if (st->streams[which].sealed && mem_grant_grow(run->runtime, run->account, TMP_DEPTH)) {
+            tmp_reader_buffer(&r->reader, TMP_DEPTH);
+            r->grown = r->reader.ahead != nullptr;
+            if (!r->grown) (void)mem_grant_shrink(run->runtime, run->account, TMP_DEPTH);
+        }
+    }
+    r->open = true;
     st->readers[reader].stream = (uint8_t)which;
     return CN_OK;
 }
 
 void ld_reader_close(struct ld_state *st, uint32_t reader)
 {
-    if (!st->readers[reader].open)
-        return;
-    if (!ld_synthetic_stream(st, st->readers[reader].stream))
-        tmp_reader_close(&st->readers[reader].reader);
+    if (!st->readers[reader].open) return;
+    if (!ld_synthetic_stream(st, st->readers[reader].stream)) tmp_reader_close(&st->readers[reader].reader);
+    if (st->readers[reader].grown) {
+        struct run_ctx *run = &st->exec->run;
+        (void)mem_grant_shrink(run->runtime, run->account, TMP_DEPTH);
+        st->readers[reader].grown = false;
+    }
     st->readers[reader].open = false;
 }
 
@@ -145,8 +212,7 @@ cn_status ld_read(struct ld_state *st, uint32_t reader, uint8_t *dst, uint32_t n
     while (got < n) {
         uint32_t k = 0;
         const cn_status status = tmp_stream_read(&st->readers[reader].reader, dst + got, n - got, &k);
-        if (status == CN_EOF && k == 0)
-            return got == 0 ? CN_EOF : CN_ERR_CORRUPT_TEMP;
+        if (status == CN_EOF && k == 0) return got == 0 ? CN_EOF : CN_ERR_CORRUPT_TEMP;
         CN_TRY(status == CN_EOF ? CN_OK : status);
         got += k;
     }
@@ -166,8 +232,7 @@ cn_status ld_read_var(struct ld_state *st, uint32_t reader, uint8_t *key, uint32
 {
     const uint8_t which = st->readers[reader].stream;
     if (ld_synthetic_stream(st, which)) {
-        if (st->synth_read[reader] == st->n_rels)
-            return CN_EOF;
+        if (st->synth_read[reader] == st->n_rels) return CN_EOF;
         *key_len = ld_synthetic_record(st, which, st->synth_read[reader]++, key);
         *payload_len = 0;
         return CN_OK;
@@ -175,12 +240,12 @@ cn_status ld_read_var(struct ld_state *st, uint32_t reader, uint8_t *key, uint32
     uint8_t head[4];
     CN_TRY(ld_read(st, reader, head, 4));
     uint32_t width = st->packed[which];
-    if (width && get_u32le(head) != UINT32_MAX) {
+    if (width && base_le32(head) != UINT32_MAX) {
         uint8_t buf[20];
         memcpy(buf, head, 4);
         CN_TRY(ld_read(st, reader, buf + 4, width));
         *key_len = which == LD_S_END2 ? 32 : 2 * width;
-        *payload_len = get_u32le(buf + width);
+        *payload_len = base_le32(buf + width);
         if (*key_len > key_cap || *payload_len > payload_cap) return CN_ERR_CORRUPT_TEMP;
         ld_expand_key(key, buf, width);
         if (which == LD_S_END2) {
@@ -195,14 +260,12 @@ cn_status ld_read_var(struct ld_state *st, uint32_t reader, uint8_t *key, uint32
         return ld_read(st, reader, payload, *payload_len);
     }
     if (width) CN_TRY(ld_read(st, reader, head, 4));
-    *key_len = get_u32le(head);
-    if (*key_len > key_cap)
-        return CN_ERR_CORRUPT_TEMP;
+    *key_len = base_le32(head);
+    if (*key_len > key_cap) return CN_ERR_CORRUPT_TEMP;
     CN_TRY(ld_read(st, reader, key, *key_len));
     CN_TRY(ld_read(st, reader, head, 4));
-    *payload_len = get_u32le(head);
-    if (*payload_len > payload_cap)
-        return CN_ERR_CORRUPT_TEMP;
+    *payload_len = base_le32(head);
+    if (*payload_len > payload_cap) return CN_ERR_CORRUPT_TEMP;
     return ld_read(st, reader, payload, *payload_len);
 }
 
@@ -220,12 +283,12 @@ cn_status ld_put_var(struct ld_state *st, uint32_t which, const uint8_t *key, ui
     if (width) {
         bool fits = key_len == (which == LD_S_END2 ? 32 : 2 * width);
         for (uint32_t i = 0; fits && i < width; i += 4) {
-            fits = get_u32le(key + 2 * i) == 0;
+            fits = base_le32(key + 2 * i) == 0;
             memcpy(head + i, key + 2 * i + 4, 4);
         }
-        if (fits && get_u32le(head) != UINT32_MAX) {
-            if (which == LD_S_END2 && get_u64le(payload) == get_u64le(payload + 8)) payload_len = 0;
-            put_u32le(head + width, payload_len);
+        if (fits && base_le32(head) != UINT32_MAX) {
+            if (which == LD_S_END2 && base_le64(payload) == base_le64(payload + 8)) payload_len = 0;
+            base_put_le32(head + width, payload_len);
             if (payload_len + width + 4 <= sizeof head) {
                 if (payload_len) memcpy(head + width + 4, payload, payload_len);
                 return ld_stream_put(st, which, head, width + 4 + payload_len);
@@ -234,36 +297,39 @@ cn_status ld_put_var(struct ld_state *st, uint32_t which, const uint8_t *key, ui
             return ld_stream_put(st, which, payload, payload_len);
         }
         st->wide[which] = true;
-        put_u32le(head, UINT32_MAX);
+        base_put_le32(head, UINT32_MAX);
         CN_TRY(ld_stream_put(st, which, head, 4));
     }
-    put_u32le(head, key_len);
+    base_put_le32(head, key_len);
     if ((uint64_t)key_len + payload_len + 8 <= sizeof head) {
         if (key_len) memcpy(head + 4, key, key_len);
-        put_u32le(head + 4 + key_len, payload_len);
+        base_put_le32(head + 4 + key_len, payload_len);
         if (payload_len) memcpy(head + 8 + key_len, payload, payload_len);
         return ld_stream_put(st, which, head, key_len + payload_len + 8);
     }
     CN_TRY(ld_stream_put(st, which, head, 4));
     CN_TRY(ld_stream_put(st, which, key, key_len));
-    put_u32le(head, payload_len);
+    base_put_le32(head, payload_len);
     CN_TRY(ld_stream_put(st, which, head, 4));
     return ld_stream_put(st, which, payload, payload_len);
 }
 
 void ld_stream_drop(struct ld_state *st, uint32_t which)
 {
-    if (ld_synthetic_stream(st, which))
-        return;
+    if (ld_synthetic_stream(st, which)) return;
     struct ld_chunk **tail = tail_of(st, which);
     while (tail && *tail) drop_head(st, tail);
     tmp_stream_drop(&st->streams[which]);
     st->stream_open[which] = false;
 }
 
-// The record bytes stay in their staging slabs. Each pass merges the workers' buckets in input order.
-enum : uint32_t { RADIX_PARTS = 16, RADIX_PER = MEM_SLAB_BYTES / 4, RADIX_SLABS = 2048,
-                  DIR_SIZE = MEM_SLAB_BYTES / sizeof(void *) };
+// The record bytes stay in their staging slabs. Each pass merges the buckets of the workers in input order.
+enum : uint32_t {
+    RADIX_PARTS = 16,
+    RADIX_PER = MEM_SLAB_BYTES / 4,
+    RADIX_SLABS = 2048,
+    DIR_SIZE = MEM_SLAB_BYTES / sizeof(void *)
+};
 enum { RANGES = 4, CELL_BYTES = 128, PART_GRANT = 3 * RANGES };
 struct range {
     struct ld_radix *run;
@@ -308,8 +374,7 @@ static void histogram(void *ctx, uint32_t part)
     uint32_t *bins = r->bins[part];
     memset(bins, 0, sizeof r->bins[part]);
     uint32_t end = r->n * (part + 1) / r->parts;
-    for (uint32_t i = r->n * part / r->parts; i < end; i++)
-        bins[record_at(r, *offset_at(r, r->bank, i))[r->digit]]++;
+    for (uint32_t i = r->n * part / r->parts; i < end; i++) bins[record_at(r, *offset_at(r, r->bank, i))[r->digit]]++;
 }
 
 static void scatter(void *ctx, uint32_t part)
@@ -348,8 +413,8 @@ cn_status ld_radix_next(struct ld_state *st, uint32_t len)
         r->base = st->rel_base;
         while (r->pos < r->n) {
             uint8_t *row = record_at(r, *offset_at(r, r->bank, r->pos));
-            if (get_u32le(row + 12)) break;
-            put_u32le(row + 12, r->pos++);
+            if (base_le32(row + 12)) break;
+            base_put_le32(row + 12, r->pos++);
             st->rel_next++;
         }
     }
@@ -357,9 +422,11 @@ cn_status ld_radix_next(struct ld_state *st, uint32_t len)
     if (len != r->width) return CN_ERR_CORRUPT_TEMP;
     const uint8_t *key = record_at(r, *offset_at(r, r->bank, r->pos++));
     uint32_t width = r->packed ? r->packed : len;
-    if (r->packed) ld_expand_key(st->work.ptr, key, width);
-    else memcpy(st->work.ptr, key, len);
-    st->rec_len = get_u32le(key + width);
+    if (r->packed)
+        ld_expand_key(st->work.ptr, key, width);
+    else
+        memcpy(st->work.ptr, key, len);
+    st->rec_len = base_le32(key + width);
     if (st->rec_len) memcpy(st->pay.ptr, key + width + 4, st->rec_len);
     return CN_OK;
 }
@@ -399,13 +466,12 @@ cn_status ld_radix_sort(struct ld_state *st, uint32_t which, uint32_t width)
         chunks++;
         for (uint32_t off = 0; off < chunk->used;) {
             const uint8_t *row = chunk->bytes + off;
-            if (chunk->used - off < header + bytes + 4 || (header && get_u32le(row) != width)) return CN_OK;
+            if (chunk->used - off < header + bytes + 4 || (header && base_le32(row) != width)) return CN_OK;
             const uint8_t *key = row + header;
-            uint32_t len = get_u32le(key + bytes);
+            uint32_t len = base_le32(key + bytes);
             if (len > 84) small = false;
             if (len > chunk->used - off - header - bytes - 4) return CN_OK;
-            if ((which == LD_S_PROPS || which == LD_S_EPROPS) && len && key[bytes + 4] == FMT_TAG_LOB_REF)
-                return CN_OK;
+            if ((which == LD_S_PROPS || which == LD_S_EPROPS) && len && key[bytes + 4] == FMT_TAG_LOB_REF) return CN_OK;
             if (which == LD_S_END2 && len != 16 && !(packed && len == 0)) return CN_OK;
             if (prev) {
                 if (ordered && memcmp(prev, key, bytes) > 0) ordered = false;
@@ -452,8 +518,7 @@ cn_status ld_radix_sort(struct ld_state *st, uint32_t which, uint32_t width)
         CN_TRY(mem_slab_get(run->runtime, run->account, &slab));
         r->dir[i] = slab.ptr;
     }
-    r->split = small && pages >= 2 * RANGES &&
-               mem_grant_grow(run->runtime, run->account, PART_GRANT);
+    r->split = small && pages >= 2 * RANGES && mem_grant_grow(run->runtime, run->account, PART_GRANT);
     r->width = width;
     r->parts = pages < RADIX_PARTS ? pages : RADIX_PARTS;
     for (uint32_t b = 0; b < 2; b++)
@@ -467,7 +532,7 @@ cn_status ld_radix_sort(struct ld_state *st, uint32_t which, uint32_t width)
         for (uint32_t off = 0; off < chunk->used;) {
             const uint8_t *key = chunk->bytes + off + header;
             *offset_at(r, 0, r->n++) = i * MEM_SLAB_BYTES + off + header;
-            off += header + bytes + 4 + get_u32le(key + bytes);
+            off += header + bytes + 4 + base_le32(key + bytes);
         }
     }
     if (!ordered) radix_passes(st, r, 0, suffix ? bytes - last : bytes);
@@ -488,25 +553,25 @@ void ld_queue_build(struct ld_state *st, uint16_t tag, uint32_t ref)
 void ld_radix_out(struct ld_state *st, uint64_t id, uint64_t props)
 {
     struct ld_radix *r = st->radix;
-    // The rank replaces the input sequence and the first side offset becomes the property set.
+    // The rank replaces the input sequence, and the first side offset becomes the property set.
     uint8_t *row = record_at(r, *offset_at(r, r->bank, r->pos - 1));
     if (r->packed) {
         uint32_t rank = r->pos - 1;
         r->base = st->rel_base;
-        if (get_u32le(row + 12)) {
+        if (base_le32(row + 12)) {
             rank |= 1u << 31;
-            put_u64le(row + 16, props);
+            base_put_le64(row + 16, props);
         }
-        put_u32le(row + 12, rank);
+        base_put_le32(row + 12, rank);
         return;
     }
-    put_u64be(row + 24, id);
-    put_u32le(row + 32, 8);
-    put_u64le(row + 36, props);
+    base_put_be64(row + 24, id);
+    base_put_le32(row + 32, 8);
+    base_put_le64(row + 36, props);
 }
 
-// Each worker has four bytes per row for leaf separators in the idle bank.
-// Only small rows split, so at least 32 fit on a page.
+// Each worker has four bytes per row in the idle bank for leaf separators. Only small rows are split, so at least 32
+// fit on a page.
 static uint8_t *range_cell(struct range *part, uint32_t i)
 {
     struct ld_radix *r = part->run;
@@ -520,21 +585,21 @@ static cn_slice tree_row(struct ld_radix *r, uint32_t i, uint8_t *key)
     const uint8_t *row = record_at(r, *offset_at(r, r->bank, i));
     if (!r->packed) {
         memcpy(key, row, r->width);
-        return (cn_slice){row + r->width + 4, get_u32le(row + r->width)};
+        return (cn_slice){row + r->width + 4, base_le32(row + r->width)};
     }
     if (r->which != LD_S_END2) {
         ld_expand_key(key, row, r->packed);
-        return (cn_slice){row + r->packed + 4, get_u32le(row + r->packed)};
+        return (cn_slice){row + r->packed + 4, base_le32(row + r->packed)};
     }
-    uint32_t rank = get_u32le(row + 12);
+    uint32_t rank = base_le32(row + 12);
     uint64_t id = r->base + (rank & 0x7fffffffu);
     if (r->tag == FMT_KS_RTYPE) {
         ld_expand_key(key, row + 4, 4);
         ld_expand_key(key + 8, row, 4);
-        put_u64be(key + 16, id);
+        base_put_be64(key + 16, id);
     } else {
         ld_expand_key(key, row, 12);
-        put_u64be(key + 24, id);
+        base_put_be64(key + 24, id);
         if (r->tag == FMT_KS_OUT) {
             static const uint8_t empty[8];
             return (cn_slice){rank >> 31 ? row + 16 : empty, 8};
@@ -563,7 +628,7 @@ static void save_cell(void *ctx, const struct fmt_inner_cell *cell)
 static cn_status build_run(struct ld_state *st, struct ld_radix *r, struct range *part)
 {
     uint8_t key[42] = {(uint8_t)(r->tag >> 8), (uint8_t)r->tag};
-    put_u64be(key + 2, st->instance);
+    base_put_be64(key + 2, st->instance);
     for (; part->pos < part->end; part->pos++) {
         cn_slice value = tree_row(r, part->pos, key + 10);
         CN_TRY(store_tree_build_add(&part->build, &part->wait, (cn_slice){key, 10 + r->width}, value, false));
@@ -596,7 +661,7 @@ void ld_runs_close(struct ld_state *st)
 
 static cn_status build_pending(struct ld_state *st)
 {
-    // Allocate staging owners on the statement worker. Each worker returns its freeze wait to the parent.
+    // Allocate the staging owners on the statement worker. Each worker returns its freeze wait to the parent.
     for (uint32_t i = 0; i < st->n_pending; i++) {
         struct ld_radix *r = st->pending[i];
         if (r->split && !r->open) {
@@ -633,8 +698,7 @@ static cn_status build_pending(struct ld_state *st)
                 CN_TRY(status);
             }
         }
-        if (r->split && r->status == CN_WAIT)
-            r->status = store_tree_build_end(&r->build, &r->wait, &st->refs[r->ref]);
+        if (r->split && r->status == CN_WAIT) r->status = store_tree_build_end(&r->build, &r->wait, &st->refs[r->ref]);
         if (r->status == CN_WAIT) st->wait = r->wait;
         CN_TRY(r->status);
     }
@@ -647,8 +711,8 @@ cn_status ld_runs_build(struct ld_state *st)
         CN_TRY(build_pending(st));
         struct ld_radix *r = st->pending[0];
         if (!r->packed || r->which != LD_S_END2 || r->tag == FMT_KS_IN) break;
-        // OUT is ordered by source and then id within each type. Stable passes on type
-        // give RTYPE; stable passes on destination then give IN without another copy.
+        // OUT is ordered by source and then by id within each type. Stable passes on the type give RTYPE. Stable passes
+        // on the destination then give IN, without another copy.
         CN_ASSERT(st->n_pending == 1);
         bool out = r->tag == FMT_KS_OUT;
         radix_passes(st, r, out ? 4 : 8, out ? 8 : 12);
@@ -661,5 +725,3 @@ cn_status ld_runs_build(struct ld_state *st)
     ld_runs_close(st);
     return CN_OK;
 }
-
-

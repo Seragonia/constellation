@@ -14,7 +14,7 @@ endif()
 # The builtin library's tests: tests/unit/exec_fn, on exec's test fixture.
 file(GLOB CN_EXEC_FN_TESTS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/unit/exec_fn/*.c)
 if(CN_EXEC_FN_TESTS)
-  add_executable(unit_exec_fn ${CN_EXEC_FN_TESTS} ${CMAKE_SOURCE_DIR}/tests/unit/cn_test.c)
+  add_executable(unit_exec_fn ${CN_EXEC_FN_TESTS} ${CN_TEST_MAIN})
   target_include_directories(unit_exec_fn PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit ${CMAKE_SOURCE_DIR}/tests/unit/buf
                                                   ${CMAKE_SOURCE_DIR}/src/tmp ${CMAKE_SOURCE_DIR}/src/buf)
   target_link_libraries(unit_exec_fn PRIVATE exec lang)

@@ -19,7 +19,7 @@ if(sim_srcs)
   list(TRANSFORM mem_srcs PREPEND ${CMAKE_SOURCE_DIR}/src/mem/)
   list(TRANSFORM sch_srcs PREPEND ${CMAKE_SOURCE_DIR}/src/sch/)
   list(TRANSFORM buf_srcs PREPEND ${CMAKE_SOURCE_DIR}/src/buf/)
-  add_executable(unit_sm_sim ${sim_srcs} ${CMAKE_SOURCE_DIR}/tests/unit/cn_test.c ${SM_SOURCES} ${buf_srcs}
+  add_executable(unit_sm_sim ${sim_srcs} ${CN_TEST_MAIN} ${SM_SOURCES} ${buf_srcs}
                              ${mem_srcs} ${sch_srcs})
   target_include_directories(unit_sm_sim PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit ${CMAKE_SOURCE_DIR}/tests/unit/buf
                                                  ${CMAKE_SOURCE_DIR}/tests/unit/sm ${CMAKE_CURRENT_SOURCE_DIR}

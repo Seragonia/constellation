@@ -3,6 +3,11 @@
 
 #include "api_test.h"
 
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 static cn_status api_test_open_with(const cn_open_options *options, cn_error *error)
 {
     cn_db database = {0};
@@ -54,8 +59,11 @@ CN_TEST(u_api_open_flags)
     opts = api_test_options();
     opts.temp_dir_len = 3;
     CN_CHECK(api_test_refused(opts, CN_ERR_ARGUMENT, "temp_dir_len without temp_dir"));
+    opts = api_test_options();
+    opts.temp_dir = "";
+    CN_CHECK(api_test_refused(opts, CN_ERR_ARGUMENT, "temp_dir is empty: pass null for the automatic one"));
 
-    // A repair flag on an in-memory database, by each of the three spellings.
+    // A repair flag on an in-memory database, in each of the three spellings.
     cn_error error;
     cn_db database = {0};
     opts = api_test_options();
@@ -76,13 +84,13 @@ CN_TEST(u_api_open_flags)
 
 CN_TEST(u_api_struct_size)
 {
-    // An older caller's struct: the fields past its size take their defaults.
+    // The struct of an older caller: the fields past its size take their defaults.
     cn_open_options opts = api_test_options();
     opts.struct_size = offsetof(cn_open_options, limit_scope);
     opts.busy_timeout_ms = 5;
     CN_CHECK(api_test_open_with(&opts, nullptr) == CN_OK);
     CN_CHECK(api_double.last_options.busy_timeout_ms == 30000 && api_double.last_options.memory_limit == 64ull << 20);
-    // Defaults with no options at all: a quarter of the machine and every core.
+    // The defaults with no options at all: a quarter of the machine and every core.
     CN_CHECK(api_test_open_with(nullptr, nullptr) == CN_OK);
     CN_CHECK(api_double.last_options.memory_limit == 1ull << 28 && api_double.last_options.threads == 2);
     CN_CHECK(api_double.last_options.busy_timeout_ms == 30000);
@@ -90,7 +98,7 @@ CN_TEST(u_api_struct_size)
     opts.busy_timeout_ms = UINT32_MAX;
     CN_CHECK(api_test_open_with(&opts, nullptr) == CN_OK && api_double.last_options.busy_timeout_ms == UINT32_MAX);
 
-    // A newer caller's struct: a zero tail is accepted, a nonzero one names its byte.
+    // The struct of a newer caller: a zero tail is accepted, and a nonzero one names its byte.
     struct {
         cn_open_options known;
         uint64_t newer[2];
@@ -105,7 +113,7 @@ CN_TEST(u_api_struct_size)
     opts.struct_size = 3;
     CN_CHECK(api_test_refused(opts, CN_ERR_ARGUMENT, "options struct_size below 4"));
 
-    // Output structs: only the caller's size is written, a larger size is zeroed past the known fields.
+    // Output structs: only the caller's size is written, and a larger size is zeroed past the known fields.
     CN_CHECK(api_test_open(&database) == CN_OK);
     struct {
         cn_recovery_info info;
@@ -142,12 +150,12 @@ CN_TEST(u_api_runtime_life)
     CN_CHECK(api_test_open(&first) == CN_OK);
     CN_CHECK(api_test_open(&second) == CN_OK);
     CN_CHECK(api_double.engines_open == 2);
-    // A later open must ask for the runtime already running.
+    // A later open must ask for the same runtime as the one already running.
     cn_open_options opts = api_test_options();
     opts.threads = 3;
     cn_error error;
     CN_CHECK(cn_open(nullptr, 0, &opts, &third, &error) == CN_ERR_RUNTIME_MISMATCH && third.v == 0);
-    // An engine refusal of a later open leaves the others untouched and reports the engine's error.
+    // When the engine refuses a later open, the others stay untouched and the engine's error is reported.
     api_double.engine_fail = CN_ERR_IO;
     CN_CHECK(api_test_open(&third) == CN_ERR_IO);
     opts = api_test_options();
@@ -177,7 +185,7 @@ CN_TEST(u_api_runtime_life)
     CN_CHECK(api_test_runtime() != nullptr);
     CN_CHECK(cn_close(second) == CN_OK);
     CN_CHECK(api_test_runtime() == nullptr);
-    // A failed first open ends the runtime it started.
+    // A failed first open ends the runtime that it started.
     api_double.engine_fail = CN_ERR_CORRUPT_ROOT;
     CN_CHECK(api_test_open(&third) == CN_ERR_CORRUPT_ROOT);
     api_double.engine_fail = CN_OK;
@@ -185,6 +193,61 @@ CN_TEST(u_api_runtime_life)
     CN_CHECK(api_test_open(&third) == CN_OK);
     CN_CHECK(cn_close(third) == CN_OK);
 }
+
+#ifndef _WIN32
+static cn_test_event *fork_opening, *fork_resume;
+
+static void fork_on_open(void)
+{
+    cn_test_event_set(fork_opening);
+    cn_test_event_wait(fork_resume, UINT32_MAX);
+}
+
+static int fork_open_thread(void *arg)
+{
+    return api_test_open(arg) == CN_OK ? 0 : 1;
+}
+
+/* Whether a child forked now gets status from its own open, which it closes. */
+static bool fork_child_opens(cn_status status)
+{
+    const pid_t child = fork();
+    if (child == 0) {
+        alarm(60); // ends a child that waits for a lock no thread of it holds
+        cn_db database = {0};
+        bool same = api_test_open(&database) == status;
+        if (status == CN_OK) same = same && cn_close(database) == CN_OK;
+        _exit(same ? 0 : 1);
+    }
+    int ended = 1;
+    return child > 0 && waitpid(child, &ended, 0) == child && WIFEXITED(ended) && WEXITSTATUS(ended) == 0;
+}
+
+CN_TEST(u_api_fork_open)
+{
+    // A parent with no runtime leaves its child free to open.
+    CN_CHECK(fork_child_opens(CN_OK));
+    // Forked while another thread is inside the first open and holds the open lock: refused at once.
+    cn_db database = {0};
+    fork_opening = cn_test_event_new();
+    fork_resume = cn_test_event_new();
+    api_double.on_open = fork_on_open;
+    cn_test_thread *thread = cn_test_thread_start(fork_open_thread, &database);
+    CN_CHECK(thread != nullptr && cn_test_event_wait(fork_opening, UINT32_MAX));
+    const bool refused = fork_child_opens(CN_ERR_FORKED);
+    cn_test_event_set(fork_resume);
+    int code = 1;
+    CN_CHECK(cn_test_thread_wait(thread, UINT32_MAX, &code) && code == 0);
+    api_double.on_open = nullptr;
+    CN_CHECK(refused);
+    CN_CHECK(fork_child_opens(CN_ERR_FORKED));
+    CN_CHECK(cn_close(database) == CN_OK);
+    // The runtime has ended, so a child may start its own.
+    CN_CHECK(fork_child_opens(CN_OK));
+    cn_test_event_free(fork_opening);
+    cn_test_event_free(fork_resume);
+}
+#endif
 
 CN_TEST(u_api_error_copy)
 {

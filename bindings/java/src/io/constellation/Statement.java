@@ -10,10 +10,9 @@ import java.util.List;
 /** A prepared statement. Binds are copied when made; one result is open at a time. */
 public final class Statement extends Handle {
     public static final int RESULT_CREDIT_BYTES = 1, PRIORITY = 2, TIMEOUT_MS = 3, EXPLAIN_GRANT_BYTES = 4;
-    private final List<HostStream> streams = new ArrayList<>();
-    private final List<Long> refs = new ArrayList<>();
+    public static final int GRAPHQL_OPERATION = 1;
 
-    Statement(long handle, Connection connection) { super(3, handle, connection); }
+    Statement(long handle, Connection connection) { super(3, handle, connection, new StreamRefs()); }
 
     public List<String> parameterNames() {
         try {
@@ -33,20 +32,45 @@ public final class Statement extends Handle {
         }
     }
 
-    /** Binds a Java value by its type; a List or Map goes through a ValueWriter. */
-    public void bind(String name, Object value) {
-        byte[] record = Values.encode(value);
-        if (record == null) {
-            try (ValueWriter w = bindWriter(name)) {
-                w.value(value);
-            }
-            return;
-        }
+    /** Sets {@link #GRAPHQL_OPERATION}: the operation to run of a GraphQL document with several, or "" for none. */
+    public void setOption(int option, String value) {
         try {
-            Native.bindRecord(handle, utf8(name), record);
+            Native.setTextOption(handle, option, Values.utf8(value));
         } finally {
             Reference.reachabilityFence(this);
         }
+    }
+
+    /** Binds a Java value by its type; a List or Map goes through a ValueWriter. */
+    public void bind(String name, Object value) {
+        byte[] record = Values.encode(value);
+        try {
+            if (record == null) {
+                try (ValueWriter w = bindWriter(name)) {
+                    w.value(value);
+                }
+                return;
+            }
+            Native.bindRecord(handle, utf8(name), record);
+        } catch (ConstellationException e) {
+            throw bindFailed(e, name);
+        } finally {
+            Reference.reachabilityFence(this);
+        }
+    }
+
+    /** The engine's bind calls return a code only, so the reason is told here. */
+    private ConstellationException bindFailed(ConstellationException e, String name) {
+        if (!e.name().isEmpty()) return e;
+        String detail = e.getMessage().contains(": ") ? e.getMessage().substring(e.getMessage().indexOf(": ") + 2) : "";
+        if (e.code() == ConstellationException.ERR_UNSUPPORTED)
+            detail = "a node, relationship or path cannot be a parameter";
+        else if (e.code() == ConstellationException.ERR_UNKNOWN_ZONE)
+            detail = "the engine does not know the time zone of the value";
+        else if (e.code() == ConstellationException.ERR_ARGUMENT && !parameterNames().contains(name))
+            detail = "the statement has no such parameter";
+        String message = "parameter '" + name + "'" + (detail.isEmpty() ? "" : ": " + detail);
+        return new ConstellationException(e.code(), 0, 0, -1, false, null, utf8(message), 0, utf8(name), null, null);
     }
 
     /** Binds text parsed by the engine as the given CnType, never guessed. */
@@ -83,39 +107,29 @@ public final class Statement extends Handle {
     public void bindSink(String name, OutputStream out) { bindStream(name, new HostStream(null, out), true); }
 
     private void bindStream(String name, HostStream s, boolean sink) {
+        streams.retain();
         try {
-            refs.add(Native.bindStream(handle, utf8(name), s, sink));
-            streams.add(s);
+            s.ref = Native.bindStream(handle, utf8(name), s, sink);
+            streams.put(name, s);
         } finally {
+            streams.release();
             Reference.reachabilityFence(this);
         }
     }
 
-    /** Adds the host streams' own failures to an engine error. */
-    ConstellationException withStreams(ConstellationException e) {
-        for (HostStream s : streams) if (s.failure != null) e.addSuppressed(s.failure);
-        return e;
-    }
-
     public Result execute() {
+        StreamRefs run = streams.copy();
+        run.retain();
         try {
-            return new Result(Native.execute(handle), this);
+            return new Result(Native.execute(handle), this, run);
         } catch (ConstellationException e) {
-            throw withStreams(e);
+            throw run.withFailures(e);
         } finally {
+            run.release();
             Reference.reachabilityFence(this);
         }
     }
 
     /** Cancels the call running now on this statement's connection. */
     public void cancel() { ((Connection) parent).cancel(); }
-
-    @Override
-    public void close() {
-        super.close();
-        synchronized (this) {
-            for (long ref : refs) Native.releaseRef(ref);
-            refs.clear();
-        }
-    }
 }

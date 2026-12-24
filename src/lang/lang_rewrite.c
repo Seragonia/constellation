@@ -3,11 +3,11 @@
 
 #include <string.h>
 
-/* Two nodes need a Distinct over their rows, which the operator does not do itself: a Union with PLAN_NODE_DISTINCT
+/* Two nodes need a Distinct over their rows that their operator does not do itself: a Union with PLAN_NODE_DISTINCT
  * (SPARQL's path steps and graph nodes, Cypher's UNION without ALL) and a ConstructGraph (the triples of CONSTRUCT and
- * DESCRIBE form a set). Such a node becomes a Distinct over every column; the node itself turns into the Distinct, so
- * every parent keeps its reference, and its child is a copy of the original without the flag, with its children,
- * params and effects. A ConstructGraph already under a Distinct is left as it is, so a second pass changes nothing. */
+ * DESCRIBE form a set). The node itself turns into a Distinct over every column, so every parent keeps its reference.
+ * Its child is a copy of the original without the flag, with the same children, params and effects. A ConstructGraph
+ * already under a Distinct is left as it is, so a second pass changes nothing. */
 
 struct frame {
     plan_ref ref;
@@ -20,7 +20,7 @@ static bool needs_distinct(const struct plan_node *node, uint16_t parent)
     return node->op == PLAN_OP_UNION && (node->flags & PLAN_NODE_DISTINCT) != 0;
 }
 
-/* Makes ref a Distinct over every column of a copy of orig, which it returns in copy. */
+/* Makes ref a Distinct over all columns of a copy of orig, returning it in copy. */
 static cn_status distinct_rewrite(struct plan_arena *arena, plan_ref ref, const struct plan_node *orig, plan_ref *copy)
 {
     struct plan_node *pinned = nullptr;
@@ -67,7 +67,7 @@ static cn_status visit(struct plan_arena *arena, struct pc_stack *stack, struct 
     struct plan_node node = *pinned;
     plan_node_unpin(arena, at.ref);
     if (!needs_distinct(&node, at.parent)) return push_children(arena, stack, node.children, node.op);
-    /* The copy is not visited: its children are, as the copy's own. */
+    /* The copy itself is not visited; its children are, since they are now the copy's. */
     plan_ref copy = 0;
     CN_TRY(distinct_rewrite(arena, at.ref, &node, &copy));
     return push_children(arena, stack, node.children, node.op);

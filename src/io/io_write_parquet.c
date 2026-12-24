@@ -1,9 +1,9 @@
-/* Parquet: the rows come column-major from a ParquetTranspose through a Sort: first each column's note as (-1, column,
- * 0, note), then per group (group, -1, rows in the group, null) and each non-null cell of the group as (group, column,
- * row, value). Each column becomes data pages (v1, PLAIN values, RLE definition levels); each page is staged in temp,
- * through the codec, before its header and bytes reach the sink. The chunk and group records are spooled and become
- * the footer at the end. A column takes the type of its first value; its note gives its decimal scale and whether its
- * times count microseconds or nanoseconds. */
+/* Parquet: the rows come column-major from a ParquetTranspose through a Sort. First comes each column's note as (-1,
+ * column, 0, note), then for each group (group, -1, rows in the group, null) and each non-null cell of the group as
+ * (group, column, row, value). Each column becomes data pages (v1, PLAIN values, RLE definition levels); each page is
+ * staged in temp, through the codec, before its header and bytes reach the sink. The chunk and group records are
+ * spooled and become the footer at the end. A column takes the type of its first value; its note gives its decimal
+ * scale and whether its times count microseconds or nanoseconds. */
 #include <string.h>
 
 #include "io_thrift.h"
@@ -54,11 +54,6 @@ struct pq_group_rec {
     uint64_t rows, bytes;
 };
 
-struct pq_out {
-    struct io_sink sink;
-    struct io_write_state *w;
-};
-
 struct io_pq_write {
     mem_slab slab;
     struct tmp_stream values; /* the page's values */
@@ -66,11 +61,11 @@ struct io_pq_write {
     struct tmp_stream footer; /* chunk and group records */
     struct pc_array cols;
     struct io_thrift_writer thrift;
-    struct pq_out out;
+    struct io_sink sink;
     uint64_t offset; /* bytes given to the sink */
     uint64_t group_rows, group_raw, groups, total_rows;
-    uint64_t row;   /* the next row of the column being written */
-    uint32_t col;   /* the column being written */
+    uint64_t row; /* the next row of the column being written */
+    uint32_t col; /* the column being written */
     struct pq_chunk_rec chunk;
     uint64_t page_rows, run_len;
     uint32_t def_len;
@@ -82,18 +77,6 @@ struct io_pq_write {
     uint8_t def[PQ_DEF_CAP];
 };
 static_assert(sizeof(struct io_pq_write) <= MEM_SLAB_BYTES);
-
-static void put_le(uint8_t *dst, uint64_t value, uint32_t n)
-{
-    for (uint32_t i = 0; i < n; i++) dst[i] = (uint8_t)(value >> (8 * i));
-}
-
-static uint64_t get_le(const uint8_t *src, uint32_t n)
-{
-    uint64_t value = 0;
-    for (uint32_t i = 0; i < n; i++) value |= (uint64_t)src[i] << (8 * i);
-    return value;
-}
 
 static cn_status out_write(void *ctx, const uint8_t *src, uint32_t n)
 {
@@ -111,9 +94,9 @@ static cn_status out_finish(void *, bool)
 
 uint32_t io_write_pq_tags(void)
 {
-    static const uint8_t tags[] = {FMT_TAG_TRUE,       FMT_TAG_FALSE,          FMT_TAG_INTEGER,  FMT_TAG_FLOAT,
-                                   FMT_TAG_STRING,     FMT_TAG_BYTES,          FMT_TAG_UUID,     FMT_TAG_DATE,
-                                   FMT_TAG_LOCAL_TIME, FMT_TAG_TIME,           FMT_TAG_DATETIME, FMT_TAG_LOCAL_DATETIME,
+    static const uint8_t tags[] = {FMT_TAG_TRUE,       FMT_TAG_FALSE, FMT_TAG_INTEGER,  FMT_TAG_FLOAT,
+                                   FMT_TAG_STRING,     FMT_TAG_BYTES, FMT_TAG_UUID,     FMT_TAG_DATE,
+                                   FMT_TAG_LOCAL_TIME, FMT_TAG_TIME,  FMT_TAG_DATETIME, FMT_TAG_LOCAL_DATETIME,
                                    FMT_TAG_DECIMAL};
     uint32_t mask = 0;
     for (uint32_t i = 0; i < sizeof tags; i++) mask |= 1u << tags[i];
@@ -129,9 +112,9 @@ cn_status io_write_pq_open(struct io_write_state *w, uint8_t codec)
     memset(pq, 0, sizeof *pq);
     pq->slab = slab;
     pq->codec = codec;
-    pq->out = (struct pq_out){.sink = {.write = out_write, .finish = out_finish, .ctx = w}, .w = w};
+    pq->sink = (struct io_sink){.write = out_write, .finish = out_finish, .ctx = w};
     w->pq = pq;
-    io_thrift_writer_init(&pq->thrift, &pq->out.sink);
+    io_thrift_writer_init(&pq->thrift, &pq->sink);
     if (codec != IO_CODEC_NONE) CN_TRY(mem_slab_get(run->runtime, run->account, &w->zout));
     CN_TRY(pc_array_open(&pq->cols, run, sizeof(struct pq_col), w->n_cols));
     pq->cols_open = true;
@@ -159,17 +142,12 @@ static uint8_t class_of(const val_ref *v)
     case FMT_TAG_LOB_REF: {
         lob_loc loc;
         memcpy(&loc, v->u.raw, sizeof loc);
-        return loc.lob.inner_tag == FMT_TAG_STRING ? PC_STRING : loc.lob.inner_tag == FMT_TAG_BYTES ? PC_BYTES : PC_NONE;
+        return loc.lob.inner_tag == FMT_TAG_STRING  ? PC_STRING
+               : loc.lob.inner_tag == FMT_TAG_BYTES ? PC_BYTES
+                                                    : PC_NONE;
     }
     default: return PC_NONE;
     }
-}
-
-static uint32_t decimal_digits(uint32_t top, uint64_t limbs)
-{
-    uint32_t digits = 1;
-    while (top >= 10) top /= 10, digits++;
-    return (uint32_t)(limbs - 1) * 9 + digits;
 }
 
 /* words times factor, in place; false when the product needs more than cap words. */
@@ -186,8 +164,8 @@ static bool words_mul(uint32_t *words, uint32_t *n_words, uint32_t cap, uint64_t
     return true;
 }
 
-/* The unscaled value at the column's noted scale, as minimal big-endian two's complement, the form Parquet's DECIMAL
- * takes; raising the scale multiplies by a power of 10, which is exact. */
+/* The unscaled value at the column's noted scale, as minimal big-endian two's complement, the form that Parquet's
+ * DECIMAL takes; raising the scale multiplies by a power of 10, which is exact. */
 static cn_status decimal_record(struct io_write_state *w, struct pq_col *col, const val_ref *v, uint8_t *dst,
                                 uint32_t *len)
 {
@@ -195,7 +173,7 @@ static cn_status decimal_record(struct io_write_state *w, struct pq_col *col, co
     uint64_t count = 0;
     if (base_cursor_remaining(&cur) < 9) return CN_ERR_CORRUPT_TEMP;
     bool negative = cur.p[0] == 1;
-    int64_t scale = (int64_t)get_le(cur.p + 1, 8);
+    int64_t scale = (int64_t)base_le_n(cur.p + 1, 8);
     cur.p += 9;
     if (!base_rd_leb128(&cur, &count) || base_cursor_remaining(&cur) != count * 4) return CN_ERR_CORRUPT_TEMP;
     if (scale > INT32_MAX) return io_write_lossy(w, "holds a decimal whose scale Parquet cannot hold");
@@ -203,12 +181,12 @@ static cn_status decimal_record(struct io_write_state *w, struct pq_col *col, co
     if (target > INT32_MAX) return io_write_lossy(w, "holds a decimal whose scale Parquet cannot hold");
     if (scale > target)
         return base_error_set(w->ctx->run.error, CN_ERR_INTERNAL, 0, "a Parquet decimal above its column's scale");
-    // Base 10^9 limbs, least significant first, into 32-bit words by Horner's rule from the top.
+    // Turns base 10^9 limbs, least significant first, into 32-bit words by Horner's rule from the top.
     uint32_t words[(FMT_INLINE_VALUE_MAX / 4) + 2] = {0};
     static_assert(sizeof words > PQ_DECIMAL_BYTES_MAX);
     const uint32_t cap = sizeof words / sizeof words[0];
     uint32_t n_words = 0;
-    for (uint64_t i = count; i-- > 0;) (void)words_mul(words, &n_words, cap, 1000000000u, get_le(cur.p + i * 4, 4));
+    for (uint64_t i = count; i-- > 0;) (void)words_mul(words, &n_words, cap, 1000000000u, base_le_n(cur.p + i * 4, 4));
     static const uint32_t pow10[] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000};
     for (int64_t left = target - scale; left > 0 && n_words > 0; left -= 9)
         if (!words_mul(words, &n_words, cap, pow10[left < 9 ? left : 9], 0))
@@ -232,7 +210,7 @@ static cn_status decimal_record(struct io_write_state *w, struct pq_col *col, co
     if (n - start > PQ_DECIMAL_BYTES_MAX) return io_write_lossy(w, "holds a decimal too wide for Parquet");
     memcpy(dst, mag + start, n - start);
     *len = n - start;
-    uint64_t digits = count == 0 ? 1 : decimal_digits((uint32_t)get_le(cur.p + (count - 1) * 4, 4), count);
+    uint64_t digits = count == 0 ? 1 : io_write_decimal_digits(cur.p, count);
     if (count != 0) digits += (uint64_t)(target - scale);
     if (digits < (uint64_t)target) digits = (uint64_t)target;
     col->scale = target;
@@ -264,7 +242,7 @@ static cn_status cell_record(struct io_write_state *w, uint32_t index, const val
             body[0] = v->tag == FMT_TAG_TRUE;
             n = 1;
             break;
-        case PC_INT: put_le(body, (uint64_t)v->u.i, 8); break;
+        case PC_INT: base_put_le_n(body, (uint64_t)v->u.i, 8); break;
         case PC_FLOAT: memcpy(body, &v->u.f, 8); break;
         case PC_STRING:
         case PC_BYTES:
@@ -276,35 +254,37 @@ static cn_status cell_record(struct io_write_state *w, uint32_t index, const val
             memcpy(body, v->u.raw, n);
             break;
         case PC_DATE: {
-            int64_t days = (int64_t)get_le(v->u.raw, 8);
+            int64_t days = (int64_t)base_le_n(v->u.raw, 8);
             if (days < INT32_MIN || days > INT32_MAX) return io_write_lossy(w, "holds a date beyond Parquet's range");
-            put_le(body, (uint64_t)days, 4);
+            base_put_le_n(body, (uint64_t)days, 4);
             n = 4;
             break;
         }
         case PC_LOCAL_TIME:
         case PC_TIME: {
-            if (cls == PC_TIME && get_le(v->u.raw + 8, 4) != 0)
+            if (cls == PC_TIME && base_le_n(v->u.raw + 8, 4) != 0)
                 return io_write_lossy(w, "holds a time whose offset is not 0");
-            const int64_t nanos = (int64_t)get_le(v->u.raw, 8);
-            put_le(body, (uint64_t)(in_nanos(&col) ? nanos : nanos / 1000), 8);
+            const int64_t nanos = (int64_t)base_le_n(v->u.raw, 8);
+            base_put_le_n(body, (uint64_t)(in_nanos(&col) ? nanos : nanos / 1000), 8);
             break;
         }
         case PC_LOCAL_DATETIME:
         case PC_DATETIME: {
-            if (cls == PC_DATETIME && get_le(v->u.raw + 12, 6) != 0)
+            if (cls == PC_DATETIME && base_le_n(v->u.raw + 12, 6) != 0)
                 return io_write_lossy(w, "holds a datetime with a zone or an offset other than 0");
             const bool nanos = in_nanos(&col);
-            const int32_t part = (int32_t)get_le(v->u.raw + 8, 4);
+            const int32_t part = (int32_t)base_le_n(v->u.raw + 8, 4);
             int64_t at = 0;
-            if (ckd_mul(&at, (int64_t)get_le(v->u.raw, 8), nanos ? 1000000000 : 1000000) ||
-                ckd_add(&at, at, nanos ? part : part / 1000))
+            if (!io_ticks((int64_t)base_le_n(v->u.raw, 8), part, nanos ? 1000000000 : 1000000, &at))
                 return io_write_lossy(w, nanos ? "holds a datetime beyond Parquet's nanosecond range"
                                                : "holds a datetime beyond Parquet's microsecond range");
-            put_le(body, (uint64_t)at, 8);
+            base_put_le_n(body, (uint64_t)at, 8);
             break;
         }
-        case PC_DECIMAL: CN_TRY(decimal_record(w, &col, v, body, &n)); changed = true; break;
+        case PC_DECIMAL:
+            CN_TRY(decimal_record(w, &col, v, body, &n));
+            changed = true;
+            break;
         default: return CN_ERR_INTERNAL;
         }
     }
@@ -316,7 +296,7 @@ static cn_status cell_record(struct io_write_state *w, uint32_t index, const val
 static void def_close_run(struct io_pq_write *pq)
 {
     if (pq->run_len == 0) return;
-    for (uint64_t v = pq->run_len << 1; ; v >>= 7) {
+    for (uint64_t v = pq->run_len << 1;; v >>= 7) {
         pq->def[pq->def_len++] = (uint8_t)(v & 0x7F) | (v >= 0x80 ? 0x80 : 0);
         if (v < 0x80) break;
     }
@@ -357,7 +337,8 @@ static cn_status page_header(struct io_write_state *w, uint64_t raw, uint64_t st
     return io_thrift_write_flush(t);
 }
 
-/* Compressed bytes into the packed stream; every input byte taken, and at the end every output byte. */
+/* Runs bytes through the codec into the packed stream: every input byte is taken and, at the end, every output byte is
+ * given. */
 static cn_status codec_take(struct io_write_state *w, const uint8_t *in, uint32_t len, bool end)
 {
     uint32_t pos = 0;
@@ -372,12 +353,13 @@ static cn_status codec_take(struct io_write_state *w, const uint8_t *in, uint32_
     }
 }
 
-/* The page's bytes, the level length, the levels and the values, in buffer-sized pieces to the sink or the codec. */
+/* Gives the page's bytes (the level length, the levels and the values) to the sink or the codec in buffer-sized
+ * pieces. */
 static cn_status page_bytes(struct io_write_state *w, bool compress)
 {
     struct io_pq_write *pq = w->pq;
     uint8_t *buf = (uint8_t *)w->work.ptr + IO_WRITE_BUF_AT;
-    put_le(buf, pq->def_len, 4);
+    base_put_le_n(buf, pq->def_len, 4);
     memcpy(buf + 4, pq->def, pq->def_len);
     uint32_t len = 4 + pq->def_len;
     struct tmp_reader reader = {0};
@@ -462,7 +444,7 @@ static cn_status page_end(struct io_write_state *w)
     return CN_OK;
 }
 
-/* One more definition level; a new page first when the levels or the values are full. */
+/* Adds one more definition level, after starting a new page when the levels or the values are full. */
 static cn_status def_push(struct io_write_state *w, uint8_t level, uint64_t count, uint64_t value_bytes)
 {
     struct io_pq_write *pq = w->pq;
@@ -498,7 +480,7 @@ static cn_status cell_write(struct io_write_state *w, cn_slice rec)
         if (reader.len > INT32_MAX) return io_write_lossy(w, "holds a value too large for a Parquet page");
         CN_TRY(def_push(w, 1, 1, 4 + reader.len));
         uint8_t prefix[4];
-        put_le(prefix, reader.len, 4);
+        base_put_le_n(prefix, reader.len, 4);
         CN_TRY(values_put(w, prefix, 4));
         uint8_t *buf = (uint8_t *)w->work.ptr + IO_WRITE_BUF_AT;
         for (;;) {
@@ -522,7 +504,7 @@ static cn_status cell_write(struct io_write_state *w, cn_slice rec)
     CN_TRY(def_push(w, 1, 1, n + (array ? 4 : 0)));
     if (array) {
         uint8_t prefix[4];
-        put_le(prefix, n, 4);
+        base_put_le_n(prefix, n, 4);
         CN_TRY(values_put(w, prefix, 4));
     }
     return values_put(w, body, n);
@@ -543,7 +525,7 @@ static void column_begin(struct io_pq_write *pq)
     pq->row = 0;
 }
 
-/* The column's nulls after its last value, then its chunk. */
+/* Writes the column's nulls after its last value, then its chunk. */
 static cn_status column_end(struct io_write_state *w)
 {
     struct io_pq_write *pq = w->pq;
@@ -554,7 +536,7 @@ static cn_status column_end(struct io_write_state *w)
     return CN_OK;
 }
 
-/* Closes every column up to column `to`, starting each next one. */
+/* Closes every column up to column `to`, starting the next one each time. */
 static cn_status columns_close(struct io_write_state *w, uint32_t to)
 {
     struct io_pq_write *pq = w->pq;
@@ -619,7 +601,8 @@ cn_status io_write_pq_row(struct io_write_state *w, const struct exec_batch *bat
     }
     if (!pq->in_group || (uint64_t)col >= w->n_cols || (uint32_t)col < pq->col ||
         ((uint32_t)col == pq->col && (uint64_t)at < pq->row) || (uint64_t)at >= pq->group_rows)
-        return base_error_set(w->ctx->run.error, CN_ERR_INTERNAL, 0, "Parquet cells out of group, column and row order");
+        return base_error_set(w->ctx->run.error, CN_ERR_INTERNAL, 0,
+                              "Parquet cells out of group, column and row order");
     CN_TRY(columns_close(w, (uint32_t)col));
     w->col = pq->col;
     uint8_t buf[FMT_INLINE_VALUE_MAX];
@@ -659,15 +642,14 @@ static cn_status empty_struct_field(struct io_thrift_writer *t, int16_t id)
 static int32_t physical_of(uint8_t cls)
 {
     static const int32_t physical[] = {
-        [PC_NONE] = 1,       [PC_BOOL] = 0,           [PC_INT] = 2,         [PC_FLOAT] = 5,
-        [PC_STRING] = 6,     [PC_BYTES] = 6,          [PC_UUID] = 7,        [PC_DATE] = 1,
-        [PC_LOCAL_TIME] = 2, [PC_TIME] = 2,           [PC_LOCAL_DATETIME] = 2, [PC_DATETIME] = 2,
-        [PC_DECIMAL] = 6,
+        [PC_NONE] = 1,           [PC_BOOL] = 0,     [PC_INT] = 2,     [PC_FLOAT] = 5,      [PC_STRING] = 6,
+        [PC_BYTES] = 6,          [PC_UUID] = 7,     [PC_DATE] = 1,    [PC_LOCAL_TIME] = 2, [PC_TIME] = 2,
+        [PC_LOCAL_DATETIME] = 2, [PC_DATETIME] = 2, [PC_DECIMAL] = 6,
     };
     return physical[cls];
 }
 
-/* The column's LogicalType union: NullType for a column without a value, nothing for plain types. */
+/* The column's LogicalType union: NullType for a column without a value, and nothing for plain types. */
 static cn_status logical_type(struct io_thrift_writer *t, const struct pq_col *col)
 {
     uint8_t cls = col->cls;
@@ -701,9 +683,9 @@ static cn_status logical_type(struct io_thrift_writer *t, const struct pq_col *c
     return io_thrift_write_struct_end(t);
 }
 
-/* The older ConvertedType, with a decimal's scale and precision, for readers that predate LogicalType; none where it
- * has no equivalent: nanoseconds, UUID, a column without a value, and local times and datetimes, since the converted
- * time types mean UTC. */
+/* The older ConvertedType, with a decimal's scale and precision, for readers that predate LogicalType. There is none
+ * where it has no equivalent: nanoseconds, UUID, a column without a value, and local times and datetimes, since the
+ * converted time types mean UTC. */
 static cn_status converted_type(struct io_thrift_writer *t, const struct pq_col *col)
 {
     int32_t converted = -1;
@@ -840,7 +822,7 @@ cn_status io_write_pq_finish(struct io_write_state *w)
     uint64_t footer = pq->offset - start;
     if (footer > UINT32_MAX) return io_write_lossy(w, "makes a Parquet footer above 4 GiB");
     uint8_t tail[8] = {0, 0, 0, 0, 'P', 'A', 'R', '1'};
-    put_le(tail, footer, 4);
+    base_put_le_n(tail, footer, 4);
     return out_write(w, tail, sizeof tail);
 }
 

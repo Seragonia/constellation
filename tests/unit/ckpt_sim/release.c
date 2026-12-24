@@ -33,7 +33,7 @@ static struct store_key rl_key(uint64_t id)
     return key;
 }
 
-/* A background task's grant, as the engine admits one. */
+/* The grant of a background task, as the engine admits one. */
 static cn_status rl_ctx(struct ck_test *tst, struct run_ctx *ctx, struct base_error *error)
 {
     mem_account account = 0;
@@ -65,7 +65,7 @@ static void put_rows_body(void *arg, uint32_t, int *)
     mem_account_close(job->tst->base.runtime, ctx.account);
 }
 
-/* Host thread: properties first.. in one transaction, and its commit's status. */
+/* Host thread: properties first.. in one transaction, and the status of its commit. */
 cn_status rl_put(struct ck_test *tst, uint64_t first, uint64_t n, struct txn **out)
 {
     struct rl_job job = {.tst = tst, .first = first, .n = n};
@@ -85,7 +85,8 @@ cn_status rl_load(struct ck_test *tst, uint64_t first, uint64_t n)
     return ck_commit(tst, txn, nullptr);
 }
 
-/* Worker: drain steps until a pass folds nothing, or with first 1 release steps until the pass ends. */
+/* Worker: drain steps until pass folds nothing, or first 1 release steps until pass ends; n steps at most, 0 for no
+ * limit. */
 static void steps_body(void *arg, uint32_t, int *)
 {
     struct rl_job *job = arg;
@@ -98,7 +99,7 @@ static void steps_body(void *arg, uint32_t, int *)
     memset(&rl_maint, 0, sizeof rl_maint);
     memset(&rl_pass, 0, sizeof rl_pass);
     cn_status status = CN_OK;
-    while (status == CN_OK)
+    for (uint64_t i = 0; status == CN_OK && (job->n == 0 || i < job->n); i++)
         status = job->first == 1 ? ckpt_release_step(ckp, &ctx, &rl_pass, &wait)
                                  : store_drain_step(ckpt_store(ckp), &ctx, &rl_maint, &wait);
     store_maint_drop(&rl_maint);
@@ -107,14 +108,19 @@ static void steps_body(void *arg, uint32_t, int *)
     mem_account_close(job->tst->base.runtime, ctx.account);
 }
 
-static cn_status rl_steps(struct ck_test *tst, bool release)
+static cn_status rl_steps_n(struct ck_test *tst, bool release, uint64_t n)
 {
-    struct rl_job job = {.tst = tst, .first = release ? 1 : 0};
+    struct rl_job job = {.tst = tst, .first = release ? 1 : 0, .n = n};
     if (!buf_test_run(&tst->base, 1, steps_body, &job)) return CN_ERR_INTERNAL;
     return job.status;
 }
 
-/* Rows A loaded, drained and checkpointed: the drain's frees are below the durable epoch. */
+static cn_status rl_steps(struct ck_test *tst, bool release)
+{
+    return rl_steps_n(tst, release, 0);
+}
+
+/* Rows A are loaded, drained and checkpointed, so the drain's frees are below the durable epoch. */
 static bool rl_setup(struct ck_test *tst, uint64_t seed)
 {
     bool verified = false;
@@ -125,7 +131,7 @@ static bool rl_setup(struct ck_test *tst, uint64_t seed)
            ck_checkpoint(tst, CKPT_REASON_LOG) == CN_OK;
 }
 
-/* Worker: every page the space map holds free inside the file is allocated and overwritten on disk, so a tree that
+/* Worker: every page inside the file that the space map holds free is allocated and overwritten on disk, so a tree that
  * still reached one would read garbage. Ends at the first failure: CN_ERR_DISK_FULL once none is left. */
 static void mark_body(void *arg, uint32_t, int *failed)
 {
@@ -153,8 +159,8 @@ static void mark_body(void *arg, uint32_t, int *failed)
     rl_mark_status = status;
 }
 
-/* The commits of rows B and C, CN_ERR_CANCELLED for one never tried. overwrite: every free page is overwritten right
- * after each release, and no checkpoint follows rows C. */
+/* The commits of rows B and C, with CN_ERR_CANCELLED for one never tried. overwrite: every free page is overwritten
+ * right after each release, and no checkpoint follows rows C. */
 struct rl_run {
     cn_status b;
     cn_status c;
@@ -166,7 +172,7 @@ static bool rl_overwrite(struct ck_test *tst, const struct rl_run *run)
     return !run->overwrite || (buf_test_run(&tst->base, 1, mark_body, tst) && rl_mark_status == CN_ERR_DISK_FULL);
 }
 
-/* Release, rows B, drain, release (B's frees are past the durable epoch and stay), rows C, checkpoint; stops at the
+/* Release, rows B, drain, release (B's frees are past the durable epoch and stay), rows C, checkpoint. Stops at the
  * first failure, as a crash leaves every later call failing. */
 static void rl_scenario(struct ck_test *tst, struct rl_run *run)
 {
@@ -228,7 +234,7 @@ static void check_body(void *arg, uint32_t, int *failed)
     mem_account_close(tst->base.runtime, ctx.account);
 }
 
-/* Rows first.. all present, or all absent when maybe, which a commit of unknown outcome allows. */
+/* Rows first.. are all present, or all absent when maybe, which a commit of unknown outcome allows. */
 static bool rl_block(const struct rl_check *check, uint64_t first, uint64_t n, bool want, bool maybe)
 {
     uint64_t found = 0;
@@ -243,8 +249,8 @@ bool rl_check_rows(struct ck_test *tst, uint64_t n)
            rl_block(&check, 0, n, true, false);
 }
 
-/* After a crash or a close: the recovered root's free pages are overwritten, the file opened again, and every row of
- * a commit that returned CN_OK reads back whole. */
+/* After a crash or a close, the free pages of the recovered root are overwritten, the file is opened again, and every
+ * row of a commit that returned CN_OK reads back whole. */
 static void rl_verify(struct ck_test *tst, const struct rl_run *run, int *failed)
 {
     rl_marked = 0;
@@ -275,8 +281,7 @@ CN_TEST(f_ckpt_log_write_through)
             for (uint32_t left = log->log_blocks; left > 0; left -= log->batch_blocks_max)
                 CN_CHECK(log_reserve(log, log->batch_blocks_max, &tag) == CN_OK);
         }
-        if (cut == 0)
-            os_sim_crash_at(OS_SIM_CALL_WRITE, os_sim_calls(OS_SIM_CALL_WRITE) + 1, OS_SIM_CRASH_LOSE, 0);
+        if (cut == 0) os_sim_crash_at(OS_SIM_CALL_WRITE, os_sim_calls(OS_SIM_CALL_WRITE) + 1, OS_SIM_CRASH_LOSE, 0);
         cn_status status = rl_load(tst, 0, 1);
         if (cut == 0) {
             CN_CHECK(status == CN_COMMIT_UNKNOWN);
@@ -310,8 +315,8 @@ CN_TEST(u_ckpt_release_reuse)
     ck_stop(tst);
 }
 
-/* What a release gave back is overwritten at once, and the process dies before a checkpoint covers the second
- * release: the root the slots hold reaches none of those pages. */
+/* What a release gave back is overwritten at once, and the process dies before a checkpoint covers the second release.
+ * The root that the slots hold reaches none of those pages. */
 CN_TEST(u_ckpt_release_durable)
 {
     struct ck_test *tst = &ck_test;
@@ -364,7 +369,7 @@ static bool rl_asked(struct ckpt *ckp, uint32_t before)
     return asked;
 }
 
-/* Host thread: waits for the checkpoint after before, and whether it succeeded. */
+/* Host thread: waits for the checkpoint after before. Returns whether it succeeded. */
 static bool rl_served(struct ckpt *ckp, uint32_t before)
 {
     for (uint32_t seen = atomic_load(&ckp->ended); !ckpt_reached(seen, before + 1); seen = atomic_load(&ckp->ended))
@@ -380,12 +385,13 @@ static uint32_t rl_started(struct ckpt *ckp)
     return started;
 }
 
-/* Pages freed up to half the free pages ask for nothing; one more asks for a checkpoint, after which a release pass
- * gives the drain's frees back; a check with nothing freed since asks for nothing. */
+/* Pages freed up to half the free pages ask for nothing. One more asks for a checkpoint, after which a release pass
+ * gives the drain's frees back. A check with nothing freed since asks for nothing. */
 CN_TEST(u_ckpt_space_trigger)
 {
     struct ck_test *tst = &ck_test;
-    // Rows B loaded and drained after the setup's checkpoint: their frees are in an epoch no root slot has reached.
+    // Rows B are loaded and drained after the setup's checkpoint, so their frees are in an epoch that no root slot has
+    // reached.
     CN_CHECK(rl_setup(tst, 92) && rl_load(tst, RL_A, RL_B) == CN_OK && rl_steps(tst, false) == CN_OK);
     struct ckpt *ckp = tst->ckp;
     atomic_store(&ckp->space_mark, bt_meta_freed_pages(&ckp->meta));
@@ -399,12 +405,240 @@ CN_TEST(u_ckpt_space_trigger)
     atomic_fetch_add(&ckp->meta.freed_pages, 1);
     ckpt_space_check(ckp, false, &ticket);
     CN_CHECK(rl_asked(ckp, before) && ticket != 0 && rl_served(ckp, before));
-    // That checkpoint puts both root slots past the frees: the release pass gives them back.
+    // That checkpoint puts both root slots past the frees, and the release pass gives them back.
     const uint64_t free_before = sm_free_pages(ckp->sm);
     before = rl_started(ckp);
     CN_CHECK(rl_steps(tst, true) == CN_OK && sm_free_pages(ckp->sm) > free_before);
     ticket = 0;
     ckpt_space_check(ckp, false, &ticket);
     CN_CHECK(!rl_asked(ckp, before) && ticket == 0);
+    ck_stop(tst);
+}
+
+struct rl_staged {
+    struct ck_test *tst;
+    uint16_t tag; /* rows_body: the rows to count */
+    uint64_t rows;
+    uint64_t owner; /* the last row's */
+    cn_status status;
+};
+
+/* Worker: two runs of a new staging owner that never publishes. */
+static void stage_body(void *arg, uint32_t, int *)
+{
+    struct rl_staged *job = arg;
+    struct ckpt *ckp = job->tst->ckp;
+    static struct sm_edit edit;
+    job->owner = txn_counter_next(ckpt_txn_mgr(ckp), FMT_SEQ_STAGING_OWNER);
+    job->status = CN_OK;
+    for (uint32_t i = 0; i < 2 && job->status == CN_OK; i++) {
+        uint64_t first = 0;
+        job->status = bt_meta_stage_run(&ckp->meta, ckp->sm, &edit, job->owner, 0, 64, SM_ORDINARY, nullptr, &first);
+    }
+}
+
+/* Worker: counts the meta rows of the tag, whose second part is an owner. */
+static void rows_body(void *arg, uint32_t, int *)
+{
+    struct rl_staged *job = arg;
+    struct ckpt *ckp = job->tst->ckp;
+    const uint8_t tag[2] = {(uint8_t)(job->tag >> 8), (uint8_t)job->tag};
+    bt_cursor cur;
+    job->rows = 0;
+    job->status = bt_seek(&cur, ckp->deps.buf, ckp->sm, &ckp->meta.tree, (cn_slice){tag, 2}, BT_GE);
+    while (job->status == CN_OK) {
+        cn_slice key, val;
+        bool lob = false;
+        job->status = bt_entry(&cur, &key, &val, &lob);
+        if (job->status != CN_OK || memcmp(key.ptr, tag, 2) != 0) break;
+        job->owner = base_be64(key.ptr + 2);
+        job->rows++;
+        job->status = bt_next(&cur);
+    }
+    bt_cursor_close(&cur);
+    if (job->status == CN_EOF) job->status = CN_OK;
+}
+
+static bool rl_rows(struct ck_test *tst, uint16_t tag, struct rl_staged *out)
+{
+    *out = (struct rl_staged){.tst = tst, .tag = tag};
+    return buf_test_run(&tst->base, 1, rows_body, out) && out->status == CN_OK;
+}
+
+static cn_status rl_problem(void *ctx, const struct store_check_problem *)
+{
+    ++*(uint64_t *)ctx;
+    return CN_OK;
+}
+
+/* Worker: the page check of the whole file, whose every allocated page has one owner. */
+static void pages_body(void *arg, uint32_t, int *failed)
+{
+    struct ck_test *tst = arg;
+    struct store_check_pages check = {0};
+    struct base_error error = {0};
+    struct run_ctx ctx;
+    struct txn *txn = nullptr;
+    uint32_t stmt = 0;
+    uint64_t problems = 0;
+    static const _Atomic uint32_t cancel;
+    CN_CHECK(rl_ctx(tst, &ctx, &error) == CN_OK);
+    ctx.cancel = &cancel;
+    CN_CHECK(txn_begin(ckpt_txn_mgr(tst->ckp), TXN_READ_ONLY, nullptr, 0, &txn) == CN_OK);
+    cn_status status = txn_stmt_begin(txn, false, &stmt);
+    for (bool done = false; !done && status == CN_OK;)
+        status = store_check_pages(txn, &ctx, UINT32_MAX, &check, rl_problem, &problems, &done);
+    CN_CHECK(status == CN_OK && problems == 0);
+    txn_rollback(txn);
+    mem_account_close(tst->base.runtime, ctx.account);
+}
+
+/* A crash leaves the runs of an owner that never published and the rows of the drain's published owners in the root:
+ * the pass after the open frees the runs, deletes all of these rows and leaves a live writer's owner alone. */
+CN_TEST(f_ckpt_staged_sweep)
+{
+    struct ck_test *tst = &ck_test;
+    struct rl_staged dead = {.tst = tst}, live = {.tst = tst}, rows;
+    CN_CHECK(rl_setup(tst, 91));
+    CN_CHECK(buf_test_run(&tst->base, 1, stage_body, &dead) && dead.status == CN_OK);
+    CN_CHECK(ck_checkpoint(tst, CKPT_REASON_LOG) == CN_OK);
+    os_sim_crash(OS_SIM_CRASH_KEEP, 0);
+    CN_CHECK(ck_temp_reopen(tst) && ck_recover(tst, 0) == CN_OK);
+    CN_CHECK(rl_rows(tst, FMT_KS_OWNER, &rows) && rows.rows > 0);
+    CN_CHECK(rl_rows(tst, FMT_KS_STAGED, &rows) && rows.rows > 2 && rows.owner == dead.owner);
+    CN_CHECK(buf_test_run(&tst->base, 1, stage_body, &live) && live.status == CN_OK && live.owner > dead.owner);
+    CN_CHECK(rl_steps(tst, true) == CN_OK);
+    for (uint32_t reopen = 0; reopen < 2; reopen++) {
+        CN_CHECK(rl_rows(tst, FMT_KS_OWNER, &rows) && rows.rows == 0);
+        CN_CHECK(rl_rows(tst, FMT_KS_STAGED, &rows) && rows.rows == 2 && rows.owner == live.owner);
+        CN_CHECK(buf_test_run(&tst->base, 1, pages_body, tst));
+        CN_CHECK(rl_check_rows(tst, RL_A));
+        CN_CHECK(ck_checkpoint(tst, CKPT_REASON_LOG) == CN_OK && ck_recover(tst, 0) == CN_OK);
+    }
+    ck_stop(tst);
+}
+
+enum : uint64_t { RL_OLD = 20 };
+
+/* Rows RL_A.. of the old commits: the first gone tokens are expired, the others are committed, and every row reads. */
+static bool rl_outcomes(struct ck_test *tst, uint8_t tokens[RL_OLD][32], uint64_t gone, uint64_t rows)
+{
+    for (uint64_t i = 0; i < RL_OLD; i++)
+        if (ck_outcome(tst, tokens[i], nullptr) != (i < gone ? CN_OUTCOME_EXPIRED : CN_OUTCOME_COMMITTED)) return false;
+    return rl_check_rows(tst, rows);
+}
+
+/* A status row goes once no version of its transaction is in the delta and 2^20 commits followed it: not before a
+ * drain, in bounded steps, the same after a crash between two of them, and never while an unclean open holds the floor.
+ */
+CN_TEST(f_ckpt_status_trim)
+{
+    struct ck_test *tst = &ck_test;
+    static uint8_t tokens[RL_OLD][32];
+    struct rl_staged rows;
+    CN_CHECK(rl_setup(tst, 89));
+    for (uint64_t i = 0; i < RL_OLD; i++) {
+        struct txn *txn = nullptr;
+        struct cn_commit_info info;
+        CN_CHECK(rl_put(tst, RL_A + i, 1, &txn) == CN_OK && ck_commit(tst, txn, &info) == CN_OK);
+        memcpy(tokens[i], info.token, 32);
+    }
+    // The commits of the window, without making them.
+    tst->ckp->next_csn += CKPT_FLOOR_HOLD;
+    CN_CHECK(rl_load(tst, RL_A + RL_OLD, 1) == CN_OK && ck_checkpoint(tst, CKPT_REASON_LOG) == CN_OK);
+    // The setup's versions are drained, the old commits' are not.
+    CN_CHECK(rl_steps(tst, true) == CN_OK && rl_rows(tst, FMT_KS_STATUS, &rows) && rows.rows == RL_OLD + 1);
+    CN_CHECK(rl_outcomes(tst, tokens, 0, RL_A + RL_OLD + 1));
+    CN_CHECK(rl_steps(tst, false) == CN_OK);
+    // A pass under the hold retires the drain's owners and leaves the rows, so each short pass below takes one release
+    // step and then one of the trim: the walk of the delta, then one edit.
+    tst->ckp->root.floor_hold_csn = 1;
+    CN_CHECK(rl_steps(tst, true) == CN_OK);
+    tst->ckp->root.floor_hold_csn = 0;
+    CN_CHECK(rl_steps_n(tst, true, 2) == CN_OK && rl_rows(tst, FMT_KS_STATUS, &rows) && rows.rows == RL_OLD + 1);
+    CN_CHECK(rl_steps_n(tst, true, 2) == CN_OK && rl_rows(tst, FMT_KS_STATUS, &rows));
+    CN_CHECK(rows.rows == RL_OLD + 1 - BT_EDIT_ROWS);
+    CN_CHECK(rl_outcomes(tst, tokens, BT_EDIT_ROWS, RL_A + RL_OLD + 1));
+    // The commit after the checkpoint is what makes the open unclean.
+    CN_CHECK(ck_checkpoint(tst, CKPT_REASON_LOG) == CN_OK && rl_load(tst, RL_A + RL_OLD + 1, 1) == CN_OK);
+    os_sim_crash(OS_SIM_CRASH_KEEP, 0);
+    CN_CHECK(ck_temp_reopen(tst) && ck_recover(tst, 0) == CN_OK && tst->ckp->root.floor_hold_csn != 0);
+    CN_CHECK(rl_steps(tst, true) == CN_OK && rl_rows(tst, FMT_KS_STATUS, &rows));
+    // The replayed commit has a row under its own id and one under the id of the replay.
+    CN_CHECK(rows.rows == RL_OLD + 3 - BT_EDIT_ROWS);
+    CN_CHECK(rl_outcomes(tst, tokens, BT_EDIT_ROWS, RL_A + RL_OLD + 2));
+    // The next checkpoint ends the hold.
+    tst->ckp->root.floor_hold_csn = tst->ckp->root.ckpt_csn + 1;
+    CN_CHECK(rl_load(tst, RL_A + RL_OLD + 2, 1) == CN_OK && ck_checkpoint(tst, CKPT_REASON_LOG) == CN_OK);
+    CN_CHECK(rl_steps(tst, true) == CN_OK && ck_checkpoint(tst, CKPT_REASON_LOG) == CN_OK);
+    for (uint32_t reopen = 0; reopen < 2; reopen++) {
+        CN_CHECK(rl_rows(tst, FMT_KS_STATUS, &rows) && rows.rows == 4);
+        CN_CHECK(rl_outcomes(tst, tokens, RL_OLD, RL_A + RL_OLD + 3));
+        CN_CHECK(buf_test_run(&tst->base, 1, pages_body, tst));
+        if (reopen == 0) CN_CHECK(ck_recover(tst, 0) == CN_OK);
+    }
+    ck_stop(tst);
+}
+
+enum : uint32_t { RL_LARGE = 65000, RL_OVERWRITES = 300, RL_CKPT_EVERY = 4 };
+
+/* One large value overwritten again and again, with the drain when the delta is above its cap and the release after
+ * each checkpoint: the file holds a few caps of pages, whatever the number of overwrites, over a reopen as well. */
+CN_TEST(u_ckpt_large_overwrites_bounded)
+{
+    struct ck_test *tst = &ck_test;
+    CN_CHECK(rl_setup(tst, 93));
+    uint64_t bytes = 0, cap = 0, peak = 0;
+    uint32_t drains = 0;
+    for (uint32_t i = 0; i < RL_OVERWRITES; i++) {
+        struct txn *txn = ck_txn_store(tst, RL_IDS, 1, RL_LARGE);
+        CN_CHECK(txn != nullptr && ck_commit(tst, txn, nullptr) == CN_OK);
+        store_delta_size(ckpt_store(tst->ckp), &bytes, &cap);
+        if (bytes > cap) {
+            CN_CHECK(rl_steps(tst, false) == CN_OK);
+            drains++;
+        }
+        if (i % RL_CKPT_EVERY == RL_CKPT_EVERY - 1)
+            CN_CHECK(ck_checkpoint(tst, CKPT_REASON_LOG) == CN_OK && rl_steps(tst, true) == CN_OK);
+        if (i == RL_OVERWRITES / 2) CN_CHECK(ck_recover(tst, 0) == CN_OK);
+        const uint64_t used = sm_file_pages(tst->ckp->sm) - sm_free_pages(tst->ckp->sm);
+        peak = used > peak ? used : peak;
+    }
+    // All the overwrites together would take more than four caps.
+    CN_CHECK((uint64_t)RL_OVERWRITES * RL_LARGE > 4 * cap && drains > 0);
+    CN_CHECK(peak * FMT_PAGE_SIZE < 3 * cap);
+    CN_CHECK(buf_test_run(&tst->base, 1, pages_body, tst));
+    ck_stop(tst);
+}
+
+enum : uint64_t { RL_NEW_GRAPH = 77 };
+
+/* An empty tree, then one that no directory row can hold. */
+static cn_status bad_second_tree(void *, uint64_t nth, uint16_t *tag, uint64_t *graph, uint64_t *index,
+                                 struct fmt_tree_ref *ref)
+{
+    *tag = FMT_KS_NODE;
+    *graph = RL_NEW_GRAPH + nth;
+    *index = 0;
+    *ref = (struct fmt_tree_ref){.flags = (uint8_t)nth};
+    return CN_OK;
+}
+
+/* A publication that fails after its first tree stops the writes: no later root holds a part of it, and the commits
+ * before it survive the reopen. */
+CN_TEST(u_ckpt_publish_partial)
+{
+    struct ck_test *tst = &ck_test;
+    struct rl_staged staged = {.tst = tst}, before, after;
+    struct txn *txn = nullptr;
+    CN_CHECK(rl_setup(tst, 90) && rl_rows(tst, FMT_KS_TREEDIR, &before));
+    CN_CHECK(buf_test_run(&tst->base, 1, stage_body, &staged) && staged.status == CN_OK);
+    CN_CHECK(rl_put(tst, RL_A, RL_B, &txn) == CN_OK);
+    CN_CHECK(txn_publish_set(txn, staged.owner, 2, bad_second_tree, nullptr) == CN_OK);
+    CN_CHECK(ck_commit(tst, txn, nullptr) != CN_OK && ckpt_halted(tst->ckp) != CN_OK);
+    CN_CHECK(ck_checkpoint(tst, CKPT_REASON_LOG) != CN_OK);
+    CN_CHECK(ck_recover(tst, 0) == CN_OK);
+    CN_CHECK(rl_rows(tst, FMT_KS_TREEDIR, &after) && after.rows == before.rows);
+    CN_CHECK(rl_check_rows(tst, RL_A));
     ck_stop(tst);
 }

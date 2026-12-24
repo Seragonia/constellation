@@ -105,7 +105,7 @@ static_assert(FMT_SM_PAGES_MAX ==
 
 CN_TEST(u_fmt_header)
 {
-    // The wire constants agree with each other: CELL_MAX is flag byte + lengths + longest key + inline value.
+    // The wire constants agree with one another: CELL_MAX is the flag byte + lengths + longest key + inline value.
     CN_CHECK(FMT_CELL_MAX == 4 + FMT_INNER_KEY_MAX + FMT_INLINE_VALUE_MAX + 1);
     CN_CHECK(FMT_INNER_CELL_MAX == 4 + sizeof(fmt_pref) + 8 + FMT_INNER_KEY_MAX + FMT_INNER_SUMMARY_MAX);
     CN_CHECK(FMT_NUM_NEG_INFINITY < FMT_NUM_NEGATIVE && FMT_NUM_NEGATIVE < FMT_NUM_ZERO);

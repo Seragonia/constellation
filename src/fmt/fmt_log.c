@@ -1,9 +1,10 @@
-/* Log block header and checksum, log records and the batch size formulas. */
+/* The log block header and checksum, log records and the batch size formulas. */
 #include "fmt_cursor.h"
 
 static_assert(FMT_BATCH_PAYLOAD_MAX == 256 * (FMT_PAGE_SIZE - FMT_LOG_HDR_BYTES) - 16);
 
-/* The broken header rule, or nullptr; the checksum and the bytes after the payload are the block's. */
+/* The header rule that is broken, or nullptr; the checksum and the bytes after the payload are checked with the
+ * block. */
 static const char *log_hdr_rule(const struct fmt_log_hdr *hdr, uint32_t page_size)
 {
     if (hdr->magic != FMT_LOG_MAGIC || hdr->flags != 0 || hdr->reserved != 0)
@@ -74,7 +75,7 @@ uint64_t fmt_log_record_size(uint8_t type, uint64_t key_len, uint64_t val_len)
     case FMT_REC_ADD: break;
     default: return 0;
     }
-    // A PUT carries one whole value encoding, at least its tag byte.
+    // A PUT carries one whole value encoding, which is at least its tag byte.
     if (!key_len_valid(key_len) || (type == FMT_REC_PUT && (val_len == 0 || val_len > FMT_BATCH_PAYLOAD_MAX))) return 0;
     uint64_t size = 1 + base_leb128_size(key_len) + key_len;
     if (type == FMT_REC_PUT) size += base_leb128_size(val_len) + val_len;

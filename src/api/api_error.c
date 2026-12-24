@@ -4,7 +4,7 @@
 
 static_assert(sizeof(cn_error) == sizeof(struct base_error));
 
-/* The cn_error may sit at any address: fields are copied out, never read through a cast. */
+/* The cn_error may sit at any address, so fields are copied out and never read through a cast. */
 #define API_FIELD(err, field, out)                                                                                     \
     memcpy(&(out), (const uint8_t *)(err) + offsetof(struct base_error, field), sizeof(out))
 

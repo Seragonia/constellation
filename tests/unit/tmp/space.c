@@ -1,4 +1,4 @@
-/* The temp space on the real OS: the free-extent stack and its trunks, the limit, temp pages, and tasks sharing one
+/* The temp space on the real OS: the free-extent stack and its trunks, the limit, temp pages, and tasks that share one
  * space. */
 #include "tmp_test.h"
 
@@ -28,19 +28,19 @@ static void free_list_body(void *arg, uint32_t, int *failed)
         seen[extents[i]] = true;
     }
     CN_CHECK(tmp_test_stats(test).file_extents == SPACE_EXTENTS && tmp_test_stats(test).extents_free == 0);
-    // The first trunk spills when extent 510 is freed, holding 1 to 509.
+    // The first trunk spills when extent 510 is freed, and holds 1 to 509.
     for (uint32_t i = 0; i < SPACE_EXTENTS; i++) extents[i] = i;
     for (uint32_t i = 0; i <= TMP_RAM_IDS; i++) tmp_extent_give(space, extents[i]);
     CN_CHECK(space->disk_head == TMP_RAM_IDS && space->ram_count == 1);
     CN_CHECK(tmp_extent_io(space, nullptr, OS_IO_READ, TMP_RAM_IDS, image) == CN_OK);
     static uint64_t again[TMP_RAM_IDS + 1];
     CN_CHECK(space_take_all(test, again, TMP_RAM_IDS + 1));
-    // The same extent becomes a trunk again over a different set, 421 to 509 still in use.
+    // The same extent becomes a trunk again over a different set, with 421 to 509 still in use.
     for (uint32_t i = TMP_RAM_IDS + 1; i < 600; i++) tmp_extent_give(space, extents[i]);
     for (uint32_t i = 0; i <= 420; i++) tmp_extent_give(space, extents[i]);
     tmp_extent_give(space, TMP_RAM_IDS);
     CN_CHECK(space->disk_head == TMP_RAM_IDS && space->disk_free == TMP_RAM_IDS);
-    // The older trunk put back in its place is refused: its extents are lost, none handed out twice.
+    // The older trunk put back in its place is refused: its extents are lost, and none is handed out twice.
     CN_CHECK(tmp_extent_io(space, nullptr, OS_IO_WRITE, TMP_RAM_IDS, image) == CN_OK);
     uint64_t used = tmp_test_stats(test).extents_used;
     uint64_t taken = 0;
@@ -55,11 +55,11 @@ CN_TEST(u_tmp_free_list)
     static struct tmp_test test;
     CN_CHECK(tmp_test_start(&test, 1, 0) == CN_OK);
     CN_CHECK(buf_test_run(&test.base, 1, free_list_body, &test));
-    // The space closes with extents still taken: only the file holds them.
+    // The space closes with extents still taken, and only the file holds them.
     tmp_test_stop(&test);
 }
 
-/* Appends one payload at a time until an append fails, which adds no byte; the length then. */
+/* Appends one payload at a time until an append fails, which adds no byte. Returns the length at that point. */
 static uint64_t limit_fill(struct tmp_stream *stream, uint8_t *bytes, cn_status *status)
 {
     do {
@@ -81,7 +81,7 @@ static void limit_body(void *arg, uint32_t, int *failed)
     CN_CHECK(tmp_extent_take(test->space, &test->error, &extents[0]) == CN_ERR_TEMP_FULL);
     CN_CHECK(strcmp(test->error.message, "temp space limit reached") == 0 && test->error.code == CN_ERR_TEMP_FULL);
     CN_CHECK(tmp_test_stats(test).extents_peak == 10 && tmp_test_stats(test).file_extents == 10);
-    // At every count of free extents, the append that needs one more fails, and every later call with it.
+    // At every count of free extents, the append that needs one more fails, and every later call fails with it.
     for (uint32_t free = 1; free <= 9; free++) {
         tmp_extent_give(test->space, free - 1);
         CN_CHECK(tmp_stream_create(&test->ctx, TMP_FORWARD, &stream) == CN_OK);
@@ -94,7 +94,7 @@ static void limit_body(void *arg, uint32_t, int *failed)
         CN_CHECK(tmp_test_balanced(test, 10 - free));
     }
     for (uint64_t extent = 9; extent < 10; extent++) tmp_extent_give(test->space, extent);
-    // Ten free: the ninth extent's index page is the one over the limit.
+    // Ten free: the index page of the ninth extent is the one over the limit.
     CN_CHECK(tmp_stream_create(&test->ctx, TMP_REWINDABLE, &stream) == CN_OK);
     CN_CHECK(limit_fill(&stream, bytes, &status) == 9ull * TMP_PAYLOAD_BYTES && status == CN_ERR_TEMP_FULL);
     CN_CHECK(stream.height == 0 && tmp_test_balanced(test, 9));
@@ -113,7 +113,7 @@ CN_TEST(u_tmp_limit)
     CN_CHECK(tmp_test_start(&test, 1, 10ull * TMP_EXTENT_BYTES + TMP_EXTENT_BYTES - 1) == CN_OK);
     CN_CHECK(buf_test_run(&test.base, 1, limit_body, &test));
     tmp_test_stop(&test);
-    // Below one extent nothing fits; 0 and anything past the largest file are the largest file.
+    // Below one extent nothing fits. 0 and anything past the largest file both mean the largest file.
     static const struct {
         uint64_t bytes;
         uint64_t limit;
@@ -153,15 +153,16 @@ static void pages_body(void *arg, uint32_t, int *failed)
             memset(buf_data(frame) + FMT_PAGE_HDR_BYTES, (int)i + 1, FMT_PAGE_SIZE - FMT_PAGE_HDR_BYTES);
             buf_unfix(pool, frame, BUF_EXCLUSIVE);
         }
-        if (count % 2 == 0) CN_CHECK(buf_clean_step(pool, TMP_EXTENT_PAGES) == CN_OK);
+        if (count % 2 == 0) buf_clean_step(pool, TMP_EXTENT_PAGES);
         tmp_pages_free(&test->ctx, first, count);
         for (uint32_t i = 0; i < count; i++) CN_CHECK(buf_test_lookup(pool, slot, first + i) == nullptr);
-        // A stream reuses the extent; a stale frame of the pages written now would fail its checksum.
+        // A stream reuses the extent. If a stale frame of the pages were written now, the checksum of the stream would
+        // fail.
         struct tmp_stream stream;
         CN_CHECK(tmp_stream_create(&test->ctx, TMP_REWINDABLE, &stream) == CN_OK);
         CN_CHECK(tmp_test_append(&stream, count, TMP_PAYLOAD_BYTES, TMP_PAYLOAD_BYTES, bytes) == CN_OK);
         CN_CHECK(stream.tail_extent == first / TMP_EXTENT_PAGES && tmp_stream_seal(&stream) == CN_OK);
-        CN_CHECK(buf_clean_step(pool, TMP_EXTENT_PAGES) == CN_OK);
+        buf_clean_step(pool, TMP_EXTENT_PAGES);
         CN_CHECK(tmp_test_read_all(&stream, count, TMP_EXTENT_BYTES, bytes));
         tmp_stream_drop(&stream);
     }
@@ -186,7 +187,8 @@ struct space_run {
     _Atomic uint8_t owner[1u << 16];
 };
 
-/* Takes and frees extents in bulk, each claimed in owner while held, so trunks spill and load under other tasks. */
+/* Takes and frees extents in bulk, each claimed in owner while held, so that trunks spill and load under other
+ * tasks. */
 static void space_hammer(struct space_run *run, uint32_t index, int *failed)
 {
     static uint64_t held[SPACE_TASKS][SPACE_HAMMER];

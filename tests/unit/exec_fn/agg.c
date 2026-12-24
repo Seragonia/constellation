@@ -1,10 +1,10 @@
 /* u_fn_aggregates: count, sum, avg, min, max, collect, stDev, stDevP and the percentiles over short inputs, over no
- * rows, with nulls skipped, and collect and the percentiles over inputs past an inline value. */
+ * rows, and with nulls skipped, then collect and the percentiles over inputs past an inline value. */
 #include "fn_test.h"
 
 static _Alignas(16) uint8_t agg_state[4096];
 
-/* Runs name over n_rows rows of argc arguments each; no rows gives the aggregate's empty value. */
+/* Runs name over n_rows rows of argc arguments each. No rows gives the aggregate's empty value. */
 static cn_status agg_run(const char *name, uint32_t argc, const val_ref *rows, uint32_t n_rows, val_ref *out)
 {
     const struct func_entry *entry = fn_find(1, name, argc);
@@ -26,7 +26,7 @@ static void agg_close(const char *name, uint32_t argc)
     if (vtab->close != nullptr) vtab->close(&fixture.ctx, agg_state);
 }
 
-/* Runs name and checks the rendered result; collect hands its list over, the others borrow their state. */
+/* Runs name and checks the rendered result. collect hands its list over, and the others borrow their state. */
 static bool agg_gives(const char *name, uint32_t argc, const val_ref *rows, uint32_t n_rows, const char *want)
 {
     val_ref out;

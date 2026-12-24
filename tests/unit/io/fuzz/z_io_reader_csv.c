@@ -1,6 +1,6 @@
-/* libFuzzer: the CSV reader over any bytes, with the options the first byte picks: it ends with rows or a row error,
- * every string it gives is UTF-8 of at most 1,000 bytes, every row is emitted or rejected once, and it gives back
- * every slab and temp page. */
+/* libFuzzer: the CSV reader over any bytes, with the options that the first byte picks. It ends with rows or a row
+ * error, every string it gives is UTF-8 of at most 1,000 bytes, every row is emitted or rejected once, and it gives
+ * back every slab and temp page. */
 #include "io_read.h"
 #include "io_test.h"
 
@@ -14,7 +14,6 @@ struct fuzz_call {
     uint8_t pick;
 };
 
-// cppcheck-suppress constParameterCallback ; io_source fixes the signature
 static cn_status fuzz_read_at(void *ctx, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
 {
     const struct fuzz_call *call = ctx;
@@ -66,7 +65,7 @@ static void fuzz_body(void *arg, uint32_t, int *)
     CN_ASSERT(mem_slab_get(temp->ctx.runtime, temp->ctx.account, &batch) == CN_OK);
     uint32_t base = tmp_test_slabs(temp);
     struct io_reader reader;
-    cn_status status = io_reader_open(&reader, &ctx, format, &options, &src, nullptr);
+    cn_status status = io_reader_open(&reader, &ctx, format, &options, &src);
     while (status == CN_OK) {
         status = io_reader_next(&reader, batch.ptr);
         CN_ASSERT(tmp_test_slabs(temp) - base <= 2);

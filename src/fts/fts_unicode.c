@@ -43,7 +43,7 @@ static const uint8_t diacritic_chars[] = {
     'i',         'o',         'o' | HIBIT, 'o' | HIBIT, 'o' | HIBIT, 'u',         'u' | HIBIT, 'u' | HIBIT, 'y',
 };
 
-/* The ASCII letter a lower-case letter with a diacritic folds to; complex also strips the marks that SQLite calls
+/* The ASCII letter to which a lower-case letter with a diacritic folds; complex also strips the marks that SQLite calls
  * complex (HIBIT). */
 static uint32_t remove_diacritic(uint32_t code_point, bool complex)
 {

@@ -1,4 +1,4 @@
-/* Helpers for the sorter tests: records from a seed, the reference order, and a driver over the sorter's calls. */
+/* Helpers for the sorter tests: records from a seed, the reference order, and a driver over the calls of the sorter. */
 #ifndef CN_SORT_TEST_H
 #define CN_SORT_TEST_H
 
@@ -50,7 +50,7 @@ static inline uint64_t sort_test_rand(uint64_t *state)
     return tmp_test_next(state);
 }
 
-/* A record of index i: its seq is i scrambled, distinct for every i below 2^32. */
+/* A record of index i. Its seq is i scrambled, distinct for every i below 2^32. */
 static inline void sort_test_make(const struct sort_shape *shape, uint64_t *rng, uint64_t idx, struct sort_rec *rec)
 {
     uint64_t roll = sort_test_rand(rng);
@@ -69,7 +69,7 @@ static inline void sort_test_make(const struct sort_shape *shape, uint64_t *rng,
     for (uint32_t kb = 8; kb < rec->payload_len; kb++) rec->payload[kb] = (uint8_t)sort_test_rand(rng);
 }
 
-/* The reference order: memcmp over the common length, shorter key first, then seq. */
+/* The reference order: memcmp over the common length, the shorter key first, then seq. */
 static inline int sort_test_model_cmp(const struct sort_rec *key_a, const struct sort_rec *key_b)
 {
     uint32_t common = key_a->key_len < key_b->key_len ? key_a->key_len : key_b->key_len;
@@ -109,7 +109,7 @@ static inline cn_status sort_test_finish(struct sorter *srt)
     return CN_OK;
 }
 
-/* Reads every record, at most cap; keys and payloads are copied out, seq is not returned. */
+/* Reads every record, at most cap. Keys and payloads are copied out, but seq is not returned. */
 static inline cn_status sort_test_collect(struct sorter *srt, struct sort_rec *out, uint64_t cap, uint64_t *count)
 {
     *count = 0;
@@ -128,7 +128,7 @@ static inline cn_status sort_test_collect(struct sorter *srt, struct sort_rec *o
     }
 }
 
-/* Matches the output against expected: keys and payloads, in order. */
+/* Matches the output against the expected records: keys and payloads, in order. */
 static inline bool sort_test_matches(const struct sort_rec *got, uint64_t n_got, const struct sort_rec *want,
                                      uint64_t n_want)
 {

@@ -1,4 +1,4 @@
-/* Writers on four threads increment shared counters: first committer wins, so no increment is lost. */
+/* Writers on four threads increment shared counters: the first committer wins, so no increment is lost. */
 #include "txn_test.h"
 
 enum : uint32_t { RACE_NODES = 3, RACE_TXNS = 40 };

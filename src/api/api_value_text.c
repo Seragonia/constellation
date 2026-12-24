@@ -1,5 +1,5 @@
 /* What a cn_value borrows that its cell does not hold: decimal digits, blank node labels and the IRIs of RDF literal
- * datatypes, and those values as text. */
+ * datatypes. Also gives those values as text. */
 #include "api_stmt.h"
 
 #include "ckpt.h"
@@ -9,7 +9,7 @@ enum : uint32_t { API_LENT_SLOTS = 256 };
 
 enum : uint8_t { LENT_DIGITS = 1, LENT_LABEL, LENT_DATATYPE };
 
-/* One text lent: a cell's digits by the address of its bytes, a label or a datatype IRI by its id. */
+/* One lent text: the digits of a cell by the address of its bytes, or a label or datatype IRI by its id. */
 struct api_lent {
     struct api_lent *next;
     uint64_t key;
@@ -27,7 +27,7 @@ struct api_big {
 
 bool api_value_lent(const val_ref *value)
 {
-    // A long item of a large container keeps its tag with no bytes: it is read through a lob.
+    // A long item of a large container keeps its tag with no bytes, because it is read through a lob.
     return value->tag == FMT_TAG_BLANK_NODE ||
            ((value->tag == FMT_TAG_DECIMAL || value->tag == FMT_TAG_RDF_LITERAL) && value->u.s.ptr != nullptr);
 }
@@ -50,8 +50,7 @@ void api_texts_free(struct api_texts *texts, bool drop)
     }
 }
 
-/* size bytes in texts from the run's account, its grant grown as far as the runtime allows. */
-static cn_status texts_alloc(struct api_run *run, struct api_texts *texts, uint64_t size, void **out)
+cn_status api_texts_alloc(struct api_run *run, struct api_texts *texts, uint64_t size, void **out)
 {
     mem_runtime *mem = run->runtime->mem;
     cn_status status = CN_OK;
@@ -64,7 +63,7 @@ static cn_status texts_alloc(struct api_run *run, struct api_texts *texts, uint6
     }
     void *big = nullptr;
     if (size > MEM_CHUNK_ALLOC_MAX) {
-        CN_TRY(texts_alloc(run, texts, sizeof(struct api_big), &big));
+        CN_TRY(api_texts_alloc(run, texts, sizeof(struct api_big), &big));
         ((struct api_big *)big)->mem = mem;
         ((struct api_big *)big)->account = run->account;
     }
@@ -88,7 +87,7 @@ cn_status api_texts_copy(struct api_run *run, struct api_texts *texts, const uin
                          const uint8_t **out)
 {
     void *copy = nullptr;
-    CN_TRY(texts_alloc(run, texts, len, &copy));
+    CN_TRY(api_texts_alloc(run, texts, len, &copy));
     if (len != 0) memcpy(copy, bytes, len);
     *out = copy;
     return CN_OK;
@@ -99,10 +98,10 @@ cn_status api_texts_table(struct api_run *run, struct api_texts *texts, uint32_t
 {
     *out = (struct api_table){.per_page = MEM_CHUNK_ALLOC_MAX / size, .size = size};
     const uint32_t n_pages = (n + out->per_page - 1) / out->per_page;
-    CN_TRY(texts_alloc(run, texts, (uint64_t)n_pages * sizeof(void *), (void **)&out->pages));
+    CN_TRY(api_texts_alloc(run, texts, (uint64_t)n_pages * sizeof(void *), (void **)&out->pages));
     for (uint32_t page = 0; page < n_pages; page++) {
         const uint32_t records = n - page * out->per_page < out->per_page ? n - page * out->per_page : out->per_page;
-        CN_TRY(texts_alloc(run, texts, (uint64_t)records * size, &out->pages[page]));
+        CN_TRY(api_texts_alloc(run, texts, (uint64_t)records * size, &out->pages[page]));
         memset(out->pages[page], 0, (size_t)records * size);
     }
     return CN_OK;
@@ -116,17 +115,17 @@ static struct api_lent *lent_find(const struct api_texts *texts, uint8_t kind, u
     return lent;
 }
 
-/* Keeps len bytes at ptr as the text of kind and key; a reader's texts keep nothing. */
+/* Keeps the len bytes at ptr as the text of kind and key. A reader's texts keep nothing. */
 static cn_status lent_keep(struct api_run *run, struct api_texts *texts, bool keep, uint8_t kind, uint64_t key,
                            const uint8_t *ptr, uint64_t len)
 {
     if (!keep) return CN_OK;
     void *object = nullptr;
     if (texts->slots == nullptr) {
-        CN_TRY(texts_alloc(run, texts, API_LENT_SLOTS * sizeof *texts->slots, &object));
+        CN_TRY(api_texts_alloc(run, texts, API_LENT_SLOTS * sizeof *texts->slots, &object));
         texts->slots = memset(object, 0, API_LENT_SLOTS * sizeof *texts->slots);
     }
-    CN_TRY(texts_alloc(run, texts, sizeof(struct api_lent), &object));
+    CN_TRY(api_texts_alloc(run, texts, sizeof(struct api_lent), &object));
     struct api_lent *lent = object, **slot = &texts->slots[(key ^ key >> 17) % API_LENT_SLOTS];
     *lent = (struct api_lent){.next = *slot, .key = key, .ptr = ptr, .len = len, .kind = kind};
     *slot = lent;
@@ -149,8 +148,8 @@ static cn_status room_write(struct val_sink *sink, const uint8_t *bytes, uint32_
     return CN_OK;
 }
 
-/* A term's encoding with the IRI's bytes kept: the tag, the LEB128 length, then the bytes into room taken once the
- * length is known. */
+/* Reads a term's encoding and keeps the bytes of the IRI: the tag, the LEB128 length, then the bytes, into room taken
+ * once the length is known. */
 struct iri_sink {
     struct val_sink base;
     struct api_run *run;
@@ -175,7 +174,7 @@ static cn_status iri_write(struct val_sink *sink, const uint8_t *bytes, uint32_t
             out->shift += 7;
             out->sized = (bytes[i++] & 0x80) == 0;
             if (out->sized && out->len > UINT16_MAX) return CN_ERR_TYPE_UNREPRESENTABLE;
-            if (out->sized) CN_TRY(texts_alloc(out->run, out->texts, out->len, (void **)&out->dst));
+            if (out->sized) CN_TRY(api_texts_alloc(out->run, out->texts, out->len, (void **)&out->dst));
         } else {
             const uint32_t part = (uint32_t)(n - i < out->len - out->got ? n - i : out->len - out->got);
             if (part == 0) return CN_ERR_CORRUPT_PAGE;
@@ -201,8 +200,8 @@ static enum sch_turn_result datatype_turn(void *state, struct sch_wait_desc *wai
     return SCH_DONE;
 }
 
-/* The IRI of datatype id, read once per vc: the dictionary entry is committed before any literal names it and never
- * changes, so a snapshot of its own reads it whatever the statement's transaction did since. A host call reads it
+/* The IRI of datatype id, read once per vc. The dictionary entry is committed before any literal names it and never
+ * changes, so a snapshot of its own reads it whatever the statement's transaction has done since. A host call reads it
  * through its statement's transaction, which sees it as well. */
 static cn_status datatype_iri(struct api_value_ctx *vc, uint64_t id, const uint8_t **iri, uint16_t *len)
 {
@@ -212,8 +211,8 @@ static cn_status datatype_iri(struct api_value_ctx *vc, uint64_t id, const uint8
         struct txn *txn = vc->txn;
         struct iri_sink sink = {.base.write = iri_write, .run = run, .texts = &vc->texts};
         if (txn == nullptr)
-            CN_TRY(txn_begin(ckpt_txn_mgr(run->engine->ckpt), TXN_READ_ONLY, nullptr, run->engine->busy_timeout_ms,
-                             &txn));
+            CN_TRY(
+                txn_begin(ckpt_txn_mgr(run->engine->ckpt), TXN_READ_ONLY, nullptr, run->engine->busy_timeout_ms, &txn));
         struct datatype_job job = {.txn = txn, .id = id, .sink = &sink};
         cn_status status = api_vc_task(vc, datatype_turn, &job);
         if (txn != vc->txn) txn_rollback(txn);
@@ -245,7 +244,7 @@ cn_status api_value_lend(struct api_value_ctx *vc, struct api_texts *texts, cons
             bool negative = false;
             int64_t same = 0;
             struct room_sink sink = {.base.write = room_write, .cap = cap};
-            CN_TRY(texts_alloc(run, texts, cap, (void **)&sink.dst));
+            CN_TRY(api_texts_alloc(run, texts, cap, (void **)&sink.dst));
             CN_TRY(val_dec_digits(value, &negative, &same, &sink.base));
             CN_TRY(lent_keep(run, texts, keep, LENT_DIGITS, key, sink.dst, sink.len));
             out->u.decimal.digits = (const char *)sink.dst;
@@ -264,10 +263,11 @@ cn_status api_value_lend(struct api_value_ctx *vc, struct api_texts *texts, cons
         if (known == nullptr) {
             uint8_t text[21];
             uint32_t n = 0;
-            for (uint64_t rest = id; n == 0 || rest != 0; rest /= 10) text[sizeof text - ++n] = (uint8_t)('0' + rest % 10);
+            for (uint64_t rest = id; n == 0 || rest != 0; rest /= 10)
+                text[sizeof text - ++n] = (uint8_t)('0' + rest % 10);
             text[sizeof text - ++n] = 'b';
             void *label = nullptr;
-            CN_TRY(texts_alloc(run, texts, n, &label));
+            CN_TRY(api_texts_alloc(run, texts, n, &label));
             memcpy(label, text + sizeof text - n, n);
             CN_TRY(lent_keep(run, texts, keep, LENT_LABEL, id, label, n));
             out->u.term.lexical = label;
@@ -318,8 +318,8 @@ static cn_status zeros_put(struct val_sink *sink, uint64_t n)
     return sink->write(sink, zeros, (uint32_t)n);
 }
 
-/* The to-scientific-string of val_text: plain when the exponent is at most 0 and the adjusted exponent at least -6,
- * else one digit, the others after a point, and E with the signed adjusted exponent. */
+/* The to-scientific-string of val_text: plain when the exponent is at most 0 and the adjusted exponent at least -6.
+ * Otherwise it is one digit, the others after a point, and E with the signed adjusted exponent. */
 static cn_status decimal_text(const cn_value *value, struct val_sink *sink)
 {
     const uint8_t *digits = (const uint8_t *)value->u.decimal.digits;
@@ -358,7 +358,7 @@ static cn_status decimal_text(const cn_value *value, struct val_sink *sink)
     return sink->write(sink, text + sizeof text - n, n);
 }
 
-/* The id of a blank node label the engine lends: b and the id in decimal, no leading zero. */
+/* The id of a blank node label the engine lends: b and the id in decimal, with no leading zero. */
 static bool blank_id(const cn_value *value, uint64_t *id)
 {
     const uint8_t *lexical = value->u.term.lexical;
@@ -371,7 +371,7 @@ static bool blank_id(const cn_value *value, uint64_t *id)
     return true;
 }
 
-/* A decimal's text for val_dec_parse: the sign, the digits, E and the negated scale, read as one source. */
+/* The text of a decimal for val_dec_parse: the sign, the digits, E and the negated scale, read as one source. */
 struct decimal_src {
     const cn_value *value;
     uint8_t exponent[24];
@@ -401,7 +401,7 @@ static cn_status decimal_read(const struct base_src *src, uint64_t off, uint8_t 
 }
 
 /* The pad bytes of a decimal or an RDF term, which cn_batch_value leaves zero. */
-bool api_value_pads_zero(const cn_value *value)
+static bool api_value_pads_zero(const cn_value *value)
 {
     const uint8_t *pad = value->type == CN_TYPE_DECIMAL    ? value->u.decimal.pad
                          : value->type == CN_TYPE_RDF_TERM ? value->u.term.pad
@@ -413,15 +413,15 @@ bool api_value_pads_zero(const cn_value *value)
 }
 
 #define LITERAL_LANG_STRING "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString"
-#define LITERAL_XSD_STRING "http://www.w3.org/2001/XMLSchema#string"
+#define LITERAL_XSD_STRING  "http://www.w3.org/2001/XMLSchema#string"
 
 cn_status api_literal_check(const cn_value *value, uint64_t *id_at, cn_slice *datatype)
 {
     const struct cn_value *v = value;
     if (v->flags != 0 || (v->u.term.lexical == nullptr && v->u.term.lexical_len != 0) ||
         (v->u.term.datatype == nullptr && v->u.term.datatype_len != 0) ||
-        (v->u.term.lang == nullptr && v->u.term.lang_len != 0) || (v->u.term.datatype_len != 0 && v->u.term.lang_len != 0) ||
-        !api_value_pads_zero(v))
+        (v->u.term.lang == nullptr && v->u.term.lang_len != 0) ||
+        (v->u.term.datatype_len != 0 && v->u.term.lang_len != 0) || !api_value_pads_zero(v))
         return CN_ERR_ARGUMENT;
     *datatype = (cn_slice){v->u.term.datatype, v->u.term.datatype_len};
     if (datatype->len == 0) {
@@ -466,7 +466,7 @@ cn_status api_value_encode(const cn_value *value, struct val_sink *sink)
         for (uint64_t i = 0; i < len; i++)
             if (digits[i] < '0' || digits[i] > '9') return CN_ERR_ARGUMENT;
         struct decimal_src text = {.value = value};
-        // E, then the scale negated: the value is digits x 10^-scale.
+        // E, then the negated scale: the value is digits x 10^-scale.
         const int64_t exponent = -value->u.decimal.scale;
         uint64_t magnitude = exponent < 0 ? 0 - (uint64_t)exponent : (uint64_t)exponent;
         uint8_t back[20];
@@ -480,8 +480,8 @@ cn_status api_value_encode(const cn_value *value, struct val_sink *sink)
         return val_dec_parse(&src, sink);
     }
     if (value->type == CN_TYPE_VECTOR) {
-        // The body is the element kind, the dimension and the elements; one that passes an inline value is written
-        // as it is, for a builder that checks it whole.
+        // The body is the element kind, the dimension and the elements. One larger than an inline value is written as
+        // it is, for a builder that checks it whole.
         const uint32_t size = value->u.vector.element == CN_VEC_F16   ? 2
                               : value->u.vector.element == CN_VEC_F32 ? 4
                               : value->u.vector.element == CN_VEC_F64 ? 8

@@ -9,6 +9,10 @@ enum : int32_t {
     GZIP_WRITE_MEM_LEVEL = 7, /* with 14 window bits: five pieces of at most 32 KiB */
 };
 
+/* zlib names the host in the header's OS byte; the one it writes on Windows makes the written bytes the same on every
+ * system. deflate only reads it. */
+static gz_header gzip_header = {.os = 10};
+
 static cn_status gzip_no_memory(struct io_codec_state *codec)
 {
     return base_error_set(codec->ctx->error, CN_ERR_MEMORY_LIMIT, 0, "no memory for the gzip state");
@@ -26,6 +30,7 @@ cn_status io_gzip_open(struct io_codec_state *codec)
     int ret = codec->decompress ? inflateInit2(strm, GZIP_READ_BITS)
                                 : deflateInit2(strm, Z_DEFAULT_COMPRESSION, Z_DEFLATED, GZIP_WRITE_BITS,
                                                GZIP_WRITE_MEM_LEVEL, Z_DEFAULT_STRATEGY);
+    if (ret == Z_OK && !codec->decompress) ret = deflateSetHeader(strm, &gzip_header);
     if (ret != Z_OK) return gzip_no_memory(codec);
     gzip->stream = strm;
     return CN_OK;
@@ -39,7 +44,7 @@ void io_gzip_close(struct io_codec_state *codec)
     *gzip = (struct io_gzip_state){0};
 }
 
-/* Points the stream at this call's input and output; returns the input length given to zlib. */
+/* Points the stream at the input and output of this call; returns the length of the input given to zlib. */
 static uint32_t gzip_bind(z_stream *strm, cn_slice input, uint8_t *dst, uint32_t cap)
 {
     uint32_t given = input.len < UINT32_MAX ? (uint32_t)input.len : UINT32_MAX;
@@ -85,7 +90,7 @@ cn_status io_gzip_decode(struct io_codec_state *codec, cn_slice input, bool in_e
     CN_TRY(status);
     if (!in_end || *in_used < input.len) return CN_OK;
     if (gzip->member_open) {
-        // Output still pending inside the member is not an end: the caller calls again with room.
+        // Output still pending inside a member is not an end: the caller calls again with room.
         if (*out_len == cap) return CN_OK;
         return io_codec_corrupt(codec, "gzip input ends inside a member");
     }
@@ -99,7 +104,7 @@ cn_status io_gzip_encode(struct io_codec_state *codec, cn_slice input, bool in_e
 {
     z_stream *strm = codec->u.gzip.stream;
     uint32_t given = gzip_bind(strm, input, dst, cap);
-    // Z_FINISH only once the last input is all in this call, so a cut input is never finished early.
+    // Z_FINISH is used only once all of the last input is in this call, so a cut input is never finished early.
     int ret = deflate(strm, in_end && given == input.len ? Z_FINISH : Z_NO_FLUSH);
     *in_used = given - strm->avail_in;
     *out_len = cap - strm->avail_out;

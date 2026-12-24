@@ -42,7 +42,7 @@ def test_record_matches_contents(wheel):
 def newer_python():
     for command in (["py", "-3.13"], ["python3.13"]):
         if shutil.which(command[0]):
-            done = subprocess.run([*command, "-c", "print(1)"], capture_output=True, check=False)  # noqa: S603
+            done = subprocess.run([*command, "-c", "print(1)"], capture_output=True, check=False)
             if done.returncode == 0:
                 return command
     return None
@@ -100,9 +100,7 @@ def test_extension_needs_no_extra_dll(wheel, tmp_path):
         "with cn.open() as db, db.connect() as c, c.execute('RETURN $a', {'a': 1}) as r:\n"
         "    assert r.fetchall() == [(1,)], r\n"
     )
-    done = subprocess.run(  # noqa: S603
-        [*command, "-I", "-c", code, str(folder)], capture_output=True, text=True, timeout=60, check=False
-    )
+    done = subprocess.run([*command, "-I", "-c", code, str(folder)], capture_output=True, text=True, check=False)
     assert done.returncode == 0, done.stderr
 
 
@@ -118,6 +116,6 @@ def test_wheel_imports_in_python_313(wheel, tmp_path):
         "    assert r.fetchall() == [([1, 'x'],)], r\n"
         "print(sys.version_info[:2])"
     )
-    done = subprocess.run([*command, "-I", "-c", code], capture_output=True, text=True, timeout=60, check=False)  # noqa: S603
+    done = subprocess.run([*command, "-I", "-c", code], capture_output=True, text=True, check=False)
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == "(3, 13)"

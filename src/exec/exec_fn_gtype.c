@@ -1,17 +1,15 @@
 #include "exec_internal.h"
 
-#include <errno.h>
 #include <float.h>
 #include <math.h>
 #include <stdckdint.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 /* Gremlin's GType tokens and the conversions around them: typeOf, asNumber(type), asDate, datetime, dateAdd, dateDiff,
- * UUID and fail.
- * Gremlin integers of every width are int64 and BigInteger and BigDecimal are decimals (16-languages.md), so a width
- * token matches every integer, and asNumber checks the width's range and keeps the value in the wider type. */
+ * UUID and fail. Gremlin integers of every width are int64, and BigInteger and BigDecimal are decimals
+ * (16-languages.md). A width token therefore matches every integer, and asNumber checks the range of the width and
+ * keeps the value in the wider type. */
 
 enum : uint32_t { LANG_CYPHER = 1, LANG_GREMLIN = 4 };
 
@@ -46,7 +44,7 @@ enum gtype : uint8_t {
     G_VPROPERTY,
 };
 
-/* The GType token and the Java type name typeOf('name') takes, which errors also print. */
+/* The GType token and the Java type name that typeOf('name') takes, which errors also print. */
 static const struct {
     const char *token;
     const char *name;
@@ -133,8 +131,8 @@ static bool gtype_matches(uint8_t type, uint8_t tag)
     }
 }
 
-/* typeOf(value, type[, declared]): declared is the GType the step that made the value gives it, which the value format
- * does not keep: the integer width of asNumber(width), or GRAPH for the list subgraph() makes. */
+/* typeOf(value, type[, declared]): declared is the GType given to the value by the step that made it, which the value
+ * format does not keep: the integer width of asNumber(width), or GRAPH for the list that subgraph() makes. */
 static cn_status fn_type_of(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
 {
     uint32_t index = 0;
@@ -154,57 +152,21 @@ static cn_status call_entry(struct exec_ctx *ctx, uint32_t lang, const char *nam
     return ((exec_func_fn *)(uintptr_t)entry->impl)(ctx, args, n, out);
 }
 
-/* The decimal encoded in enc as a value the evaluation holds. */
-static cn_status enc_value(struct exec_ctx *ctx, const struct fn_enc_sink *enc, val_ref *out)
-{
-    uint8_t *bytes = nullptr;
-    CN_TRY(exec_func_bytes(ctx, enc->len, &bytes));
-    memcpy(bytes, enc->bytes, enc->len);
-    base_cursor cur = {bytes, bytes + enc->len};
-    return val_decode(&cur, out) ? CN_OK : CN_ERR_INTERNAL;
-}
-
 static cn_status dec_from_chars(struct exec_ctx *ctx, const char *chars, val_ref *out)
 {
     const cn_slice text = {(const uint8_t *)chars, strlen(chars)};
     struct base_src src = base_src_slice(&text);
     struct fn_enc_sink enc = {{fn_enc_write}, 0, {0}};
     CN_TRY(fn_dec_status(ctx, val_dec_parse(&src, &enc.base)));
-    return enc_value(ctx, &enc, out);
-}
-
-/* A decimal cut toward zero to its integer part. */
-static cn_status dec_trunc(struct exec_ctx *ctx, const val_ref *value, val_ref *out)
-{
-    static const val_ref one = {.tag = FMT_TAG_INTEGER, .u.i = 1};
-    struct fn_enc_sink enc = {{fn_enc_write}, 0, {0}};
-    CN_TRY(fn_dec_status(ctx, val_dec_div(value, &one, 0, VAL_ROUND_DOWN, &enc.base)));
-    return enc_value(ctx, &enc, out);
-}
-
-/* A decimal's integer part as int64; *fits false past the int64 range. */
-static cn_status dec_to_int(struct exec_ctx *ctx, const val_ref *value, int64_t *whole, bool *fits)
-{
-    val_ref cut;
-    CN_TRY(dec_trunc(ctx, value, &cut));
-    struct fn_enc_sink text = {{fn_enc_write}, 0, {0}};
-    CN_TRY(fn_dec_status(ctx, val_dec_text(&cut, &text.base)));
-    *fits = text.len < 21;
-    if (!*fits) return CN_OK;
-    text.bytes[text.len] = 0;
-    char *end = nullptr;
-    errno = 0;
-    *whole = strtoll((const char *)text.bytes, &end, 10);
-    *fits = errno == 0 && *end == 0;
-    return CN_OK;
+    return fn_enc_value(ctx, &enc, out);
 }
 
 static cn_status overflow(struct exec_ctx *ctx, const val_ref *number, uint32_t target)
 {
-    const char *from = number->tag == FMT_TAG_FLOAT     ? "Double"
-                       : number->tag == FMT_TAG_DECIMAL ? "BigDecimal"
+    const char *from = number->tag == FMT_TAG_FLOAT                           ? "Double"
+                       : number->tag == FMT_TAG_DECIMAL                       ? "BigDecimal"
                        : number->u.i >= INT32_MIN && number->u.i <= INT32_MAX ? "Integer"
-                                                                             : "Long";
+                                                                              : "Long";
     const cn_slice names[2] = {{(const uint8_t *)from, strlen(from)},
                                {(const uint8_t *)gtypes[target].name, strlen(gtypes[target].name)}};
     return exec_error(ctx, CN_ERR_ARGUMENT, EXEC_DETAIL_NUMBER_OUT_OF_RANGE, names, 2);
@@ -221,7 +183,7 @@ static cn_status to_width(struct exec_ctx *ctx, const val_ref *number, uint8_t t
         fits = isfinite(cut) && cut >= -0x1p63 && cut < 0x1p63;
         if (fits) whole = (int64_t)cut;
     } else {
-        CN_TRY(dec_to_int(ctx, number, &whole, &fits));
+        CN_TRY(fn_dec_int(ctx, number, &whole, &fits));
     }
     int64_t low = type == G_BYTE ? INT8_MIN : type == G_SHORT ? INT16_MIN : type == G_INT ? INT32_MIN : INT64_MIN;
     int64_t high = type == G_BYTE ? INT8_MAX : type == G_SHORT ? INT16_MAX : type == G_INT ? INT32_MAX : INT64_MAX;
@@ -230,7 +192,7 @@ static cn_status to_width(struct exec_ctx *ctx, const val_ref *number, uint8_t t
     return CN_OK;
 }
 
-/* asNumber(value, type): asNumber(value) first, then the type's conversion. */
+/* asNumber(value, type): asNumber(value), then the type's conversion. */
 static cn_status fn_as_number_typed(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
     uint32_t target = 0;
@@ -247,16 +209,19 @@ static cn_status fn_as_number_typed(struct exec_ctx *ctx, const val_ref *args, u
     case G_LONG: return to_width(ctx, &number, type, target, out);
     case G_FLOAT:
     case G_DOUBLE:
-        if (number.tag == FMT_TAG_INTEGER) real = (double)number.u.i;
-        else if (number.tag == FMT_TAG_FLOAT) real = number.u.f;
-        else if (!fn_number_of(ctx, &number, &real)) return fn_value_error(ctx);
+        if (number.tag == FMT_TAG_INTEGER)
+            real = (double)number.u.i;
+        else if (number.tag == FMT_TAG_FLOAT)
+            real = number.u.f;
+        else if (!fn_number_of(ctx, &number, &real))
+            return fn_value_error(ctx);
         if (type == G_FLOAT && isfinite(real) && fabs(real) > FLT_MAX) return overflow(ctx, &number, target);
         *out = (val_ref){.tag = FMT_TAG_FLOAT, .u.f = real};
         return CN_OK;
     case G_BIGINT:
     case G_BIGDECIMAL:
         if (fn_tag(&number) == FMT_TAG_DECIMAL) {
-            if (type == G_BIGINT) return dec_trunc(ctx, &number, out);
+            if (type == G_BIGINT) return fn_dec_trunc(ctx, &number, out);
             *out = number;
             return CN_OK;
         }
@@ -273,7 +238,7 @@ static cn_status fn_as_number_typed(struct exec_ctx *ctx, const val_ref *args, u
     }
 }
 
-/* The text an error names a value by, or its type when it has none. */
+/* The text by which an error names a value, or the value's type when it has no text. */
 struct name_sink {
     struct val_sink base;
     uint32_t len;
@@ -319,13 +284,13 @@ static cn_status datetime_text(struct exec_ctx *ctx, const val_ref *value, val_r
         struct fn_enc_sink enc = {{fn_enc_write}, 0, {0}};
         cn_status status =
             val_temporal_parse(FMT_TAG_DATETIME, (cn_slice){(const uint8_t *)buf, text.len + extra}, &enc.base);
-        if (status == CN_OK) return enc_value(ctx, &enc, out);
+        if (status == CN_OK) return fn_enc_value(ctx, &enc, out);
         if (status != CN_ERR_ARGUMENT) return status;
     }
     return parse_error(ctx, value);
 }
 
-/* asDate(value): a date-time as it is, ISO text, or epoch milliseconds. */
+/* asDate(value): accepts a date-time as it is, ISO text, or epoch milliseconds. */
 static cn_status fn_as_date(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
     switch (fn_tag(&args[0])) {
@@ -336,19 +301,11 @@ static cn_status fn_as_date(struct exec_ctx *ctx, const val_ref *args, uint32_t,
     }
 }
 
-/* datetime(text), or datetime() as null: the statement's time. */
+/* datetime(text); datetime() arrives with a null argument and gives the statement's time. */
 static cn_status fn_datetime(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
     if (fn_is_null(&args[0])) return call_entry(ctx, LANG_CYPHER, "datetime", args, 0, out);
     return datetime_text(ctx, &args[0], out);
-}
-
-static int hex_digit(uint8_t c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
 }
 
 /* UUID(text) in its 8-4-4-4-12 form, or UUID() as null: a random version 4 UUID. */
@@ -370,7 +327,7 @@ static cn_status fn_uuid(struct exec_ctx *ctx, const val_ref *args, uint32_t, va
             if (text[i] != '-') return fn_value_error(ctx);
             continue;
         }
-        int high = hex_digit(text[i]), low = hex_digit(text[i + 1]);
+        int high = base_hex_digit(text[i]), low = base_hex_digit(text[i + 1]);
         if (high < 0 || low < 0) return fn_value_error(ctx);
         out->u.raw[at++] = (uint8_t)(high << 4 | low);
         i++;
@@ -378,7 +335,7 @@ static cn_status fn_uuid(struct exec_ctx *ctx, const val_ref *args, uint32_t, va
     return CN_OK;
 }
 
-/* dateAdd(value, unit, n): the date-time moved by n of DT.second, minute, hour or day, its offset kept. */
+/* dateAdd(value, unit, n): the date-time moved by n units of DT.second, minute, hour or day, with its offset kept. */
 static cn_status fn_date_add(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
     if (fn_tag(&args[0]) != FMT_TAG_DATETIME || args[2].tag != FMT_TAG_INTEGER || args[1].tag != FMT_TAG_STRING)
@@ -402,7 +359,7 @@ static cn_status fn_date_add(struct exec_ctx *ctx, const val_ref *args, uint32_t
     return fn_value_error(ctx);
 }
 
-/* dateDiff(value, other): value minus other in milliseconds, a null other being the epoch. */
+/* dateDiff(value, other): value minus other, in milliseconds; a null other stands for the epoch. */
 static cn_status fn_date_diff(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
     static const cn_slice millis = {(const uint8_t *)"epochMillis", 11};
@@ -442,7 +399,7 @@ enum : uint32_t {
     T_DT = 1u << FMT_TAG_DATETIME,
 };
 enum : uint8_t {
-    DET = FUNC_DETERMINISTIC | FUNC_FOLDABLE,
+    DET = FUNC_DETERMINISTIC,
     NN = FUNC_NULL_IN_NULL_OUT,
 };
 

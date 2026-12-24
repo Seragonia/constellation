@@ -14,7 +14,6 @@ struct fuzz_call {
     uint8_t pick;
 };
 
-// cppcheck-suppress constParameterCallback ; io_source fixes the signature
 static cn_status fuzz_read_at(void *ctx, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
 {
     const struct fuzz_call *call = ctx;
@@ -52,16 +51,15 @@ static void fuzz_body(void *arg, uint32_t, int *)
     struct exec_ctx ctx = {.run = temp->ctx};
     CN_ASSERT(exec_lobs_open(&ctx.lobs, &ctx.run) == CN_OK);
     struct io_sink rejects = {.write = fuzz_reject};
-    struct io_options options = {.on_error = (call->pick & 1) != 0 ? IO_ON_ERROR_SKIP : IO_ON_ERROR_STOP,
-                                 .reject = &rejects,
-                                 .reject_limit = 5};
+    struct io_options options = {
+        .on_error = (call->pick & 1) != 0 ? IO_ON_ERROR_SKIP : IO_ON_ERROR_STOP, .reject = &rejects, .reject_limit = 5};
     uint8_t format = (call->pick & 2) != 0 ? IO_FMT_NQUADS : IO_FMT_NTRIPLES;
     struct io_source src = {.read_at = fuzz_read_at, .ctx = call};
     mem_slab batch;
     CN_ASSERT(mem_slab_get(temp->ctx.runtime, temp->ctx.account, &batch) == CN_OK);
     uint32_t base = tmp_test_slabs(temp);
     struct io_reader reader;
-    cn_status status = io_reader_open(&reader, &ctx, format, &options, &src, nullptr);
+    cn_status status = io_reader_open(&reader, &ctx, format, &options, &src);
     while (status == CN_OK) {
         status = io_reader_next(&reader, batch.ptr);
         CN_ASSERT(tmp_test_slabs(temp) - base <= 2);

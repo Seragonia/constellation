@@ -9,7 +9,7 @@
 
 static struct exec_test fixture;
 
-/* A registry row of lang (1 openCypher) by name and argument count, or nullptr. */
+/* A registry row of lang (1 is openCypher) by name and argument count, or nullptr. */
 static inline const struct func_entry *fn_find(uint32_t lang, const char *name, uint32_t argc)
 {
     const struct func_entry *entry = nullptr;
@@ -17,8 +17,8 @@ static inline const struct func_entry *fn_find(uint32_t lang, const char *name, 
     return exec_func_find(fixture.ctx.funcs, lang, key, argc, &entry) == CN_OK ? entry : nullptr;
 }
 
-/* Library code runs inside an expression evaluation, where results take their bytes: a host function the test
- * registers runs the body, and a result's bytes are copied out so they outlive the evaluation. */
+/* Library code runs inside an expression evaluation, where results take their bytes. A host function that the test
+ * registers runs the body, and the bytes of a result are copied out so that they outlive the evaluation. */
 typedef cn_status fn_body(const void *arg, val_ref *out);
 
 static struct {
@@ -39,7 +39,6 @@ static inline cn_status fn_in_eval(fn_body *body, const void *arg, val_ref *out)
 {
     if (fn_eval.active) return body(arg, out);
     if (fn_eval.id == 0) {
-        // NOLINTNEXTLINE(performance-no-int-to-ptr): the test registers into its own table
         struct exec_funcs *funcs = (struct exec_funcs *)(uintptr_t)fixture.ctx.funcs;
         struct func_entry hook = {.name = "fn_test_hook",
                                   .impl = (const void *)(uintptr_t)fn_hook,
@@ -79,7 +78,6 @@ struct fn_call_args {
 static inline cn_status fn_call_body(const void *arg, val_ref *out)
 {
     const struct fn_call_args *call = arg;
-    // NOLINTNEXTLINE(performance-no-int-to-ptr): impl holds the function pointer
     return ((exec_func_fn *)(uintptr_t)call->entry->impl)(&fixture.ctx, call->args, call->n, out);
 }
 
@@ -139,7 +137,7 @@ static inline val_ref fn_dec(const char *text)
     uint8_t *bytes = slots[next++ % 4];
     const cn_slice slice = {(const uint8_t *)text, strlen(text)};
     struct base_src src = base_src_slice(&slice);
-    /* the render sink keeps the encoding's bytes as they come */
+    /* the render sink keeps the bytes of the encoding as they come */
     struct fn_render render = {{fn_render_write}, (char *)bytes, 0, 64};
     val_ref out = {.tag = FMT_TAG_NULL};
     if (val_dec_parse(&src, &render.base) != CN_OK) return out;
@@ -152,7 +150,7 @@ static inline void fn_put(struct fn_render *render, const char *text)
     (void)fn_render_write(&render->base, (const uint8_t *)text, (uint32_t)strlen(text));
 }
 
-/* value as a literal: lists [a, b], maps {k: v}, strings quoted, large strings as <N bytes>. */
+/* value as a literal: lists as [a, b], maps as {k: v}, strings quoted, and large strings as <N bytes>. */
 static inline cn_status fn_render_value(struct fn_render *render, const val_ref *value)
 {
     char small[64];
@@ -222,7 +220,7 @@ static inline cn_status fn_render_value(struct fn_render *render, const val_ref 
     return val_text(value, VAL_TEXT_PLAIN, &render->base);
 }
 
-/* Whether value renders as want; prints both when not. */
+/* Whether value renders as want. Prints both when not. */
 static inline bool fn_is(const val_ref *value, const char *want)
 {
     char text[2048];
@@ -244,7 +242,7 @@ static inline bool fn_gives(const char *name, const val_ref *args, uint32_t n, c
     return false;
 }
 
-/* Calls name and checks it fails with code. */
+/* Calls name, and verifies that it fails with code. */
 static inline bool fn_fails(const char *name, const val_ref *args, uint32_t n, cn_status code)
 {
     val_ref out;
@@ -276,7 +274,7 @@ static inline cn_status fn_repeat_body(const void *arg, val_ref *out)
     return fn_out_end(&result, out);
 }
 
-/* A string of n bytes repeating text, built through the library's own result path. */
+/* A string of n bytes that repeats text, built through the library's own result path. */
 static inline cn_status fn_long_string(const char *text, uint64_t n, val_ref *out)
 {
     struct fn_repeat repeat = {text, n};

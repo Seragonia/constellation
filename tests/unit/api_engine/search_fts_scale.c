@@ -12,7 +12,7 @@ static cn_value scale_str(const char *s, size_t len)
     return v;
 }
 
-/* 200 words: "common" first, then w1..w49 cycling, so every text holds "common" and "w7". */
+/* 200 words: "common" first, then w1..w49 in a cycle, so every text holds "common" and "w7". */
 static size_t fill_words(char *out, size_t cap, uint32_t words)
 {
     size_t used = (size_t)snprintf(out, cap, "common");
@@ -23,7 +23,7 @@ static size_t fill_words(char *out, size_t cap, uint32_t words)
 /* One CREATE writes 1,000 texts of 200 words, then a search after a WITH sees every one of them. */
 CN_TEST(s_fts_stmt_tokens)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     static char words[4096];
@@ -41,13 +41,13 @@ CN_TEST(s_fts_stmt_tokens)
     CN_CHECK(search_rows_are(conn, "CALL fts.search('idx', 'common', 3) YIELD node RETURN count(*)", nullptr, "3;"));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* One document of 3 MiB: a term in every position is found, and so is a term only at the very end. */
+/* One document of 3 MiB: a term in every position is found, and so is a term that is only at the very end. */
 CN_TEST(s_fts_big_doc)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     static char body[(3u << 20) + 64];
@@ -67,14 +67,14 @@ CN_TEST(s_fts_big_doc)
     CN_CHECK(search_rows_are(conn, "CALL fts.search('idx', 'missing', 10) YIELD node RETURN node.k", nullptr, ""));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* A 1 MiB token, stored in one node's text, is the whole query of fts.search and of fts.query: both compile it and
- * find that node only; one byte less finds nothing. */
+/* A 1 MiB token, stored in the text of one node, is the whole query of fts.search and of fts.query. Both compile it and
+ * find only that node, and a token one byte shorter finds nothing. */
 CN_TEST(s_fts_query_big)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     static char word[1u << 20], text_body[(1u << 20) + 16];
@@ -93,21 +93,21 @@ CN_TEST(s_fts_query_big)
     CN_CHECK(search_rows_are(conn, "CALL fts.search('idx', $p, 5) YIELD node RETURN node.k", &shorter, ""));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
 enum { SCAN_DOCS = 300, SCAN_VOCAB = 50, SCAN_QUERIES = 50 };
 
 static uint64_t scan_state;
 
-/* A fixed-seed linear congruential generator; the corpus and the queries come from one sequence. */
+/* A fixed-seed linear congruential generator. The corpus and the queries come from one sequence. */
 static uint32_t scan_next(uint32_t bound)
 {
     scan_state = scan_state * 6364136223846793005ull + 1442695040888963407ull;
     return (uint32_t)((scan_state >> 33) % bound);
 }
 
-/* Lowercase ASCII word of a vocabulary id: "k" then two letters, so no word is a keyword or a number. */
+/* The lowercase ASCII word of a vocabulary id: "k" then two letters, so no word is a keyword or a number. */
 static void scan_word(uint32_t id, char out[4])
 {
     out[0] = 'k';
@@ -116,11 +116,11 @@ static void scan_word(uint32_t id, char out[4])
     out[3] = 0;
 }
 
-/* A random corpus of 300 texts of 5 to 30 words, and 50 random queries of 1 to 3 terms joined by AND: the nodes
- * returned equal the ones a scan in C finds, where a term matches a whole token. */
+/* A random corpus of 300 texts of 5 to 30 words, and 50 random queries of 1 to 3 terms joined by AND. The nodes
+ * returned equal those that a scan in C finds, where a term matches a whole token. */
 CN_TEST(x_fts_equals_scan)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     static uint64_t mask[SCAN_DOCS + 1];
@@ -170,14 +170,14 @@ CN_TEST(x_fts_equals_scan)
     }
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* 20,000 nodes share one term, so its posting is longer than a 64 KiB slab: every count and search sees them all;
- * after half the nodes are deleted the count is half. */
+/* 20,000 nodes share one term, so its posting is longer than a 64 KiB slab, and every count and search sees them all.
+ * After half of the nodes are deleted, the count is half. */
 CN_TEST(u_fts_scale_long_posting)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     scratch_path(path, sizeof path, "fts_long_posting");
@@ -192,13 +192,14 @@ CN_TEST(u_fts_scale_long_posting)
     CN_CHECK(search_rows_are(conn, "CALL fts.search('idx', 'common', 5) YIELD node RETURN count(*)", nullptr, "5;"));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* A query of 500 distinct OR terms over a small corpus: the documents holding any of them, and nothing else. */
+/* A query of 500 distinct OR terms over a small corpus returns the documents that hold any of them, and nothing
+ * else. */
 CN_TEST(u_fts_scale_many_terms)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     static char query[8192];
@@ -225,5 +226,45 @@ CN_TEST(u_fts_scale_many_terms)
     CN_CHECK(search_rows_are(conn, "CALL fts.count('idx', $p) YIELD count RETURN count", &text, "20;"));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
+}
+
+/* 20,000 texts written and then indexed: "common" in each, one of 7 words, of 97 words and of 1,009 words. */
+static bool same_rows(const char *name, uint64_t limit, char *out, size_t cap)
+{
+    static const char *const queries[] = {
+        "CALL fts.search('idx', 'common', 20)",
+        "CALL fts.search('idx', 'a3 b50 c77', 50)",
+        "CALL fts.query('idx', 'b1*', 50)",
+        "CALL fts.query('idx', '\"common a2\" NOT b7*', 50)",
+        "CALL fts.search('idx', 'common a1 a2 a3 a4 b50 b51 c77 c78', 50)",
+        "CALL fts.query('idx', 'a1 OR a2 OR a3 OR a4 OR a5 OR a6 OR b50 OR b1* OR \"common a1\"*', 50)",
+    };
+    char path[CN_TEST_PATH], stmt[256];
+    cn_db database;
+    cn_conn conn;
+    scratch_path(path, sizeof path, name);
+    if ((limit != 0 ? db_open_limit(path, limit, &database) : db_open_at(path, &database)) != CN_OK) return false;
+    bool good =
+        cn_connect(database, &conn, nullptr) == CN_OK &&
+        exec_text(conn, "UNWIND range(1, 20000) AS i CREATE (:P {k: i, t: 'common a' + toString(i % 7) + ' b' + "
+                        "toString(i * 31 % 97) + CASE WHEN i % 3 = 0 THEN ' common' ELSE '' END + ' c' + "
+                        "toString(i * 17 % 1009)})") == CN_OK &&
+        exec_text(conn, "CREATE FULLTEXT INDEX idx FOR (n:P) ON EACH [n.t]") == CN_OK;
+    size_t used = 0;
+    for (uint32_t i = 0; good && i < sizeof queries / sizeof queries[0]; i++) {
+        snprintf(stmt, sizeof stmt, "%s YIELD node, score RETURN node.k, toString(score)", queries[i]);
+        good = search_rows(conn, stmt, nullptr, out + used, cap - used) == CN_OK && out[used] != 0;
+        used += strlen(out + used);
+    }
+    good = cn_disconnect(conn) == CN_OK && all_closed(database) && good;
+    return cn_close(database) == CN_OK && cn_test_remove(path) && good;
+}
+
+CN_TEST(s_fts_same_32mb)
+{
+    static char small[16384], large[16384];
+    CN_CHECK(same_rows("fts_same_small", 32ull << 20, small, sizeof small));
+    CN_CHECK(same_rows("fts_same_large", 0, large, sizeof large));
+    CN_CHECK(strcmp(small, large) == 0);
 }

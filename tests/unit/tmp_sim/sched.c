@@ -1,4 +1,5 @@
-/* os_sim schedules: tasks taking and freeing extents while trunks spill and load under them, and a stream beside. */
+/* os_sim schedules: tasks that take and free extents while trunks spill and load under them, with a stream beside
+ * them. */
 #include "os_sim.h"
 #include "tmp_test.h"
 
@@ -71,7 +72,7 @@ static void ping_body(void *arg, uint32_t index, int *failed)
     tmp_extent_give(test->space, anchor);
 }
 
-/* A transfer starts as soon as the last one's handler ran, while its collector may still hold the request. */
+/* A transfer starts as soon as the handler of the last one has run, while its collector may still hold the request. */
 CN_TEST(u_tmp_trunk_reuse_schedules)
 {
     static struct tmp_test test;

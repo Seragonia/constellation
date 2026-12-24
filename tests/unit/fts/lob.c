@@ -49,7 +49,7 @@ static uint32_t append(uint32_t len, const char *piece, uint32_t times)
     return len;
 }
 
-/* Token i is times copies of piece, large past 1,000 bytes. */
+/* Token i is times copies of piece, a large value past 1,000 bytes. */
 static bool token_is(uint32_t index, const char *piece, uint32_t times)
 {
     const struct got_token *token = &got[index];
@@ -120,7 +120,7 @@ static void large_body(void *, uint32_t, int *failed)
     uint64_t count = 0;
     CN_CHECK(fts_tokenize_value(&tok, &value, keep_token, nullptr, &count) == CN_OK);
     CN_CHECK(count == N_WANT && tokens_right());
-    // The emit of a large token fails: the error comes back and the next text starts clean.
+    // When the emit of a large token fails, the error comes back and the next text starts clean.
     for (uint32_t stop = 4; stop <= 6; stop += 2) {
         reset();
         fail_at = stop;

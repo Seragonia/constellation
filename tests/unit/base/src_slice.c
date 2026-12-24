@@ -12,7 +12,7 @@ static const uint8_t text[] = "constellation";
     return base_src_slice(&bytes);
 }
 
-/* Writes over the stack where short_lived's descriptor was. */
+/* Writes over stack where short_lived's descriptor was. */
 [[gnu::noinline]] static void reuse_stack(void)
 {
     volatile uint8_t junk[256];

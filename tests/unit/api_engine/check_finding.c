@@ -6,7 +6,7 @@
 #include "exec.h"
 #include "store_internal.h"
 
-/* test.stat_add(label): one more node counted under label than the graph holds. */
+/* test.stat_add(label): counts one more node under label than the graph holds. */
 static cn_status proc_stat_add(struct exec_ctx *ctx, const val_ref *args, uint32_t, struct exec_proc_sink *sink)
 {
     if (args[0].tag != FMT_TAG_STRING) return CN_ERR_TYPE;
@@ -28,7 +28,6 @@ static cn_status proc_stat_add(struct exec_ctx *ctx, const val_ref *args, uint32
 
 static const struct func_entry stat_add = {
     .name = "test.stat_add",
-    // NOLINTNEXTLINE(performance-no-int-to-ptr): impl holds the procedure's pointer
     .impl = (const void *)(uintptr_t)proc_stat_add,
     .name_len = sizeof "test.stat_add" - 1,
     .langs = 1u << CN_LANG_OPENCYPHER,
@@ -49,7 +48,7 @@ static bool cell_string(cn_batch batch, uint32_t col, const char *want)
 
 CN_TEST(u_api_check_finding)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_result report;
@@ -68,7 +67,7 @@ CN_TEST(u_api_check_finding)
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     CN_CHECK(exec_text(conn, "CALL test.stat_add('P')") == CN_OK);
 
-    // The page level reads only pages and finds nothing; the full level compares the count with the nodes.
+    // The page level reads only pages and finds nothing. The full level compares the count with the nodes.
     CN_CHECK(cn_check(conn, CN_CHECK_PAGES, &report, nullptr) == CN_OK);
     CN_CHECK(cn_result_next(report, &batch, nullptr) == CN_EOF && cn_result_close(report) == CN_OK);
     CN_CHECK(cn_check(conn, CN_CHECK_FULL, &report, nullptr) == CN_OK);
@@ -96,10 +95,10 @@ CN_TEST(u_api_check_finding)
 
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* Delete only the incoming key of the first edge, leaving a valid page and an invalid graph. */
+/* Deletes only the incoming key of the first edge, leaving a valid page and an invalid graph. */
 static cn_status proc_drop_twin(struct exec_ctx *ctx, const val_ref *, uint32_t, struct exec_proc_sink *sink)
 {
     struct store_key key;
@@ -124,7 +123,7 @@ CN_TEST(u_api_check_twin)
         .error_rule = FUNC_ERR_ANY,
         .side_effect = FUNC_FX_WRITES,
     };
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     struct exec_funcs *funcs = nullptr;
@@ -145,5 +144,5 @@ CN_TEST(u_api_check_twin)
     CN_CHECK(cn_result_next(report, &batch, nullptr) == CN_OK && cell_string(batch, 1, "twin"));
     CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(report) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }

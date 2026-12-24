@@ -1,8 +1,8 @@
 /* Inner and slotted-leaf cells, and the zone-map summary of an inner cell. */
 #include "fmt_cursor.h"
 
-/* Cell value bytes: an inline value of up to 1,000 bytes, or a 32-byte fmt_lob, each with a delta flag byte in front
- * in the delta tree. */
+/* The bytes of a cell value: an inline value of up to 1,000 bytes or a 32-byte fmt_lob, each preceded by a delta flag
+ * byte in the delta tree. */
 enum : uint32_t { INLINE_CELL_VALUE_MAX = FMT_INLINE_VALUE_MAX + 1, LOB_CELL_VALUE = 32 };
 
 static bool leaf_value_len_valid(uint64_t len, bool is_lob)
@@ -10,8 +10,8 @@ static bool leaf_value_len_valid(uint64_t len, bool is_lob)
     return is_lob ? len == LOB_CELL_VALUE || len == LOB_CELL_VALUE + 1 : len <= INLINE_CELL_VALUE_MAX;
 }
 
-/* The summary bytes are exactly one summary, so a child without one has the kind-0 byte; an unknown kind may carry
- * bytes this build does not read. */
+/* The summary bytes are exactly one summary, so a child without a summary has the kind-0 byte; an unknown kind may
+ * carry bytes that this build does not read. */
 static bool summary_exact(cn_slice summary)
 {
     if (summary.len == 0) return false;
@@ -69,7 +69,7 @@ bool fmt_leaf_cell_decode(base_cursor *input, struct fmt_leaf_cell *out)
     return fmt_rd_commit(input, cur, ok, out, sizeof *out);
 }
 
-/* Bits 12 to 15 name no tag class. */
+/* Bits 12 through 15 do not name a tag class. */
 static bool mask_valid(uint16_t type_mask)
 {
     return type_mask < 2 * FMT_CLASS_OTHER;
@@ -97,7 +97,8 @@ bool fmt_summary_encode(const struct fmt_summary *summary, base_wcursor *out)
     return fmt_wr_commit(out, cur, ok);
 }
 
-/* An unknown kind decodes as the kind alone: it never lets a reader skip a child, so it is not corruption. */
+/* An unknown kind decodes as the kind alone. It never lets a reader skip a child, so it is not treated as
+ * corruption. */
 bool fmt_summary_decode(base_cursor *input, struct fmt_summary *out)
 {
     *out = (struct fmt_summary){0};

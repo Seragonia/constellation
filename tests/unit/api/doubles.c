@@ -11,6 +11,7 @@ cn_status api_engine_open(struct mem_runtime *, struct sch *, buf_pool *, const 
     api_double.last_options = *options;
     api_double.last_in_memory = path == nullptr;
     (void)path_len;
+    if (api_double.on_open != nullptr) api_double.on_open();
     if (api_double.engine_fail != CN_OK) {
         cn_status status = base_error_set(error, api_double.engine_fail, 0, "engine double refused the open");
         error->phase = CN_PHASE_OPEN;
@@ -36,8 +37,11 @@ void api_engine_close(struct api_engine *engine)
     api_double.engines_open--;
 }
 
-void api_engine_maintain(struct api_engine *)
+void api_engine_maintain(struct api_engine *) {}
+
+cn_status api_engine_begin(struct api_engine *engine, uint32_t flags, const _Atomic uint32_t *cancel, struct txn **out)
 {
+    return txn_begin(ckpt_txn_mgr(engine->ckpt), flags, cancel, engine->busy_timeout_ms, out);
 }
 
 void api_engine_pages(struct api_engine *, uint64_t *file_pages, uint64_t *free_pages)
@@ -58,6 +62,11 @@ void api_engine_delta(struct api_engine *, uint64_t *bytes, uint64_t *cap, uint6
 void api_engine_health(struct api_engine *, struct cn_db_health *out)
 {
     out->corruption_page = 9;
+}
+
+struct sch_owner *api_engine_owner(struct api_engine *)
+{
+    return nullptr;
 }
 
 cn_status os_machine(uint64_t *physical_bytes, uint32_t *physical_cores)

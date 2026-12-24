@@ -1,5 +1,12 @@
-﻿/* Latch wait percentiles under contention, in a binary of its own so its timing runs alone. */
+/* Latch wait percentiles under contention, in a binary of its own so its timing runs alone. */
 #include "latch_test.h"
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 enum : uint32_t { LATCH_WAIT_TASKS = 16, LATCH_WAIT_SECONDS = 10, LATCH_WAIT_RUNS = 3 };
 enum : uint64_t { LATCH_WAIT_TENTH_NS = 100000, LATCH_WAIT_TURN_NS = 1000000 };
@@ -44,7 +51,7 @@ static void latch_wait_body(void *arg, uint32_t index, int *failed)
     }
 }
 
-/* One timed run; *met says whether 99% of waits of each mode stay under 100 us and 99.9% under 1 ms. */
+/* One timed run. *met says whether 99% of the waits of each mode stay under 100 us and 99.9% under 1 ms. */
 static void latch_wait_measure(uint32_t tasks, bool *met, int *failed)
 {
     static struct latch_run run;
@@ -67,7 +74,7 @@ static void latch_wait_measure(uint32_t tasks, bool *met, int *failed)
             sum.over_tenth += latch_wait_counts[task][mode].over_tenth;
             sum.over_turn += latch_wait_counts[task][mode].over_turn;
         }
-        printf("  u_buf_latch_wait: %u tasks, %s: %llu waits, %llu of 100 us or more, %llu of 1 ms or more, longest "
+        printf("  b_buf_latch_wait: %u tasks, %s: %llu waits, %llu of 100 us or more, %llu of 1 ms or more, longest "
                "%llu us\n",
                tasks, names[mode], (unsigned long long)sum.waits, (unsigned long long)sum.over_tenth,
                (unsigned long long)sum.over_turn, (unsigned long long)run.longest[mode] / 1000);
@@ -79,11 +86,15 @@ static void latch_wait_measure(uint32_t tasks, bool *met, int *failed)
 /* The longest wait is not checked: Windows can keep a woken waiter or a running holder off the CPU for
  * milliseconds, and its own SRW lock shows the same tail (03-buffer.md). Another process can load every core for a
  * while, so the run is repeated; a latch that breaks the percentiles breaks them in every run. */
-CN_TEST(u_buf_latch_wait)
+CN_TEST(b_buf_latch_wait)
 {
     // More tasks than hardware threads would measure CPU sharing, not the latch.
     uint32_t tasks = LATCH_WAIT_TASKS;
-    DWORD cpus = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+#ifdef _WIN32
+    uint32_t cpus = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+#else
+    uint32_t cpus = (uint32_t)sysconf(_SC_NPROCESSORS_ONLN);
+#endif
     if (cpus < tasks) tasks = cpus;
     bool met = false;
     for (uint32_t attempt = 0; attempt < LATCH_WAIT_RUNS && !met; attempt++) {

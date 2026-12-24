@@ -123,8 +123,7 @@ static cn_status fail(struct rx_build *b, const char *reason)
 {
     if (b->quiet) return CN_ERR_ARGUMENT;
     char text[160];
-    int len = snprintf(text, sizeof text, "%s at byte %llu", reason,
-                       (unsigned long long)(b->end ? b->cps.pos : b->at));
+    int len = snprintf(text, sizeof text, "%s at byte %llu", reason, (unsigned long long)(b->end ? b->cps.pos : b->at));
     cn_slice slice = {(const uint8_t *)text, (size_t)len};
     return exec_error(b->ctx, CN_ERR_ARGUMENT, EXEC_DETAIL_REGEX_SYNTAX, &slice, 1);
 }
@@ -429,8 +428,8 @@ static cn_status union_items(struct rx_build *b, const uint64_t *items, uint32_t
     return node_new(b, &uni, node);
 }
 
-static const char *const posix_names[] = {"Lower",  "Upper", "ASCII", "Alpha", "Digit",  "Alnum", "Punct",
-                                          "Graph",  "Print", "Blank", "Cntrl", "XDigit", "Space"};
+static const char *const posix_names[] = {"Lower", "Upper", "ASCII", "Alpha", "Digit",  "Alnum", "Punct",
+                                          "Graph", "Print", "Blank", "Cntrl", "XDigit", "Space"};
 
 static int posix_index(const uint8_t *name, uint32_t n)
 {
@@ -443,11 +442,12 @@ static cn_status posix_ranges(struct rx_build *b, int which, uint64_t *node)
 {
     static const struct rx_range lower[] = {{'a', 'z'}}, upper[] = {{'A', 'Z'}}, ascii[] = {{0, 0x7f}},
                                  alpha[] = {{'A', 'Z'}, {'a', 'z'}}, digit[] = {{'0', '9'}},
-                                 alnum[] = {{'0', '9'}, {'A', 'Z'}, {'a', 'z'}}, punct[] = {{0x21, 0x2f}, {0x3a, 0x40}, {0x5b, 0x60}, {0x7b, 0x7e}},
+                                 alnum[] = {{'0', '9'}, {'A', 'Z'}, {'a', 'z'}},
+                                 punct[] = {{0x21, 0x2f}, {0x3a, 0x40}, {0x5b, 0x60}, {0x7b, 0x7e}},
                                  graph[] = {{0x21, 0x7e}}, print[] = {{0x20, 0x7e}}, blank[] = {{9, 9}, {32, 32}},
                                  cntrl[] = {{0, 0x1f}, {0x7f, 0x7f}}, xdigit[] = {{'0', '9'}, {'A', 'F'}, {'a', 'f'}},
                                  space[] = {{9, 13}, {32, 32}};
-    static const struct rx_range *const sets[] = {lower, upper, ascii, alpha, digit, alnum, punct,
+    static const struct rx_range *const sets[] = {lower, upper, ascii, alpha, digit,  alnum, punct,
                                                   graph, print, blank, cntrl, xdigit, space};
     static const uint32_t counts[] = {1, 1, 1, 2, 1, 3, 4, 1, 1, 2, 2, 3, 2};
     return make_union(b, sets[which], counts[which], nullptr, 0, node);
@@ -490,8 +490,10 @@ static cn_status posix_unicode(struct rx_build *b, int which, uint64_t *node)
 
 static cn_status posix_node(struct rx_build *b, int which, bool neg, uint64_t *node)
 {
-    if (b->flags & P_UNICODE_CLASS) CN_TRY(posix_unicode(b, which, node));
-    else CN_TRY(posix_ranges(b, which, node));
+    if (b->flags & P_UNICODE_CLASS)
+        CN_TRY(posix_unicode(b, which, node));
+    else
+        CN_TRY(posix_ranges(b, which, node));
     return set_negated(b, *node, neg);
 }
 
@@ -542,7 +544,8 @@ static cn_status predefined(struct rx_build *b, uint32_t letter, uint64_t *node)
         }
     }
     if ((b->flags & P_UNICODE_CLASS) && (lower == 'd' || lower == 's' || lower == 'w')) {
-        if (lower == 'd') return make_prop(b, prop_value(PROP_CAT, category_mask((const uint8_t *)"Nd", 2)), upper, node);
+        if (lower == 'd')
+            return make_prop(b, prop_value(PROP_CAT, category_mask((const uint8_t *)"Nd", 2)), upper, node);
         if (lower == 's') return make_prop(b, prop_value(PROP_SPACE, 0), upper, node);
         uint64_t items[3];
         uint32_t mask = category_mask((const uint8_t *)"M", 1) | category_mask((const uint8_t *)"Nd", 2) |
@@ -1592,13 +1595,13 @@ static cn_status cls_ranges(struct rx_build *b, const struct rx_node *uni, uint6
 static cn_status cls_prop(struct rx_build *b, const struct rx_node *n)
 {
     uint32_t kind = (uint32_t)(n->val >> 32), value = (uint32_t)n->val;
-    uint8_t op = kind == PROP_CAT      ? RXC_CAT
-                 : kind == PROP_SCRIPT ? RXC_SCRIPT
-                 : kind == PROP_SPACE  ? RXC_SPACE
+    uint8_t op = kind == PROP_CAT          ? RXC_CAT
+                 : kind == PROP_SCRIPT     ? RXC_SCRIPT
+                 : kind == PROP_SPACE      ? RXC_SPACE
                  : kind == PROP_ALPHABETIC ? RXC_ALPHABETIC
-                 : kind == PROP_LOWER  ? RXC_LOWERCASE
-                 : kind == PROP_UPPER  ? RXC_UPPERCASE
-                                       : RXC_BLOCK;
+                 : kind == PROP_LOWER      ? RXC_LOWERCASE
+                 : kind == PROP_UPPER      ? RXC_UPPERCASE
+                                           : RXC_BLOCK;
     CN_TRY(cls_emit(b, op, value, 0));
     if (n->flags & NF_NEG) CN_TRY(cls_emit(b, RXC_NOT, 0, 0));
     return CN_OK;
@@ -1846,8 +1849,8 @@ static cn_status compile_tree(struct rx_build *b, uint64_t root)
                     CN_TRY(insn_get(b, f.cur, &check));
                     check.y = b->rx->n_code;
                     CN_TRY(insn_put(b, f.cur, &check));
+                    b->guard_depth--;
                 }
-                if (nullable) b->guard_depth--;
                 done = true;
             } else {
                 if (f.cur < n.max) {
@@ -1988,16 +1991,13 @@ static void build_close(struct rx_build *b)
     pc_array_close(&b->cls_comp);
 }
 
-cn_status exec_regex_compile(struct exec_ctx *ctx, uint8_t dialect, const struct fn_text *pattern,
-                             const struct fn_text *flags, struct exec_regex *rx)
-{
-    return exec_regex_compile_in(ctx, dialect, pattern, flags, rx, false);
-}
+_Atomic uint32_t exec_test_regexes; /* patterns compiled */
 
 cn_status exec_regex_compile_in(struct exec_ctx *ctx, uint8_t dialect, const struct fn_text *pattern,
                                 const struct fn_text *flags, struct exec_regex *rx, bool quiet)
 {
     struct rx_build b;
+    atomic_fetch_add(&exec_test_regexes, 1);
     memset(&b, 0, sizeof b);
     b.quiet = quiet;
     b.ctx = ctx;
@@ -2005,7 +2005,7 @@ cn_status exec_regex_compile_in(struct exec_ctx *ctx, uint8_t dialect, const str
     b.dialect = dialect;
     rx->ctx = ctx;
     rx->dialect = dialect;
-    rx_mem_open(&rx->mem, &ctx->run);
+    if (rx->mem.run == nullptr) rx_mem_open(&rx->mem, &ctx->run);
     rx_vec_open(&rx->code, &rx->mem, sizeof(struct rx_insn), 256);
     rx_vec_open(&rx->cls, &rx->mem, sizeof(struct rx_cls_op), 256);
     rx_vec_open(&rx->ranges, &rx->mem, sizeof(struct rx_range), 256);

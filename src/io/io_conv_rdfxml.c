@@ -1,7 +1,7 @@
-/* RDF/XML as N-Quads (RDF 1.1 XML Syntax, grammar of section 7). The XML events are read forward once. A stack of frames
- * holds each open element's subject, predicate and state; IRIs and held whitespace live in one temp pool that the frames
- * refer to by offset. A literal streams to the output as it arrives. A reified literal is also kept in a second temp
- * stream, so that its reified statement can repeat it. */
+/* RDF/XML as N-Quads (RDF 1.1 XML Syntax, grammar of section 7). The XML events are read forward once. A stack of
+ * frames holds each open element's subject, predicate and state; IRIs and held whitespace live in one temp pool, to
+ * which the frames refer by offset. A literal streams to the output as it arrives. A reified literal is also kept in a
+ * second temp stream, so that its reified statement can repeat it. */
 #include <string.h>
 
 #include "io_xml.h"
@@ -15,14 +15,44 @@ enum : uint8_t { ST_UNDECIDED = 1, ST_LITERAL, ST_XML, ST_RESOURCE, ST_EMPTY, ST
 enum : uint8_t { PT_NONE, PT_RESOURCE, PT_COLLECTION, PT_LITERAL };
 enum : uint8_t { TM_IRI = 1, TM_BLANK };
 enum : uint8_t {
-    AT_IGNORE, AT_LANG, AT_BASE, AT_ID, AT_ABOUT, AT_NODEID, AT_TYPE, AT_RESOURCE, AT_DATATYPE, AT_PARSETYPE, AT_PROP
+    AT_IGNORE,
+    AT_LANG,
+    AT_BASE,
+    AT_ID,
+    AT_ABOUT,
+    AT_NODEID,
+    AT_TYPE,
+    AT_RESOURCE,
+    AT_DATATYPE,
+    AT_PARSETYPE,
+    AT_PROP
 };
 enum : uint8_t {
-    RN_OTHER, RN_RDF, RN_ID, RN_ABOUT, RN_NODEID, RN_RESOURCE, RN_DATATYPE, RN_PARSETYPE, RN_TYPE, RN_DESCRIPTION,
-    RN_LI, RN_OLD
+    RN_OTHER,
+    RN_RDF,
+    RN_ID,
+    RN_ABOUT,
+    RN_NODEID,
+    RN_RESOURCE,
+    RN_DATATYPE,
+    RN_PARSETYPE,
+    RN_TYPE,
+    RN_DESCRIPTION,
+    RN_LI,
+    RN_OLD
 };
 enum : uint8_t {
-    K_TYPE, K_STATEMENT, K_SUBJECT, K_PREDICATE, K_OBJECT, K_FIRST, K_REST, K_NIL, K_XMLLIT, K_LI, K_COUNT
+    K_TYPE,
+    K_STATEMENT,
+    K_SUBJECT,
+    K_PREDICATE,
+    K_OBJECT,
+    K_FIRST,
+    K_REST,
+    K_NIL,
+    K_XMLLIT,
+    K_LI,
+    K_COUNT
 };
 enum : uint8_t { SK_OUT = 1, SK_LIT = 2, SK_POOL = 4 };
 enum : uint8_t { ESC_NONE, ESC_LIT, ESC_TEXT, ESC_ATTR };
@@ -44,9 +74,10 @@ struct rx_scope {
     bool has_base, has_lang;
 };
 
-/* An open element. FR_NODE: subj is the node, li its rdf:li counter. FR_PROP: subj and pred make the triple, obj is its
- * object once known (or the first cell of a collection), tail the last cell of a collection. li counts the children of
- * a parseType Resource property and the cells of a collection. held is the pool offset of undecided whitespace. */
+/* An open element. FR_NODE: subj is the node, and li is its rdf:li counter. FR_PROP: subj and pred make the triple, obj
+ * is its object once known (or the first cell of a collection), and tail is the last cell of a collection. li counts
+ * the children of a parseType Resource property and the cells of a collection. held is the pool offset of undecided
+ * whitespace. */
 struct rx_frame {
     struct rx_scope sc;
     struct rx_term subj, obj, tail;
@@ -56,7 +87,7 @@ struct rx_frame {
     bool has_dt, has_reif;
 };
 
-/* A default namespace of the literal's output, declared by an element of it. */
+/* A default namespace in the literal's output, declared by one of its elements. */
 struct rx_xel {
     struct rx_ref def;
     bool has_def;
@@ -66,7 +97,7 @@ struct rx_entry {
     uint64_t off, len, value, hash;
 };
 
-/* A set of pool strings: open addressing over slots that hold entry index + 1. */
+/* A set of pool strings, with open addressing over slots that hold entry index + 1. */
 struct rx_set {
     struct pc_array slots, entries;
     uint64_t n, cap;
@@ -74,7 +105,6 @@ struct rx_set {
 
 struct rx_state {
     struct run_ctx *ctx;
-    const struct io_options *opt;
     struct tmp_stream *out;
     struct io_conv_error *err;
     struct io_xml xml;
@@ -107,7 +137,7 @@ static cn_status rx_fail(struct rx_state *st, uint64_t off, const char *reason)
 
 static cn_status lit_put(struct rx_state *st, const uint8_t *b, uint64_t n);
 
-/* ---- the output, a buffer over the caller's stream ---- */
+/* ---- the output, which is a buffer over the caller's stream ---- */
 
 static cn_status out_flush(struct rx_state *st)
 {
@@ -178,19 +208,6 @@ static uint8_t keep_sinks(bool keep)
 
 /* ---- the temp bytes: the pool of strings, and the literals kept for reification ---- */
 
-static cn_status stream_get(struct tmp_stream *s, uint64_t off, uint8_t *dst, uint32_t n)
-{
-    while (n > 0) {
-        uint32_t got = 0;
-        CN_TRY(tmp_stream_read_at(s, off, dst, n, &got));
-        if (got == 0) return CN_ERR_CORRUPT_TEMP;
-        off += got;
-        dst += got;
-        n -= got;
-    }
-    return CN_OK;
-}
-
 static cn_status pool_put(struct rx_state *st, const uint8_t *b, uint64_t n)
 {
     if (n > 0) CN_TRY(tmp_stream_append(&st->pool, (cn_slice){b, n}));
@@ -205,12 +222,12 @@ static cn_status lit_put(struct rx_state *st, const uint8_t *b, uint64_t n)
     return CN_OK;
 }
 
-/* n bytes of a temp stream from off, written to the sinks. */
+/* Writes the len bytes of a temp stream from off to the sinks. */
 static cn_status copy_out(struct rx_state *st, struct tmp_stream *s, uint64_t off, uint64_t len, uint8_t sinks)
 {
     for (uint64_t done = 0; done < len;) {
         const uint32_t n = len - done < RX_BUF ? (uint32_t)(len - done) : RX_BUF;
-        CN_TRY(stream_get(s, off + done, st->pbuf, n));
+        CN_TRY(tmp_stream_read_exact(s, off + done, st->pbuf, n));
         CN_TRY(sink_bytes(st, sinks, st->pbuf, n));
         if (sinks & SK_POOL) CN_TRY(pool_put(st, st->pbuf, n));
         done += n;
@@ -273,7 +290,7 @@ static cn_status span_is_ref(struct rx_state *st, struct io_xml_span s, struct r
     struct io_nt_line *line = io_xml_text(&st->xml);
     for (uint64_t done = 0; done < r.len;) {
         const uint32_t n = r.len - done < RX_BUF ? (uint32_t)(r.len - done) : RX_BUF;
-        CN_TRY(stream_get(&st->pool, r.off + done, st->kbuf, n));
+        CN_TRY(tmp_stream_read_exact(&st->pool, r.off + done, st->kbuf, n));
         for (uint32_t i = 0; i < n; i++)
             if (io_nt_at(line, s.pos + done + i) != st->kbuf[i]) return CN_OK;
         done += n;
@@ -311,13 +328,12 @@ static int attr_cmp(struct rx_state *st, const struct io_xml_attr *a, const stru
     return c != 0 ? c : span_cmp(st, a->local, b->local);
 }
 
-/* ---- escaping: the literal of N-Triples, and the XML canonical form inside an XML literal ---- */
+/* ---- escaping: the literals of N-Triples, and the canonical XML form inside an XML literal ---- */
 
 static const char *esc_for(uint8_t mode, uint8_t b)
 {
     switch (mode) {
-    case ESC_LIT:
-        return b == '"' ? "\\\"" : b == '\\' ? "\\\\" : b == '\n' ? "\\n" : b == '\r' ? "\\r" : nullptr;
+    case ESC_LIT: return b == '"' ? "\\\"" : b == '\\' ? "\\\\" : b == '\n' ? "\\n" : b == '\r' ? "\\r" : nullptr;
     case ESC_TEXT:
         return b == '&'    ? "&amp;"
                : b == '<'  ? "&lt;"
@@ -412,7 +428,8 @@ static cn_status iri_put(struct rx_state *st, const uint8_t *b, uint32_t n)
     for (uint32_t i = 0; i < n; i++) {
         if (!iri_bad(b[i])) continue;
         CN_TRY(out_bytes(st, b + run, i - run));
-        const uint8_t esc[6] = {'\\', 'u', '0', '0', hex_digit((uint32_t)(b[i] >> 4)), hex_digit((uint32_t)(b[i] & 15))};
+        const uint8_t esc[6] = {
+            '\\', 'u', '0', '0', hex_digit((uint32_t)(b[i] >> 4)), hex_digit((uint32_t)(b[i] & 15))};
         CN_TRY(out_bytes(st, esc, 6));
         run = i + 1;
     }
@@ -424,7 +441,7 @@ static cn_status put_iri(struct rx_state *st, struct rx_ref r)
     CN_TRY(out_ch(st, '<'));
     for (uint64_t done = 0; done < r.len;) {
         const uint32_t n = r.len - done < RX_BUF ? (uint32_t)(r.len - done) : RX_BUF;
-        CN_TRY(stream_get(&st->pool, r.off + done, st->pbuf, n));
+        CN_TRY(tmp_stream_read_exact(&st->pool, r.off + done, st->pbuf, n));
         CN_TRY(iri_put(st, st->pbuf, n));
         done += n;
     }
@@ -450,7 +467,7 @@ static cn_status put_triple(struct rx_state *st, struct rx_term s, struct rx_ref
     return out_str(st, " .\n");
 }
 
-/* The ^^datatype or @language after a literal's closing quote. */
+/* The ^^datatype or @language following the closing quote of a literal. */
 static cn_status put_suffix(struct rx_state *st, bool has_dt, struct rx_ref dt, const struct rx_scope *sc)
 {
     if (has_dt) {
@@ -484,7 +501,7 @@ static cn_status is_absolute(struct rx_state *st, struct rx_ref r, bool *abs)
     *abs = false;
     for (uint64_t i = 0; i < r.len;) {
         const uint32_t n = r.len - i < RX_BUF ? (uint32_t)(r.len - i) : RX_BUF;
-        CN_TRY(stream_get(&st->pool, r.off + i, st->kbuf, n));
+        CN_TRY(tmp_stream_read_exact(&st->pool, r.off + i, st->kbuf, n));
         for (uint32_t j = 0; j < n; j++) {
             const uint8_t c = st->kbuf[j];
             const bool first = i + j == 0;
@@ -520,10 +537,11 @@ static cn_status src_read_at(const struct base_src *src, uint64_t off, uint8_t *
 {
     const struct rx_src *c = src->ctx;
     *n = src->len - off < cap ? (uint32_t)(src->len - off) : cap;
-    return stream_get(&c->st->pool, c->r.off + off, dst, *n);
+    return tmp_stream_read_exact(&c->st->pool, c->r.off + off, dst, *n);
 }
 
-/* RFC 3986 5.2 resolution of in against base (empty when there is none), materialised at the end of the pool. */
+/* Resolves in against base (empty when there is none) as in RFC 3986 5.2; the result is materialised at the end of the
+ * pool. */
 static cn_status resolve_raw(struct rx_state *st, struct rx_ref in, struct rx_ref base, struct rx_ref *out)
 {
     struct rx_src ref_src = {st, in}, base_src = {st, base};
@@ -559,7 +577,7 @@ static cn_status resolve_iri(struct rx_state *st, uint64_t off, struct rx_ref in
     return abs ? CN_OK : rx_fail(st, off, "a relative IRI and no base IRI");
 }
 
-/* A URI reference in an attribute, resolved against the element's base. */
+/* A URI reference within an attribute, resolved relative to the element's base. */
 static cn_status iri_value(struct rx_state *st, uint64_t off, struct io_xml_span v, const struct rx_scope *sc,
                            struct rx_ref *out)
 {
@@ -568,7 +586,7 @@ static cn_status iri_value(struct rx_state *st, uint64_t off, struct io_xml_span
     return resolve_iri(st, off, r, sc, out);
 }
 
-/* An element or attribute name: namespace then local name, which are absolute as they are. */
+/* The IRI of an element or attribute name: the namespace, then the local name, which together are already absolute. */
 static cn_status name_iri(struct rx_state *st, uint64_t off, struct io_xml_span ns, struct io_xml_span local,
                           struct rx_ref *out)
 {
@@ -591,22 +609,6 @@ static cn_status li_iri(struct rx_state *st, uint64_t number, struct rx_ref *out
     CN_TRY(pool_put(st, digits, n));
     out->len = st->pool_len - out->off;
     return CN_OK;
-}
-
-/* XML 1.0 NameStartChar, the ranges of the fifth edition. */
-static bool name_start(uint32_t c)
-{
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (c >= 0xC0 && c <= 0xD6) ||
-           (c >= 0xD8 && c <= 0xF6) || (c >= 0xF8 && c <= 0x2FF) || (c >= 0x370 && c <= 0x37D) ||
-           (c >= 0x37F && c <= 0x1FFF) || (c >= 0x200C && c <= 0x200D) || (c >= 0x2070 && c <= 0x218F) ||
-           (c >= 0x2C00 && c <= 0x2FEF) || (c >= 0x3001 && c <= 0xD7FF) || (c >= 0xF900 && c <= 0xFDCF) ||
-           (c >= 0xFDF0 && c <= 0xFFFD) || (c >= 0x10000 && c <= 0xEFFFF);
-}
-
-static bool name_char(uint32_t c)
-{
-    return name_start(c) || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == 0xB7 || (c >= 0x300 && c <= 0x36F) ||
-           (c >= 0x203F && c <= 0x2040);
 }
 
 /* The code point at offset at of the span, and its length in bytes; false when the bytes are not UTF-8. */
@@ -638,7 +640,7 @@ static bool span_code_point(struct io_nt_line *line, struct io_xml_span s, uint6
     return true;
 }
 
-/* An XML NCName: a name without a colon. */
+/* An XML NCName (name without a colon). */
 static bool is_ncname(struct rx_state *st, struct io_xml_span s)
 {
     if (s.len == 0) return false;
@@ -646,7 +648,7 @@ static bool is_ncname(struct rx_state *st, struct io_xml_span s)
     for (uint64_t at = 0; at < s.len;) {
         uint32_t c = 0, n = 0;
         if (!span_code_point(line, s, at, &c, &n)) return false;
-        if (c == ':' || (at == 0 ? !name_start(c) : !name_char(c))) return false;
+        if (c == ':' || (at == 0 ? !io_pn_u(c) : !io_pn_chars(c) && c != '.')) return false;
         at += n;
     }
     return true;
@@ -659,7 +661,7 @@ static cn_status key_hash(struct rx_state *st, struct rx_ref key, uint64_t *h)
     uint64_t v = 1469598103934665603ull;
     for (uint64_t done = 0; done < key.len;) {
         const uint32_t n = key.len - done < RX_BUF ? (uint32_t)(key.len - done) : RX_BUF;
-        CN_TRY(stream_get(&st->pool, key.off + done, st->kbuf, n));
+        CN_TRY(tmp_stream_read_exact(&st->pool, key.off + done, st->kbuf, n));
         for (uint32_t i = 0; i < n; i++) {
             v ^= st->kbuf[i];
             v *= 1099511628211ull;
@@ -675,8 +677,8 @@ static cn_status ref_equal(struct rx_state *st, struct rx_ref a, struct rx_ref b
     *same = true;
     for (uint64_t done = 0; done < a.len;) {
         const uint32_t n = a.len - done < RX_BUF ? (uint32_t)(a.len - done) : RX_BUF;
-        CN_TRY(stream_get(&st->pool, a.off + done, st->kbuf, n));
-        CN_TRY(stream_get(&st->pool, b.off + done, st->pbuf, n));
+        CN_TRY(tmp_stream_read_exact(&st->pool, a.off + done, st->kbuf, n));
+        CN_TRY(tmp_stream_read_exact(&st->pool, b.off + done, st->pbuf, n));
         if (memcmp(st->kbuf, st->pbuf, n) != 0) {
             *same = false;
             return CN_OK;
@@ -708,7 +710,7 @@ static cn_status set_grow(struct rx_state *st, struct rx_set *s)
     return CN_OK;
 }
 
-/* The value of key's entry, or candidate for a key not in the set yet (then fresh). */
+/* The value of key's entry, or candidate when key is not in the set yet (fresh is then set). */
 static cn_status set_add(struct rx_state *st, struct rx_set *s, struct rx_ref key, uint64_t candidate, uint64_t *value,
                          bool *fresh)
 {
@@ -743,7 +745,7 @@ static cn_status set_add(struct rx_state *st, struct rx_set *s, struct rx_ref ke
     return CN_OK;
 }
 
-/* rdf:ID: the statement or node IRI base#ID, each ID once under a base. */
+/* rdf:ID: the statement or node IRI base#ID; each ID may appear only once under a base. */
 static cn_status id_iri(struct rx_state *st, uint64_t off, struct io_xml_span v, const struct rx_scope *sc,
                         struct rx_ref *out)
 {
@@ -807,7 +809,7 @@ static cn_status frame_drop(struct rx_state *st)
     return CN_OK;
 }
 
-/* The subject of the property elements a frame holds. */
+/* The subject of the property elements that a frame holds. */
 static struct rx_term children_subject(const struct rx_frame *f)
 {
     return f->kind == FR_NODE ? f->subj : f->obj;
@@ -815,7 +817,7 @@ static struct rx_term children_subject(const struct rx_frame *f)
 
 /* ---- literals and reified statements ---- */
 
-/* The opening of a property's literal, from undecided whitespace or from the start of an XML literal. */
+/* Opens a property's literal, from undecided whitespace or from the start of an XML literal. */
 static cn_status literal_open(struct rx_state *st, struct rx_frame *f)
 {
     const uint8_t sinks = keep_sinks(f->has_reif);
@@ -838,7 +840,7 @@ static cn_status literal_close(struct rx_state *st, struct rx_frame *f)
     return out_str(st, " .\n");
 }
 
-/* The four statements of a reified triple, its object written from the kept literal when it is one. */
+/* Writes the four statements of a reified triple; when its object is a literal, it is written from the kept copy. */
 static cn_status reify(struct rx_state *st, const struct rx_frame *f)
 {
     const struct rx_term s = iri_term(f->reif);
@@ -856,7 +858,7 @@ static cn_status reify(struct rx_state *st, const struct rx_frame *f)
     return out_str(st, " .\n");
 }
 
-/* A property element's end: its literal closed, its collection closed, then its reification. */
+/* The end of a property element: its literal is closed, then its collection, then its reification is written. */
 static cn_status property_finish(struct rx_state *st, struct rx_frame *f)
 {
     switch (f->state) {
@@ -888,9 +890,18 @@ static uint8_t rdf_name(struct rx_state *st, struct io_xml_span ns, struct io_xm
         const char *name;
         uint8_t rn;
     } names[] = {
-        {"RDF", RN_RDF},           {"ID", RN_ID},         {"about", RN_ABOUT},          {"nodeID", RN_NODEID},
-        {"resource", RN_RESOURCE}, {"datatype", RN_DATATYPE}, {"parseType", RN_PARSETYPE}, {"type", RN_TYPE},
-        {"Description", RN_DESCRIPTION}, {"li", RN_LI}, {"bagID", RN_OLD}, {"aboutEach", RN_OLD},
+        {"RDF", RN_RDF},
+        {"ID", RN_ID},
+        {"about", RN_ABOUT},
+        {"nodeID", RN_NODEID},
+        {"resource", RN_RESOURCE},
+        {"datatype", RN_DATATYPE},
+        {"parseType", RN_PARSETYPE},
+        {"type", RN_TYPE},
+        {"Description", RN_DESCRIPTION},
+        {"li", RN_LI},
+        {"bagID", RN_OLD},
+        {"aboutEach", RN_OLD},
         {"aboutEachPrefix", RN_OLD},
     };
     for (uint32_t i = 0; i < sizeof names / sizeof names[0]; i++)
@@ -910,12 +921,12 @@ static bool forbidden_prop(uint8_t rn)
            rn == RN_PARSETYPE || rn == RN_DESCRIPTION || rn == RN_OLD;
 }
 
-/* What an attribute means on a node element (node true) or a property element. */
+/* What an attribute means on a node element (node true) or on a property element. */
 static cn_status attr_class(struct rx_state *st, const struct io_xml_event *ev, const struct io_xml_attr *a, bool node,
                             uint8_t *cls)
 {
     if (a->ns.len == 0) {
-        /* Names starting with xml are reserved and ignored; any other unqualified attribute is an error. */
+        /* Names beginning with xml are reserved and ignored; all other unqualified attributes are errors. */
         struct io_nt_line *line = io_xml_text(&st->xml);
         const bool reserved = a->local.len >= 3 && (io_nt_at(line, a->local.pos) | 0x20) == 'x' &&
                               (io_nt_at(line, a->local.pos + 1) | 0x20) == 'm' &&
@@ -948,7 +959,7 @@ static cn_status attr_class(struct rx_state *st, const struct io_xml_event *ev, 
         if (node) return rx_fail(st, ev->offset, "an rdf: property attribute on a node element");
         *cls = rn == RN_RESOURCE ? AT_RESOURCE : rn == RN_DATATYPE ? AT_DATATYPE : AT_PARSETYPE;
         return CN_OK;
-    case RN_TYPE: *cls = node ? AT_TYPE : AT_PROP; return CN_OK;
+    case RN_TYPE: *cls = AT_TYPE; return CN_OK;
     default: *cls = AT_PROP; return CN_OK;
     }
 }
@@ -977,7 +988,7 @@ static cn_status base_set(struct rx_state *st, const struct io_xml_event *ev, st
     return CN_OK;
 }
 
-/* xml:lang and xml:base of an element, applied to its scope. */
+/* Applies the xml:lang and xml:base of an element to its scope. */
 static cn_status scope_attrs(struct rx_state *st, const struct io_xml_event *ev, struct rx_scope *sc, bool node)
 {
     for (uint32_t i = 0; i < ev->n_attrs; i++) {
@@ -998,19 +1009,23 @@ static uint8_t parse_kind(struct rx_state *st, struct io_xml_span v)
     return PT_LITERAL;
 }
 
-/* The property attributes of one element, written as literals about subj. */
+/* The property attributes of an element about its subject: literals, except rdf:type, which names a class. */
 static cn_status props_on(struct rx_state *st, const struct io_xml_event *ev, struct rx_term subj,
-                          const struct rx_scope *sc)
+                          const struct rx_scope *sc, bool node)
 {
     for (uint32_t i = 0; i < ev->n_attrs; i++) {
         struct io_xml_attr a;
         CN_TRY(io_xml_attr(&st->xml, i, &a));
         uint8_t cls = AT_IGNORE;
-        CN_TRY(attr_class(st, ev, &a, false, &cls));
-        if (cls != AT_PROP) continue;
-        struct rx_ref p;
-        CN_TRY(name_iri(st, ev->offset, a.ns, a.local, &p));
-        CN_TRY(put_attr_literal(st, subj, p, a.value, sc));
+        CN_TRY(attr_class(st, ev, &a, node, &cls));
+        struct rx_ref r;
+        if (cls == AT_PROP) {
+            CN_TRY(name_iri(st, ev->offset, a.ns, a.local, &r));
+            CN_TRY(put_attr_literal(st, subj, r, a.value, sc));
+        } else if (cls == AT_TYPE) {
+            CN_TRY(iri_value(st, ev->offset, a.value, sc, &r));
+            CN_TRY(put_triple(st, subj, st->k[K_TYPE], iri_term(r)));
+        }
     }
     return CN_OK;
 }
@@ -1092,21 +1107,7 @@ static cn_status node_element(struct rx_state *st, const struct io_xml_event *ev
         CN_TRY(name_iri(st, ev->offset, ev->ns, ev->local, &type));
         CN_TRY(put_triple(st, subj, st->k[K_TYPE], iri_term(type)));
     }
-    for (uint32_t i = 0; i < ev->n_attrs; i++) {
-        struct io_xml_attr a;
-        CN_TRY(io_xml_attr(&st->xml, i, &a));
-        uint8_t cls = AT_IGNORE;
-        CN_TRY(attr_class(st, ev, &a, true, &cls));
-        if (cls == AT_PROP) {
-            struct rx_ref p;
-            CN_TRY(name_iri(st, ev->offset, a.ns, a.local, &p));
-            CN_TRY(put_attr_literal(st, subj, p, a.value, &sc));
-        } else if (cls == AT_TYPE) {
-            struct rx_ref v;
-            CN_TRY(iri_value(st, ev->offset, a.value, &sc, &v));
-            CN_TRY(put_triple(st, subj, st->k[K_TYPE], iri_term(v)));
-        }
-    }
+    CN_TRY(props_on(st, ev, subj, &sc, true));
 
     struct rx_frame f = {0};
     f.kind = FR_NODE;
@@ -1144,17 +1145,31 @@ static cn_status property_element(struct rx_state *st, const struct io_xml_event
         uint8_t cls = AT_IGNORE;
         CN_TRY(attr_class(st, ev, &a, false, &cls));
         switch (cls) {
-        case AT_ID: has_id = true; id_v = a.value; break;
-        case AT_RESOURCE: has_res = true; res_v = a.value; break;
-        case AT_NODEID: has_node = true; node_v = a.value; break;
-        case AT_DATATYPE: has_dt = true; dt_v = a.value; break;
+        case AT_ID:
+            has_id = true;
+            id_v = a.value;
+            break;
+        case AT_RESOURCE:
+            has_res = true;
+            res_v = a.value;
+            break;
+        case AT_NODEID:
+            has_node = true;
+            node_v = a.value;
+            break;
+        case AT_DATATYPE:
+            has_dt = true;
+            dt_v = a.value;
+            break;
         case AT_PARSETYPE: parse = parse_kind(st, a.value); break;
-        case AT_PROP: n_props++; break;
+        case AT_PROP:
+        case AT_TYPE: n_props++; break;
         default: break;
         }
     }
     if (parse != PT_NONE) {
-        if (has_res || has_node || has_dt) return rx_fail(st, ev->offset, "rdf:parseType with rdf:resource, rdf:nodeID or rdf:datatype");
+        if (has_res || has_node || has_dt)
+            return rx_fail(st, ev->offset, "rdf:parseType with rdf:resource, rdf:nodeID or rdf:datatype");
         if (n_props > 0) return rx_fail(st, ev->offset, "a property attribute with rdf:parseType");
     } else if ((has_res || has_node) && has_dt) {
         return rx_fail(st, ev->offset, "rdf:datatype with rdf:resource or rdf:nodeID");
@@ -1195,13 +1210,13 @@ static cn_status property_element(struct rx_state *st, const struct io_xml_event
         f.state = ST_EMPTY;
         f.obj = obj;
         CN_TRY(put_triple(st, psubj, f.pred, obj));
-        if (n_props > 0) CN_TRY(props_on(st, ev, obj, &f.sc));
+        CN_TRY(props_on(st, ev, obj, &f.sc, false));
     } else if (n_props > 0) {
         const struct rx_term b = fresh_blank(st);
         f.state = ST_EMPTY;
         f.obj = b;
         CN_TRY(put_triple(st, psubj, f.pred, b));
-        CN_TRY(props_on(st, ev, b, &f.sc));
+        CN_TRY(props_on(st, ev, b, &f.sc, false));
     } else {
         f.state = ST_UNDECIDED;
         f.held = st->pool_len;
@@ -1311,7 +1326,8 @@ static cn_status start_element(struct rx_state *st, const struct io_xml_event *e
     case ST_UNDECIDED:
     case ST_COLL: return node_element(st, ev, &top);
     case ST_LITERAL: return rx_fail(st, ev->offset, "an element inside a property with literal text");
-    case ST_EMPTY: return rx_fail(st, ev->offset, "an element inside a property with rdf:resource or property attributes");
+    case ST_EMPTY:
+        return rx_fail(st, ev->offset, "an element inside a property with rdf:resource or property attributes");
     default: return rx_fail(st, ev->offset, "a second node element inside a property");
     }
 }
@@ -1342,7 +1358,8 @@ static cn_status text_event(struct rx_state *st, const struct io_xml_event *ev)
         CN_TRY(frame_replace(st, &top));
         return esc_span(st, sinks, ESC_LIT, ev->text);
     default:
-        return span_ws(st, ev->text) ? CN_OK : rx_fail(st, ev->offset, "text in a property element with no literal value");
+        return span_ws(st, ev->text) ? CN_OK
+                                     : rx_fail(st, ev->offset, "text in a property element with no literal value");
     }
 }
 
@@ -1378,8 +1395,8 @@ static cn_status rx_open(struct rx_state *st, const struct io_options *options, 
     CN_TRY(set_open(st, &st->ids));
     CN_TRY(set_open(st, &st->nodes));
     static const char *const names[K_COUNT] = {
-        RDF_NS "type",      RDF_NS "Statement", RDF_NS "subject", RDF_NS "predicate", RDF_NS "object",
-        RDF_NS "first",     RDF_NS "rest",      RDF_NS "nil",     RDF_NS "XMLLiteral", RDF_NS "_",
+        RDF_NS "type",  RDF_NS "Statement", RDF_NS "subject", RDF_NS "predicate",  RDF_NS "object",
+        RDF_NS "first", RDF_NS "rest",      RDF_NS "nil",     RDF_NS "XMLLiteral", RDF_NS "_",
     };
     for (uint32_t i = 0; i < K_COUNT; i++) CN_TRY(pool_const(st, names[i], &st->k[i]));
     if (options != nullptr && options->base_iri.len > 0) {
@@ -1416,7 +1433,6 @@ cn_status io_conv_rdfxml(struct run_ctx *ctx, const struct io_options *options, 
     struct rx_state *st = slab.ptr;
     memset(st, 0, sizeof *st);
     st->ctx = ctx;
-    st->opt = options;
     st->out = out;
     st->err = err;
     cn_status status = rx_open(st, options, in);

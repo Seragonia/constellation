@@ -6,8 +6,9 @@ Each graph is written to tests/unit/io/data/graphml_nx_<name>.graphml with two e
 <name>.nodes.rows (the rows the reader gives with graphml_edges false) and <name>.edges.rows (with graphml_edges true).
 The rows take their values from the graph, not from the file. A row is its cells joined by commas: the id, source or
 target as text, an int as decimal, a float as %.17g, a boolean as t or f, a string as itself, an absent value as -.
-The columns are the keys declared for the object's kind, in declaration order. A node row starts with its id; an edge row
-starts with its id, source, target, directed, sourceport and targetport, the last four absent for networkx output.
+The columns are the keys declared for the object's kind, in declaration order. A node row starts with its id;
+an edge row starts with its id, source, target, directed, sourceport and targetport, the last four
+absent for networkx output.
 """
 
 import os
@@ -21,7 +22,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data")
 NODES = 200
 EDGES = 500
-LABELS = ["alpha", "beta \"quoted\"", "café", "a&b", "x<y", "plain"]
+LABELS = ["alpha", 'beta "quoted"', "café", "a&b", "x<y", "plain"]
 
 
 def node_attrs(rng, i):

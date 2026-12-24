@@ -1,8 +1,9 @@
-/* JSON Lines and JSON: each row an object keyed by the column names, a line of its own, or an element of one array.
- * Values take the forms the JSON Lines reader reads back: null, booleans, integers, floats with a point or an
- * exponent, strings, arrays for lists and objects for maps; a temporal column is its ISO text, which reads back when
+/* JSON Lines and JSON: each row is an object keyed by the column names, on a line of its own or as an element of one
+ * array. Values take the forms that the JSON Lines reader reads back: null, booleans, integers, floats with a point or
+ * an exponent, strings, arrays for lists and objects for maps. A temporal column is its ISO text, which reads back when
  * the column is declared, as in CSV. Lists and maps nest to any depth without the C stack: an inline one is walked
- * through its encoding with a frame per level, a large one through two val_items slots and, deeper, their marks. */
+ * through its encoding with a frame per level, and a large one through two val_items slots and, for deeper levels,
+ * their marks. */
 #include <math.h>
 #include <stddef.h>
 #include <string.h>
@@ -61,7 +62,8 @@ static bool is_temporal(uint8_t tag)
            tag == FMT_TAG_DATETIME || tag == FMT_TAG_DURATION;
 }
 
-/* A value that is not a container. A temporal reads back only as a declared column, so not inside a list or map. */
+/* A value that is not a container. A temporal reads back only as a declared column, so it is refused inside a list or
+ * map. */
 static cn_status json_scalar(struct io_write_state *w, const val_ref *v, bool nested)
 {
     struct plain_sink sink = {.base.write = plain_write, .w = w};
@@ -72,8 +74,7 @@ static cn_status json_scalar(struct io_write_state *w, const val_ref *v, bool ne
     case FMT_TAG_FALSE: return put_cstr(w, "false");
     case FMT_TAG_INTEGER: return val_text(v, VAL_TEXT_PLAIN, &sink.base);
     case FMT_TAG_FLOAT:
-        if (!isfinite(v->u.f))
-            return io_write_lossy(w, "holds NaN or an infinity, which JSON cannot hold");
+        if (!isfinite(v->u.f)) return io_write_lossy(w, "holds NaN or an infinity, which JSON cannot hold");
         return val_float_text(v->u.f, &sink.base);
     case FMT_TAG_STRING: return io_write_json_string(w, v);
     default: break;
@@ -96,7 +97,7 @@ static cn_status item_open(struct io_write_state *w, bool map, bool *first)
     return io_write_put(w, (const uint8_t *)(map ? "{" : "["), 1);
 }
 
-/* Before an item: the comma, and in a map the key and its colon. */
+/* Before an item: writes the comma and, in a map, the key and its colon. */
 static cn_status item_sep(struct io_write_state *w, bool *first)
 {
     if (*first) {
@@ -106,7 +107,7 @@ static cn_status item_sep(struct io_write_state *w, bool *first)
     return io_write_put(w, (const uint8_t *)",", 1);
 }
 
-/* An inline list or map, its bytes stable while it is written. */
+/* Writes an inline list or map, whose bytes stay stable while it is written. */
 static cn_status json_inline(struct io_write_state *w, const val_ref *top)
 {
     struct json_frame *frames = w->json->frames;
@@ -120,7 +121,8 @@ static cn_status json_inline(struct io_write_state *w, const val_ref *top)
                 count > FMT_INLINE_VALUE_MAX)
                 return CN_ERR_INTERNAL;
             struct json_frame *f = &frames[depth++];
-            *f = (struct json_frame){.p = body.p, .end = body.end, .left = (uint32_t)count, .map = v.tag == FMT_TAG_MAP};
+            *f =
+                (struct json_frame){.p = body.p, .end = body.end, .left = (uint32_t)count, .map = v.tag == FMT_TAG_MAP};
             if (f->map) f->left *= 2;
             CN_TRY(item_open(w, f->map, &f->first));
         } else if (v.tag == FMT_TAG_SET) {
@@ -140,8 +142,7 @@ static cn_status json_inline(struct io_write_state *w, const val_ref *top)
             const bool key = f->map && f->left % 2 == 0;
             base_cursor cur = {f->p, f->end};
             uint64_t key_len = 0;
-            if (key ? !base_rd_leb128(&cur, &key_len) || key_len > base_cursor_remaining(&cur)
-                    : !val_decode(&cur, &v))
+            if (key ? !base_rd_leb128(&cur, &key_len) || key_len > base_cursor_remaining(&cur) : !val_decode(&cur, &v))
                 return CN_ERR_INTERNAL;
             f->left--;
             if (!key) {
@@ -158,7 +159,7 @@ static cn_status json_inline(struct io_write_state *w, const val_ref *top)
     }
 }
 
-/* A large list's or map's key or item longer than an inline value: a string, read in pieces. */
+/* A key or item of a large list or map that is longer than an inline value: a string, read in pieces. */
 static cn_status long_string(struct io_write_state *w, const struct val_items *items, bool key, const val_ref *v)
 {
     CN_TRY(io_write_put(w, (const uint8_t *)"\"", 1));
@@ -247,10 +248,10 @@ static cn_status json_value(struct io_write_state *w, const val_ref *v)
 
 uint32_t io_write_json_tags(void)
 {
-    static const uint8_t tags[] = {FMT_TAG_TRUE,     FMT_TAG_FALSE, FMT_TAG_INTEGER,        FMT_TAG_FLOAT,
-                                   FMT_TAG_STRING,   FMT_TAG_LIST,  FMT_TAG_MAP,            FMT_TAG_DATE,
-                                   FMT_TAG_LOCAL_TIME, FMT_TAG_TIME, FMT_TAG_LOCAL_DATETIME, FMT_TAG_DATETIME,
-                                   FMT_TAG_DURATION, FMT_TAG_UNBOUND};
+    static const uint8_t tags[] = {
+        FMT_TAG_TRUE,           FMT_TAG_FALSE,    FMT_TAG_INTEGER,  FMT_TAG_FLOAT,      FMT_TAG_STRING,
+        FMT_TAG_LIST,           FMT_TAG_MAP,      FMT_TAG_DATE,     FMT_TAG_LOCAL_TIME, FMT_TAG_TIME,
+        FMT_TAG_LOCAL_DATETIME, FMT_TAG_DATETIME, FMT_TAG_DURATION, FMT_TAG_UNBOUND};
     uint32_t mask = 0;
     for (uint32_t i = 0; i < sizeof tags; i++) mask |= 1u << tags[i];
     return mask;

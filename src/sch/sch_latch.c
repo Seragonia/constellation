@@ -2,10 +2,8 @@
 #include "sch_internal.h"
 
 enum : uint32_t { SCH_LATCH_HELD = SCH_LATCH_EXCLUSIVE | SCH_LATCH_SHARED_MASK };
-/* The pending word counts the freezers that wait for the gate or hold it; the top bit says one of them holds it. */
-enum : uint32_t { SCH_FREEZE_HELD = 1u << 31 };
 
-/* One compare-exchange loop per acquire; false when the word's bits refuse it. */
+/* One compare-exchange loop per acquire; false when the bits of the word refuse it. */
 static bool sch_latch_take_shared(_Atomic uint32_t *latch_word)
 {
     uint32_t word = atomic_load_explicit(latch_word, memory_order_relaxed);
@@ -44,9 +42,9 @@ bool sch_latch_try_excl(_Atomic uint32_t *latch_word, enum os_lock_rank rank)
     return true;
 }
 
-/* The rank is checked before any wait, where a wrong order would deadlock. A failed acquire sets the waiter bits it
- * needs in one compare-exchange and parks on the value it stored, so a release landing in between changes the word
- * and the park returns at once. */
+/* The rank is checked before any wait, where a wrong order would deadlock. A failed acquire sets the waiter bits that
+ * it needs in one compare-exchange and parks on the value that it stored. A release that lands in between therefore
+ * changes the word, and the park returns at once. */
 static void sch_latch_acquire(_Atomic uint32_t *latch_word, enum os_lock_rank rank, bool exclusive)
 {
     os_rank_enter(rank, true);
@@ -77,7 +75,8 @@ void sch_latch_excl(_Atomic uint32_t *latch_word, enum os_lock_rank rank)
     sch_latch_acquire(latch_word, rank, true);
 }
 
-/* A release that leaves no holder clears the waiters bit and wakes everyone; with holders left nobody could proceed. */
+/* A release that leaves no holder clears the waiters bit and wakes everyone. With holders left, nobody could
+ * proceed. */
 static void sch_latch_release(_Atomic uint32_t *latch_word, uint32_t held, enum os_lock_rank rank)
 {
     uint32_t word = atomic_load_explicit(latch_word, memory_order_relaxed);
@@ -108,23 +107,16 @@ void sch_gate_shared(struct sch_gate *gate)
     sch_latch_shared(&gate->latch_word, OS_RANK_FREEZE_GATE);
 }
 
-void sch_gate_excl(struct sch_gate *gate)
-{
-    sch_latch_excl(&gate->latch_word, OS_RANK_FREEZE_GATE);
-}
-
 void sch_gate_release(struct sch_gate *gate)
 {
-    // A shared holder never sees the exclusive bit, so the bit says which hold this is.
+    // Only a freezer holds the gate exclusively, and a shared holder never sees the exclusive bit.
     if ((atomic_load_explicit(&gate->latch_word, memory_order_relaxed) & SCH_LATCH_EXCLUSIVE) == 0) {
         sch_latch_release_shared(&gate->latch_word, OS_RANK_FREEZE_GATE);
         return;
     }
-    // Only the freezer's own hold ends the freeze; a view replacement leaves a waiting freeze pending.
-    bool frozen = (atomic_load_explicit(&gate->freeze_pending, memory_order_seq_cst) & SCH_FREEZE_HELD) != 0;
-    if (frozen) atomic_fetch_sub_explicit(&gate->freeze_pending, SCH_FREEZE_HELD | 1, memory_order_seq_cst);
+    atomic_fetch_sub_explicit(&gate->freeze_pending, 1, memory_order_seq_cst);
     sch_latch_release_excl(&gate->latch_word, OS_RANK_FREEZE_GATE);
-    if (frozen) os_unpark_all(&gate->freeze_pending);
+    os_unpark_all(&gate->freeze_pending);
 }
 
 static void sch_edit_leave(struct sch_gate *gate)
@@ -135,12 +127,14 @@ static void sch_edit_leave(struct sch_gate *gate)
         os_unpark_all(&gate->open_edits);
 }
 
-/* The freezer wakes synchronous editors directly. Task waits still need polling because it never calls sch_wake. */
+/* The freezer wakes synchronous editors directly. Task waits still need polling, because the freezer never calls
+ * sch_wake. */
 cn_status sch_edit_begin(struct sch *sch, struct sch_gate *gate, struct sch_wait_desc *wait)
 {
     CN_ASSERT(os_rank_held() == 0);
     for (;;) {
-        // The count goes up before the pending word is read, and the freeze does the reverse, so one sees the other.
+        // The count goes up before the pending word is read, and the freeze does the reverse, so one of them sees the
+        // other.
         atomic_fetch_add_explicit(&gate->open_edits, 1, memory_order_seq_cst);
         uint32_t pending = atomic_load_explicit(&gate->freeze_pending, memory_order_seq_cst);
         if (pending == 0) {
@@ -162,15 +156,14 @@ void sch_edit_end(struct sch *sch, struct sch_gate *gate)
     sch_edit_leave(gate);
 }
 
-/* Each freezer counts itself in the pending word for its whole wait, so another freezer's release leaves its mark up:
- * the edit that brings the count to zero sees the mark and wakes it. Once it has read zero no edit opens until its own
- * release, so the gate is taken without a second look. */
+/* Each freezer counts itself in the pending word for its whole wait, so the release of another freezer leaves its mark
+ * up. The edit that brings the count to zero sees the mark and wakes it. Once the freezer has read zero, no edit opens
+ * until its own release, so it takes the gate without a second look. */
 void sch_gate_freeze(struct sch_gate *gate)
 {
     atomic_fetch_add_explicit(&gate->freeze_pending, 1, memory_order_seq_cst);
     uint32_t open_edits = 0;
     while ((open_edits = atomic_load_explicit(&gate->open_edits, memory_order_seq_cst)) != 0)
         os_park(&gate->open_edits, open_edits, UINT32_MAX);
-    sch_gate_excl(gate);
-    atomic_fetch_or_explicit(&gate->freeze_pending, SCH_FREEZE_HELD, memory_order_seq_cst);
+    sch_latch_excl(&gate->latch_word, OS_RANK_FREEZE_GATE);
 }

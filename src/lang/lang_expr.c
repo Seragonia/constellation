@@ -1,4 +1,4 @@
-/* The expression loop: precedence climbing over a language's operator table with its stacks in the arena, so nesting
+/* The expression loop: precedence climbing over a language's operator table, with its stacks in the arena, so nesting
  * has no depth limit and a turn can end anywhere. */
 #include "lang.h"
 
@@ -12,14 +12,13 @@ struct expr_operand {
 };
 
 struct expr_op {
-    plan_ref node; /* OPK_FRAME: the node that takes the next item */
+    plan_ref node;   /* OPK_FRAME: the node that takes the next item */
     uint64_t offset; /* OPK_FRAME: the parser's groups count outside the frame */
     uint16_t token;
     uint8_t kind;
     uint8_t prec;
-    uint8_t right;
     uint8_t chain;
-    uint8_t pad[2];
+    uint8_t pad[3];
 };
 
 void lang_parser_open(struct lang_parser *parser, struct lang_scanner *scan, struct plan_arena *arena)
@@ -68,10 +67,11 @@ cn_status lang_parser_error(struct lang_parser *parser, const char *message)
     if (error != nullptr) {
         error->position = raw;
         error->phase = CN_PHASE_COMPILE;
-        // The token is the offending name: its first 65 bytes are what the diagnostics keep.
+        // The token is the offending name; the diagnostics keep its first 65 bytes.
         uint8_t text[BASE_DIAG_NAME_BYTES + 1];
         uint32_t n = 0;
-        if (token->kind == LANG_TOK_END || lang_token_text_at(parser->scanner, token, 0, text, sizeof text, &n) != CN_OK)
+        if (token->kind == LANG_TOK_END ||
+            lang_token_text_at(parser->scanner, token, 0, text, sizeof text, &n) != CN_OK)
             n = 0;
         base_error_set_diag(error, CN_DIAG_SYNTAX, (cn_slice){text, n});
         if (n <= BASE_DIAG_NAME_BYTES) lang_suggest_keywords(error, parser->scanner->table, text, n);
@@ -104,7 +104,8 @@ cn_status lang_ast_child_add(struct lang_parser *parser, plan_ref node, plan_ref
     CN_TRY(plan_arena_pin(parser->arena, node, (void **)&ast));
     plan_ref children = ast->children;
     plan_arena_unpin(parser->arena, node);
-    // The list may take new pages, so the head is written back after the append, not through a held pin.
+    // The list may take new pages, so the head is written back after the append rather than through a pin held across
+    // it.
     CN_TRY(plan_list_append(parser->arena, &children, child));
     CN_TRY(plan_arena_pin(parser->arena, node, (void **)&ast));
     ast->children = children;
@@ -125,7 +126,7 @@ static cn_status pop_operand(struct lang_parser *parser, struct expr_operand *ou
     return status;
 }
 
-/* The top operator entry without removing it; *have false on an empty stack. */
+/* The top operator entry, without removing it (*have false on an empty stack). */
 static cn_status top_op(struct lang_parser *parser, struct expr_op *out, bool *have)
 {
     cn_status status = pc_stack_pop(&parser->ops, out);
@@ -142,7 +143,7 @@ static const struct lang_op *find_op(const struct lang_optable *ops, uint16_t to
     return nullptr;
 }
 
-/* Applies the top operator entry, which must be a prefix or infix one. */
+/* Applies the top operator entry, which must be a prefix or infix operator. */
 static cn_status reduce_one(struct lang_parser *parser, const struct expr_op *oper)
 {
     struct expr_operand right = {0}, left = {0};
@@ -173,16 +174,15 @@ static cn_status reduce_one(struct lang_parser *parser, const struct expr_op *op
     return push_operand(parser, node, oper->prec);
 }
 
-/* Reduces operators that bind tighter than an incoming operator of precedence prec (all of them for prec 0) down to
- * the nearest group or frame. */
-static cn_status reduce_until(struct lang_parser *parser, uint8_t prec, bool right_assoc, bool all)
+/* Reduce operators of precedence prec or higher (all of them if prec is 0) down to the nearest group or frame. */
+static cn_status reduce_until(struct lang_parser *parser, uint32_t prec)
 {
     for (;;) {
         struct expr_op top;
         bool have = false;
         CN_TRY(top_op(parser, &top, &have));
         if (!have || top.kind == OPK_GROUP || top.kind == OPK_FRAME) return CN_OK;
-        if (!all && !(top.prec > prec || (top.prec == prec && !right_assoc))) return CN_OK;
+        if (top.prec < prec) return CN_OK;
         CN_TRY(pc_stack_pop(&parser->ops, &top));
         CN_TRY(reduce_one(parser, &top));
     }
@@ -191,7 +191,7 @@ static cn_status reduce_until(struct lang_parser *parser, uint8_t prec, bool rig
 cn_status lang_expr_reduce_above(struct lang_parser *parser, uint8_t prec, plan_ref *operand)
 {
     struct expr_operand top = {0};
-    CN_TRY(reduce_until(parser, prec, true, false));
+    CN_TRY(reduce_until(parser, prec + 1u));
     CN_TRY(pop_operand(parser, &top));
     *operand = top.ast;
     return push_operand(parser, top.ast, top.chain_prec);
@@ -236,7 +236,7 @@ static cn_status operand_step(struct lang_parser *parser, const struct lang_opta
     const struct lang_op *prefix = find_op(ops, token->kind, 1u << 1);
     if (prefix != nullptr) {
         struct expr_op item = {
-            .offset = token->offset, .token = token->kind, .kind = OPK_PREFIX, .prec = prefix->precedence, .right = 1};
+            .offset = token->offset, .token = token->kind, .kind = OPK_PREFIX, .prec = prefix->precedence};
         CN_TRY(pc_stack_push(&parser->ops, &item));
         return lang_parser_advance(parser);
     }
@@ -273,7 +273,8 @@ static bool is_close_paren(const struct lang_parser *parser, uint16_t kind)
     return false;
 }
 
-/* At an operator position: a postfix form, an operator, or the end of an item. *done when the whole expression ends. */
+/* At an operator position: a postfix form, an operator, or the end of an item. *done is set when the whole expression
+ * ends. */
 static cn_status operator_step(struct lang_parser *parser, const struct lang_optable *ops,
                                const struct lang_expr_hooks *hooks, plan_ref *result, bool *done)
 {
@@ -302,12 +303,11 @@ static cn_status operator_step(struct lang_parser *parser, const struct lang_opt
     CN_TRY(lang_parser_peek(parser, &token));
     const struct lang_op *oper = separator ? nullptr : find_op(ops, token->kind, 1u << 2 | 1u << 3);
     if (oper != nullptr) {
-        CN_TRY(reduce_until(parser, oper->precedence, oper->right_assoc != 0, false));
+        CN_TRY(reduce_until(parser, oper->precedence));
         struct expr_op item = {.offset = token->offset,
                                .token = token->kind,
                                .kind = OPK_INFIX,
                                .prec = oper->precedence,
-                               .right = oper->right_assoc,
                                .chain = oper->chain};
         if (oper->arity == 3) {
             struct expr_operand operand = {0};
@@ -326,8 +326,8 @@ static cn_status operator_step(struct lang_parser *parser, const struct lang_opt
         parser->state = EXPR_OPERAND;
         return lang_parser_advance(parser);
     }
-    // Nothing continues the item: close it against the nearest group, frame or the bottom.
-    CN_TRY(reduce_until(parser, 0, false, true));
+    // Nothing continues the item, so it is closed against the nearest group, the nearest frame or the bottom.
+    CN_TRY(reduce_until(parser, 0));
     struct expr_op top;
     bool have = false;
     CN_TRY(top_op(parser, &top, &have));

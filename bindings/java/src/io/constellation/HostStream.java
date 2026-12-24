@@ -1,6 +1,5 @@
 package io.constellation;
 
-import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 
@@ -8,18 +7,26 @@ import java.io.OutputStream;
 final class HostStream {
     private final InputStream in;
     private final OutputStream out;
-    volatile Exception failure;
+    volatile Throwable failure;
+    long ref; // the native global reference to this object
+    private int holders;
 
     HostStream(InputStream in, OutputStream out) {
         this.in = in;
         this.out = out;
     }
 
+    synchronized void retain() { holders++; }
+
+    synchronized void release() {
+        if (--holders == 0) Native.releaseRef(ref);
+    }
+
     int read(byte[] b) {
         try {
             int n = in.read(b);
             return n < 0 ? 0 : n;
-        } catch (IOException | RuntimeException e) {
+        } catch (Throwable e) {
             failure = e;
             return -1;
         }
@@ -29,7 +36,7 @@ final class HostStream {
         try {
             out.write(b);
             return true;
-        } catch (IOException | RuntimeException e) {
+        } catch (Throwable e) {
             failure = e;
             return false;
         }
@@ -39,7 +46,7 @@ final class HostStream {
         try {
             if (commit) out.flush();
             return true;
-        } catch (IOException | RuntimeException e) {
+        } catch (Throwable e) {
             failure = e;
             return false;
         }

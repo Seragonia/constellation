@@ -1,6 +1,8 @@
 /* The simulated machine: reset, seeded randomness, trace, faults, clock, entropy, process and standard streams. */
 #include "os_sim_internal.h"
 
+#include <stdio.h>
+
 struct os_sim_state os_sim;
 thread_local uint32_t os_sim_self;
 
@@ -35,18 +37,20 @@ uint64_t os_sim_random(void)
 
 uint64_t os_sim_deadline(uint32_t timeout_ms)
 {
-    return timeout_ms == INFINITE ? UINT64_MAX : os_sim.clock_ns + (uint64_t)timeout_ms * OS_SIM_NS_PER_MS;
+    return timeout_ms == OS_SIM_FOREVER ? UINT64_MAX : os_sim.clock_ns + (uint64_t)timeout_ms * OS_SIM_NS_PER_MS;
 }
 
 void os_sim_reset(uint64_t seed)
 {
     if (os_sim.ready)
-        for (uint32_t i = 1; i < OS_SIM_SLOTS; i++) CN_ASSERT(os_sim.threads[i].handle == nullptr);
+        for (uint32_t i = 1; i < OS_SIM_SLOTS; i++) CN_ASSERT(!os_sim.threads[i].started);
+    os_sim_mem_reset();
     memset(&os_sim, 0, sizeof(os_sim));
+    os_sim_baton_init();
     os_sim_store_reset();
     os_sim.rng = seed;
     os_sim.pid = 1000 + (uint32_t)(os_sim_mix(seed) % 60000);
-    // A real process cap counts these private bytes too, so a cap only the engine's commits fit under fails.
+    // A real process cap counts these private bytes too, so a cap that fits only the commits of the engine fails.
     uint64_t extra_pages = os_sim_mix(seed + 1) % (OS_SIM_PROCESS_EXTRA_PAGES + 1);
     os_sim.committed = (OS_SIM_PROCESS_PAGES + extra_pages) * OS_SIM_PAGE;
     os_sim.peak = os_sim.committed;
@@ -63,7 +67,7 @@ void os_sim_reset(uint64_t seed)
 
 void os_sim_enter(void)
 {
-    // Tests that never reset run on a machine seeded with 0, entered by their first os call.
+    // Tests that never reset run on a machine seeded with 0, which their first os call enters.
     if (!os_sim.ready) os_sim_reset(0);
     CN_ASSERT(os_sim_self != 0);
 }
@@ -119,7 +123,7 @@ const struct os_sim_fault_slot *os_sim_fault_take(uint32_t call_class)
         struct os_sim_fault_slot *fault = &os_sim.faults[i];
         if (!fault->armed || fault->call_class != call_class) continue;
         if (number != fault->nth && !(fault->and_later && number > fault->nth)) continue;
-        // A fired one-shot fault frees its slot; the caller reads it before anything can arm another.
+        // A one-shot fault that has fired frees its slot. The caller reads it before anything can arm another.
         if (!fault->and_later) fault->armed = false;
         if (fault->crash) os_sim_crash(fault->policy, fault->choice);
         return fault;
@@ -147,12 +151,9 @@ cn_status os_sim_error(struct base_error *error, cn_status code, const char *utf
 
 void os_sim_trap(const char *message)
 {
-    HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
-    DWORD written = 0;
     // Best effort: the trap comes whether or not standard error takes the message.
-    (void)WriteFile(err, "os_sim: ", 8, &written, nullptr);
-    (void)WriteFile(err, message, (DWORD)strlen(message), &written, nullptr);
-    (void)WriteFile(err, "\n", 1, &written, nullptr);
+    (void)fprintf(stderr, "os_sim: %s\n", message);
+    (void)fflush(stderr);
     __builtin_trap();
 }
 
@@ -198,6 +199,18 @@ void os_sim_disk_limit(uint64_t bytes)
     os_sim.disk_limit = bytes;
 }
 
+uint64_t os_sim_resize_peak(void)
+{
+    os_sim_enter();
+    return os_sim.resize_peak;
+}
+
+void os_sim_unreadable(const os_file *file, uint64_t offset, uint32_t len)
+{
+    os_sim_enter();
+    os_sim_store_spoil(file->node, offset, len, true);
+}
+
 void os_counter_lock_wait(enum os_lock_rank rank, uint64_t nanoseconds)
 {
     os_sim_enter();
@@ -214,7 +227,7 @@ void os_counters_read(struct os_counters *sum)
 
 uint64_t os_now_monotonic_ns(void)
 {
-    // A switch point: code that times a latch or a spin then races with the others.
+    // A switch point: code that times a latch or a spin then races with the other threads.
     os_sim_step(OS_SIM_KIND_UNCOUNTED, 0, true);
     os_sim.clock_reads++;
     return os_sim.clock_ns;
@@ -294,7 +307,7 @@ void os_sim_runtime_claimed_elsewhere(void)
 void os_sim_fork_child(bool child)
 {
     os_sim_enter();
-    // A parent's id is below 61,000; its child's is the same id with the top bit set.
+    // The id of a parent is below 61,000. The id of its child is the same id with the top bit set.
     if (((os_sim.pid >> 31) != 0) != child) os_sim.pid ^= 1u << 31;
 }
 
@@ -319,30 +332,19 @@ cn_status os_machine(uint64_t *physical_bytes, uint32_t *physical_cores)
     return CN_OK;
 }
 
-cn_status os_std_write(uint8_t stream, const void *buf, uint32_t len)
+// Simulated streams take every byte written and have nothing to read.
+cn_status os_std_write(uint8_t stream, const void *, uint32_t len)
 {
     os_sim_step(OS_SIM_KIND_WRITE, len, true);
     CN_ASSERT(stream == 1 || stream == 2);
-    CN_TRY(os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_INFO)));
-    uint32_t *used = &os_sim.std_used[stream - 1];
-    uint32_t room = OS_SIM_STD_BYTES - *used;
-    uint32_t piece = len < room ? len : room;
-    if (piece != 0) memcpy(os_sim.std_out[stream - 1] + *used, buf, piece);
-    *used += piece;
-    return CN_OK;
+    return os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_INFO));
 }
 
-cn_status os_std_read(void *buf, uint32_t cap, uint32_t *n)
+cn_status os_std_read(void *, uint32_t cap, uint32_t *n)
 {
     *n = 0;
     os_sim_step(OS_SIM_KIND_READ, cap, true);
-    CN_TRY(os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_INFO)));
-    uint32_t left = os_sim.std_in_len - os_sim.std_in_pos;
-    uint32_t piece = cap < left ? cap : left;
-    if (piece != 0) memcpy(buf, os_sim.std_in + os_sim.std_in_pos, piece);
-    os_sim.std_in_pos += piece;
-    *n = piece;
-    return CN_OK;
+    return os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_INFO));
 }
 
 bool os_std_is_terminal(uint8_t stream)
@@ -357,20 +359,10 @@ cn_status os_term_raw(bool enabled)
     return CN_ERR_UNSUPPORTED; // simulated streams are pipes, never a terminal
 }
 
-void os_sim_std_input(const uint8_t *bytes, uint32_t len)
+uint32_t os_term_columns(void)
 {
-    os_sim_enter();
-    os_sim.std_in = bytes;
-    os_sim.std_in_len = len;
-    os_sim.std_in_pos = 0;
-}
-
-uint32_t os_sim_std_output(uint8_t stream, const uint8_t **bytes)
-{
-    os_sim_enter();
-    CN_ASSERT(stream == 1 || stream == 2);
-    *bytes = os_sim.std_out[stream - 1];
-    return os_sim.std_used[stream - 1];
+    os_sim_step(OS_SIM_KIND_OTHER, 0, false);
+    return 0;
 }
 
 cn_status os_cli_init(_Atomic uint32_t *interrupts)

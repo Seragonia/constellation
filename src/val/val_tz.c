@@ -1,4 +1,5 @@
-/* The embedded IANA zone table (val_tz_table.py writes it): offsets at an instant, and instants of a local time. */
+/* The embedded IANA zone table, which val_tz_table.py writes: offsets at an instant, and the instants of a local
+ * time. */
 #include "val_internal.h"
 
 static const uint8_t table_bytes[] = {
@@ -11,7 +12,7 @@ struct val_tz {
 
 static const struct val_tz embedded = {table_bytes};
 
-/* Past the year range by far, and far from overflow when offsets are added. */
+/* Far past the year range, and far from overflow when offsets are added. */
 enum : int64_t { SECONDS_MAX = INT64_C(1) << 56 };
 
 enum : uint32_t {
@@ -41,13 +42,6 @@ static cn_slice name_text(const struct val_tz *zones, uint32_t index)
 {
     const uint8_t *row = name_row(zones, index);
     return (cn_slice){zones->bytes + val_rd_u32(row), (uint64_t)row[4] | (uint64_t)row[5] << 8};
-}
-
-cn_slice val_tz_version(const struct val_tz *zones)
-{
-    uint64_t len = 0;
-    while (len < 8 && zones->bytes[4 + len] != 0) len++;
-    return (cn_slice){zones->bytes + 4, len};
 }
 
 bool val_tz_find(const struct val_tz *zones, cn_slice name, uint16_t *id)
@@ -90,7 +84,8 @@ static int32_t rd_i32(const uint8_t *bytes)
     return (int32_t)val_rd_u32(bytes);
 }
 
-/* Local seconds of a rule date Mm.w.d in year, week 5 being the last; the generator refuses the Jn and n forms. */
+/* The local seconds of a rule date Mm.w.d in year, where week 5 is the last. The generator refuses the Jn and n
+ * forms. */
 static bool rule_date(const uint8_t *date, int64_t year, int64_t *local)
 {
     int64_t days = 0;
@@ -103,7 +98,8 @@ static bool rule_date(const uint8_t *date, int64_t year, int64_t *local)
     return true;
 }
 
-/* The rule after the last transition: daylight time between its start (in standard time) and end (in daylight time). */
+/* The rule after the last transition: daylight time between its start (in standard time) and its end (in daylight
+ * time). */
 static int32_t rule_offset(const uint8_t *zone, int64_t utc)
 {
     int32_t standard = rd_i32(zone + 12);
@@ -167,7 +163,8 @@ cn_status val_tz_local(const struct val_tz *zones, uint16_t id, int64_t local_se
     int32_t after = zone_offset(zones, zone, local_seconds + VAL_OFFSET_SECONDS_MAX);
     bool before_valid = zone_offset(zones, zone, local_seconds - before) == before;
     bool after_valid = zone_offset(zones, zone, local_seconds - after) == after;
-    // In an overlap the preferred offset wins, else the earlier one; in a gap the time moves later by its length.
+    // In an overlap the preferred offset wins, otherwise the earlier one. In a gap the time moves later by the length
+    // of the gap.
     int32_t chosen = before_valid && (!after_valid || preferred != after) ? before : after;
     *offset = chosen;
     *utc_seconds = local_seconds - (before_valid || after_valid ? chosen : before);

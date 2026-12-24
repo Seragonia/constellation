@@ -1,4 +1,4 @@
-/* Constellation: embedded graph database. Public C interface; compiles as C11 and as C++17. */
+/* Constellation, an embedded graph database: the public C interface. Compiles as C11 and C++17. */
 #ifndef CONSTELLATION_H
 #define CONSTELLATION_H
 
@@ -105,7 +105,7 @@ typedef uint32_t cn_status;
 
 #define CN_DETAIL_NOT_REGULAR 1u /* with CN_ERR_FILE_ACCESS_DENIED */
 
-/* Handles: 64-bit values, never pointers; zero is never valid. */
+/* Handles: 64-bit values, not pointers. Zero is never a valid handle. */
 typedef struct cn_db {
     uint64_t v;
 } cn_db;
@@ -172,7 +172,7 @@ CN_API cn_status cn_error_suggestion(const cn_error *, uint32_t index, char *buf
 #define CN_OPEN_CREATE               0x02u
 #define CN_OPEN_MUST_EXIST           0x04u
 #define CN_OPEN_REQUIRE_SERIALIZABLE 0x08u
-#define CN_OPEN_ALLOW_UNVERIFIED_FS  0x10u
+#define CN_OPEN_ALLOW_UNVERIFIED_FS  0x10u /* create on a file system other than NTFS or ReFS on Windows */
 #define CN_OPEN_ACCEPT_LOG_LOSS      0x20u /* read-write; only with accept_log_loss_block */
 #define CN_OPEN_IMAGE_ONLY           0x40u /* read-only: the checkpointed image, no replay */
 #define CN_OPEN_COMMIT_ARENA         0x80u /* the first open commits all engine memory, so no later commit can fail */
@@ -242,8 +242,8 @@ struct cn_memory_stats {
     uint32_t struct_size;
     uint32_t scope; /* CN_LIMIT_* in force */
     uint64_t limit, arena_bytes, arena_committed, engine_peak, image_bytes, stack_bytes;
-    uint64_t cache_bytes, result_bytes, plan_cache_bytes, statement_bytes, reserve_bytes;
-    uint64_t commit_failures, os_cap_hits, admissions_waiting;
+    uint64_t cache_bytes, result_bytes, statement_bytes, reserve_bytes;
+    uint64_t commit_failures, admissions_waiting;
     uint64_t process_private_bytes, process_peak_bytes;
     uint64_t temp_bytes, temp_max_bytes;
     uint64_t oldest_view_age_ms, oldest_view_held_bytes, oldest_txn_age_ms, durable_pins;
@@ -279,7 +279,7 @@ CN_API cn_status cn_events_read(cn_db, cn_event *out, uint32_t cap, uint32_t *n,
 /* Templates */
 CN_API cn_status cn_template_add(cn_db, const char *name, uint64_t name_len, uint32_t lang, const char *text,
                                  uint64_t len, cn_error *); /* read-only statements; a used name is CN_ERR_ARGUMENT */
-/* The same template in pieces: begin, append each piece in order, end. end frees the builder in every case. */
+/* The same template in pieces: begin, append each piece in order, end; end always frees the builder. */
 CN_API cn_status cn_template_add_begin(cn_db, const char *name, uint64_t name_len, uint32_t lang, cn_stmt_builder *out,
                                        cn_error *);
 CN_API cn_status cn_template_add_append(cn_stmt_builder, const char *text, uint64_t len, cn_error *);
@@ -326,8 +326,8 @@ CN_API cn_status cn_prepare(cn_conn, uint32_t lang, const char *text, uint64_t l
 CN_API cn_status cn_prepare_begin(cn_conn, uint32_t lang, uint32_t flags, cn_stmt_builder *out, cn_error *);
 CN_API cn_status cn_prepare_append(cn_stmt_builder, const char *text, uint64_t len, cn_error *);
 CN_API cn_status cn_prepare_end(cn_stmt_builder, cn_stmt *out, cn_error *); /* frees the builder in every case */
-/* Frees a builder that is not ended, for a template or a statement; idempotent. A builder holds its connection or
- * database until it is ended or aborted, so the file stays open until then. */
+/* Frees a builder of a statement or a template that was not ended; idempotent. A builder holds its connection or
+ * database, and so the file, open until it is ended or aborted. */
 CN_API cn_status cn_stmt_builder_abort(cn_stmt_builder);
 CN_API cn_status cn_template_prepare(cn_conn, const char *name, uint64_t name_len, cn_stmt *out, cn_error *);
 CN_API cn_status cn_stmt_param_count(cn_stmt, uint32_t *n);
@@ -341,6 +341,10 @@ CN_API cn_status cn_stmt_close(cn_stmt);
 #define CN_STMT_EXPLAIN_GRANT_BYTES 4u
 #define CN_CREDIT_BATCHES_MAX       16u
 CN_API cn_status cn_stmt_set_u64(cn_stmt, uint32_t option, uint64_t value);
+/* The operation the next executions of a GraphQL document with several run; empty: none. The text is copied. The
+ * statement's parameters are the variables of all its operations. */
+#define CN_STMT_GRAPHQL_OPERATION 1u
+CN_API cn_status cn_stmt_set_text(cn_stmt, uint32_t option, const char *text, uint64_t len, cn_error *);
 
 /* Values */
 #define CN_TYPE_ANY            0u /* declared column type only */
@@ -385,8 +389,8 @@ CN_API cn_status cn_stmt_set_u64(cn_stmt, uint32_t option, uint64_t value);
 #define CN_VEC_F64 3u
 #define CN_VEC_I8  4u
 
-/* Pointers are borrowed: from cn_batch_value until the batch is released; from cn_value_reader_next until the next
- * call on that reader; into cn_bind_value for the call only. */
+/* Pointers are borrowed: from cn_batch_value until the batch is released; from cn_value_reader_next until the next call
+ * on the reader; into cn_bind_value only for the call. */
 typedef struct cn_value {
     uint32_t type;  /* CN_TYPE_* */
     uint32_t flags; /* CN_VALUE_LARGE */
@@ -444,11 +448,11 @@ typedef struct cn_value {
 
 #define CN_TEXT_PLAIN 1u
 #define CN_TEXT_JSON  2u
-/* A scalar that is not LARGE, as text from byte offset; *done is 1 after the last byte. */
+/* The text of a scalar that is not LARGE, from byte position on; *done is 1 once the last byte is out. */
 CN_API cn_status cn_value_text(const cn_value *, uint32_t style, uint64_t offset, char *buf, uint32_t cap, uint32_t *n,
                                uint8_t *done);
 
-/* Parameters: copied when bound; a bind during an open result changes only the next execution. */
+/* Parameters are copied when bound. A bind while a result is open affects only the next execution. */
 CN_API cn_status cn_bind_value(cn_stmt, const char *name, uint64_t name_len, const cn_value *value);
 CN_API cn_status cn_bind_text(cn_stmt, const char *name, uint64_t name_len, uint32_t type, const char *text,
                               uint64_t len, cn_error *); /* parsed by the engine as that CN_TYPE_*, never guessed */
@@ -471,6 +475,8 @@ typedef uint32_t cn_value_event;
 
 CN_API cn_status cn_bind_value_begin(cn_stmt, const char *name, uint64_t name_len, cn_value_writer *out);
 CN_API cn_status cn_value_writer_scalar(cn_value_writer, const cn_value *value);
+CN_API cn_status cn_value_writer_scalars(cn_value_writer, const cn_value *values,
+                                         uint32_t n); /* each in order, up to the first refused */
 CN_API cn_status cn_value_writer_bytes(cn_value_writer, const void *bytes,
                                        uint32_t n); /* continues a string, bytes or key */
 CN_API cn_status cn_value_writer_begin(cn_value_writer, cn_value_event container); /* LIST_BEGIN, MAP_BEGIN, MAP_KEY */
@@ -490,8 +496,8 @@ typedef struct cn_sink {
     cn_status (*finish)(void *ctx, uint32_t commit); /* commit 0: discard every byte received */
     void *ctx;
 } cn_sink;
-/* For COPY ... FROM $name and COPY ... TO $name. Callbacks run on the host thread inside cn_execute or cn_result_next
- * of the statement and must not call the API (CN_ERR_MISUSE). */
+/* COPY ... FROM $name and COPY ... TO $name. The callbacks run on the host thread inside cn_execute or cn_result_next
+ * of the statement, and must not call the API (CN_ERR_MISUSE). */
 CN_API cn_status cn_bind_source(cn_stmt, const char *name, uint64_t name_len, const cn_source *);
 CN_API cn_status cn_bind_sink(cn_stmt, const char *name, uint64_t name_len, const cn_sink *);
 
@@ -565,8 +571,8 @@ CN_API cn_status cn_commit(cn_conn, cn_commit_info *info, cn_error *); /* CN_OK,
 CN_API cn_status cn_rollback(cn_conn);
 CN_API cn_status cn_txn_token(cn_conn, uint8_t token[32]);
 
-/* Registration of trusted native code. Callbacks run on engine workers, must not block, keep pointers after they
- * return, use more than 16 KiB of stack, or call any function but cn_fn_* on their own context. */
+/* Registration of trusted native code. Callbacks run on engine workers and must not block, keep pointers after they
+ * return, use more than 16 KiB of stack, or call any function except cn_fn_* on their own context. */
 typedef struct cn_fn_ctx cn_fn_ctx; /* valid during one callback */
 #define CN_FN_DETERMINISTIC 1u
 #define CN_AGG_COLLECTING   2u

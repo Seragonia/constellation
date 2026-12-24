@@ -12,10 +12,10 @@ CN_TEST(u_api_stale_handle)
     CN_CHECK(cn_disconnect(first) == CN_OK);
     CN_CHECK(cn_disconnect(first) == CN_OK); // idempotent
     CN_CHECK(cn_connect(database, &second, nullptr) == CN_OK);
-    // Oldest freed first: the slot just freed is not the next one given out.
+    // Oldest freed first: the slot that was just freed is not the next one given out.
     CN_CHECK(api_slot_of(second.v) != api_slot_of(first.v));
     CN_CHECK(cn_cancel(first) == CN_ERR_HANDLE_CLOSED);
-    // A connection handle is never accepted as a database handle, and the reverse.
+    // A connection handle is never accepted as a database handle, nor the reverse.
     CN_CHECK(cn_cancel((cn_conn){database.v}) == CN_ERR_HANDLE_CLOSED);
     CN_CHECK(cn_close((cn_db){second.v}) == CN_ERR_HANDLE_CLOSED);
     uint32_t counts[CN_KINDS] = {0};
@@ -33,7 +33,7 @@ CN_TEST(u_api_stale_handle)
     CN_CHECK(cn_disconnect(second) == CN_OK);
     CN_CHECK(cn_close(database) == CN_OK);
 
-    // A new runtime and table: every old handle value stays closed.
+    // With a new runtime and table, every old handle value stays closed.
     cn_db again = {0};
     CN_CHECK(api_test_open(&again) == CN_OK);
     cn_conn fresh = {0};
@@ -91,7 +91,7 @@ CN_TEST(u_api_deferred_close)
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(cn_close(database) == CN_OK);
-    // Closing invalidates existing children and refuses new ones.
+    // Closing invalidates the existing children and refuses new ones.
     cn_conn refused = {0};
     CN_CHECK(cn_connect(database, &refused, nullptr) == CN_ERR_HANDLE_CLOSED && refused.v == 0);
     CN_CHECK(api_double.engines_open == 0 && api_test_runtime() == nullptr);
@@ -115,10 +115,10 @@ static void api_test_foreign_close(int *failed)
     cn_conn conn = {0};
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     CN_CHECK(cn_close(database) == CN_OK);
-    thrd_t thread;
-    CN_CHECK(thrd_create(&thread, api_test_disconnect, &conn) == thrd_success);
+    cn_test_thread *thread = cn_test_thread_start(api_test_disconnect, &conn);
+    CN_CHECK(thread != nullptr);
     int result = -1;
-    CN_CHECK(thrd_join(thread, &result) == thrd_success && result == CN_OK);
+    CN_CHECK(cn_test_thread_wait(thread, UINT32_MAX, &result) && result == CN_OK);
     CN_CHECK(api_double.engines_open == 0 && api_test_runtime() == nullptr);
     CN_CHECK(api_test_open(&database) == CN_OK);
     CN_CHECK(cn_close(database) == CN_OK);
@@ -149,12 +149,13 @@ CN_TEST(u_api_handle_threads)
 {
     struct api_test_race race = {.rounds = 2000};
     CN_CHECK(api_test_open(&race.db) == CN_OK);
-    thrd_t threads[4];
-    for (uint32_t i = 0; i < 4; i++) CN_CHECK(thrd_create(&threads[i], api_test_connect_loop, &race) == thrd_success);
+    cn_test_thread *threads[4];
+    for (uint32_t i = 0; i < 4; i++)
+        CN_CHECK((threads[i] = cn_test_thread_start(api_test_connect_loop, &race)) != nullptr);
     atomic_store(&race.go, 1);
     for (uint32_t i = 0; i < 4; i++) {
         int result = -1;
-        CN_CHECK(thrd_join(threads[i], &result) == thrd_success);
+        CN_CHECK(cn_test_thread_wait(threads[i], UINT32_MAX, &result));
         CN_CHECK(result == 0);
     }
     uint32_t counts[CN_KINDS] = {0};

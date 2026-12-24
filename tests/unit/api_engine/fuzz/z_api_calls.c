@@ -1,6 +1,6 @@
-/* libFuzzer: a sequence of API calls that the input's bytes pick, over a few connections, statements, results,
- * batches and readers of an in-memory database, including calls on handles already closed and out-of-range
- * arguments: every call returns a public status, and once the target closes what it holds no handle stays open. */
+/* libFuzzer: a sequence of API calls picked by the bytes of the input, over a few connections, statements, results,
+ * batches and readers of an in-memory database. It includes calls on handles already closed and out-of-range arguments.
+ * Every call returns a public status, and once the target closes what it holds, no handle stays open. */
 #include "fuzz_api.h"
 
 // NOLINTNEXTLINE(readability-identifier-naming,misc-use-internal-linkage): libFuzzer names its entry point
@@ -71,7 +71,7 @@ static void close_conn(struct state *s, uint32_t i)
     s->conn_open[i] = false;
 }
 
-/* Reads one cell of the batch through a value reader to its end, then closes the reader. */
+/* Reads one cell of the batch to its end through a value reader, then closes the reader. */
 static void read_cell(cn_batch batch, uint32_t col, uint32_t row)
 {
     cn_value_reader reader;
@@ -125,18 +125,27 @@ static void step(struct state *s, cn_db database, uint8_t op, uint8_t arg)
         s->result_of_batch[i] = r;
         break;
     }
-    case 4: check(cn_batch_release(s->batches[i])); s->batch_open[i] = false; break;
+    case 4:
+        check(cn_batch_release(s->batches[i]));
+        s->batch_open[i] = false;
+        break;
     case 5:
-        if (s->result_open[i]) close_result(s, i);
-        else check(cn_result_close(s->results[i]));
+        if (s->result_open[i])
+            close_result(s, i);
+        else
+            check(cn_result_close(s->results[i]));
         break;
     case 6:
-        if (s->stmt_open[i]) close_stmt(s, i);
-        else check(cn_stmt_close(s->stmts[i]));
+        if (s->stmt_open[i])
+            close_stmt(s, i);
+        else
+            check(cn_stmt_close(s->stmts[i]));
         break;
     case 7:
-        if (s->conn_open[i]) close_conn(s, i);
-        else check(cn_disconnect(s->conns[i]));
+        if (s->conn_open[i])
+            close_conn(s, i);
+        else
+            check(cn_disconnect(s->conns[i]));
         break;
     case 8: check(cn_cancel(s->conns[i])); break;
     case 9:

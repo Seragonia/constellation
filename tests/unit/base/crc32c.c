@@ -1,4 +1,4 @@
-/* CRC32C: check value, chaining, and base_crc32c against the table. */
+/* CRC32C: the check value, chaining, and base_crc32c against the table. */
 #include "crc32c.h"
 #include "cn_test.h"
 

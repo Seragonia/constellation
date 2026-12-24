@@ -1,11 +1,11 @@
-/* io_xml: the event list of documents read one byte and 64 KiB at a time, the encodings and their refusals, the entities
- * and their limits, refused documents with their offset and reason, and a 3 MB attribute, a 5 MB text and 100,000 nested
- * elements read from a temp stream. */
+/* io_xml: the event list of documents read one byte and 64 KiB at a time, the encodings and their refusals, the
+ * entities and their limits, refused documents with their offset and reason, and a 3 MB attribute, a 5 MB text and
+ * 100,000 nested elements read from a temp stream. */
 #include <stdlib.h>
 #include <string.h>
 
-#include "io_xml.h"
 #include "io_test.h"
+#include "io_xml.h"
 
 #define EXPECT(cond)                                                                                                   \
     do {                                                                                                               \
@@ -40,8 +40,8 @@ static cn_status reader_read(void *ctx, uint8_t *dst, uint32_t cap, uint32_t *go
     return tmp_stream_read(ctx, dst, cap, got);
 }
 
-/* The event list as text: S{ns}local[a=v,...] for a start tag, E{ns}local for an end, T"text" for text (consecutive
- * TEXT events are joined), D for the end of the document. Attribute names without a namespace have no braces. */
+/* The event list as text: S{ns}local[a=v,...] for a start tag, E{ns}local for an end tag, T"text" for text (consecutive
+ * TEXT events are joined), and D for the end of the document. Attribute names without a namespace have no braces. */
 struct listing {
     char *buf;
     uint32_t cap;
@@ -133,15 +133,12 @@ static void render(struct listing *ls, struct io_xml *x, const struct io_xml_eve
         put_str(ls, "E");
         put_qname(ls, text, ev->ns, ev->local, true);
         return;
-    case IO_XML_DONE:
-        put_str(ls, "D");
-        return;
-    default:
-        ls->ok = false;
+    case IO_XML_DONE: put_str(ls, "D"); return;
+    default: ls->ok = false;
     }
 }
 
-/* Reads every event of the document into ls; *peak, when given, takes the most slabs in use above the start. */
+/* Reads every event of the document into ls. *peak, when given, takes the most slabs in use above the start. */
 static cn_status run_doc(struct io_test *test, struct io_xml *x, struct io_conv_in *in,
                          const struct io_options *options, struct listing *ls, struct io_conv_error *err,
                          uint32_t *peak)
@@ -167,7 +164,7 @@ static bool same_listing(const struct listing *ls, const char *want)
     return ls->ok && ls->len == n && memcmp(ls->buf, want, n) == 0;
 }
 
-/* A document in memory read at piece bytes a time, its event list compared to want. */
+/* Reads a document in memory piece bytes at a time and compares its event list with want. */
 static void expect_doc(struct io_test *test, struct io_xml *x, const uint8_t *doc, uint64_t n, uint32_t piece,
                        const char *want, char *buf, uint32_t cap, int *failed)
 {
@@ -184,7 +181,7 @@ static void expect_doc(struct io_test *test, struct io_xml *x, const uint8_t *do
     }
 }
 
-/* A refused document: its status, the offset of the offending byte (UINT64_MAX: not checked) and the reason. */
+/* A refused document: its status, the offset of the offending byte (UINT64_MAX: not checked), and the reason. */
 static void expect_refused(struct io_test *test, struct io_xml *x, const char *doc, uint32_t piece, cn_status status,
                            uint64_t offset, const char *reason, const struct io_options *options, int *failed)
 {
@@ -196,13 +193,13 @@ static void expect_refused(struct io_test *test, struct io_xml *x, const char *d
     cn_status s = run_doc(test, x, &in, options, &ls, &err, nullptr);
     bool reason_ok = err.reason != nullptr && strcmp(err.reason, reason) == 0;
     if (s != status || !reason_ok || (offset != UINT64_MAX && err.offset != offset)) {
-        printf("  refused \"%s\" piece %u: status %d want %d; offset %llu reason %s\n", doc, piece, (int)s,
-               (int)status, (unsigned long long)err.offset, err.reason ? err.reason : "(none)");
+        printf("  refused \"%s\" piece %u: status %d want %d; offset %llu reason %s\n", doc, piece, (int)s, (int)status,
+               (unsigned long long)err.offset, err.reason ? err.reason : "(none)");
         *failed = 1;
     }
 }
 
-/* Copies a document in UTF-16 (ASCII text), with a byte order mark when bom. */
+/* Copies a document, which is ASCII text, as UTF-16, with a byte order mark when bom is set. */
 static uint32_t utf16(const char *s, bool be, bool bom, uint8_t *dst)
 {
     uint32_t n = 0;
@@ -234,17 +231,16 @@ static void events_body(void *arg, uint32_t, int *failed)
     struct io_test *test = arg;
     static struct io_xml x;
     static char buf[4096];
-    // Pieces that end at, just after and well before the root's end tag, the last one short.
+    // Pieces that end at, just after and well before the end tag of the root, with the last one short.
     static const uint32_t pieces[] = {1, 7, 100, 377, 378, 65536};
     for (uint32_t i = 0; i < sizeof pieces / sizeof pieces[0]; i++)
         expect_doc(test, &x, (const uint8_t *)events_doc, sizeof events_doc - 1, pieces[i], events_want, buf,
                    sizeof buf, failed);
-    // A nested element closing inside a run of siblings, an entity and a trailing line end after the root.
-    static const char graph_doc[] =
-        "<g xmlns='urn:g' xmlns:y='urn:y'>\n<k id='d0'><default>green</default></k>\n"
-        "<n id='a'><d k='d1'> 42 </d><d k='d5'>\n  <y:S><y:G/></y:S></d></n>\n"
-        "<n id='b'><desc>s</desc><d k='d3'>x&amp;y</d><p name='p'/></n>\n"
-        "<n id='d'><gr id='i'><n id='i1'/><e s='i1' t='i1'/></gr></n>\n</g>\n";
+    // A nested element closing inside a run of siblings, an entity, and a trailing line end after the root.
+    static const char graph_doc[] = "<g xmlns='urn:g' xmlns:y='urn:y'>\n<k id='d0'><default>green</default></k>\n"
+                                    "<n id='a'><d k='d1'> 42 </d><d k='d5'>\n  <y:S><y:G/></y:S></d></n>\n"
+                                    "<n id='b'><desc>s</desc><d k='d3'>x&amp;y</d><p name='p'/></n>\n"
+                                    "<n id='d'><gr id='i'><n id='i1'/><e s='i1' t='i1'/></gr></n>\n</g>\n";
     static const char graph_want[] =
         "S{urn:g}g[] T\"\n\" S{urn:g}k[id=d0] S{urn:g}default[] T\"green\" E{urn:g}default E{urn:g}k T\"\n\" "
         "S{urn:g}n[id=a] S{urn:g}d[k=d1] T\" 42 \" E{urn:g}d S{urn:g}d[k=d5] T\"\n  \" S{urn:y}S[] S{urn:y}G[] "
@@ -299,8 +295,8 @@ static void encodings_body(void *arg, uint32_t, int *failed)
     expect_doc(test, &x, doc, n, 1, small_want, buf, sizeof buf, failed);
 
     static const char latin[] = "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><r a=\"1\">\xE9</r>";
-    expect_doc(test, &x, (const uint8_t *)latin, sizeof latin - 1, 1, "S{}r[a=1] T\"\xC3\xA9\" E{}r D", buf,
-               sizeof buf, failed);
+    expect_doc(test, &x, (const uint8_t *)latin, sizeof latin - 1, 1, "S{}r[a=1] T\"\xC3\xA9\" E{}r D", buf, sizeof buf,
+               failed);
 
     static const char crlf[] = "<r>a\r\nb\rc</r>";
     expect_doc(test, &x, (const uint8_t *)crlf, sizeof crlf - 1, 1, "S{}r[] T\"a\nb\nc\" E{}r D", buf, sizeof buf,
@@ -315,7 +311,7 @@ static void encodings_body(void *arg, uint32_t, int *failed)
     expect_refused(test, &x, "<r>\xC3\x28</r>", 1, CN_ERR_IMPORT_CORRUPT, 3, "invalid UTF-8", nullptr, failed);
     expect_refused(test, &x, "<r>\xFF</r>", 1, CN_ERR_IMPORT_CORRUPT, 3, "invalid UTF-8", nullptr, failed);
 
-    /* A high surrogate with an ASCII unit after it, in UTF-16LE with its mark: the surrogate is at byte 8. */
+    /* A high surrogate with an ASCII unit after it, in UTF-16LE with its mark. The surrogate is at byte 8. */
     n = 0;
     doc[n++] = 0xFF;
     doc[n++] = 0xFE;
@@ -345,17 +341,16 @@ CN_TEST(u_io_xml_encodings)
 
 /* Entities */
 
-static const char laughs[] =
-    "<!DOCTYPE r [<!ENTITY l0 \"ha\">"
-    "<!ENTITY l1 \"&l0;&l0;&l0;&l0;&l0;&l0;&l0;&l0;&l0;&l0;\">"
-    "<!ENTITY l2 \"&l1;&l1;&l1;&l1;&l1;&l1;&l1;&l1;&l1;&l1;\">"
-    "<!ENTITY l3 \"&l2;&l2;&l2;&l2;&l2;&l2;&l2;&l2;&l2;&l2;\">"
-    "<!ENTITY l4 \"&l3;&l3;&l3;&l3;&l3;&l3;&l3;&l3;&l3;&l3;\">"
-    "<!ENTITY l5 \"&l4;&l4;&l4;&l4;&l4;&l4;&l4;&l4;&l4;&l4;\">"
-    "<!ENTITY l6 \"&l5;&l5;&l5;&l5;&l5;&l5;&l5;&l5;&l5;&l5;\">"
-    "<!ENTITY l7 \"&l6;&l6;&l6;&l6;&l6;&l6;&l6;&l6;&l6;&l6;\">"
-    "<!ENTITY l8 \"&l7;&l7;&l7;&l7;&l7;&l7;&l7;&l7;&l7;&l7;\">"
-    "<!ENTITY l9 \"&l8;&l8;&l8;&l8;&l8;&l8;&l8;&l8;&l8;&l8;\">]><r>&l9;</r>";
+static const char laughs[] = "<!DOCTYPE r [<!ENTITY l0 \"ha\">"
+                             "<!ENTITY l1 \"&l0;&l0;&l0;&l0;&l0;&l0;&l0;&l0;&l0;&l0;\">"
+                             "<!ENTITY l2 \"&l1;&l1;&l1;&l1;&l1;&l1;&l1;&l1;&l1;&l1;\">"
+                             "<!ENTITY l3 \"&l2;&l2;&l2;&l2;&l2;&l2;&l2;&l2;&l2;&l2;\">"
+                             "<!ENTITY l4 \"&l3;&l3;&l3;&l3;&l3;&l3;&l3;&l3;&l3;&l3;\">"
+                             "<!ENTITY l5 \"&l4;&l4;&l4;&l4;&l4;&l4;&l4;&l4;&l4;&l4;\">"
+                             "<!ENTITY l6 \"&l5;&l5;&l5;&l5;&l5;&l5;&l5;&l5;&l5;&l5;\">"
+                             "<!ENTITY l7 \"&l6;&l6;&l6;&l6;&l6;&l6;&l6;&l6;&l6;&l6;\">"
+                             "<!ENTITY l8 \"&l7;&l7;&l7;&l7;&l7;&l7;&l7;&l7;&l7;&l7;\">"
+                             "<!ENTITY l9 \"&l8;&l8;&l8;&l8;&l8;&l8;&l8;&l8;&l8;&l8;\">]><r>&l9;</r>";
 
 static void entities_body(void *arg, uint32_t, int *failed)
 {
@@ -365,8 +360,8 @@ static void entities_body(void *arg, uint32_t, int *failed)
 
     {
         static const char doc[] = "<!DOCTYPE r [<!ENTITY c \"C\"><!ENTITY a \"x&c;y\">]><r t=\"&a;\">&a;</r>";
-        expect_doc(test, &x, (const uint8_t *)doc, sizeof doc - 1, 1, "S{}r[t=xCy] T\"xCy\" E{}r D", buf,
-                   sizeof buf, failed);
+        expect_doc(test, &x, (const uint8_t *)doc, sizeof doc - 1, 1, "S{}r[t=xCy] T\"xCy\" E{}r D", buf, sizeof buf,
+                   failed);
     }
     {
         static const char doc[] = "<!DOCTYPE r [<!ENTITY m \"<i>M</i>\">]><r>&m;</r>";
@@ -375,8 +370,7 @@ static void entities_body(void *arg, uint32_t, int *failed)
     }
     {
         static const char doc[] = "<!DOCTYPE r [<!ENTITY % p \"<!ENTITY q 'Q'>\"> %p; ]><r>&q;</r>";
-        expect_doc(test, &x, (const uint8_t *)doc, sizeof doc - 1, 1, "S{}r[] T\"Q\" E{}r D", buf, sizeof buf,
-                   failed);
+        expect_doc(test, &x, (const uint8_t *)doc, sizeof doc - 1, 1, "S{}r[] T\"Q\" E{}r D", buf, sizeof buf, failed);
     }
     {
         static const char doc[] = "<!DOCTYPE r [<!ATTLIST r k CDATA \"dv\" j CDATA #IMPLIED>]><r j=\"given\"/>";
@@ -398,8 +392,10 @@ static void entities_body(void *arg, uint32_t, int *failed)
         expect_doc(test, &x, (const uint8_t *)doc, sizeof doc - 1, 1, "S{}a[{urn:p}b=1] E{}a D", buf, sizeof buf,
                    failed);
     }
-    expect_refused(test, &x, "<!DOCTYPE r [<!ENTITY x SYSTEM \"x.ent\">]><r>&x;</r>", 1, CN_ERR_UNSUPPORTED,
-                   UINT64_MAX, "an external entity", nullptr, failed);
+    expect_refused(test, &x, "<!DOCTYPE r [<!ATTLIST r p: CDATA \"v\">]><r/>", 1, CN_ERR_IMPORT_CORRUPT, UINT64_MAX,
+                   "a qualified name with a misplaced colon", nullptr, failed);
+    expect_refused(test, &x, "<!DOCTYPE r [<!ENTITY x SYSTEM \"x.ent\">]><r>&x;</r>", 1, CN_ERR_UNSUPPORTED, UINT64_MAX,
+                   "an external entity", nullptr, failed);
     expect_refused(test, &x, "<!DOCTYPE r [<!ENTITY x SYSTEM \"x.ent\">]><r t=\"&x;\"/>", 1, CN_ERR_UNSUPPORTED,
                    UINT64_MAX, "an external entity", nullptr, failed);
     expect_refused(test, &x, "<!DOCTYPE r [ ]><r>&nope;</r>", 1, CN_ERR_IMPORT_CORRUPT, UINT64_MAX,
@@ -422,16 +418,16 @@ static void entities_body(void *arg, uint32_t, int *failed)
     {
         struct io_options o = {0};
         o.xml_depth_max = 2;
-        expect_refused(test, &x, "<!DOCTYPE r [<!ENTITY a \"&b;\"><!ENTITY b \"&c;\"><!ENTITY c \"c\">]><r>&a;</r>",
-                       1, CN_ERR_IMPORT_LIMIT, UINT64_MAX, "entity nesting deeper than xml_depth_max", &o, failed);
+        expect_refused(test, &x, "<!DOCTYPE r [<!ENTITY a \"&b;\"><!ENTITY b \"&c;\"><!ENTITY c \"c\">]><r>&a;</r>", 1,
+                       CN_ERR_IMPORT_LIMIT, UINT64_MAX, "entity nesting deeper than xml_depth_max", &o, failed);
     }
     {
         struct io_options o = {0};
         o.xml_expansion_max = 100;
         static const char doc[] =
             "<!DOCTYPE r [<!ENTITY a \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\">]><r>&a;&a;</r>";
-        expect_refused(test, &x, doc, 1, CN_ERR_IMPORT_LIMIT, UINT64_MAX, "replacement text past xml_expansion_max",
-                       &o, failed);
+        expect_refused(test, &x, doc, 1, CN_ERR_IMPORT_LIMIT, UINT64_MAX, "replacement text past xml_expansion_max", &o,
+                       failed);
     }
     {
         static uint8_t doc[1024];
@@ -548,14 +544,14 @@ CN_TEST(u_io_xml_errors)
 
 /* Long documents */
 
-/* What a walk over a long document saw. */
+/* What a long document walk. */
 struct walk {
     uint64_t starts, ends, text_bytes, text_max, attr_len, temp_peak;
     uint32_t n_attrs, peak;
     bool done, first_text_ok, attr_ok;
 };
 
-/* Temp extents in use by the test's space. */
+/* The temp extents in use by the test's space. */
 static uint64_t temp_used(struct io_test *test)
 {
     struct tmp_stats stats;
@@ -691,7 +687,7 @@ static void long_body(void *arg, uint32_t, int *failed)
     EXPECT(tmp_test_balanced(&test->base, 0));
 }
 
-/* Walks a sealed temp stream as the document. */
+/* Walks a sealed temp stream. */
 static cn_status walk_stream(struct io_test *test, struct io_xml *x, struct tmp_stream *src, struct walk *w)
 {
     struct tmp_reader reader = {0};
@@ -703,7 +699,8 @@ static cn_status walk_stream(struct io_test *test, struct io_xml *x, struct tmp_
     return s;
 }
 
-/* One root holding a million sibling elements: each named with 30 letters, or each declaring a namespace prefix. */
+/* One root element holding a million sibling elements, each named with 30 letters, or each declaring a namespace
+ * prefix. */
 static cn_status build_siblings(struct run_ctx *ctx, struct tmp_stream *s, bool long_names)
 {
     char el[64];
@@ -724,7 +721,8 @@ static cn_status build_siblings(struct run_ctx *ctx, struct tmp_stream *s, bool 
     return tmp_stream_seal(s);
 }
 
-/* One tag with 100,000 attributes of distinct names, and one more with the first name again when dup. */
+/* One tag with 100,000 attributes of distinct names and, when dup is set, one more attribute with the first name
+ * again. */
 static cn_status build_attrs(struct run_ctx *ctx, struct tmp_stream *s, bool dup)
 {
     CN_TRY(tmp_stream_create(ctx, TMP_REWINDABLE, s));

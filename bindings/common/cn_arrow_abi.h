@@ -1,4 +1,4 @@
-/* The Arrow C data interface structs, as the Arrow specification defines them (Apache-2.0, Apache Arrow). */
+/* The Arrow C data interface structs, as defined by the Arrow spec (Apache-2.0, Apache Arrow). */
 #ifndef ARROW_C_DATA_INTERFACE
 #define ARROW_C_DATA_INTERFACE
 

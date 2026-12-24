@@ -1,6 +1,6 @@
-/* The SPARQL lowering: a checked syntax tree into the plan algebra. A post-order walk leaves one item per child on an
- * item stack; each production's exit combines its children's items into its own. Variables stay symbols until an
- * expression is placed over a plan, where they become that plan's columns. */
+/* The SPARQL lowering: turns a checked syntax tree into the plan algebra. A post-order walk leaves one item per child
+ * on an item stack, and the exit of each production combines the items of its children into its own. Variables stay
+ * symbols until an expression is placed over a plan, where they become columns of that plan. */
 #ifndef CN_SPARQL_LOWER_H
 #define CN_SPARQL_LOWER_H
 
@@ -33,10 +33,11 @@ enum : uint8_t {
     ITEM_REDUCED = 8,
     ITEM_DESC = 16,
     ITEM_SILENT = 32,
-    ITEM_UNIT = 64, /* a pattern: the one-row, no-column start of a group */
+    ITEM_UNIT = 64,   /* a pattern: the one-row, no-column start of a group */
+    ITEM_READS = 128, /* a pattern: each row matched a quad of the group's graph */
 };
 
-/* In a pattern's column symbols, bit 0 marks a column that may be unbound; symbols are 8-aligned references. */
+/* In the column symbols of a pattern, bit 0 marks a column that may be unbound. Symbols are 8-aligned references. */
 enum : uint64_t { SPARQL_MAYBE = 1 };
 
 struct sparql_item {
@@ -48,9 +49,9 @@ struct sparql_item {
     plan_ref a, b, c;
 };
 
-/* A term: a variable or blank node (sym), or a constant expression (an IRI with its bytes, a literal). extra lists
- * the triples a blank node property list or collection brings. The text of an IRI or string is an arena object up to
- * LANG_TEXT_INLINE_MAX bytes, else (is_lob) a temp large value whose lob_loc the object holds. */
+/* A term: a variable or blank node (sym), or a constant expression (an IRI with its bytes, or a literal). extra lists
+ * the triples that a blank node property list or a collection brings. The text of an IRI or string is an arena object
+ * up to LANG_TEXT_INLINE_MAX bytes; beyond that (is_lob) it is a temp large value, and the object holds its lob_loc. */
 enum : uint8_t { TERM_VAR = 1, TERM_LABEL, TERM_CONST, TERM_IRI };
 struct sparql_term {
     uint8_t kind;
@@ -63,8 +64,8 @@ struct sparql_term {
     plan_ref extra;
 };
 
-/* A path: a predicate (term), a negated set (list of terms, inverse ones flagged by path records of op PATH_INV), a
- * sequence or alternative of a list, an inverse or a repetition of a. */
+/* A path: a predicate (term), a negated set (a list of terms, with the inverse ones flagged by path records of op
+ * PATH_INV), a sequence or alternative of a list, or an inverse or repetition of a. */
 enum : uint8_t { PATH_TERM = 1, PATH_SEQ, PATH_ALT, PATH_INV, PATH_MOD, PATH_NEG };
 struct sparql_path {
     uint8_t op;
@@ -79,7 +80,7 @@ struct sparql_triple {
     plan_ref s, path, o, g;
 };
 
-/* A query form waiting for the request's trailing VALUES. */
+/* A query form that waits for the request's trailing VALUES. */
 struct sparql_query {
     uint16_t form; /* the QueryForm production's child */
     uint8_t flags;
@@ -112,8 +113,8 @@ struct sparql_agg {
     plan_ref separator; /* GROUP_CONCAT: a string constant expression, or 0 */
 };
 
-/* plan_expr.flags of expressions not placed yet: a variable (arg: its symbol), an aggregate (arg: its sparql_agg), an
- * EXISTS (arg: the pattern item record). */
+/* plan_expr.flags: of expressions not yet placed. A variable: arg: its symbol. An aggregate: arg: its sparql_agg. An
+ * EXISTS: arg: the pattern item record, aux: a list of the variables in it that only a row outside can bind. */
 /* The lowering's markers, in the plan_expr.flags bits plan.h leaves to front ends; placing an expression clears them.
  */
 enum : uint16_t { EXPR_VAR = 0x100, EXPR_AGG = 0x200, EXPR_EXISTS = 0x400, EXPR_BNODE = 0x800 };
@@ -123,8 +124,9 @@ struct sparql_lower_frame {
     plan_ref node;
     plan_ref children;
     uint64_t next, count;
-    uint64_t base;  /* item stack height on entry */
-    plan_ref graph; /* the active graph's sparql_term, 0 for the default graph */
+    uint64_t base;    /* item stack height on entry */
+    plan_ref graph;   /* the active graph's sparql_term, 0 for the default graph */
+    plan_ref missing; /* EXISTS: sparql_lower.missing on entry */
     uint16_t kind;
     bool splice; /* a right-recursive repeat of its parent: its children's items stay for the parent to combine */
     uint8_t pad[5];
@@ -144,11 +146,11 @@ struct sparql_lower {
     uint64_t n_items;
     struct sparql_lower_frame cur;
     plan_ref base;             /* the BASE IRI's sparql_term, or 0 */
-    plan_ref from, from_named; /* the dataset: lists of IRI expressions, 0 for the store's */
+    plan_ref from, from_named; /* the dataset: lists of IRI expressions, both 0 for the store's */
     plan_ref with;             /* WITH: the IRI term of the update's default graph */
     uint64_t graph;            /* the statement's bound graph, read or written by each Scan, PathSearch, UpdateQuads */
+    plan_ref missing;          /* the variables so far in this EXISTS that only a row outside can bind */
     uint64_t hidden;           /* names given to anonymous blank nodes and path joints */
-    uint64_t scans;            /* quad scans lowered so far */
     plan_ref root;             /* the plan, once lowered */
     uint8_t result_kind;       /* PLAN_RESULT_BAG, or SET for CONSTRUCT and DESCRIBE */
     bool frames_open, scratch_open, items_open, started;
@@ -158,7 +160,7 @@ struct sparql_lower {
 
 void sparql_lower_open(struct sparql_lower *lower, struct sparql_parse *parse, struct sparql_syms *syms,
                        struct binder *binder, struct exec_lobs *lobs, uint64_t graph);
-/* One bounded turn: LANG_YIELD after SPARQL_TURN_NODES nodes, CN_OK with l->root the plan. */
+/* One bounded turn: LANG_YIELD after SPARQL_TURN_NODES nodes, or CN_OK when l->root is the plan. */
 [[nodiscard]] cn_status sparql_lower_step(struct sparql_lower *lower);
 void sparql_lower_close(struct sparql_lower *lower);
 
@@ -176,7 +178,7 @@ void sparql_lower_close(struct sparql_lower *lower);
 [[nodiscard]] cn_status sparql_expr_child(struct sparql_lower *lower, plan_ref parent, plan_ref child);
 [[nodiscard]] cn_status sparql_expr_read(struct sparql_lower *lower, plan_ref ref, struct plan_expr *out);
 [[nodiscard]] cn_status sparql_expr_write(struct sparql_lower *lower, plan_ref ref, const struct plan_expr *source);
-/* A copy of an expression tree, so one tree can be placed over two plans. */
+/* A copy of an expression tree, so that one tree can be placed over two plans. */
 [[nodiscard]] cn_status sparql_expr_copy(struct sparql_lower *lower, plan_ref expr, plan_ref *out);
 
 /* Items. */
@@ -192,24 +194,20 @@ cn_status sparql_unsupported(struct sparql_lower *lower, uint64_t pos, const cha
 [[nodiscard]] cn_status sparql_iri_term(struct sparql_lower *lower, const uint8_t *iri, uint32_t len, plan_ref *out);
 [[nodiscard]] cn_status sparql_call_ref(struct sparql_lower *lower, uint64_t pos, plan_ref name, uint32_t len,
                                         plan_ref args, plan_ref *out);
-/* Whether the registry's function of name and argc is an aggregate (a host aggregate called by its IRI). */
+/* Whether the registry function with this name and argc is an aggregate (a host aggregate called by its IRI). */
 [[nodiscard]] cn_status sparql_is_aggregate(struct sparql_lower *lower, plan_ref name, uint32_t len, uint64_t argc,
                                             bool *out);
 [[nodiscard]] cn_status sparql_name(struct sparql_lower *lower, const uint8_t *bytes, uint32_t len, plan_ref *out);
-/* The same for the bytes a source reads, of any length. */
+/* The same for the bytes that a source reads, of any length. */
 [[nodiscard]] cn_status sparql_name_src(struct sparql_lower *lower, const struct base_src *src, plan_ref *out);
 [[nodiscard]] cn_status sparql_call(struct sparql_lower *lower, uint64_t pos, const char *name, uint32_t len,
                                     plan_ref args, plan_ref *out);
 [[nodiscard]] cn_status sparql_hidden_term(struct sparql_lower *lower, plan_ref *out);
-/* A blank node column read, not placed yet: placing it adds the column below the operator. */
-[[nodiscard]] cn_status sparql_bnode_expr(struct sparql_lower *lower, plan_ref key, plan_ref *out);
 [[nodiscard]] cn_status sparql_template_key(struct sparql_lower *lower, plan_ref label, plan_ref *key);
-/* A variable's expression, not placed yet. */
-[[nodiscard]] cn_status sparql_var_expr(struct sparql_lower *lower, plan_ref sym, plan_ref *out);
 /* A term's expression: a constant, a variable not placed yet, or in a template a blank node made per solution. */
 [[nodiscard]] cn_status sparql_term_expr(struct sparql_lower *lower, plan_ref ref, bool templ, plan_ref *out);
-/* The exit of a term production: Iri, String, RDFLiteral, NumericLiteral, SignedNumber, BooleanLiteral, BlankNode,
- * Var, the prologue's declarations. */
+/* The exit of a term production: Iri, String, RDFLiteral, NumericLiteral, SignedNumber, BooleanLiteral, BlankNode, Var,
+ * and the declarations of the prologue. */
 [[nodiscard]] cn_status sparql_term_exit(struct sparql_lower *lower, uint16_t kind, uint64_t base,
                                          struct sparql_item *out);
 extern const char sparql_rdf_type[], sparql_rdf_first[], sparql_rdf_rest[], sparql_rdf_nil[];
@@ -220,23 +218,17 @@ struct sparql_lob_text {
     lob_loc loc;
     uint64_t skip;
 };
-/* len bytes of a temp large value from skip. */
-struct base_src sparql_lob_src(struct sparql_lob_text *text, uint64_t skip, uint64_t len);
 struct sparql_term_text {
     struct sparql_lower *lower;
     plan_ref bytes;
     struct sparql_lob_text lob;
 };
-/* The text of an IRI or string term. */
+/* The text of an IRI or a string term. */
 [[nodiscard]] cn_status sparql_term_src(struct sparql_lower *lower, const struct sparql_term *term,
                                         struct sparql_term_text *text, struct base_src *out);
-struct sparql_token_text {
-    struct lang_scanner *scanner;
-    struct lang_token token;
-};
-/* The content of an IRI or string token, escapes resolved. */
+/* The contents of an IRI or string token with escapes resolved. */
 [[nodiscard]] cn_status sparql_token_src(struct sparql_lower *lower, const struct sparql_item *token,
-                                         struct sparql_token_text *text, struct base_src *out);
+                                         struct lang_token_source *text, struct base_src *out);
 struct sparql_range {
     const struct base_src *src;
     uint64_t from, len;
@@ -254,13 +246,13 @@ struct sparql_local {
     bool escaped;
     uint8_t pad[7];
 };
-/* A prefixed name's local part, its '\' escapes removed. */
+/* A prefixed name's local part (with '\' escapes stripped). */
 [[nodiscard]] cn_status sparql_local_src(struct sparql_local *local, struct base_src *out);
 /* The bytes of inner, ASCII letters lower-cased. */
 struct base_src sparql_case_src(const struct base_src *inner);
-/* A CONST expression of the temp large value whose lob_loc held holds; len is the value's length. */
+/* A CONST expression of the temp large value whose lob_loc is in held; len is the length of the value. */
 [[nodiscard]] cn_status sparql_lob_const(struct sparql_lower *lower, plan_ref held, uint64_t len, plan_ref *out);
-/* A TERM_IRI or TERM_CONST (a string) term of the bytes src reads, with its constant. */
+/* A TERM_IRI or TERM_CONST (string) term made of the bytes that src reads, with its constant. */
 [[nodiscard]] cn_status sparql_text_term(struct sparql_lower *lower, uint8_t kind, uint64_t pos,
                                          const struct base_src *src, plan_ref *out);
 [[nodiscard]] cn_status sparql_text_equal(struct sparql_lower *lower, const struct sparql_term *lhs,
@@ -272,19 +264,19 @@ struct base_src sparql_case_src(const struct base_src *inner);
 /* Expressions (expr.c). */
 [[nodiscard]] cn_status sparql_expr_exit(struct sparql_lower *lower, uint16_t kind, uint64_t base,
                                          struct sparql_item *out);
-/* Places expr over the pattern: EXISTS becomes a mark column of an Apply added to the pattern, variables its columns,
- * and when after_group is set, aggregates their columns. */
+/* Places expr over the pattern. EXISTS becomes a mark column of an Apply added to the pattern, variables become its
+ * columns and, when after_group is set, aggregates become their columns. */
 [[nodiscard]] cn_status sparql_place(struct sparql_lower *lower, struct sparql_item *pattern, plan_ref expr,
                                      plan_ref *out);
-/* Places expr over a join's row: the left columns, then the right ones; a shared variable is the bound side. A
+/* Places expr over the row of a join: the left columns, then the right ones. A shared variable is its bound side. A
  * BNODE(string) in expr adds columns to right. */
 [[nodiscard]] cn_status sparql_place_pair(struct sparql_lower *lower, const struct sparql_item *left,
                                           struct sparql_item *right, plan_ref expr, plan_ref *out);
-/* The aggregates inside expr, appended to list once each. */
+/* The aggregates inside expr, each appended to list once. */
 [[nodiscard]] cn_status sparql_aggs_find(struct sparql_lower *lower, plan_ref expr, plan_ref *list);
 /* Whether expr holds an EXISTS or NOT EXISTS. */
 [[nodiscard]] cn_status sparql_has_exists(struct sparql_lower *lower, plan_ref expr, bool *out);
-/* The column of sym in a pattern's symbols, SPARQL_COLS_NONE when absent. */
+/* The column of sym in the symbols of a pattern; SPARQL_COLS_NONE when absent. */
 [[nodiscard]] cn_status sparql_column(struct sparql_lower *lower, plan_ref vars, plan_ref sym, uint32_t *out);
 
 /* Patterns (pattern.c). */
@@ -294,26 +286,28 @@ struct base_src sparql_case_src(const struct base_src *inner);
 [[nodiscard]] cn_status sparql_unit(struct sparql_lower *lower, struct sparql_item *out);
 [[nodiscard]] cn_status sparql_join(struct sparql_lower *lower, struct sparql_item *left,
                                     const struct sparql_item *right, uint8_t join_kind, plan_ref predicate);
-/* Union of the n patterns on the item stack from base, one column per variable, padded with unbound. */
+/* The Union of the n patterns on the item stack from base, with one column per variable, padded with unbound. */
 [[nodiscard]] cn_status sparql_union(struct sparql_lower *lower, uint64_t base, uint64_t n, struct sparql_item *out);
 [[nodiscard]] cn_status sparql_scan(struct sparql_lower *lower, plan_ref s, plan_ref p, plan_ref o, plan_ref graph,
                                     uint64_t pos, struct sparql_item *out);
 [[nodiscard]] cn_status sparql_filter(struct sparql_lower *lower, struct sparql_item *pattern, plan_ref expr);
 /* The group's filters placed over it. */
 [[nodiscard]] cn_status sparql_finish_group(struct sparql_lower *lower, struct sparql_item *pattern);
+/* A subquery in GRAPH ?g is evaluated once per graph: enter joins its pattern to the graph of the outer row, leave
+ * applies its plan to each graph, whose hidden column comes first; again puts the graph after the columns of its
+ * groups, for an EXISTS in HAVING, SELECT or ORDER BY. None does anything elsewhere. */
+[[nodiscard]] cn_status sparql_graph_enter(struct sparql_lower *lower, struct sparql_item *pattern);
+[[nodiscard]] cn_status sparql_graph_again(struct sparql_lower *lower, struct sparql_item *pattern);
+[[nodiscard]] cn_status sparql_graph_leave(struct sparql_lower *lower, struct sparql_item *pattern);
 /* A basic graph pattern of triples over the active graph. */
 [[nodiscard]] cn_status sparql_bgp(struct sparql_lower *lower, plan_ref triples, plan_ref graph,
                                    struct sparql_item *out);
-/* Appends a column computed by expr (not placed yet) under the name sym (0 for a hidden one). */
+/* Appends a column computed by expr, which is not placed yet, under the name sym (0 for a hidden column). */
 [[nodiscard]] cn_status sparql_extend(struct sparql_lower *lower, struct sparql_item *pattern, plan_ref sym,
                                       plan_ref expr);
-/* Adds the blank node columns of keys the pattern lacks, one Project below its operator. */
+/* Adds the blank node columns of keys that the pattern lacks, in one Project below its operator. */
 [[nodiscard]] cn_status sparql_bnode_columns(struct sparql_lower *lower, struct sparql_item *pattern, plan_ref keys);
-/* Keeps the columns of syms, in that order; a symbol the pattern lacks becomes an unbound column. */
+/* Keeps the columns of syms, in that order. A symbol that the pattern lacks becomes an unbound column. */
 [[nodiscard]] cn_status sparql_project(struct sparql_lower *lower, struct sparql_item *pattern, plan_ref syms);
-
-/* Queries and updates (query.c). */
-[[nodiscard]] cn_status sparql_query_exit(struct sparql_lower *lower, uint16_t kind, uint64_t base,
-                                          struct sparql_item *out);
 
 #endif

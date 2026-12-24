@@ -1,5 +1,5 @@
-/* louvain and leiden: node-order moves with exact integer gains on each level, leiden's refinement, then contraction
- * by the sorter. */
+/* louvain and leiden: node-order moves with exact integer gains on each level, leiden's refinement, then contraction by
+ * the sorter. */
 #include <stdlib.h>
 
 #include "alg_internal.h"
@@ -28,9 +28,9 @@ struct lv_count {
 };
 
 enum : uint32_t { LV_K, LV_COMM, LV_TOT, LV_NEWIDX, LV_LABEL, LV_FIELDS };
-/* Leiden's refined partition by node: its refined community, and by refined community its total, its links to the
- * rest of its community and its size; by community the output label (pos + 1) and the first refined index (+ 1); by
- * next-level node the community it starts in. */
+/* Leiden's refined partition. By node, it holds the refined community. By refined community, it holds the total, the
+ * links to the rest of its community and the size. By community, it holds the output label (pos + 1) and the first
+ * refined index (+ 1). By next-level node, it holds the community the node starts in. */
 enum : uint32_t { RF_COMM, RF_TOT, RF_EXT, RF_SIZE, RF_PLABEL, RF_PIDX, RF_INIT, RF_FIELDS };
 
 /* One level's graph and partition. Level 0 reads its arcs from the simple view. */
@@ -47,7 +47,7 @@ struct louvain {
     struct pc_array refined;
     struct pc_queue cands; /* a refining hub's candidates */
     unsigned __int128 cand_sum, cand_target;
-    uint64_t tot_comm, ext_own, merges;
+    uint64_t tot_comm, ext_own;
     uint64_t level, at, lo, hi, pos, two_m, moves, level_moves, next, n_arcs, next_node;
     uint64_t own, k_own, k_in_own;
     __int128 best_gain;
@@ -60,7 +60,6 @@ struct louvain {
     struct lv_count buf[LV_BUF];
 };
 
-// cppcheck-suppress constParameterCallback ; the alg_desc plan signature
 static cn_status louvain_plan(struct alg_run *run, struct alg_estimate *out)
 {
     struct alg_core *core = alg_core_of(run);
@@ -75,7 +74,6 @@ static cn_status louvain_plan(struct alg_run *run, struct alg_estimate *out)
     return CN_OK;
 }
 
-// cppcheck-suppress constParameterCallback ; the alg_desc plan signature
 static cn_status leiden_plan(struct alg_run *run, struct alg_estimate *out)
 {
     CN_TRY(louvain_plan(run, out));
@@ -86,7 +84,7 @@ static cn_status leiden_plan(struct alg_run *run, struct alg_estimate *out)
 static cn_status level_open(struct alg_run *run, struct lv_level *level, uint64_t n)
 {
     level->n = n;
-    return alg_state_array(run, &level->node, n, 8 * LV_FIELDS, true);
+    return alg_state_array(run, &level->node, 8 * LV_FIELDS, true);
 }
 
 static void level_close(struct alg_run *run, struct lv_level *level, bool arcs)
@@ -120,7 +118,7 @@ static cn_status louvain_start(struct alg_run *run)
 {
     const struct alg_core *core = alg_core_of(run);
     struct louvain *louv = alg_self(run);
-    CN_TRY(alg_state_array(run, &louv->map, core->n_nodes, 8, true));
+    CN_TRY(alg_state_array(run, &louv->map, 8, true));
     return level_open(run, &louv->lv[0], core->n_nodes);
 }
 
@@ -149,7 +147,8 @@ static cn_status rf_set(struct louvain *louv, uint32_t field, uint64_t slot, uin
 
 static cn_status lv_range(struct louvain *louv, struct alg_core *core, uint64_t node, uint64_t *low, uint64_t *high)
 {
-    struct pc_array *off = louv->level == 0 ? &core->adj_off : &louv->lv[louv->cur].off;
+    if (louv->level == 0) return alg_adj_range(core, 0, node, low, high);
+    struct pc_array *off = &louv->lv[louv->cur].off;
     CN_TRY(alg_read(core, off, node, low));
     return alg_read(core, off, node + 1, high);
 }
@@ -158,7 +157,7 @@ static cn_status lv_arc(struct louvain *louv, struct alg_core *core, uint64_t id
 {
     if (louv->level > 0) return alg_read(core, &louv->lv[louv->cur].adj, idx, out);
     out->weight = 1;
-    return alg_read(core, &core->adj, idx, &out->nbr);
+    return alg_adj_far(core, 0, idx, &out->nbr);
 }
 
 static cn_status lv_self(struct louvain *louv, uint64_t node, uint64_t *out)
@@ -167,8 +166,8 @@ static cn_status lv_self(struct louvain *louv, uint64_t node, uint64_t *out)
     return louv->level == 0 ? CN_OK : alg_read(louv->core, &louv->lv[louv->cur].self, node, out);
 }
 
-/* Degrees, starting communities and 2m; one node per call. Leiden's levels after the first start in the communities
- * of the level before. */
+/* Degrees, starting communities and 2m, one node per call. Leiden's levels after the first start in the communities of
+ * the level before. */
 static cn_status lv_degree(struct alg_run *run, struct louvain *louv, struct alg_core *core)
 {
     const struct lv_level *level = &louv->lv[louv->cur];
@@ -206,7 +205,8 @@ static __int128 lv_gain(const struct louvain *louv, uint64_t k_ic, uint64_t tot)
     return (__int128)louv->two_m * k_ic - (__int128)louv->k_own * tot;
 }
 
-/* One neighbouring community with the node's links into it; the best other than its own, smallest id on ties. */
+/* Takes one neighbouring community with the node's links into it, and keeps the best community other than its own, with
+ * the smallest id on ties. */
 static cn_status lv_candidate(struct louvain *louv, uint64_t comm, uint64_t k_ic)
 {
     if (comm == louv->own) {
@@ -257,7 +257,7 @@ static cn_status lv_decide(struct alg_run *run, struct louvain *louv)
         louv->moves = 0;
         return CN_OK;
     }
-    // A level without a move ends the run; level 0 still reports its singletons.
+    // A level without a move ends the run. Level 0 still reports its singletons.
     if (louv->level_moves == 0 && louv->level > 0) {
         *louv->done = true;
         return CN_OK;
@@ -268,9 +268,8 @@ static cn_status lv_decide(struct alg_run *run, struct louvain *louv)
         return CN_OK;
     }
     louv->phase = LV_REXT;
-    louv->merges = 0;
     louv->refined_open = true;
-    return alg_state_array(run, &louv->refined, level->n, 8 * RF_FIELDS, true);
+    return alg_state_array(run, &louv->refined, 8 * RF_FIELDS, true);
 }
 
 static int count_cmp(const void *first, const void *second)
@@ -279,7 +278,7 @@ static int count_cmp(const void *first, const void *second)
     return (lhs > rhs) - (lhs < rhs);
 }
 
-/* The sorter sums the weights of equal keys. */
+/* The sorter sums equal weights. */
 static cn_status open_sum_sorter(struct alg_run *run, struct louvain *louv, uint32_t key_len)
 {
     const struct sort_spec spec = {
@@ -288,7 +287,8 @@ static cn_status open_sum_sorter(struct alg_run *run, struct louvain *louv, uint
     return alg_state_sorter(run, &louv->sort, &spec);
 }
 
-/* One node's move: its links per neighbouring community, counted in the control block or, for a hub, by the sorter. */
+/* One node's move: its links per neighbouring community are counted in the control block or, for a hub, by the
+ * sorter. */
 static cn_status lv_move(struct alg_run *run, struct louvain *louv, struct alg_core *core)
 {
     if (louv->pos == 0) {
@@ -326,6 +326,28 @@ static cn_status lv_move(struct alg_run *run, struct louvain *louv, struct alg_c
     return lv_decide(run, louv);
 }
 
+/* The hub's next (community, link weight) of the sorter once its arcs are in; CN_PENDING while the sort goes on, CN_EOF
+ * past the last with the sorter closed. */
+static cn_status hub_next(struct alg_run *run, struct louvain *louv, uint64_t *comm, uint64_t *weight)
+{
+    if (louv->pos - 1 == louv->hi) {
+        bool ready = false;
+        CN_TRY(sort_finish_step(&louv->sort, &ready));
+        if (ready) louv->pos++;
+        return CN_PENDING;
+    }
+    cn_slice key, payload;
+    const cn_status status = sort_next(&louv->sort, &key, &payload);
+    if (status == CN_EOF) {
+        alg_state_close(run, &louv->sort);
+        louv->sorter_open = false;
+    }
+    CN_TRY(status);
+    *comm = base_be64(key.ptr);
+    memcpy(weight, payload.ptr, 8);
+    return CN_OK;
+}
+
 static cn_status lv_hub(struct alg_run *run, struct louvain *louv, struct alg_core *core)
 {
     if (louv->pos - 1 < louv->hi) {
@@ -336,30 +358,21 @@ static cn_status lv_hub(struct alg_run *run, struct louvain *louv, struct alg_co
         uint64_t comm = 0;
         uint8_t key[8];
         CN_TRY(lv_get(louv, LV_COMM, arc.nbr, &comm));
-        alg_be64(key, comm);
+        base_put_be64(key, comm);
         return alg_sort_add(core, &louv->sort, key, 8, (const uint8_t *)&arc.weight, 8);
     }
-    if (louv->pos - 1 == louv->hi) {
-        bool ready = false;
-        CN_TRY(sort_finish_step(&louv->sort, &ready));
-        if (ready) louv->pos++;
-        return CN_OK;
-    }
-    cn_slice key, payload;
-    cn_status status = sort_next(&louv->sort, &key, &payload);
+    uint64_t comm = 0, weight = 0;
+    const cn_status status = hub_next(run, louv, &comm, &weight);
+    if (status == CN_PENDING) return CN_OK;
     if (status == CN_EOF) {
-        alg_state_close(run, &louv->sort);
-        louv->sorter_open = false;
         louv->phase = LV_MOVE;
         return lv_decide(run, louv);
     }
     CN_TRY(status);
-    uint64_t weight = 0;
-    memcpy(&weight, payload.ptr, 8);
-    return lv_candidate(louv, alg_rd_be64(key.ptr), weight);
+    return lv_candidate(louv, comm, weight);
 }
 
-/* Leiden's refinement: every node starts alone in its refined community; one node per call. */
+/* Leiden's refinement: every node starts alone in its refined community, one node per call. */
 static cn_status lv_rext(struct louvain *louv, struct alg_core *core)
 {
     const struct lv_level *level = &louv->lv[louv->cur];
@@ -392,7 +405,7 @@ static bool rf_connected(const struct louvain *louv, uint64_t ext, uint64_t tot)
     return (unsigned __int128)louv->two_m * ext >= (unsigned __int128)tot * (louv->tot_comm - tot);
 }
 
-/* A neighbouring refined community's gain when it is well connected and the gain positive, else 0. */
+/* The gain of a neighbouring refined community when it is well connected and the gain is positive, else 0. */
 static cn_status rf_gain(struct louvain *louv, uint64_t comm, uint64_t k_ic, unsigned __int128 *gain)
 {
     uint64_t tot = 0, ext = 0;
@@ -404,8 +417,8 @@ static cn_status rf_gain(struct louvain *louv, uint64_t comm, uint64_t k_ic, uns
     return CN_OK;
 }
 
-/* The random word picks a candidate with probability proportional to its gain: a target in [0, sum). The gains add
- * up to at most 2m * k < 2^128. */
+/* The random word picks a candidate with probability proportional to its gain, through a target in [0, sum). The gains
+ * add up to at most 2m * k < 2^128. */
 static void rf_target(const struct alg_core *core, struct louvain *louv)
 {
     unsigned __int128 word = alg_rng(core->args.seed, louv->level, louv->at);
@@ -430,7 +443,6 @@ static cn_status rf_take(struct louvain *louv, uint64_t comm, uint64_t k_ic, boo
     CN_TRY(rf_set(louv, RF_EXT, comm, ext + louv->ext_own - 2 * k_ic));
     CN_TRY(rf_set(louv, RF_SIZE, comm, size + 1));
     CN_TRY(rf_set(louv, RF_COMM, louv->at, comm));
-    louv->merges++;
     return rf_set(louv, RF_SIZE, louv->at, 0);
 }
 
@@ -443,7 +455,8 @@ static void rf_next(struct louvain *louv)
     louv->phase = LV_RENUMBER;
 }
 
-/* The next arc of the refining node: *keep when the neighbour is in the same community, with its refined one. */
+/* The next arc of the refining node. *keep is set when the neighbour is in the same community, and *comm is the
+ * neighbour's refined community. */
 static cn_status rf_arc(struct louvain *louv, struct alg_core *core, struct lv_arc *arc, uint64_t *comm, bool *keep)
 {
     uint64_t other = 0;
@@ -457,8 +470,8 @@ static cn_status rf_arc(struct louvain *louv, struct alg_core *core, struct lv_a
     return rf_get(louv, RF_COMM, arc->nbr, comm);
 }
 
-/* One node: a node still alone and well connected joins a refined community of its community, links counted in the
- * control block or, for a hub, by the sorter. */
+/* One node: a node still alone and well connected joins a refined community of its community. Its links are counted in
+ * the control block or, for a hub, by the sorter. */
 static cn_status lv_refine(struct alg_run *run, struct louvain *louv, struct alg_core *core)
 {
     const struct lv_level *level = &louv->lv[louv->cur];
@@ -517,7 +530,8 @@ static cn_status lv_refine(struct alg_run *run, struct louvain *louv, struct alg
     return CN_OK;
 }
 
-/* A hub's refinement: the sorter sums its links per refined community, the queue keeps the candidates for the pick. */
+/* A hub's refinement: the sorter sums its links per refined community, and the queue keeps the candidates for the
+ * pick. */
 static cn_status lv_rhub(struct alg_run *run, struct louvain *louv, struct alg_core *core)
 {
     if (louv->pos - 1 < louv->hi) {
@@ -527,28 +541,20 @@ static cn_status lv_rhub(struct alg_run *run, struct louvain *louv, struct alg_c
         CN_TRY(rf_arc(louv, core, &arc, &comm, &keep));
         if (!keep) return CN_OK;
         uint8_t key[8];
-        alg_be64(key, comm);
+        base_put_be64(key, comm);
         return alg_sort_add(core, &louv->sort, key, 8, (const uint8_t *)&arc.weight, 8);
     }
-    if (louv->pos - 1 == louv->hi) {
-        bool ready = false;
-        CN_TRY(sort_finish_step(&louv->sort, &ready));
-        if (ready) louv->pos++;
-        return CN_OK;
-    }
-    cn_slice key, payload;
-    cn_status status = sort_next(&louv->sort, &key, &payload);
+    uint64_t comm = 0, weight = 0;
+    const cn_status status = hub_next(run, louv, &comm, &weight);
+    if (status == CN_PENDING) return CN_OK;
     if (status == CN_EOF) {
-        alg_state_close(run, &louv->sort);
-        louv->sorter_open = false;
         louv->phase = LV_RPICK;
         if (louv->cand_sum > 0) rf_target(core, louv);
         return CN_OK;
     }
     CN_TRY(status);
-    struct lv_count cand = {alg_rd_be64(key.ptr), 0};
+    const struct lv_count cand = {comm, weight};
     unsigned __int128 gain = 0;
-    memcpy(&cand.weight, payload.ptr, 8);
     CN_TRY(rf_gain(louv, cand.comm, cand.weight, &gain));
     if (gain == 0) return CN_OK;
     louv->cand_sum += gain;
@@ -571,7 +577,7 @@ static cn_status lv_rpick(struct alg_run *run, struct louvain *louv)
     return CN_OK;
 }
 
-/* Each original node's community at this level, numbered by its smallest original node; one node per call. */
+/* The community of each original node at this level, numbered by its smallest original node, one node per call. */
 static cn_status lv_renumber(struct alg_run *run, struct louvain *louv, struct alg_core *core, bool *done)
 {
     const struct lv_level *level = &louv->lv[louv->cur];
@@ -599,7 +605,7 @@ static cn_status lv_renumber(struct alg_run *run, struct louvain *louv, struct a
     CN_TRY(alg_set_u64(&louv->map, pos, idx - 1));
     CN_TRY(lv_get(louv, LV_LABEL, idx - 1, &label));
     if (louv->leiden) {
-        // Leiden aggregates by refined community but names the community.
+        // Leiden aggregates by refined community but outputs the name of the community.
         CN_TRY(rf_get(louv, RF_PLABEL, comm, &label));
         if (label == 0) {
             label = pos + 1;
@@ -608,13 +614,13 @@ static cn_status lv_renumber(struct alg_run *run, struct louvain *louv, struct a
         label--;
     }
     CN_TRY(alg_core_id(core, label, &id));
-    val_ref row[3] = {{0}, alg_int_value((int64_t)id), alg_int_value((int64_t)louv->level)};
+    val_ref row[3] = {{0}, val_int((int64_t)id), val_int((int64_t)louv->level)};
     CN_TRY(alg_node_value(core, pos, &row[0]));
     ALG_EMIT(run, row, 3);
     return CN_OK;
 }
 
-/* The next-level node of a node: its community's, or under leiden its refined community's. */
+/* The next-level node of a node: that of its community or, under leiden, that of its refined community. */
 static cn_status lv_newidx(struct louvain *louv, uint64_t node, uint64_t *out)
 {
     uint64_t group = 0;
@@ -623,7 +629,7 @@ static cn_status lv_newidx(struct louvain *louv, uint64_t node, uint64_t *out)
     return lv_get(louv, LV_NEWIDX, group, out);
 }
 
-/* A leiden next-level node starts in the community of its first refined community's community. */
+/* A leiden next-level node starts in the community that its first refined community belongs to. */
 static cn_status rf_inherit(struct louvain *louv, uint64_t node, uint64_t idx)
 {
     uint64_t comm = 0, first = 0;
@@ -639,8 +645,8 @@ static cn_status rf_inherit(struct louvain *louv, uint64_t node, uint64_t idx)
 static cn_status contract_add(struct alg_core *core, struct louvain *louv, uint64_t lhs, uint64_t rhs, uint64_t weight)
 {
     uint8_t key[16];
-    alg_be64(key, lhs);
-    alg_be64(key + 8, rhs);
+    base_put_be64(key, lhs);
+    base_put_be64(key + 8, rhs);
     return alg_sort_add(core, &louv->sort, key, 16, (const uint8_t *)&weight, 8);
 }
 
@@ -694,9 +700,9 @@ static cn_status lv_contract(struct alg_run *run, struct louvain *louv, struct a
         bool ready = false;
         CN_TRY(sort_finish_step(&louv->sort, &ready));
         if (!ready) return CN_OK;
-        CN_TRY(alg_state_array(run, &next->off, louv->next + 1, 8, true));
-        CN_TRY(alg_state_array(run, &next->adj, 0, sizeof(struct lv_arc), true));
-        CN_TRY(alg_state_array(run, &next->self, louv->next, 8, true));
+        CN_TRY(alg_state_array(run, &next->off, 8, true));
+        CN_TRY(alg_state_array(run, &next->adj, sizeof(struct lv_arc), true));
+        CN_TRY(alg_state_array(run, &next->self, 8, true));
         louv->n_arcs = louv->next_node = 0;
         louv->phase = LV_READ;
         return CN_OK;
@@ -707,7 +713,7 @@ static cn_status lv_contract(struct alg_run *run, struct louvain *louv, struct a
         CN_TRY(status);
         uint64_t weight = 0;
         memcpy(&weight, payload.ptr, 8);
-        return contract_put(louv, next, alg_rd_be64(key.ptr), alg_rd_be64(key.ptr + 8), weight);
+        return contract_put(louv, next, base_be64(key.ptr), base_be64(key.ptr + 8), weight);
     }
     while (louv->next_node <= louv->next) CN_TRY(alg_write_u64(core, &next->off, louv->next_node++, louv->n_arcs));
     alg_state_close(run, &louv->sort);
@@ -747,8 +753,6 @@ static const struct func_column louvain_cols[] = {ALG_COL("node", FMT_TAG_NODE, 
                                                   ALG_COL("community", FMT_TAG_INTEGER, false),
                                                   ALG_COL("level", FMT_TAG_INTEGER, false)};
 const struct alg_desc alg_louvain = {
-    "louvain",     1,           ALG_EXACT | ALG_SIMPLE_VIEW, louvain_cols, 3, sizeof(struct louvain), louvain_plan,
-    louvain_start, louvain_step};
+    "louvain", 1, ALG_SIMPLE_VIEW, louvain_cols, 3, sizeof(struct louvain), louvain_plan, louvain_start, louvain_step};
 const struct alg_desc alg_leiden = {
-    "leiden",     1,           ALG_EXACT | ALG_SIMPLE_VIEW, louvain_cols, 3, sizeof(struct louvain), leiden_plan,
-    leiden_start, louvain_step};
+    "leiden", 1, ALG_SIMPLE_VIEW, louvain_cols, 3, sizeof(struct louvain), leiden_plan, leiden_start, louvain_step};

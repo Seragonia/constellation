@@ -1,7 +1,7 @@
-/* Restricted connections and the one open result of a statement, over the real engine. */
+/* Restricted connections, and the single open result of a statement, over the real engine. */
 #include "engine_test.h"
 
-/* The integer in the first cell of a statement's one row, -1 when it fails. */
+/* The integer in the first cell of the one row of a statement, or -1 when it fails. */
 static int64_t count_of(cn_conn conn, const char *text)
 {
     cn_stmt stmt;
@@ -33,22 +33,25 @@ static cn_status run_flagged(cn_conn conn, const char *text, uint32_t flags)
     return status;
 }
 
-/* A read-only connection refuses writes, a read-write cn_begin, PROFILE of a write and a COPY from a readable file, each
- * with CN_ERR_NOT_ALLOWED and no change; templates-only refuses cn_prepare and runs a template with a typed parameter;
- * no call lifts a restriction; restricting a connection whose open transaction wrote is CN_ERR_MISUSE. */
+/* A read-only connection refuses writes, a read-write cn_begin, PROFILE of a write and a COPY from a readable file,
+ * each with CN_ERR_NOT_ALLOWED and no change. templates-only refuses cn_prepare and runs a template with a typed
+ * parameter. No call lifts a restriction. Restricting a connection whose open transaction wrote is CN_ERR_MISUSE. */
 CN_TEST(u_api_restrict)
 {
-    char path[MAX_PATH], csv[MAX_PATH], text[MAX_PATH + 96];
+    char path[CN_TEST_PATH], csv[CN_TEST_PATH], text[CN_TEST_PATH + 96];
     cn_db database;
     cn_conn conn, other;
     cn_stmt stmt;
     scratch_path(path, sizeof path, "restrict");
-    snprintf(csv, sizeof csv, "%s/restrict_%lu.csv", CN_SCRATCH_DIR, GetCurrentProcessId());
+    snprintf(csv, sizeof csv, "%s/restrict_%lu.csv", CN_SCRATCH_DIR, cn_test_pid());
     FILE *file = fopen(csv, "wb");
     CN_CHECK(file != nullptr && fputs("id\n7\n8\n", file) >= 0 && fclose(file) == 0);
-    cn_open_options options = {
-        .flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
-        .struct_size = sizeof options, .memory_limit = 256ull << 20, .threads = 2, .file_access = CN_FS_ALL};
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options,
+                               .busy_timeout_ms = UINT32_MAX,
+                               .memory_limit = 256ull << 20,
+                               .threads = 2,
+                               .file_access = CN_FS_ALL};
     CN_CHECK(cn_open(path, strlen(path), &options, &database, nullptr) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK && cn_connect(database, &other, nullptr) == CN_OK);
     CN_CHECK(exec_text(conn, "CREATE (:T {k: 1})") == CN_OK);
@@ -84,14 +87,14 @@ CN_TEST(u_api_restrict)
     CN_CHECK(cn_rollback(other) == CN_OK);
     CN_CHECK(count_of(other, "MATCH (n:T) RETURN count(n)") == 1);
     CN_CHECK(cn_disconnect(conn) == CN_OK && cn_disconnect(other) == CN_OK && all_closed(database));
-    CN_CHECK(cn_close(database) == CN_OK && DeleteFileA(path) != 0 && DeleteFileA(csv) != 0);
+    CN_CHECK(cn_close(database) == CN_OK && cn_test_remove(path) != 0 && cn_test_remove(csv) != 0);
 }
 
-/* A second cn_execute while the statement's result is open is CN_ERR_MISUSE; a bind made then changes only the next
- * execution. */
+/* A second cn_execute while the statement's result is open is CN_ERR_MISUSE. A bind made at that point changes only the
+ * next execution. */
 CN_TEST(u_api_one_result)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -113,5 +116,5 @@ CN_TEST(u_api_one_result)
     CN_CHECK(cn_batch_value(batch, 0, 2, &value) == CN_OK && value.u.i64 == 300);
     CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }

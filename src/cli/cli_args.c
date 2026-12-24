@@ -77,8 +77,8 @@ uint32_t cli_format_parse(const char *name)
 uint32_t cli_lang_parse(const char *name)
 {
     static const struct cli_name langs[] = {
-        {"opencypher", CN_LANG_OPENCYPHER}, {"gql", CN_LANG_GQL},
-        {"gremlin", CN_LANG_GREMLIN},       {"sparql", CN_LANG_SPARQL}, {"graphql", CN_LANG_GRAPHQL},
+        {"opencypher", CN_LANG_OPENCYPHER}, {"gql", CN_LANG_GQL},         {"gremlin", CN_LANG_GREMLIN},
+        {"sparql", CN_LANG_SPARQL},         {"graphql", CN_LANG_GRAPHQL},
     };
     return cli_lookup(langs, sizeof langs / sizeof langs[0], name);
 }
@@ -116,6 +116,7 @@ enum : uint32_t {
     CLI_OPT_TEMP_DIR,
     CLI_OPT_TEMP_LIMIT,
     CLI_OPT_LANGUAGE,
+    CLI_OPT_OPERATION,
     CLI_OPT_FILE,
     CLI_OPT_FORMAT,
     CLI_OPT_OUTPUT,
@@ -155,6 +156,7 @@ static const struct cli_name cli_options_table[] = {
     {"--temp-limit", CLI_OPT_TEMP_LIMIT},
     {"-l", CLI_OPT_LANGUAGE},
     {"--language", CLI_OPT_LANGUAGE},
+    {"--operation", CLI_OPT_OPERATION},
     {"-f", CLI_OPT_FILE},
     {"--file", CLI_OPT_FILE},
     {"--format", CLI_OPT_FORMAT},
@@ -185,7 +187,7 @@ static const struct cli_name cli_options_table[] = {
     {"--help", CLI_OPT_HELP},
 };
 
-/* One option with its value; false with *message set when the value is refused. */
+/* One option with its value. False, with *message set, when the value is refused. */
 static bool cli_option_value(struct cli_options *opts, uint32_t option, const char *value,
                              void (*repeat)(void *ctx, uint32_t kind, const char *value), void *ctx,
                              const char **message)
@@ -205,7 +207,12 @@ static bool cli_option_value(struct cli_options *opts, uint32_t option, const ch
     case CLI_OPT_THREADS:
         *message = "a thread count from 1 to 64";
         return cli_u32_parse(value, &opts->threads) && opts->threads >= 1 && opts->threads <= 64;
-    case CLI_OPT_BUSY: *message = "milliseconds"; return cli_u32_parse(value, &opts->busy_timeout_ms);
+    case CLI_OPT_BUSY:
+        *message = "milliseconds";
+        if (!cli_u32_parse(value, &opts->busy_timeout_ms)) return false;
+        // The API reads 0 as its default wait; 0 here means no wait, and 1 ms is the shortest the API takes.
+        if (opts->busy_timeout_ms == 0) opts->busy_timeout_ms = 1;
+        return true;
     case CLI_OPT_ACCEPT:
         *message = "the log block a refused open printed";
         opts->open_flags |= CN_OPEN_ACCEPT_LOG_LOSS;
@@ -219,6 +226,7 @@ static bool cli_option_value(struct cli_options *opts, uint32_t option, const ch
         opts->format = cli_format_parse(value);
         return opts->format != 0;
     case CLI_OPT_TEMP_DIR: opts->temp_dir = value; return true;
+    case CLI_OPT_OPERATION: opts->operation = value; return true;
     case CLI_OPT_FILE: opts->file = value; return true;
     case CLI_OPT_OUTPUT: opts->output = value; return true;
     case CLI_OPT_PARAM:

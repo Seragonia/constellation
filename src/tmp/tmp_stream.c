@@ -1,4 +1,4 @@
-/* Temp streams: a chain of extents written from the tail slab, read through readers, read_at and the index. */
+/* Temp streams: a chain of extents written from the tail slab, and read through readers, read_at and the index. */
 #include "tmp_internal.h"
 
 /* Seeded with the stream and the ordinal, written once each, so whatever else the extent's place holds fails. */
@@ -16,7 +16,8 @@ static uint64_t tmp_min(uint64_t left, uint64_t right)
     return left < right ? left : right;
 }
 
-/* The oldest readable byte: the last extent freed at the end of a sealed stream is only partly payload. */
+/* The oldest readable byte. It is capped at the length, because the last extent, freed at the end of a sealed stream,
+ * is only partly payload. */
 static uint64_t tmp_retained(const struct tmp_stream *stream)
 {
     return tmp_min(stream->released * TMP_PAYLOAD_BYTES, stream->length);
@@ -29,7 +30,7 @@ static cn_status tmp_fail(struct tmp_stream *stream, cn_status status)
     return status;
 }
 
-/* Of the errors that leave the stream as it was, only a full temp space stays. */
+/* Of the errors that leave the stream as it was, only a full temp space is kept. */
 static cn_status tmp_keep(struct tmp_stream *stream, cn_status status)
 {
     return status == CN_ERR_TEMP_FULL ? tmp_fail(stream, status) : status;
@@ -72,10 +73,11 @@ struct tmp_batch {
     uint32_t pending;
     uint32_t filled;
     uint32_t start;
+    uint32_t half; /* slabs in each half: TMP_HALF for a writer, fewer for a reader that holds less */
     bool grew;
 };
 
-static struct tmp_batch *tmp_batch_take(struct tmp_stream *stream, mem_slab *current, bool grow)
+static struct tmp_batch *tmp_batch_take(struct tmp_stream *stream, mem_slab *current, bool grow, uint32_t half)
 {
     mem_runtime *rt = stream->ctx.temp->runtime;
     mem_account account = stream->ctx.account;
@@ -83,15 +85,15 @@ static struct tmp_batch *tmp_batch_take(struct tmp_stream *stream, mem_slab *cur
     mem_slab meta;
     if (mem_slab_get(rt, account, &meta) == CN_OK) {
         struct tmp_batch *batch = meta.ptr;
-        *batch = (struct tmp_batch){.grew = grow, .first = TMP_NONE};
-        for (uint32_t i = 1; i < TMP_DEPTH; i++) {
+        *batch = (struct tmp_batch){.grew = grow, .first = TMP_NONE, .half = half};
+        for (uint32_t i = 1; i < 2 * half; i++) {
             mem_slab slab;
             if (mem_slab_get(rt, account, &slab) != CN_OK) {
                 while (--i) mem_slab_put(rt, account, batch->slabs[i]);
                 mem_slab_put(rt, account, meta);
                 goto refused;
             }
-            // The arena free stack often hands back a contiguous range in reverse order.
+            // The free stack of the arena often hands back a contiguous range in reverse order.
             uint32_t j = i;
             while (j > 1 && (uintptr_t)batch->slabs[j - 1].ptr > (uintptr_t)slab.ptr) {
                 batch->slabs[j] = batch->slabs[j - 1];
@@ -111,13 +113,14 @@ void tmp_stream_buffer(struct tmp_stream *stream)
 {
     CN_ASSERT(!stream->writer && !stream->length);
     if (tmp_slab_take(stream, &stream->tail) == CN_OK)
-        stream->writer = tmp_batch_take(stream, &stream->tail, false);
+        stream->writer = tmp_batch_take(stream, &stream->tail, false, TMP_HALF);
 }
 
-void tmp_reader_buffer(struct tmp_reader *reader)
+void tmp_reader_buffer(struct tmp_reader *reader, uint32_t slabs)
 {
-    if (reader->stream->sealed && reader->stream->completed >= TMP_HALF)
-        reader->ahead = tmp_batch_take(reader->stream, &reader->window.slab, false);
+    CN_ASSERT(slabs >= 2 && slabs <= TMP_DEPTH && (slabs & (slabs - 1)) == 0);
+    if (reader->stream->sealed && reader->stream->completed >= slabs / 2)
+        reader->ahead = tmp_batch_take(reader->stream, &reader->window.slab, false, slabs / 2);
 }
 
 static cn_status tmp_batch_wait(struct tmp_stream *stream, struct tmp_batch *batch)
@@ -163,9 +166,11 @@ static cn_status tmp_submit(struct tmp_stream *stream, struct tmp_batch *batch, 
     for (uint32_t i = 0; i < n;) {
         uint32_t end = i + 1;
         while (end < n && batch->extents[end] == batch->extents[end - 1] + 1 &&
-               (uintptr_t)batch->slabs[start + end].ptr == (uintptr_t)batch->slabs[start + end - 1].ptr + TMP_EXTENT_BYTES)
+               (uintptr_t)batch->slabs[start + end].ptr ==
+                   (uintptr_t)batch->slabs[start + end - 1].ptr + TMP_EXTENT_BYTES)
             end++;
-        batch->req[count] = (os_io){.file = stream->ctx.temp->file, .op = op,
+        batch->req[count] = (os_io){.file = stream->ctx.temp->file,
+                                    .op = op,
                                     .buf = batch->slabs[start + i].ptr,
                                     .offset = batch->extents[i] * TMP_EXTENT_BYTES,
                                     .len = (end - i) * TMP_EXTENT_BYTES};
@@ -175,7 +180,8 @@ static cn_status tmp_submit(struct tmp_stream *stream, struct tmp_batch *batch, 
     }
     cn_status status = os_io_submit(batch->list, count);
     if (status != CN_OK)
-        return base_error_set(stream->ctx.error, status, 0, op == OS_IO_READ ? "temp read failed" : "temp write failed");
+        return base_error_set(stream->ctx.error, status, 0,
+                              op == OS_IO_READ ? "temp read failed" : "temp write failed");
     base_obs_add(op == OS_IO_READ ? BASE_OBS_TEMP_READ : BASE_OBS_TEMP_WRITTEN, n * TMP_EXTENT_BYTES);
     batch->pending = count;
     return CN_OK;
@@ -219,16 +225,17 @@ static cn_status tmp_tail_write(struct tmp_stream *stream, uint64_t next)
     written = written && base_wr_u32le(&cur, tmp_extent_crc(bytes, stream->id, stream->completed));
     CN_ASSERT(written);
     if (!stream->writer)
-        CN_TRY(tmp_fail(stream, tmp_extent_io(stream->ctx.temp, stream->ctx.error, OS_IO_WRITE, stream->tail_extent, bytes)));
+        CN_TRY(tmp_fail(stream,
+                        tmp_extent_io(stream->ctx.temp, stream->ctx.error, OS_IO_WRITE, stream->tail_extent, bytes)));
     return tmp_keep(stream, tmp_index_add(stream, stream->completed, stream->tail_extent));
 }
 
-/* The tail extent is complete: written and indexed, and a new extent becomes the tail unless last. */
+/* The tail extent is complete: it is written and indexed, and a new extent becomes the tail unless last is set. */
 static cn_status tmp_tail_flush(struct tmp_stream *stream, bool last)
 {
     struct tmp_space *space = stream->ctx.temp;
     if (!last && stream->grows && stream->completed == 1 && !stream->writer && stream->ctx.runtime)
-        stream->writer = tmp_batch_take(stream, &stream->tail, true);
+        stream->writer = tmp_batch_take(stream, &stream->tail, true, TMP_HALF);
     uint64_t next = TMP_NONE;
     cn_status status = last ? CN_OK : tmp_keep(stream, tmp_next_extent(stream, &next));
     if (status == CN_OK) status = tmp_tail_write(stream, next);
@@ -295,7 +302,7 @@ cn_status tmp_stream_seal(struct tmp_stream *stream)
 
 static cn_status tmp_prefetch(struct tmp_stream *stream, struct tmp_batch *batch, uint32_t start, uint64_t first)
 {
-    uint32_t n = (uint32_t)tmp_min(TMP_HALF, stream->completed - first);
+    uint32_t n = (uint32_t)tmp_min(batch->half, stream->completed - first);
     for (uint32_t i = 0; i < n; i++) {
         CN_TRY(tmp_index_get(stream, first + i, &batch->extents[i]));
         if (batch->extents[i] == TMP_NONE)
@@ -304,7 +311,7 @@ static cn_status tmp_prefetch(struct tmp_stream *stream, struct tmp_batch *batch
     return tmp_submit(stream, batch, OS_IO_READ, start, n);
 }
 
-/* Reads extent ordinal into the window, through its link from the extent before when the window holds that one. */
+/* Reads extent ordinal into the window, through the link from the extent before it when the window holds that one. */
 static cn_status tmp_window_load(struct tmp_stream *stream, struct tmp_window *window, uint64_t ordinal,
                                  struct tmp_batch *batch)
 {
@@ -313,7 +320,7 @@ static cn_status tmp_window_load(struct tmp_stream *stream, struct tmp_window *w
     if (batch) {
         if (ordinal < batch->first || ordinal >= batch->first + batch->filled) {
             bool sequential = batch->pending && ordinal == batch->first + batch->filled;
-            uint32_t start = batch->start ^ TMP_HALF;
+            uint32_t start = batch->start ^ batch->half;
             batch->first = TMP_NONE;
             batch->filled = 0;
             CN_TRY(tmp_batch_wait(stream, batch));
@@ -322,10 +329,10 @@ static cn_status tmp_window_load(struct tmp_stream *stream, struct tmp_window *w
                 CN_TRY(tmp_batch_wait(stream, batch));
             }
             batch->start = start;
-            batch->filled = (uint32_t)tmp_min(TMP_HALF, stream->completed - ordinal);
+            batch->filled = (uint32_t)tmp_min(batch->half, stream->completed - ordinal);
             batch->first = ordinal;
             if (ordinal + batch->filled < stream->completed)
-                CN_TRY(tmp_prefetch(stream, batch, start ^ TMP_HALF, ordinal + batch->filled));
+                CN_TRY(tmp_prefetch(stream, batch, start ^ batch->half, ordinal + batch->filled));
         }
         window->slab = batch->slabs[batch->start + (uint32_t)(ordinal - batch->first)];
     } else {
@@ -355,8 +362,7 @@ static cn_status tmp_window_load(struct tmp_stream *stream, struct tmp_window *w
 }
 
 static cn_status tmp_copy(struct tmp_stream *stream, struct tmp_window *window, struct tmp_batch *batch,
-                          uint64_t offset, uint8_t *dst,
-                          uint32_t want)
+                          uint64_t offset, uint8_t *dst, uint32_t want)
 {
     for (uint32_t done = 0; done < want;) {
         uint64_t ordinal = offset / TMP_PAYLOAD_BYTES;
@@ -375,7 +381,7 @@ static cn_status tmp_copy(struct tmp_stream *stream, struct tmp_window *window, 
     return CN_OK;
 }
 
-/* Frees the written extents below ordinal target in order: entry first, then retained, then the extent. A failure
+/* Frees the written extents below ordinal target in order: first the entry, then retained, then the extent. A failure
  * changes nothing, so a later call tries again. */
 static cn_status tmp_release_to(struct tmp_stream *stream, uint64_t target)
 {
@@ -414,7 +420,7 @@ cn_status tmp_stream_read(struct tmp_reader *reader, uint8_t *dst, uint32_t cap,
     CN_ASSERT(reader->pos >= tmp_retained(stream));
     CN_TRY(stream->status);
     bool ended = stream->sealed && reader->pos == stream->length;
-    // Frees what the earlier reads finished first, so a failure leaves this read undone.
+    // Frees first what the earlier reads finished, so a failure leaves this read undone.
     if (stream->mode == TMP_FORWARD) {
         cn_status status = tmp_release_to(stream, ended ? stream->completed : reader->pos / TMP_PAYLOAD_BYTES);
         if (status != CN_OK) {
@@ -453,6 +459,13 @@ cn_status tmp_stream_read_at(struct tmp_stream *stream, uint64_t offset, uint8_t
     CN_TRY(tmp_copy(stream, &stream->cache, nullptr, offset, dst, want));
     *n = want;
     return CN_OK;
+}
+
+cn_status tmp_stream_read_exact(struct tmp_stream *stream, uint64_t offset, uint8_t *dst, uint32_t n)
+{
+    uint32_t got = 0;
+    CN_TRY(tmp_stream_read_at(stream, offset, dst, n, &got));
+    return got == n ? CN_OK : CN_ERR_CORRUPT_TEMP;
 }
 
 void tmp_stream_release_below(struct tmp_stream *stream, uint64_t offset)
@@ -519,7 +532,8 @@ static const char *tmp_saved_refusal(const struct tmp_stream *stream, uint8_t se
 cn_status tmp_stream_load(struct run_ctx *ctx, const uint8_t saved[TMP_SAVED_BYTES], struct tmp_stream *stream)
 {
     CN_ASSERT(ctx->temp != nullptr);
-    *stream = (struct tmp_stream){.ctx = *ctx, .cache = {.ordinal = UINT32_MAX}, .tail_extent = TMP_NONE, .sealed = true};
+    *stream =
+        (struct tmp_stream){.ctx = *ctx, .cache = {.ordinal = UINT32_MAX}, .tail_extent = TMP_NONE, .sealed = true};
     base_cursor cur = {saved, saved + TMP_SAVED_BYTES};
     uint8_t sealed = 0, pad = 0;
     bool read = base_rd_u64le(&cur, &stream->id) && base_rd_u64le(&cur, &stream->length) &&

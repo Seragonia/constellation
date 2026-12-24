@@ -36,12 +36,12 @@ static void buf_read_settle(buf_pool *pool, buf_frame *frame, cn_status result)
     buf_settle(frame, status == CN_OK ? BUF_VALID : BUF_DOOMED);
 }
 
-void buf_read_done(os_io *req)
+static void buf_read_done(os_io *req)
 {
     buf_read_settle(req->owner, buf_request_of(req)->frame, req->status);
 }
 
-/* The first status wins; later halts keep it. */
+/* First status wins, later halts win. */
 static void buf_slot_halt(struct buf_slot *slot, cn_status status)
 {
     cn_status none = CN_OK;
@@ -55,8 +55,8 @@ void buf_file_halt(buf_pool *pool, uint8_t file, cn_status status)
 }
 
 /* A failed database write leaves the page dirty for as long as the process lives and stops the file's writes. A failed
- * temp write loses the page unless it changed since the copy; the file counts it before the frame shows it, so no
- * eviction comes before the count. IO is cleared last: after it the frame may be evicted. */
+ * temp write loses the page unless it changed since the copy. The file counts it before the frame shows it, so no
+ * eviction comes before the count. IO is cleared last, because after it the frame may be evicted. */
 static void buf_write_done(os_io *req)
 {
     buf_frame *frame = buf_request_of(req)->frame;
@@ -89,6 +89,24 @@ static void buf_write_done(os_io *req)
     atomic_fetch_and_explicit(&frame->state, ~BUF_IO, memory_order_release);
 }
 
+void buf_request_set(buf_pool *pool, struct buf_request *req, buf_frame *frame, uint8_t *bytes, uint8_t op)
+{
+    const struct buf_slot *slot = &pool->slots[atomic_load_explicit(&frame->file, memory_order_relaxed)];
+    bool read = op == OS_IO_READ;
+    req->frame = frame;
+    req->io.file = slot->file;
+    req->io.offset = atomic_load_explicit(&frame->page_id, memory_order_relaxed) * FMT_PAGE_SIZE;
+    req->io.buf = bytes;
+    req->io.len = FMT_PAGE_SIZE;
+    req->io.op = op;
+    req->io.complete = read ? buf_read_done : buf_write_done;
+    req->io.owner = pool;
+    if (atomic_load_explicit(&slot->kind, memory_order_relaxed) == BUF_FILE_TEMP)
+        base_obs_add(read ? BASE_OBS_TEMP_READ : BASE_OBS_TEMP_WRITTEN, FMT_PAGE_SIZE);
+    else if (read)
+        base_obs_add(BASE_OBS_PAGES_READ, 1);
+}
+
 void buf_submit(struct buf_request **reqs, uint32_t n)
 {
     CN_ASSERT(n <= BUF_PREFETCH_MAX);
@@ -106,7 +124,7 @@ void buf_submit(struct buf_request **reqs, uint32_t n)
     os_io_wake(0);
 }
 
-/* Waits while any of the requests is in flight: done has bit 0 clear from submit to completion. */
+/* Waits while any of the requests is in flight. Bit 0 of done is clear from submit to completion. */
 static void buf_requests_wait(buf_pool *pool, struct buf_request *reqs, uint32_t n)
 {
     for (uint32_t i = 0; i < n; i++) sch_wait_frame(pool->sch, &reqs[i].io.done, 1, 0);
@@ -169,21 +187,6 @@ static bool buf_claim(buf_pool *pool, buf_frame *frame)
     return true;
 }
 
-static void buf_write_prepare(buf_pool *pool, struct buf_request *req, buf_frame *frame, uint8_t *bytes)
-{
-    const struct buf_slot *slot = &pool->slots[atomic_load_explicit(&frame->file, memory_order_relaxed)];
-    req->frame = frame;
-    req->io.file = slot->file;
-    req->io.offset = atomic_load_explicit(&frame->page_id, memory_order_relaxed) * FMT_PAGE_SIZE;
-    req->io.buf = bytes;
-    req->io.len = FMT_PAGE_SIZE;
-    req->io.op = OS_IO_WRITE;
-    req->io.complete = buf_write_done;
-    req->io.owner = pool;
-    if (atomic_load_explicit(&slot->kind, memory_order_relaxed) == BUF_FILE_TEMP)
-        base_obs_add(BASE_OBS_TEMP_WRITTEN, FMT_PAGE_SIZE);
-}
-
 static bool buf_page_before(const buf_frame *left, const buf_frame *right)
 {
     uint32_t left_file = atomic_load_explicit(&left->file, memory_order_relaxed);
@@ -193,8 +196,8 @@ static bool buf_page_before(const buf_frame *left, const buf_frame *right)
                                          atomic_load_explicit(&right->page_id, memory_order_relaxed);
 }
 
-/* Copies the page into request slot `slot` under a shared latch tried, never waited for, stamps the copy's checksum and
- * claims the frame; false, changing nothing, when the latch is busy or the frame is no longer dirty. */
+/* Copies the page into request slot `slot` under a shared latch that is tried, never waited for, then stamps the copy's
+ * checksum and claims the frame. False, changing nothing, when the latch is busy or the frame is no longer dirty. */
 static bool buf_clean_copy(buf_pool *pool, buf_frame *frame, uint32_t slot)
 {
     enum os_lock_rank rank = buf_rank(frame);
@@ -204,19 +207,19 @@ static bool buf_clean_copy(buf_pool *pool, buf_frame *frame, uint32_t slot)
     fmt_page_seal(copy, FMT_PAGE_SIZE, pool->slots[atomic_load_explicit(&frame->file, memory_order_relaxed)].seed);
     bool claimed = buf_claim(pool, frame);
     sch_latch_release_shared(&frame->latch, rank);
-    if (claimed) buf_write_prepare(pool, &pool->clean_reqs[slot], frame, copy);
+    if (claimed) buf_request_set(pool, &pool->clean_reqs[slot], frame, copy, OS_IO_WRITE);
     return claimed;
 }
 
-/* Claims up to limit dirty frames from the cleaning hand on; a frame it cannot claim does not count. Returns the
- * frames examined, all of them when none is dirty. Caller holds the clean lock. */
+/* Claims up to limit dirty frames from the cleaning hand on. A frame it cannot claim does not count. Returns the number
+ * of frames examined, all of them when none is dirty. The caller holds the clean lock. */
 static uint32_t buf_clean_pick(buf_pool *pool, struct buf_request **batch, uint32_t limit, uint32_t *count)
 {
     uint32_t used = atomic_load_explicit(&pool->frames_used, memory_order_acquire);
     *count = 0;
     if (limit == 0 || used == 0 || atomic_load_explicit(&pool->frames_dirty, memory_order_relaxed) == 0) return used;
     uint32_t start = pool->clean_hand % used, visited = 0;
-    // Order the pins before making the copies, so adjacent pages also touch in the copy slab.
+    // Order the pins before making the copies, so that adjacent pages are also adjacent in the copy slab.
     buf_frame *picked[BUF_BATCH];
     while (visited < used && *count < limit) {
         uint32_t n = 0;
@@ -259,8 +262,8 @@ static void clean_extent_done(os_io *io)
     }
 }
 
-/* Picks a batch and submits it in page order from the copies. Caller holds the clean lock, with the previous batch's
- * writes done. */
+/* Picks a batch and submits it in page order from the copies. The caller holds the clean lock, and the previous batch's
+ * writes are done. */
 static uint32_t buf_clean_submit(buf_pool *pool, uint32_t max_pages)
 {
     struct buf_request *batch[BUF_BATCH];
@@ -317,11 +320,10 @@ void buf_clean_ask(buf_pool *pool)
     os_mutex_unlock(&pool->clean_lock);
 }
 
-cn_status buf_clean_step(buf_pool *pool, uint32_t max_pages)
+void buf_clean_step(buf_pool *pool, uint32_t max_pages)
 {
     (void)buf_clean_batch(pool, max_pages);
     buf_shrink(pool);
-    return CN_OK;
 }
 
 uint32_t buf_clean_and_wait(buf_pool *pool)
@@ -339,7 +341,8 @@ static bool buf_flush_wants(const buf_frame *frame, uint8_t file, uint64_t max_g
            atomic_load_explicit(&frame->write_gen, memory_order_relaxed) <= max_gen;
 }
 
-/* Under the exclusive latch nobody reads the checksum the frame gets stamped with; the frozen bytes are the image. */
+/* Under the exclusive latch nobody reads the checksum that the frame is stamped with, and the frozen bytes are the
+ * image. */
 static bool buf_flush_claim(buf_pool *pool, const struct buf_slot *slot, buf_frame *frame)
 {
     enum os_lock_rank rank = buf_rank(frame);
@@ -389,9 +392,11 @@ cn_status buf_flush_gen(buf_pool *pool, uint8_t file, uint64_t max_gen)
             os_mutex_unlock(buf_stripe(pool, bucket));
             if (buf_flush_wants(frame, file, max_gen)) {
                 found = true;
-                // A cleaner write of an older image lands first; the frame kept DIRTY if it changed after that copy.
+                // A cleaner's write of an older image lands first. The frame stayed DIRTY if it changed after that
+                // copy.
                 sch_wait_frame(pool->sch, &frame->state, BUF_IO, BUF_IO);
-                if (buf_flush_claim(pool, slot, frame)) buf_write_prepare(pool, &reqs[count++], frame, frame->data);
+                if (buf_flush_claim(pool, slot, frame))
+                    buf_request_set(pool, &reqs[count++], frame, frame->data, OS_IO_WRITE);
             }
             buf_unpin(frame);
             if (count == BUF_BATCH) {
@@ -404,8 +409,8 @@ cn_status buf_flush_gen(buf_pool *pool, uint8_t file, uint64_t max_gen)
     return atomic_load_explicit(&slot->halted, memory_order_acquire);
 }
 
-/* With the frame grabbed and its stripe held: false when another pin, a read or a write holds it; else true, and
- * dropped when unlink. Unlocks. */
+/* With the frame grabbed and its stripe held: false when another pin, a read or a write holds it. Otherwise true, and
+ * the frame is dropped when unlink is set. Unlocks. */
 static bool buf_detach_one(buf_pool *pool, uint32_t bucket, buf_frame *frame, bool unlink)
 {
     uint32_t state = atomic_load_explicit(&frame->state, memory_order_acquire);
@@ -426,7 +431,7 @@ static bool buf_in_run(const buf_frame *frame, uint8_t file, uint64_t first, uin
     return atomic_load_explicit(&frame->file, memory_order_relaxed) == file && page_id >= first && page_id < end;
 }
 
-/* Checks, or with unlink drops, the frames of [first, end): by page id for a short run, else by a frame scan. */
+/* Checks the frames of [first, end), or drops them with unlink: by page id for a short run, else by a frame scan. */
 static bool buf_detach_pass(buf_pool *pool, uint8_t file, uint64_t first, uint64_t end, bool unlink)
 {
     bool idle = true;
@@ -519,8 +524,8 @@ void buf_discard_file(buf_pool *pool, uint8_t file)
 {
     CN_ASSERT(os_rank_held() == 0);
     struct buf_slot *slot = buf_slot_of(pool, file);
-    // A leased fix checks the lease under the stripe it links under; once every stripe was passed, the scans below see
-    // each frame such a fix linked with the old lease.
+    // A leased fix checks the lease under the stripe it links under. Once every stripe has been passed, the scans below
+    // see each frame that such a fix linked with the old lease.
     atomic_fetch_add_explicit(&slot->lease, 1, memory_order_relaxed);
     for (uint32_t i = 0; i < BUF_STRIPES; i++) {
         os_mutex_lock(&pool->stripes[i]);

@@ -1,5 +1,6 @@
 #include "cn_test.h"
 #include "exec_test.h"
+#include "refused.h"
 
 static struct exec_test fixture;
 
@@ -69,7 +70,8 @@ static void spool_body(void *, uint32_t, int *failed)
     exec_spool_close(&spool);
     CN_CHECK(tmp_test_balanced(&fixture.base, 0));
 
-    /* A batch of one row takes its row's bytes, not its capacity's: 2,000 of them stay within 64 extents where whole batches would take 300. */
+    /* A batch of one row takes its row's bytes, not its capacity's: 2,000 of them stay within 64 extents where whole
+     * batches would take 300. */
     CN_CHECK(exec_spool_open(&spool, &fixture.ctx, TMP_FORWARD) == CN_OK);
     for (uint32_t k = 0; k < 2000; k++) {
         CN_CHECK(fill(batch, 0) == CN_OK && exec_spool_write(&spool, batch) == CN_OK);
@@ -108,7 +110,85 @@ CN_TEST(u_exec_spool_segments)
     CN_CHECK(ok);
 }
 
-/* Counts per first temp page: a value dropped when its last reference goes, and close dropping the rest. */
+/* Three columns of 600 rows of the value number, so that a record goes on after a piece that crossed an extent. */
+static cn_status wide_fill(struct exec_batch *batch, uint32_t number)
+{
+    const struct exec_col_def cols[] = {int_col, int_col, int_col};
+    const val_ref value = {.tag = FMT_TAG_INTEGER, .u.i = number};
+    const val_ref row[] = {value, value, value};
+    CN_TRY(exec_batch_init(batch, cols, 3, number, 0));
+    for (uint32_t i = 0; i < 600; i++) CN_TRY(exec_row_append(&fixture.ctx, batch, row, 3));
+    return CN_OK;
+}
+
+static bool wide_holds(const struct exec_batch *batch, uint32_t number)
+{
+    bool same = batch->rows == 600 && batch->morsel == number;
+    for (uint32_t i = 0; i < 1800 && same; i++) {
+        val_ref value;
+        exec_cell_get(batch, i % 3, i / 3, &value);
+        same = value.tag == FMT_TAG_INTEGER && value.u.i == number;
+    }
+    return same;
+}
+
+/* A read refused anywhere is made again: the same batches, or the end when the record's start was given back; a cursor
+ * parked on a row comes back on it. */
+static void spool_refused_body(void *, uint32_t, int *failed)
+{
+    enum : uint32_t { N = 24, ROW = 120 };
+    mem_slab slab = {0};
+    struct exec_spool spool;
+    uint32_t ended = 0;
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    CN_CHECK(mem_slab_get(fixture.ctx.run.runtime, fixture.ctx.run.account, &slab) == CN_OK);
+    struct exec_batch *batch = slab.ptr;
+    for (uint32_t mode = TMP_REWINDABLE; mode <= TMP_FORWARD; mode++)
+        for (uint32_t at = 0; exec_refuse_next(REFUSE_SPOOL, &at, UINT32_MAX);) {
+            CN_CHECK(exec_spool_open(&spool, &fixture.ctx, (enum tmp_mode)mode) == CN_OK);
+            for (uint32_t k = 0; k < N; k++)
+                CN_CHECK(wide_fill(batch, k) == CN_OK && exec_spool_write(&spool, batch) == CN_OK);
+            CN_CHECK(exec_spool_seal(&spool) == CN_OK);
+            cn_status status = CN_OK;
+            for (uint32_t k = 0; k <= N && status == CN_OK; k++) {
+                status = exec_spool_read(&spool, batch);
+                if (status == CN_ERR_NO_FRAME) status = exec_spool_read(&spool, batch);
+                CN_CHECK(status != CN_OK || (k < N && wide_holds(batch, k)));
+            }
+            CN_CHECK(status == CN_EOF || (mode == TMP_FORWARD && status == CN_ERR_MEMORY_LIMIT));
+            ended += status != CN_EOF;
+            exec_spool_close(&spool);
+        }
+    CN_CHECK(ended > 0);
+
+    for (uint32_t at = 0; exec_refuse_next(REFUSE_SPOOL, &at, UINT32_MAX);) {
+        uint32_t row = 0;
+        val_ref value;
+        CN_CHECK(exec_spool_open(&spool, &fixture.ctx, TMP_REWINDABLE) == CN_OK);
+        CN_CHECK(segment(&spool, batch, 0, 3) == CN_OK && segment(&spool, batch, 3, 20) == CN_OK);
+        exec_spool_park(&spool);
+        struct exec_cursor cur = {.spool = &spool, .batch = batch, .ord = ROW, .stale = 1};
+        cn_status status = exec_cursor_get(&cur, &row);
+        if (status == CN_ERR_NO_FRAME) status = exec_cursor_get(&cur, &row);
+        CN_CHECK(status == CN_OK && cur.ord == ROW);
+        exec_cell_get(batch, 0, row, &value);
+        CN_CHECK(value.u.i == 1500); /* 1 + 2 + .. + 15 rows come before batch 15 */
+        exec_spool_close(&spool);
+    }
+    mem_slab_put(fixture.ctx.run.runtime, fixture.ctx.run.account, slab);
+    CN_CHECK(tmp_test_balanced(&fixture.base, 0));
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_exec_spool_refused)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, spool_refused_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
+/* Counts per first temp page: a value is dropped when its last reference goes, and close drops the rest. */
 static void lobs_body(void *, uint32_t, int *failed)
 {
     static uint8_t text[FMT_INLINE_VALUE_MAX];
@@ -146,8 +226,8 @@ CN_TEST(u_exec_lobs_table)
     CN_CHECK(ok);
 }
 
-/* A value the statement keeps (foreign) survives its references and the table's close; a counted one drops at its
- * unref. */
+/* A value that the statement keeps (foreign) survives its references and the close of the table. A counted one drops at
+ * its unref. */
 static void lobs_foreign_body(void *, uint32_t, int *failed)
 {
     static uint8_t text[FMT_INLINE_VALUE_MAX];
@@ -192,8 +272,8 @@ CN_TEST(u_exec_lobs_foreign)
     CN_CHECK(ok);
 }
 
-/* A rewindable spool keeps the references of its rows, read any number of times, and gives them back when it is
- * closed: a statement that drops spool after spool holds no more large values than one spool's. */
+/* A rewindable spool keeps the references of its rows, which can be read any number of times, and gives them back when
+ * it is closed. A statement that drops spool after spool holds no more large values than those of one spool. */
 static void spool_lobs_body(void *, uint32_t, int *failed)
 {
     static uint8_t text[2 * FMT_INLINE_VALUE_MAX];

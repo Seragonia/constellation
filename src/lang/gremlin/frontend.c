@@ -1,4 +1,4 @@
-/* The Gremlin front end object and its compile step. */
+/* Gremlin front end object and compile step. */
 #include "gremlin_internal.h"
 
 static cn_status gremlin_step(struct lang_compile *compile, bool *done)
@@ -38,18 +38,9 @@ const struct lang_frontend lang_gremlin_frontend = {
         {
             .cmp_mode = VAL_CMP_GREMLIN,
             .result_kind = PLAN_RESULT_BAG_BULK,
-            .path_mode = PLAN_PATH_WALK,
             .missing = PLAN_MISSING_NO_ROW,
-            .bad_type_rule = PLAN_BAD_TYPE_FALSE,
-            .null_order = PLAN_NULLS_BY_MODE,
             .int_overflow = PLAN_OVERFLOW_PROMOTE,
             .div_zero = PLAN_DIV_ERROR,
-            .clock = PLAN_CLOCK_REALTIME,
-            .write_visibility = PLAN_VIS_STEP,
-            .error_scope = PLAN_ERRORS_STATEMENT,
-            .union_columns = PLAN_UNION_BY_POSITION,
-            .merge_rule = 1,
-            .empty_agg = CN_LANG_GREMLIN,
         },
     .step = gremlin_step,
     .close = gremlin_close,

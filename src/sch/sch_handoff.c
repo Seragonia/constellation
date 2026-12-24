@@ -1,7 +1,7 @@
 /* Handoff slots: a worker task and the host thread of its statement pass one slab back and forth. */
 #include "sch_internal.h"
 
-/* Who holds the slab, or closed: the request ended or the slot was deinitialised. */
+/* Who holds the slab, or closed: the request has ended or the slot was deinitialised. */
 enum : uint32_t { SCH_SLAB_WITH_WORKER, SCH_SLAB_WITH_HOST, SCH_SLOT_CLOSED };
 
 cn_status sch_handoff_init(mem_runtime *runtime, mem_account account, struct sch_handoff *slot)
@@ -13,7 +13,7 @@ cn_status sch_handoff_init(mem_runtime *runtime, mem_account account, struct sch
 void sch_handoff_deinit(struct sch_handoff *slot)
 {
     if (slot->slab.ptr == nullptr) return;
-    // Only the request's task, which then holds the slab, or anyone once sch_request_run returned; any other thread
+    // Only the request's task, which then holds the slab, or anyone once sch_request_run has returned. Any other thread
     // cancels the request and waits for it.
     CN_ASSERT(atomic_load_explicit(&slot->word, memory_order_acquire) != SCH_SLAB_WITH_HOST);
     CN_ASSERT(slot->host_word == nullptr || os_thread_slot() != OS_THREAD_HOST);
@@ -44,7 +44,7 @@ cn_status sch_handoff_host(struct sch *sch, struct sch_handoff *slot, sch_handof
     if (slot->direction == SCH_HANDOFF_FROM_HOST) slot->len = 0;
     cn_status status = provider(ctx, slot->slab.ptr, &slot->len);
     if (status == CN_OK && slot->len > MEM_SLAB_BYTES) status = CN_ERR_ARGUMENT;
-    // The slab goes back even on failure, so the task never stays parked; it wakes seeing the cancel and no bytes, so a
+    // The slab goes back even on failure, so the task never stays parked. It wakes to see the cancel and no bytes, so a
     // failed stream never looks like a short one.
     if (status != CN_OK) {
         slot->len = 0;

@@ -1,10 +1,11 @@
-/* openCypher front end internals: token kinds, the AST kinds the parser builds, and the parser's frame machine. */
+/* Internals of the openCypher front end: the token kinds, the AST kinds that the parser builds, and the frame machine
+ * of the parser. */
 #ifndef CN_LANG_OPENCYPHER_INTERNAL_H
 #define CN_LANG_OPENCYPHER_INTERNAL_H
 #include "opencypher.h"
 
-/* Keywords in byte order of their text: name, text, reserved. Reserved words are never variables, functions or
- * parameters unless quoted; they stay valid as labels, types and keys. */
+/* Keywords in the byte order of their text: name, text, reserved. Reserved words are never variables, functions or
+ * parameters unless quoted. They stay valid as labels, types and keys. */
 // clang-format off
 #define CY_KEYWORDS(X)                                                                                                 \
     X(ADD, "ADD", 1)                                                                                                   \
@@ -124,7 +125,7 @@ enum cy_punct : uint16_t {
     CY_P_BANG
 };
 
-/* Front-end AST kinds; children in the order listed. */
+/* Front-end AST types; children in order listed. */
 enum cy_ast : uint16_t {
     CY_AST_QUERY = LANG_AST_FRONTEND, /* clauses in text order, a UNION node between single queries */
     CY_AST_UNION,                     /* flags CY_FLAG_ALL */
@@ -160,43 +161,54 @@ enum cy_ast : uint16_t {
     CY_AST_COPY_ITEM, /* COPY's item: the names (a list), the source expression, then the item map or 0 */
     CY_AST_TYPE_TEST, /* x IS [NOT] :: T: the value; op CY_KW_NOT when negated; token the list of the type's codes */
 };
-/* A LANG_AST_CALL's op when trim's or normalize's own argument form named the function it stands for. */
-enum : uint16_t { CY_CALL_LTRIM = 1, CY_CALL_RTRIM, CY_CALL_BTRIM, CY_CALL_NFC, CY_CALL_NFD, CY_CALL_NFKC, CY_CALL_NFKD };
+/* The op of a LANG_AST_CALL when the argument form specific to trim or normalize named the function that the call
+ * stands for. */
+enum : uint16_t {
+    CY_CALL_LTRIM = 1,
+    CY_CALL_RTRIM,
+    CY_CALL_BTRIM,
+    CY_CALL_NFC,
+    CY_CALL_NFD,
+    CY_CALL_NFKC,
+    CY_CALL_NFKD
+};
 enum : uint32_t {
-    CY_RANGE_STAR = 1,          /* written with * */
-    CY_RANGE_DOTS = 2,          /* .. or a comma present: a range, not one count */
-    CY_FLAG_DISTINCT = 4,       /* WITH, RETURN, function calls */
-    CY_FLAG_IMPLICIT_ARGS = 8,  /* CALL name without parentheses */
-    CY_FLAG_OPTIONAL = 16,      /* OPTIONAL MATCH */
-    CY_FLAG_MANDATORY = 32,     /* MANDATORY MATCH */
-    CY_FLAG_DETACH = 64,        /* DETACH DELETE */
-    CY_FLAG_HEADERS = 128,      /* LOAD CSV WITH HEADERS */
-    CY_FLAG_ALL = 256,          /* UNION ALL */
-    CY_FLAG_STAR = 512,         /* YIELD * */
-    CY_FLAG_ON_CREATE = 1024,   /* ON CREATE SET; ON MATCH SET without it */
-    CY_SCHEMA_IF = 2048,        /* IF NOT EXISTS, IF EXISTS */
-    CY_SCHEMA_REL = 4096,       /* FOR ()-[v:TYPE]-() */
-    CY_SCHEMA_UNIQUE = 8192,    /* IS UNIQUE */
-    CY_SCHEMA_KEY = 16384,      /* IS NODE KEY, IS RELATIONSHIP KEY, IS KEY */
-    CY_SCHEMA_NOT_NULL = 32768, /* IS NOT NULL */
-    CY_SCHEMA_FULLTEXT = 65536, /* CREATE FULLTEXT INDEX */
-    CY_SCHEMA_VECTOR = 131072,  /* CREATE VECTOR INDEX */
-    CY_SCHEMA_OPTIONS = 262144, /* OPTIONS: the map expression is the last child */
+    CY_RANGE_STAR = 1,           /* written with * */
+    CY_RANGE_DOTS = 2,           /* .. or a comma present: a range, not one count */
+    CY_FLAG_DISTINCT = 4,        /* WITH, RETURN, function calls */
+    CY_FLAG_IMPLICIT_ARGS = 8,   /* CALL name without parentheses */
+    CY_FLAG_OPTIONAL = 16,       /* OPTIONAL MATCH */
+    CY_FLAG_MANDATORY = 32,      /* MANDATORY MATCH */
+    CY_FLAG_DETACH = 64,         /* DETACH DELETE */
+    CY_FLAG_HEADERS = 128,       /* LOAD CSV WITH HEADERS */
+    CY_FLAG_ALL = 256,           /* UNION ALL */
+    CY_FLAG_STAR = 512,          /* YIELD * */
+    CY_FLAG_ON_CREATE = 1024,    /* ON CREATE SET; ON MATCH SET without it */
+    CY_SCHEMA_IF = 2048,         /* IF NOT EXISTS, IF EXISTS */
+    CY_SCHEMA_REL = 4096,        /* FOR ()-[v:TYPE]-() */
+    CY_SCHEMA_UNIQUE = 8192,     /* IS UNIQUE */
+    CY_SCHEMA_KEY = 16384,       /* IS NODE KEY, IS RELATIONSHIP KEY, IS KEY */
+    CY_SCHEMA_NOT_NULL = 32768,  /* IS NOT NULL */
+    CY_SCHEMA_FULLTEXT = 65536,  /* CREATE FULLTEXT INDEX */
+    CY_SCHEMA_VECTOR = 131072,   /* CREATE VECTOR INDEX */
+    CY_SCHEMA_OPTIONS = 262144,  /* OPTIONS: the map expression is the last child */
     CY_FLAG_COPY_GRAPH = 524288, /* COPY GRAPH: the graph's name or 0, the target, the map or 0 */
-    CY_SEL_SHORTEST = 1,        /* path selector flags */
+    CY_SEL_SHORTEST = 1,         /* path selector flags */
     CY_SEL_GROUP = 2,
     CY_SEL_FUNCTION = 4 /* shortestPath() or allShortestPaths() */
 };
-/* GQL (src/lang/gql) parses with this parser when cy_state.gql is set: its punctuation beyond openCypher's, the clause
- * ops of FINISH and the conjunctions of composite queries (CY_AST_UNION's op; 0 is UNION), its clause flags, and the
- * path mode a selector node carries in bits CY_SEL_MODE_SHIFT and up as a PLAN_PATH_* value (0: none written). */
+/* GQL (src/lang/gql) uses this parser with cy_state.gql set. These are its punctuation beyond that of openCypher, the
+ * clause ops of FINISH and of the conjunctions of composite queries (CY_AST_UNION's op; 0 is UNION), its clause flags,
+ * and the path mode that a selector node carries in bits CY_SEL_MODE_SHIFT and up as a PLAN_PATH_* value (0: none
+ * written). */
 enum : uint16_t { CY_P_TILDE = CY_P_BANG + 1, CY_P_QUESTION };
 enum : uint16_t { CY_GQL_FINISH = CY_KW_PAST_LAST, CY_GQL_EXCEPT, CY_GQL_INTERSECT, CY_GQL_OTHERWISE };
 enum : uint32_t {
-    CY_FLAG_GQL_NO_AGG = 1u << 20, /* the WITH of FILTER or LET: no aggregate */
-    CY_FLAG_GQL_STAR = 1u << 21,   /* the WITH * of an ORDER BY, OFFSET or LIMIT statement: no WHERE */
-    CY_FLAG_REPEATABLE = 1u << 22, /* MATCH REPEATABLE ELEMENTS */
+    CY_FLAG_GQL_NO_AGG = 1u << 20,  /* the WITH of FILTER or LET: no aggregate */
+    CY_FLAG_GQL_STAR = 1u << 21,    /* the WITH * of an ORDER BY, OFFSET or LIMIT statement: no WHERE */
+    CY_FLAG_REPEATABLE = 1u << 22,  /* MATCH REPEATABLE ELEMENTS */
     CY_FLAG_GQL_REPLACE = 1u << 23, /* CREATE OR REPLACE GRAPH; CY_SCHEMA_IF is IF NOT EXISTS or IF EXISTS */
+    CY_FLAG_GQL_GROUP = 1u << 24,   /* a RETURN with GROUP BY, and each item that it names */
     CY_SEL_MODE_SHIFT = 3
 };
 enum : uint16_t {
@@ -206,7 +218,7 @@ enum : uint16_t {
     CY_DIR_NONE = 4 /* juxtaposed: no relationship */
 };
 
-/* The parser's frames: the top one here, the ones below copied into the arena. */
+/* The frames of the parser: the top one is here, and the ones below it are copied into the arena. */
 struct cy_frame {
     uint8_t kind;
     uint8_t state;
@@ -232,8 +244,8 @@ struct cy_state {
 };
 static_assert(sizeof(struct cy_state) <= LANG_FRONTEND_STATE_MAX);
 
-/* Precedence from the CIP of 2021-08-10: OR, XOR, AND, NOT, comparisons (chained), string, list and null predicates,
- * + -, * / %, ^ (left), unary + -. Implementations are resolved by name when the exec registry lands. */
+/* Precedence from the CIP of 2021-08-10: OR, XOR, AND, NOT, comparisons (chained), string, list and null predicates, +
+ * -, * / %, ^ (left), unary + -. Implementations are resolved by name when the exec registry lands. */
 enum : uint8_t {
     CY_PREC_OR = 1,
     CY_PREC_XOR,
@@ -258,7 +270,6 @@ extern const uint32_t cy_keyword_count;
 extern const struct lang_punct cy_puncts[CY_PUNCT_COUNT];
 extern const uint32_t cy_punct_count;
 extern const struct lang_op cy_ops[CY_OP_COUNT];
-extern const uint32_t cy_op_count;
 extern const struct lang_error_map cy_errors[CY_ERROR_COUNT];
 extern const uint32_t cy_error_count;
 
@@ -276,9 +287,8 @@ extern const uint32_t cy_error_count;
 
 cn_status cy_quote_name(const struct base_src *name, struct val_sink *out);
 
-/* One turn of parsing the statement, bounded by the parser budget the caller set; *done with the query node in *ast
- * when the whole text is parsed. */
+/* One turn of parsing the statement, bounded by the parser budget that the caller set. *done is set, with the query
+ * node in *ast, when the whole text is parsed. */
 cn_status cy_parse_step(struct lang_parser *parser, struct cy_state *state, plan_ref *ast, bool *done);
-cn_status cy_step(struct lang_compile *compile, bool *done);
 
 #endif

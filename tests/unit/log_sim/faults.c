@@ -12,7 +12,7 @@ struct fault_run {
     uint32_t spoiled; /* runs whose block read back unreadable */
 };
 
-/* Sets the run's case; compound literals of the whole run would not fit a test's stack frame. */
+/* Sets the run's case. A compound literal of the whole run would not fit in the stack frame of a test. */
 static void fault_case(struct fault_run *run, uint32_t policy, uint64_t choice, uint32_t sector)
 {
     memset(run, 0, sizeof(*run));
@@ -53,7 +53,7 @@ static bool scan_holds(struct log_test *test, uint32_t batches, struct base_erro
     return log_scan_next_txn(&scan, &view) == CN_EOF;
 }
 
-/* Writes batches [first, first + n) of one transaction each. */
+/* Writes batches [first, first + n), of one transaction each. */
 static cn_status write_batches(struct log_test *test, uint32_t first, uint32_t n)
 {
     for (uint32_t i = first; i < first + n; i++)
@@ -103,7 +103,7 @@ static void damage_body(void *arg, uint32_t, int *failed)
     struct base_error err;
     cn_status status;
     if (damaged < 3) {
-        // A later batch proves the damaged one was synced: refused, and the scan wrote nothing.
+        // A later batch proves that the damaged one was synced, so it is refused, and the scan wrote nothing.
         CN_CHECK(!scan_holds(test, 0, &err, &status) && status == CN_ERR_CORRUPT_LOG);
         CN_CHECK(strcmp(err.message, "log: a synced batch is damaged") == 0 && err.position == damaged);
     } else {
@@ -113,7 +113,7 @@ static void damage_body(void *arg, uint32_t, int *failed)
     CN_CHECK(os_sim_calls(OS_SIM_CALL_WRITE) == writes && os_sim_calls(OS_SIM_CALL_SYNC) == syncs);
 }
 
-/* Epoch 3 reaches past block 100, epoch 4 ends near block 40; a crash before the next root keeps epoch 4. */
+/* Epoch 3 reaches past block 100, and epoch 4 ends near block 40. A crash before the next root keeps epoch 4. */
 static void older_tail_body(void *arg, uint32_t, int *failed)
 {
     struct fault_run *run = arg;
@@ -167,7 +167,7 @@ CN_TEST(f_log_torn_vs_corrupt)
     fault_stop(&run);
 }
 
-/* Batch A is acknowledged; batch B, which starts in the block after A's last, tears in a crash. */
+/* Batch A is acknowledged. Batch B, which starts in the block after A's last, tears in a crash. */
 static void reuse_body(void *arg, uint32_t, int *failed)
 {
     struct fault_run *run = arg;
@@ -229,7 +229,8 @@ static void sync_scan_body(void *arg, uint32_t, int *failed)
     struct log_test *test = &run->test;
     CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE,
                             nullptr) == CN_OK);
-    // A partial sync may have made the whole batch durable; it was never acknowledged, so present is allowed.
+    // A partial sync may have made the whole batch durable. The batch was never acknowledged, so its presence is
+    // allowed but not required.
     CN_CHECK(scan.batches == 1 || (run->policy == OS_SIM_SYNC_PARTIAL && scan.batches == 2));
     for (uint32_t i = 0; i < scan.batches; i++) CN_CHECK(log_test_read_txn(&scan, i, test->root.ckpt_csn + 1 + i));
 }
@@ -276,7 +277,7 @@ static void write_fail_body(void *arg, uint32_t, int *failed)
     CN_CHECK(scan_holds(test, 2, &err, &status));
 }
 
-/* A redo list that cannot be read back: the batch is abandoned part way and the log halts. */
+/* When a redo list cannot be read back, the batch is abandoned part way and the log halts. */
 static void abort_body(void *arg, uint32_t, int *failed)
 {
     struct fault_run *run = arg;
@@ -295,7 +296,7 @@ static void abort_body(void *arg, uint32_t, int *failed)
     CN_CHECK(scan_holds(&run->test, 1, &err, &status));
 }
 
-/* A read that fails or comes back short once is tried again; a read that fails twice ends the scan with its error,
+/* A read that fails or comes back short once is tried again. A read that fails twice ends the scan with its error,
  * wherever the block lies, and leaves the run as it was for the next try. */
 static void read_fail_body(void *arg, uint32_t, int *failed)
 {
@@ -311,9 +312,9 @@ static void read_fail_body(void *arg, uint32_t, int *failed)
             CN_CHECK(scan_holds(test, 3, &err, &status));
         }
     }
-    // The first block of the run, then the last block of the last batch: the scan reads windows of a slab in order. A
-    // slab read that fails twice is read again block by block, so the scan passes; when the block's own reads fail
-    // twice too, that block is unreadable and lies in the candidate batch: the open fails naming it.
+    // The first block of the run, then the last block of the last batch. The scan reads windows of a slab in order. A
+    // slab read that fails twice is read again block by block, so the scan passes. When the block's own reads fail
+    // twice too, that block is unreadable and lies in the candidate batch, so the open fails and names it.
     for (uint32_t i = 0; i < 4; i++) {
         uint32_t block = i % 2 == 0 ? 0 : test->log.next_block - 1;
         uint64_t next = os_sim_calls(OS_SIM_CALL_READ) + block / LOG_SLAB_BLOCKS + 1;
@@ -389,8 +390,8 @@ CN_TEST(f_log_write_fail)
     fault_stop(&run);
 }
 
-/* The unreadable-block cases: in run->choice, 0 a block after the candidate, 1 block p, 2 the first block of batch 4
- * of 5, which batch 5 proves synced. */
+/* The unreadable-block cases, by run->choice: 0 is a block after the candidate, 1 is block p, and 2 is the first block
+ * of batch 4 of 5, which batch 5 proves was synced. */
 static void spoil_body(void *arg, uint32_t, int *failed)
 {
     struct fault_run *run = arg;
@@ -414,7 +415,7 @@ static void spoil_body(void *arg, uint32_t, int *failed)
 
 static bool spoiled(struct log_test *test, uint32_t block)
 {
-    // Read twice, as the scan does: a passing read error is not spoiled.
+    // Read twice, as the scan does: a passing read error does not mean that the block is spoiled.
     for (uint32_t attempt = 0; attempt < 2; attempt++)
         if (log_test_io(test, OS_IO_READ, log_block_offset(block), test->scratch) != CN_ERR_IO) return false;
     return true;
@@ -432,14 +433,14 @@ static void unreadable_scan_body(void *arg, uint32_t, int *failed)
     cn_status status;
     uint64_t writes = os_sim_calls(OS_SIM_CALL_WRITE);
     if (run->choice == 0) {
-        // Outside the candidate batch: invalid and counted, never a refused open.
+        // Outside the candidate batch, the block is invalid and counted, and the open is never refused.
         CN_CHECK(scan_holds(test, 3, &err, &status));
         CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE,
                                 &err) == CN_OK);
         CN_CHECK(scan.unreadable_blocks == 1 && scan.unreadable_first == block && scan.unreadable_end == block + 1);
         CN_CHECK(scan.tail_blocks == 0 && scan.dropped_from_block == LOG_SCAN_ACCEPT_NONE);
     } else {
-        // In the candidate batch: refused, naming the block; accepting another block changes nothing.
+        // In the candidate batch, the open is refused and names the block. Accepting another block changes nothing.
         CN_CHECK(!scan_holds(test, 3, &err, &status) && status == CN_ERR_IO && err.position == block);
         CN_CHECK(strstr(err.message, "CN_OPEN_ACCEPT_LOG_LOSS") != nullptr);
         CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, block + 1, &err) ==

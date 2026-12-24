@@ -1,4 +1,4 @@
-/* The sorter's state and layouts, private to sort.c, sort_run.c and sort_merge.c. */
+/* The state and layouts of the sorter, private to sort.c, sort_run.c and sort_merge.c. */
 #ifndef CN_SORT_INTERNAL_H
 #define CN_SORT_INTERNAL_H
 
@@ -25,8 +25,8 @@ enum : uint32_t {
     SORT_DEDUP_SLOTS = 16,
 };
 
-/* One merge input: its run, the stream and reader over it, and its head: the key, seq and payload length, the payload
- * still unread in the reader. left counts the records not yet taken, the head included. */
+/* One merge input: its run, the stream and reader over it, and its head, which is the key, seq and payload length, with
+ * the payload still unread in the reader. left counts the records not yet taken, including the head. */
 struct sort_input {
     struct tmp_stream stream;
     struct tmp_reader reader;
@@ -42,8 +42,8 @@ struct sort_input {
     bool parked;
 };
 
-/* A run list: segments on disk, newest first, and the descriptors not yet in a segment. Only the list being read uses
- * the read buffer and only the list being written uses the write buffer. */
+/* A run list: segments on disk, newest first, and the descriptors that are not yet in a segment. Only the list being
+ * read uses the read buffer, and only the list being written uses the write buffer. */
 struct sort_list {
     uint8_t head[SORT_DESC_BYTES];
     bool has_head;
@@ -64,7 +64,7 @@ struct sort_frame {
     uint8_t stage;
 };
 
-/* Everything the sorter keeps in its workspace slab. */
+/* Everything that the sorter keeps in its workspace slab. */
 struct sort_work {
     uint8_t tail_a[SORT_CHUNK];
     uint8_t tail_b[SORT_CHUNK];
@@ -78,7 +78,7 @@ struct sort_work {
     uint32_t dirs;
     uint8_t cache[2][SORT_TAIL_CACHE_BYTES];
     uint64_t cache_off[2];
-    uint32_t cache_len[2]; /* 0 when the slot is empty */
+    uint32_t cache_len[2];                 /* 0 when the slot is empty */
     uint64_t dedup_hash[SORT_DEDUP_SLOTS]; /* long keys appended lately, by hash: an equal key reuses the copy */
     uint64_t dedup_off[SORT_DEDUP_SLOTS];
     uint32_t dedup_len[SORT_DEDUP_SLOTS]; /* 0 when the slot is empty */
@@ -99,7 +99,7 @@ struct sort_work {
     uint8_t losers[SORT_FAN_WIDE];
     bool built;
     bool tails;
-    bool buffered;
+    uint8_t ahead; /* slabs each merge input reads ahead in, 0 for none; the output is batched when set */
     bool advance;
     const uint8_t *view;
     struct tmp_stream out_stream;
@@ -151,7 +151,6 @@ struct sort_state {
     uint32_t pend_acc_len;
     uint64_t emitted;
     uint64_t pend_seq;
-    uint64_t group_left;
     uint8_t phase;
     bool has_last;
     bool has_pend;
@@ -171,14 +170,12 @@ struct sort_work *sort_work_of(struct sort_state *sst);
 bool sort_shape_ok(const struct sort_state *sst, uint32_t key_len, uint32_t payload_len);
 cn_status sort_fail(struct sort_state *sst, cn_status status);
 cn_status sort_cancel_check(struct sort_state *sst);
-bool sort_record_fits(const struct sort_state *sst, uint32_t key_len, uint32_t payload_len, uint64_t seq);
 uint32_t sort_header_put(uint8_t *dst, uint32_t key_len, uint32_t payload_len, uint64_t seq);
 int sort_compare(struct sort_state *sst, const uint8_t *key_a, uint32_t a_len, uint64_t a_seq, const uint8_t *key_b,
                  uint32_t b_len, uint64_t b_seq);
 uint8_t *sort_entry(struct sort_state *sst, uint32_t idx, uint32_t *offset);
 void sort_area_release(struct sort_state *sst);
 void sort_more_release(struct sort_state *sst);
-uint32_t sort_area_budget(const struct sort_state *sst);
 uint64_t sort_ref_offset(const uint8_t *ref);
 uint32_t sort_ref_length(const uint8_t *ref);
 cn_status sort_keys_read(struct sort_state *sst, uint64_t off, uint8_t *dst, uint32_t n);
@@ -186,11 +183,7 @@ int sort_tail_order(struct sort_state *sst, const uint8_t *key_a, const uint8_t 
 struct base_error *sort_err_sink(struct sort_state *sst);
 struct run_ctx *sort_quiet_ctx(struct sort_state *sst);
 
-cn_status sort_area_add(struct sort_state *sst, const uint8_t *key, uint32_t key_len, uint64_t seq,
-                        const uint8_t *payload, uint32_t payload_len, bool *stored);
-cn_status sort_area_sort_step(struct sort_state *sst, bool *done);
-
-/* sort_run.c: the record pipeline every output passes through, and the run writer. */
+/* sort_run.c: the record pipeline that every output passes through, and the run writer. */
 struct sort_src {
     const uint8_t *mem;
     struct tmp_reader *reader;
@@ -204,30 +197,21 @@ void sort_view(const uint8_t *rec, uint32_t *key_len, uint32_t *payload_len, uin
 cn_status sort_push(struct sort_state *sst, struct tmp_stream *out, const uint8_t *key, uint32_t key_len, uint64_t seq,
                     struct sort_src src);
 cn_status sort_flush_pending(struct sort_state *sst, struct tmp_stream *out);
-cn_status sort_drain(struct sort_state *sst, struct sort_src src);
+cn_status sort_out_end(struct sort_state *sst, uint8_t *desc);
 cn_status sort_write_step(struct sort_state *sst, struct tmp_stream *out, uint32_t max_entries, bool *done);
-cn_status sort_keys_equal(struct sort_state *sst, const uint8_t *key_a, uint32_t a_len, const uint8_t *key_b,
-                          uint32_t b_len, bool *equal);
 
 /* sort_merge.c: run lists, merge inputs, groups, and the final stream. */
 cn_status sort_list_push(struct sort_state *sst, uint32_t which, const uint8_t *desc);
 cn_status sort_list_flush(struct sort_state *sst, uint32_t which);
-cn_status sort_list_pop(struct sort_state *sst, uint32_t which, uint8_t *desc, bool *got);
 void sort_list_free(struct sort_state *sst, uint32_t which);
 void sort_segment_drop_runs(struct sort_state *sst, const uint8_t *desc);
-cn_status sort_input_open(struct sort_state *sst, uint32_t idx);
 void sort_input_close(struct sort_state *sst, uint32_t idx);
 cn_status sort_pull_one(struct sort_state *sst, struct tmp_stream *out, bool *pulled);
-cn_status sort_group_pop(struct sort_state *sst, uint32_t count);
-cn_status sort_group_step(struct sort_state *sst, bool *done);
+cn_status sort_group_step(struct sort_state *sst);
 cn_status sort_spill_advance(struct sort_state *sst, bool *done);
-cn_status sort_input_restore(struct sort_state *sst, uint32_t idx);
 cn_status sort_park_read(struct sort_state *sst, struct tmp_reader *image);
-void sort_park_inputs_drop(struct sort_state *sst);
 cn_status sort_merge_step(struct sort_state *sst, bool *ready);
 uint8_t *sort_record_at(struct sort_state *sst, uint32_t off);
-struct run_ctx *sort_quiet_ctx(struct sort_state *sst);
-struct base_error *sort_err_sink(struct sort_state *sst);
 cn_status sort_slab_take(struct sort_state *sst, mem_slab *out);
 
 #endif

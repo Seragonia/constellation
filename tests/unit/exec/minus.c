@@ -4,7 +4,7 @@
 /* Minus (SPARQL MINUS) over Values: shared variables as keys, unbound values on either side, duplicates, empty sides,
  * several thousand rows parked and unparked, 200,000 rows on each side through the sorted path, and large string values
  * counted back to zero. Each expected text is worked out from the rule the case names: a left row is removed when some
- * right row is compatible with it (every key both bind is equal) and at least one key is bound on both sides. The
+ * right row is compatible with it (every key that both bind is equal) and at least one key is bound on both sides. The
  * survivors with every key bound come first, in key order, then the others in input order. */
 
 enum : uint32_t {
@@ -49,7 +49,7 @@ static void may_be_unbound(plan_ref node)
     }
 }
 
-/* Values of n_rows rows of width integers, UNBOUND_KEY for an unbound one. */
+/* Values of n_rows rows of width integers, with UNBOUND_KEY for an unbound one. */
 static plan_ref side(uint32_t n_rows, uint32_t width, const uint32_t *values, const uint32_t *tags)
 {
     static plan_ref cells[CELLS_MAX];
@@ -59,8 +59,8 @@ static plan_ref side(uint32_t n_rows, uint32_t width, const uint32_t *values, co
     return node;
 }
 
-/* Minus of left and right over width columns: column i is a shared variable when bit i of shared is set, and its right
- * column is column i; the result is the left columns, unbound allowed. */
+/* Minus of left and right over width columns. Column i is a shared variable when bit i of shared is set, and its right
+ * column is column i. The result is the left columns, unbound allowed. */
 static plan_ref minus_plan(plan_ref left, plan_ref right, uint32_t width, uint32_t shared, const uint32_t *tags)
 {
     plan_ref left_cols[2] = {0}, right_cols[2] = {0}, key_cols[2] = {0};
@@ -102,8 +102,8 @@ static bool rows_are(plan_ref root, uint32_t grant, const char *want)
     return same;
 }
 
-/* Runs root, parking the statement after every result batch; the text of its rows, and the parks that gave back
- * slabs. */
+/* Runs root, parking the statement after every result batch. Gives the text of its rows and the number of parks that
+ * gave back slabs. */
 static cn_status run_parked(plan_ref root, uint32_t grant, char *out, size_t cap, uint32_t *parks)
 {
     struct exec_stmt stmt;
@@ -157,7 +157,7 @@ static void cases(int *failed)
     static const uint32_t dup_left[] = {1, 10, 1, 10}, dup_right[] = {2, 10};
     CN_CHECK(rows_are(case_plan(2, 2, dup_left, 1, dup_right, 3), 40, "1,10;1,10;"));
 
-    /* Empty right side: nothing is removed; empty left side: nothing comes out. */
+    /* Empty right side: nothing is removed.  Empty left side: nothing comes out. */
     CN_CHECK(rows_are(case_plan(2, 2, dup_left, 0, none, 3), 40, "1,10;1,10;"));
     CN_CHECK(rows_are(case_plan(2, 0, none, 1, dup_right, 3), 40, ""));
 }
@@ -179,8 +179,8 @@ static void big(int *failed)
     CN_CHECK(parks > 0);
 }
 
-/* Large strings: a left row whose large value equals the right one is removed; a different large value stays, and a
- * small string stays. The large values are counted and dropped when the statement closes. */
+/* Large strings: a left row whose large value equals the right one is removed, while a different large value and a
+ * small string stay. The large values are counted and dropped when the statement closes. */
 static plan_ref lob_text(char fill, val_ref *stored)
 {
     static uint8_t text[LARGE];
@@ -217,7 +217,7 @@ static void large(int *failed)
     exec_lob_unref(fixture.ctx.lobs, (const lob_loc *)(const void *)y.u.raw);
 }
 
-/* Runs root, parking the statement after every turn; the text of its rows, and how many turns left work parked. */
+/* Runs root, parking the statement after every turn. Gives the text of its rows and how many turns left work parked. */
 static cn_status run_turn_parked(plan_ref root, uint32_t grant, char *out, size_t cap, uint32_t *parks)
 {
     struct exec_stmt stmt;

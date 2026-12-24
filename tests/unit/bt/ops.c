@@ -1,7 +1,7 @@
 /* Point writes and cursors against a model, tree shape under adversarial orders, full-length separators, key groups,
  * restarts after misses, and cursors across same-epoch shifts and releases. */
-#include "bt_test.h"
 #include "bt_internal.h"
+#include "bt_test.h"
 
 #include <math.h>
 
@@ -18,7 +18,7 @@ CN_TEST(u_bt_cell_overlap)
     leaf_insert(page, 0, key, (cn_slice){bytes, 59}, false);
     leaf_insert(page, 0, key, (cn_slice){bytes, sizeof bytes}, false);
     CN_CHECK(page_room(page, false) == FMT_PAGE_SIZE - LEAF_SLOTS_AT - 4 - 64 - 192);
-    // Extend the second allocation one byte into its neighbour.
+    // Extend the second allocation by one byte into its neighbour.
     pg_put16(page + pg_u16(page + LEAF_SLOTS_AT) + 2, sizeof bytes + 1);
     CN_CHECK(page_room(page, false) == UINT32_MAX);
 }
@@ -32,8 +32,7 @@ CN_TEST(u_bt_leaf_merge)
     leaf_insert(page, 0, (cn_slice){keys + 1, 1}, (cn_slice){bytes, 1000}, false);
     leaf_insert(page, 1, (cn_slice){keys + 3, 1}, (cn_slice){bytes, 1000}, false);
     struct bt_update items[3];
-    for (uint32_t i = 0; i < 3; i++)
-        items[i] = (struct bt_update){{keys + 2 * i, 1}, {bytes, i == 2 ? 675 : 676}};
+    for (uint32_t i = 0; i < 3; i++) items[i] = (struct bt_update){{keys + 2 * i, 1}, {bytes, i == 2 ? 675 : 676}};
     CN_CHECK(leaf_insert_sorted(page, 0, items, 3, page_room(page, false)) == 3);
     CN_CHECK(page_room(page, false) == 0);
     for (uint32_t i = 0; i < 5; i++) {
@@ -57,8 +56,7 @@ static uint32_t rd16(const uint8_t *ptr)
     return (uint32_t)ptr[0] | (uint32_t)ptr[1] << 8;
 }
 
-/* Walks the tree from a copy of each page, checking key order across leaves. */
-// NOLINTNEXTLINE(misc-no-recursion): one call per tree level
+/* Walks the tree from a copy of each page and checks the key order across leaves. */
 static bool shape_walk(struct bt_test *test, const bt_tree *tree, fmt_pref pref, uint32_t level, uint32_t height,
                        struct shape *out, uint8_t *last, uint32_t *last_len)
 {
@@ -248,7 +246,7 @@ static void height_body(void *arg, uint32_t, int *failed)
             uint32_t height = tree.ref.height;
             CN_CHECK(bt_test_put(test, &tree, bt_test_key(kbuf, id, 504, 0), bt_test_val(vbuf, id, 0, 16),
                                  BT_PUT_UPSERT) == CN_OK);
-            // Splits happen on the way down: one page per level at most, and a new root.
+            // Splits happen on the way down: at most one page per level, and a new root.
             CN_CHECK(atomic_load(&tree.n_pages) <= pages + height + 1);
             if (i % 500 == 0) bt_test_publish(test);
         }
@@ -300,7 +298,7 @@ static void merge_edge_body(void *arg, uint32_t, int *failed)
                  CN_OK);
         CN_CHECK(shape_of(test, &probe, &shape));
     }
-    // The key that made the third leaf did not fit the second one: without it, that leaf is full.
+    // The key that made the third leaf did not fit in the second one. Without it, that leaf is full.
     bt_tree_init(&tree, &empty, TREE_ID + 6, 0);
     for (uint32_t id = 0; id + 1 < n; id++)
         CN_CHECK(bt_test_put(test, &tree, bt_test_key(kbuf, id, 0, 0), bt_test_val(vbuf, id, 0, 8), BT_PUT_UPSERT) ==
@@ -369,7 +367,7 @@ CN_TEST(u_bt_split_down)
 
 /* ---- u_bt_separator_full_length ---- */
 
-/* A 512-byte logical key and a 12-byte version suffix. */
+/* 512-byte logical key and 12-byte version suffix. */
 static cn_slice version_key(uint8_t *buf, uint32_t version)
 {
     memset(buf, 'K', 512);
@@ -393,7 +391,7 @@ static void separator_body(void *arg, uint32_t, int *failed)
     struct shape shape;
     CN_CHECK(shape_of(test, &tree, &shape) && shape.ordered && shape.entries == 10000);
     CN_CHECK(shape.min_children >= 3 && shape.root_children >= 2);
-    // Every version is found, and a walk from the first reads them all in order.
+    // Every version is found, and a walk from the first one reads them all in order.
     static bt_cursor cur;
     CN_CHECK(bt_seek(&cur, bt_test_pool(test), test->s.sm, &tree, version_key(kbuf, 0), BT_GE) == CN_OK);
     for (uint32_t ver = 0; ver < 10000; ver++) {
@@ -438,7 +436,7 @@ static void group_body(void *arg, uint32_t, int *failed)
     bt_tree tree;
     const struct fmt_tree_ref empty = {.leaf_kind = FMT_PAGE_LEAF_SLOTTED};
     bt_tree_init(&tree, &empty, TREE_ID, 0);
-    // Group 5 has 20 versions of 900-byte values: about four per leaf, so five leaves.
+    // Group 5 has 20 versions of 900-byte values, about four per leaf, so five leaves.
     for (uint32_t grp = 0; grp < 10; grp++)
         for (uint32_t ver = 0; ver < (grp == 5 ? 20u : 6u); ver++)
             CN_CHECK(bt_test_put(test, &tree, group_key(kbuf, grp, ver), bt_test_val(vbuf, grp, ver, 900),
@@ -456,7 +454,7 @@ static void group_body(void *arg, uint32_t, int *failed)
         CN_CHECK(bt_entry(&cur, &key, &val, &lob) == CN_OK);
         CN_CHECK(memcmp(key.ptr, group_key(kbuf, 5, seen).ptr, 216) == 0);
         seen++;
-        // Other keys change between the steps: neighbours of the group grow and shrink.
+        // Other keys change between the steps: the neighbours of the group grow and shrink.
         uint32_t grp = seen % 2 == 0 ? 4 : 6;
         CN_CHECK(bt_test_put(test, &tree, group_key(kbuf, grp, 100 + seen), bt_test_val(vbuf, grp, seen, 900),
                              BT_PUT_UPSERT) == CN_OK);
@@ -476,7 +474,7 @@ CN_TEST(u_bt_group_walk)
 
 /* ---- misses ---- */
 
-/* The references from the root to key's leaf. */
+/* References from root to key's leaf. */
 static uint32_t path_of(struct bt_test *test, const bt_tree *tree, cn_slice key, fmt_pref *path)
 {
     fmt_pref pref = tree->ref.root;
@@ -508,7 +506,7 @@ static uint32_t path_of(struct bt_test *test, const bt_tree *tree, cn_slice key,
     return n;
 }
 
-/* Writes every dirty page, then drops page's frame, so its next fix misses. */
+/* Writes every dirty page, then drops page's frame, so that its next fix misses. */
 static bool evict(struct bt_test *test, fmt_pref page)
 {
     bt_test_publish(test);
@@ -543,7 +541,7 @@ static void restart_body(void *arg, uint32_t, int *failed)
     CN_CHECK(tree.ref.height >= 3);
     uint32_t height = tree.ref.height;
     for (uint32_t level = 0; level < height; level++) {
-        // One statement: k = 1 then k = 2, and +1 twice on a sum, the second of each after a miss at level.
+        // One statement: k = 1 then k = 2, and +1 twice on a sum. The second of each comes after a miss at level.
         uint64_t kid = 101 + 2 * level, sid = 501 + 2 * level;
         uint8_t one[1] = {1}, two[1] = {2}, inc[9] = {0x02, 1}, sum[9] = {0x02, 2};
         cn_slice key = bt_test_key(kbuf, kid, 300, 0);
@@ -579,7 +577,7 @@ CN_TEST(u_bt_restart_no_double_apply)
     bt_test_stop(test);
 }
 
-/* Under a key guard nothing waits: a missing leaf gives CN_MISS with no pin, no change, and the call works after
+/* Under a key guard nothing waits. A missing leaf gives CN_MISS with no pin and no change, and the call works after
  * bt_miss_wait. */
 static void guard_body(void *arg, uint32_t, int *failed)
 {
@@ -608,7 +606,7 @@ static void guard_body(void *arg, uint32_t, int *failed)
     CN_CHECK(bt_group_first(&cur, bt_test_pool(test), test->s.sm, &tree, key) == CN_OK);
     CN_CHECK(bt_group_next(&cur, key) == CN_EOF);
     bt_cursor_close(&cur);
-    // A group spanning several leaves must not prefetch the evicted leaf under the guard.
+    // A group that spans several leaves must not prefetch the evicted leaf under the guard.
     CN_CHECK(evict(test, path[height - 1]));
     cn_slice prefix = {kbuf, 7};
     sch_latch_excl(&guard, OS_RANK_KEY_GUARD);
@@ -640,8 +638,7 @@ static void guard_body(void *arg, uint32_t, int *failed)
     CN_CHECK(atomic_load(&tree.n_entries) == entries + 1);
     static uint8_t keys[8][KEY_BYTES];
     struct bt_update items[8];
-    for (uint32_t i = 0; i < 8; i++)
-        items[i] = (struct bt_update){bt_test_key(keys[i], 1100 + i, 0, 0), {one, 1}};
+    for (uint32_t i = 0; i < 8; i++) items[i] = (struct bt_update){bt_test_key(keys[i], 1100 + i, 0, 0), {one, 1}};
     uint32_t done = 0;
     CN_CHECK(bt_test_begin(test, edit, &tree, 2) == CN_OK);
     status = bt_put_leaf(bt_test_pool(test), test->s.sm, edit, &tree, items, 8, 0, &cur, &done);
@@ -679,8 +676,8 @@ CN_TEST(u_bt_guard_miss)
     bt_test_stop(test);
 }
 
-/* Under a key guard no page is written: with every frame dirty and the cache unable to grow, a write returns CN_MISS
- * with no change instead of cleaning, bt_miss_wait cleans, and the retried write applies once. */
+/* Under a key guard no page is written. With every frame dirty and the cache unable to grow, a write returns CN_MISS
+ * with no change instead of cleaning. bt_miss_wait then cleans, and the retried write applies once. */
 static void guard_frame_body(void *arg, uint32_t, int *failed)
 {
     struct bt_test *test = arg;
@@ -715,7 +712,7 @@ static void guard_frame_body(void *arg, uint32_t, int *failed)
     }
     CN_CHECK(status == CN_MISS);
     id--;
-    // The caller's loop: each turn holds nothing while bt_miss_wait cleans, then retakes the guard.
+    // The caller's loop: each turn holds nothing while bt_miss_wait cleans, then takes the guard again.
     uint32_t turns = 0;
     for (; status == CN_MISS && turns < 1000; turns++) {
         CN_CHECK(bt_miss_wait(&cur) == CN_OK);
@@ -729,7 +726,8 @@ static void guard_frame_body(void *arg, uint32_t, int *failed)
     CN_CHECK(status == CN_OK);
     CN_CHECK(atomic_load(&tree.n_entries) == 50 + (id - 1000) + 1);
     CN_CHECK(value_is(test, &tree, bt_test_key(kbuf, id, 0, 0), bt_test_val(vbuf, id, 0, 600)));
-    // After a publish every page a delete or a balance changes is copied first, into frames the full cache lacks.
+    // After a publish, every page that a delete or a balance changes is copied first, into frames that the full cache
+    // lacks.
     bt_test_publish(test);
     uint32_t missed = 0;
     for (uint64_t del = 1000; del <= id; del++) {
@@ -759,8 +757,8 @@ CN_TEST(u_bt_guard_no_frame)
     bt_test_stop(test);
 }
 
-/* A resumed group check: after each key of a group over several cold leaves, one seek and the walk on give the same
- * entries as one walk from the start. */
+/* A resumed group check: after each key of a group over several cold leaves, one seek and the rest of the walk give the
+ * same entries as one walk from the start. */
 static void seek_body(void *arg, uint32_t, int *failed)
 {
     struct bt_test *test = arg;
@@ -846,7 +844,7 @@ static void shift_body(void *arg, uint32_t, int *failed)
     bool lob = false;
     CN_CHECK(bt_seek(&cur, bt_test_pool(test), test->s.sm, &tree, bt_test_key(kbuf, 5, 0, 0), BT_GE) == CN_OK);
     fmt_pref leaf = tree.ref.root;
-    // The leaf is current: slot 2 goes in place, and slot 5's entry moves to slot 4.
+    // The leaf is current: slot 2 goes in place, and the entry of slot 5 moves to slot 4.
     CN_CHECK(bt_test_del(test, &tree, bt_test_key(kbuf, 2, 0, 0)) == CN_OK);
     CN_CHECK(bt_test_pref_eq(tree.ref.root, leaf));
     for (uint64_t id = 6; id < 10; id++) {
@@ -865,7 +863,7 @@ CN_TEST(u_bt_cursor_same_gen_shift)
     bt_test_stop(test);
 }
 
-/* A cursor's saved leaf is copied, released and reused by another tree: the next call re-seeks. */
+/* The leaf that a cursor saved is copied, released and reused by another tree, so the next call seeks again. */
 static void reuse_body(void *arg, uint32_t, int *failed)
 {
     struct bt_test *test = arg;
@@ -890,7 +888,7 @@ static void reuse_body(void *arg, uint32_t, int *failed)
     bt_test_publish(test);
     bt_test_publish(test);
     CN_CHECK(bt_test_release(test) == CN_OK);
-    // Another tree takes pages until it holds the old leaf's id with a newer generation.
+    // Another tree takes pages until it holds the id of the old leaf with a newer generation.
     bool reused = false;
     for (uint64_t id = 0; id < 3000 && !reused; id++) {
         CN_CHECK(bt_test_put(test, &other, bt_test_key(kbuf, id, 0, 0), bt_test_val(vbuf, id, 1, 16), BT_PUT_UPSERT) ==
@@ -911,7 +909,7 @@ static void reuse_body(void *arg, uint32_t, int *failed)
     bt_cursor_close(&cur);
 }
 
-/* A packed leaf is never changed in place, so its cursor sees the release only through the counter it saved. */
+/* A packed leaf is never changed in place, so its cursor sees the release only through the counter that it saved. */
 static void packed_reuse_body(void *arg, uint32_t, int *failed)
 {
     struct bt_test *test = arg;
@@ -975,7 +973,7 @@ CN_TEST(u_bt_cursor_release_reuse)
     bt_test_stop(test);
 }
 
-/* A forward walk: each leaf's reference, the separator that starts the next leaf, and whether the next leaf has
+/* A forward walk: the reference of each leaf, the separator that starts the next leaf, and whether the next leaf has
  * another level-1 parent. */
 static void span_body(void *arg, uint32_t, int *failed)
 {
@@ -1000,8 +998,8 @@ static void span_body(void *arg, uint32_t, int *failed)
         uint32_t depth = path_of(test, &tree, key, path);
         CN_CHECK(depth == tree.ref.height);
         if (!have || !bt_test_pref_eq(path[depth - 1], leaf)) {
-            // A new leaf: the previous one's upper bound is at or below its first key, and its parent changed if it was
-            // the last child.
+            // A new leaf: the upper bound of the previous one is at or below its first key, and its parent changed if
+            // the previous one was the last child.
             CN_CHECK(!have || (upper.len > 0 && memcmp(upper_copy, key.ptr, upper.len) <= 0));
             CN_CHECK(!have || last == !bt_test_pref_eq(path[depth - 2], parent));
             CN_CHECK(bt_cursor_leaf_span(&cur, &leaf, &upper, &last) == CN_OK);
@@ -1012,7 +1010,7 @@ static void span_body(void *arg, uint32_t, int *failed)
             leaves++;
             lasts += last;
         }
-        // Every key of the leaf lies below its upper bound.
+        // Every key of the leaf is below its upper bound.
         CN_CHECK(upper.len == 0 || memcmp(key.ptr, upper_copy, upper.len < key.len ? upper.len : key.len) < 0 ||
                  (memcmp(key.ptr, upper_copy, upper.len < key.len ? upper.len : key.len) == 0 && key.len < upper.len));
         CN_CHECK(bt_next(&cur) == (id + 1 < n ? CN_OK : CN_EOF));
@@ -1021,7 +1019,7 @@ static void span_body(void *arg, uint32_t, int *failed)
     CN_CHECK(bt_cursor_leaf_span(&cur, &leaf, &upper, &last) == CN_ERR_ARGUMENT);
     CN_CHECK(bt_seek(&cur, bt_test_pool(test), test->s.sm, &tree, bt_test_key(kbuf, 5, 300, 0), BT_LT) == CN_OK);
     CN_CHECK(bt_cursor_leaf_span(&cur, &leaf, &upper, &last) == CN_ERR_ARGUMENT);
-    // A root leaf has no parent: it counts as the last child, with no bound.
+    // A root leaf has no parent. It counts as the last child, with no bound.
     bt_tree_init(&tree, &empty, TREE_ID + 8, 0);
     for (uint64_t id = 0; id < 3; id++)
         CN_CHECK(bt_test_put(test, &tree, bt_test_key(kbuf, id, 300, 0), bt_test_val(vbuf, id, 0, 16), BT_PUT_UPSERT) ==
@@ -1041,7 +1039,7 @@ CN_TEST(u_bt_cursor_leaf_span)
     bt_test_stop(test);
 }
 
-/* Ids, generations and row counts past 2^32; page ids past 2^32 need a sparse file (the sim tests). */
+/* Ids, generations and row counts past 2^32. Page ids past 2^32 need a sparse file (the sim tests). */
 static void ids_body(void *arg, uint32_t, int *failed)
 {
     struct bt_test *test = arg;
@@ -1139,7 +1137,7 @@ static void seek_from_body(void *arg, uint32_t, int *failed)
     bt_cursor_close(&fresh);
 }
 
-/* The same over packed leaves: a seek inside the block bt_block decoded last keeps that block. */
+/* The same over packed leaves: a seek inside the block that bt_block decoded last keeps that block. */
 static void seek_from_packed_body(void *arg, uint32_t, int *failed)
 {
     struct bt_test *test = arg;
@@ -1203,7 +1201,8 @@ CN_TEST(u_bt_seek_from)
     bt_test_stop(test);
 }
 
-/* A one-bit change of the leaf's first block that a first decode refuses and a decode of checked bytes does not see. */
+/* A one-bit change in the first block of the leaf that a first decode refuses and that a decode of checked bytes does
+ * not see. */
 static bool spoil_find(const uint8_t *page, uint32_t *at, uint8_t *mask)
 {
     static struct fmt_block probe;
@@ -1259,7 +1258,7 @@ static void block_once_body(void *arg, uint32_t, int *failed)
     CN_CHECK(bt_build_end(&bld, &tree) == CN_OK && tree.ref.height == 1);
     CN_CHECK(bt_test_publish_owner(test, owner) == CN_OK);
     const fmt_pref leaf = tree.ref.root;
-    // Read from disk: no block is marked until its first decode, which marks that block alone.
+    // Read from disk, no block is marked until its first decode, which marks that block alone.
     CN_CHECK(evict(test, leaf));
     buf_frame *frame = nullptr;
     CN_CHECK(buf_fix(pool, test->s.file.slot, leaf, FMT_PAGE_LEAF_PACKED, tree.tree_id, BUF_SHARED, &frame) == CN_OK);
@@ -1272,11 +1271,11 @@ static void block_once_body(void *arg, uint32_t, int *failed)
     CN_CHECK(buf_try_fix_resident(pool, test->s.file.slot, leaf, BUF_SHARED, &frame));
     CN_CHECK(buf_part_checked(frame, 0) && !buf_part_checked(frame, 1) && !buf_part_checked(frame, BUF_BLOCK_MARKS));
     CN_CHECK(!buf_part_checked(frame, BUF_BLOCK_MARKS - 1));
-    // The marked block is read again without the checks: a change only they would refuse goes unseen.
+    // The marked block is read again without the checks, so a change that only they would refuse goes unseen.
     buf_data(frame)[at] ^= mask;
     buf_unfix(pool, frame, BUF_SHARED);
     CN_CHECK(block_at(test, &tree, 0, &block) == CN_OK);
-    // Loaded again, the frame has no mark, and the same change is refused on the first decode.
+    // Loaded again, the frame has no mark, and the first decode refuses the same change.
     CN_CHECK(evict(test, leaf));
     CN_CHECK(buf_fix(pool, test->s.file.slot, leaf, FMT_PAGE_LEAF_PACKED, tree.tree_id, BUF_SHARED, &frame) == CN_OK);
     CN_CHECK(!buf_part_checked(frame, 0));

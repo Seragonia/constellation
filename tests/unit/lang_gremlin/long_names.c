@@ -1,12 +1,12 @@
 /* u_gremlin_long_names: labels, property keys, step labels, map keys and parameter names of 100,000 bytes lower to
- * plans that validate, and a parameter's name record keeps its length. */
+ * plans that validate, and the name record of a parameter keeps its length. */
 #include "gremlin_test.h"
 
 #include <stdlib.h>
 
 enum : size_t { LONG_NAME = 100000 };
 
-/* The template with every '@' replaced by a name of LONG_NAME fill bytes; freed by the caller. */
+/* The template with every '@' replaced by a name of LONG_NAME fill bytes. Freed by the caller. */
 static char *expand(const char *templ, char fill)
 {
     size_t holes = 0;

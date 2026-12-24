@@ -11,11 +11,11 @@ static bool cell_int(cn_batch batch, uint32_t col, int64_t want)
     return cn_batch_value(batch, col, 0, &v) == CN_OK && v.type == CN_TYPE_INT64 && v.u.i64 == want;
 }
 
-/* Every parameter is named and bound, every column named and read, those in a wide row's overflow column too; a short
- * string there reads back whole while the batch is held. */
+/* Every parameter is named and bound, and every column is named and read, including those in the overflow column of a
+ * wide row. A short string there reads back whole while the batch is held. */
 CN_TEST(u_api_engine_wide_statement)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -55,5 +55,5 @@ CN_TEST(u_api_engine_wide_statement)
     CN_CHECK(cn_batch_value(batch, WIDE_N, 0, &s) == CN_ERR_ARGUMENT);
     CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }

@@ -11,10 +11,10 @@
 enum : uint64_t { ALG_TEST_GRAPH = 3, ALG_TEST_WEIGHT = 7 };
 enum : uint32_t { ALG_TEST_ROWS_MAX = 1u << 20 };
 
-/* The double's graph: nodes with a label bit set, relationships with an optional weight. */
+/* The graph of the double: nodes with a set of label bits, and relationships with an optional weight. */
 void dg_reset(void);
 void dg_node(uint64_t id, uint64_t labels);
-/* weight: an encoded value, or nullptr for none. */
+/* weight: an encoded value (or nullptr for none). */
 void dg_rel_enc(uint64_t src, uint64_t type, uint64_t dst, uint64_t rel_id, const uint8_t *weight, uint32_t len);
 void dg_rel(uint64_t src, uint64_t type, uint64_t dst, uint64_t rel_id);
 void dg_rel_w(uint64_t src, uint64_t type, uint64_t dst, uint64_t rel_id, double weight);
@@ -23,7 +23,7 @@ void dg_rel_dec(uint64_t src, uint64_t type, uint64_t dst, uint64_t rel_id, cons
 void dg_finish(void); /* sorts the keyspaces; call after the last add */
 uint32_t dg_open_iters(void);
 
-/* A row as the tests compare it: ids for nodes and relationships, the value bits otherwise. */
+/* A row as the tests compare it: ids for nodes and relationships, and the value bits otherwise. */
 struct alg_test_row {
     struct alg_pos pos;
     uint8_t tag[3];
@@ -36,7 +36,7 @@ struct alg_test {
     struct alg_test_row *rows;
     uint64_t n_rows;
     uint32_t pending_every; /* a sink that answers CN_PENDING every this many rows; 0 never */
-    uint32_t budget;
+    mem_account hog;        /* alg_test_hold's */
     bool park_each_turn;
     bool resume_each_unit; /* saves the state at every unit end and goes on in a fresh run restored from it */
     uint32_t resumes;
@@ -130,7 +130,7 @@ static inline val_ref alg_test_list(uint8_t *out, uint32_t cap, const uint64_t *
     return (val_ref){.tag = FMT_TAG_LIST, .u.s = {out, len}};
 }
 
-/* An options map; values are encoded val_refs given with their keys. */
+/* An options map. The values are encoded val_refs, given with their keys. */
 static inline val_ref alg_test_map(uint8_t *out, uint32_t cap, const char *const *keys, const val_ref *values,
                                    uint32_t n)
 {
@@ -175,10 +175,24 @@ static inline struct alg_args alg_test_args(void)
                              .dir = ALG_DIR_OUT};
 }
 
-// cppcheck-suppress constParameterPointer ; the run writes through the returned context
 static inline struct alg_input alg_test_input(struct alg_test *test)
 {
-    return (struct alg_input){.view = nullptr, .ctx = &test->base.base.ctx, .budget_slabs = test->budget};
+    return (struct alg_input){.view = nullptr, .ctx = &test->base.base.ctx};
+}
+
+/* Leaves room slabs that a grant can grow by, until alg_test_release. */
+static inline bool alg_test_hold(struct alg_test *test, uint32_t room)
+{
+    mem_runtime *runtime = test->base.base.base.runtime;
+    const uint32_t available = mem_grow_preview(runtime);
+    return available >= room && mem_account_open(runtime, 0, 0, &test->hog) == CN_OK &&
+           mem_grant_grow(runtime, test->hog, available - room) && mem_grow_preview(runtime) == room;
+}
+
+static inline void alg_test_release(struct alg_test *test)
+{
+    if (test->hog != 0) mem_account_close(test->base.base.base.runtime, test->hog);
+    test->hog = 0;
 }
 
 /* A state image in memory. */
@@ -211,7 +225,7 @@ static inline cn_status alg_test_image_read(void *ctx, uint8_t *dst, uint32_t n)
     return CN_OK;
 }
 
-/* Saves the run's state, closes it and goes on in a new run restored from the image. */
+/* Saves the run's state, closes the run and continues in a new one restored from the image. */
 static inline cn_status alg_test_resume(struct alg_test *test, struct alg_run *run, const struct alg_desc *desc,
                                         const struct alg_args *args, const struct alg_input *input,
                                         const struct alg_sink *sink)
@@ -227,7 +241,7 @@ static inline cn_status alg_test_resume(struct alg_test *test, struct alg_run *r
     return CN_OK;
 }
 
-/* Runs desc to the end; the rows land in test->rows. */
+/* Runs desc to the end.  Rows land in test->rows. */
 static inline cn_status alg_test_run(struct alg_test *test, const char *name, const struct alg_args *args)
 {
     const struct alg_desc *desc = alg_find((cn_slice){(const uint8_t *)name, strlen(name)});
@@ -255,7 +269,7 @@ static inline cn_status alg_test_run(struct alg_test *test, const char *name, co
         }
         if (test->park_each_turn && !done) {
             status = alg_run_park(&run);
-            if (status == CN_OK) status = alg_run_unpark(&run, test->budget);
+            if (status == CN_OK) status = alg_run_unpark(&run);
             if (status != CN_OK) break;
         }
     }
@@ -269,16 +283,16 @@ static inline cn_status alg_test_start(struct alg_test *test)
     memset(test, 0, sizeof *test);
     CN_TRY(sort_test_start(&test->base, 0));
     test->rows = rows;
-    test->budget = ALG_SLABS_MIN;
     return CN_OK;
 }
 
 static inline void alg_test_stop(struct alg_test *test)
 {
+    alg_test_release(test);
     sort_test_stop(&test->base);
 }
 
-/* Runs body on a worker of the test's pool. */
+/* Runs body on worker of test's pool. */
 static inline bool alg_test_body(void (*body)(void *, uint32_t, int *))
 {
     static struct alg_test test;

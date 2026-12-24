@@ -4922,7 +4922,6 @@ const struct lang_keyword sparql_keywords[] = {
     {"WITH", SPARQL_T_WITH, 1, 0},
     {"YEAR", SPARQL_T_YEAR, 1, 0},
 };
-const uint32_t sparql_keyword_count = 111;
 
 const struct lang_punct sparql_puncts[] = {
     {"!=", SPARQL_T_NE},
@@ -4952,7 +4951,6 @@ const struct lang_punct sparql_puncts[] = {
     {"|", SPARQL_T_PIPE},
     {"}", SPARQL_T_RBRACE},
 };
-const uint32_t sparql_punct_count = 26;
 
 const struct lang_production sparql_grammar[] = {
     {"Request", "Prologue ( QueryForm ValuesClause? | UpdateTail )",

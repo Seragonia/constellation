@@ -5,7 +5,7 @@
  *   bench_api DB N MEMORY_MIB [--threads T] [--txn STATEMENTS] [--budget SECONDS] [--skip QUERY] [--only QUERY]
  *             [--csv DIR] [--load copy|statements] [--profile] [--no-load] [--writes]
  *
- * Nodes are addressed by the engine's own ids, kept here, because no statement declares a key or an index.
+ * Nodes are addressed by the engine's own ids, kept here.
  * --writes runs the write statements after the reads and changes the database. --profile samples every thread's stack
  * once a millisecond and prints the functions seen most, per phase; it needs a PDB (the release preset with
  * -DCN_PROFILE=ON). --budget is the time after which the warm pass of a read query stops repeating it (120 s). */
@@ -40,7 +40,6 @@ enum : uint32_t {
     TOP = 14,
 };
 
-
 static cn_error error;
 static cn_conn conn;
 static uint64_t rng_state = 0x9E3779B97F4A7C15ull;
@@ -72,7 +71,7 @@ static double now(void)
     exit(1);
 }
 
-/* The sampler: suspends each other thread, unwinds its stack, resumes it. */
+/* The sampler: it suspends each other thread, unwinds its stack, then resumes it. */
 struct sample {
     uint8_t phase, depth;
     uint64_t pc[FRAMES_MAX];
@@ -95,8 +94,8 @@ static DWORD WINAPI sampler_main(LPVOID)
                 one->phase = (uint8_t)phase_now;
                 one->depth = 1;
                 one->pc[0] = context.Rip;
-                // The unwind tables give every caller, with or without frame pointers; a function that has none is a
-                // leaf whose return address is on top of its stack.
+                // The unwind tables give every caller, with or without frame pointers. A function that has no entry is
+                // a leaf, whose return address is on top of its stack.
                 while (one->depth < FRAMES_MAX) {
                     DWORD64 image = 0, establisher = 0;
                     void *handler = nullptr;
@@ -121,7 +120,7 @@ static DWORD WINAPI sampler_main(LPVOID)
     return 0;
 }
 
-/* Every thread there is now: the caller's, which compiles the statements, and the engine's workers. */
+/* Every thread that exists now: the caller's, which compiles the statements, and the engine's workers. */
 static void sampler_start(void)
 {
     if (samples == nullptr) samples = malloc(sizeof(struct sample) * SAMPLES_MAX);
@@ -138,7 +137,7 @@ static void sampler_start(void)
     timeBeginPeriod(1);
     DWORD id = 0;
     HANDLE thread = CreateThread(nullptr, 0, sampler_main, nullptr, CREATE_SUSPENDED, &id);
-    // The sampler never samples itself: it was not in the snapshot.
+    // The sampler never samples itself, because it wasn't in the snapshot.
     ResumeThread(thread);
 }
 
@@ -169,7 +168,9 @@ static void sampler_report(void)
     SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
     SymInitialize(self, nullptr, TRUE);
     static struct symbol_count table[SYMBOLS_MAX];
-    static struct { uint32_t callee, caller, count; } calls[SYMBOLS_MAX];
+    static struct {
+        uint32_t callee, caller, count;
+    } calls[SYMBOLS_MAX];
     for (uint32_t phase = 0; phase < PHASES_MAX; phase++) {
         uint32_t n_symbols = 0, n_samples = 0, idle = 0, n_calls = 0;
         for (LONG s = 0; s < sample_count; s++) {
@@ -221,7 +222,8 @@ static void sampler_report(void)
         if (n_samples + idle == 0) continue;
         printf("PROFILE\t%s\tbusy samples %u\twaiting samples %u\n", phase_name[phase], n_samples, idle);
         if (n_samples == 0) continue;
-        // The callers of the top functions, found by address: sorting the table moves the entries the calls point at.
+        // The callers of the top functions are found by address, because sorting the table moves the entries that the
+        // calls point at.
         static uint64_t address[SYMBOLS_MAX];
         for (uint32_t i = 0; i < n_symbols; i++) address[i] = table[i].address;
         qsort(table, n_symbols, sizeof table[0], by_self);
@@ -249,16 +251,12 @@ static void phase(const char *name)
     }
 }
 
-
-
 static void bind_int(cn_stmt stmt, const char *name, int64_t value)
 {
     const cn_value bound = {.type = CN_TYPE_INT64, .u.i64 = value};
     cn_status status = cn_bind_value(stmt, name, strlen(name), &bound);
     if (status != CN_OK) die(name, status);
 }
-
-
 
 static void begin(void)
 {
@@ -271,7 +269,6 @@ static void commit(void)
     cn_status status = cn_commit(conn, nullptr, &error);
     if (status != CN_OK) die("commit", status);
 }
-
 
 static cn_db open_db(const char *path, uint64_t memory_mib, uint32_t threads)
 {
@@ -301,7 +298,7 @@ static FILE *csv_open(const char *dir, const char *name)
     return file;
 }
 
-/* The api's test hooks: the delta and its cap, and the file's pages with those free inside it. */
+/* The test hooks of the api: the delta and its cap, and the file's pages with those free inside it. */
 cn_status api_db_delta(cn_db handle, uint64_t *bytes, uint64_t *cap, uint64_t *tasks);
 cn_status api_db_pages(cn_db handle, uint64_t *file_pages, uint64_t *free_pages);
 
@@ -355,8 +352,8 @@ static cn_stmt prepare_or_die(const char *text)
     return stmt;
 }
 
-/* Runs the statement and reads every row; the integer in column of the first row (a RETURN id(n) of a create, or a
- * count of a COPY). */
+/* Runs the statement and reads every row. Returns the integer in column of the first row (the RETURN id(n) of a create,
+ * or the count of a COPY). */
 static int64_t execute_int(cn_stmt stmt, uint32_t column)
 {
     cn_result result;
@@ -383,7 +380,7 @@ struct tally {
     double sum;
 };
 
-/* Runs the statement, reads every row and adds up the numbers of its cells (integers and floats) in the tally. */
+/* Runs the statement, reads every row and adds up the numbers in its cells (integers and floats) in the tally. */
 static cn_status execute_tally(cn_stmt stmt, struct tally *tally)
 {
     cn_result result;
@@ -456,10 +453,10 @@ static void date_text(int64_t days, char out[11])
     snprintf(out, 11, "%04lld-%02llu-%02llu", (long long)year, (unsigned long long)month, (unsigned long long)day);
 }
 
-static const char *const jobs[] = {"analyst", "engineer", "designer", "teacher", "nurse", "writer",
+static const char *const jobs[] = {"analyst", "engineer", "designer", "teacher", "nurse",  "writer",
                                    "chef",    "pilot",    "farmer",   "doctor",  "lawyer", "painter"};
 
-/* A job word, then random letters and spaces up to 30 to 80 characters. Returns the length. */
+/* A job word, then random letters and spaces, up to a length of 30 to 80 characters. Returns the length. */
 static size_t bio_text(char *out)
 {
     const char *word = jobs[rng() % (sizeof jobs / sizeof jobs[0])];
@@ -478,7 +475,7 @@ struct person_row {
     size_t bio_len;
 };
 
-/* The random fields of person i. The draws happen in this order; load and write_csv share them, so both give the same
+/* The random fields of person i. The draws happen in this order. load and write_csv share them, so both give the same
  * data. */
 static void person_draw(uint64_t i, struct person_row *p)
 {
@@ -518,7 +515,8 @@ static void works_draw(uint64_t *company_index, int64_t *since)
     *since = 1990 + (int64_t)(rng() % 35);
 }
 
-/* The CSV files of the load with the data load writes: the same draws in the same order, without any statement. */
+/* Writes the CSV files of the load with the same data that load writes: the same draws in the same order, without any
+ * statement. */
 static void write_csv(uint64_t n, const char *dir)
 {
     FILE *persons = csv_open(dir, "persons.csv");
@@ -551,8 +549,8 @@ static void write_csv(uint64_t n, const char *dir)
     fclose(works);
 }
 
-/* The engine ids of the persons are 1 to N and those of the companies N+1 to N+COMPANIES in creation order when the
- * database starts empty; the load checks it. */
+/* When the database starts empty, the engine ids are 1 to N for the persons and N+1 to N+COMPANIES for the companies,
+ * in creation order. The load checks it. */
 static void load(uint64_t n, const char *csv_dir)
 {
     FILE *persons = csv_dir != nullptr ? csv_open(csv_dir, "persons.csv") : nullptr;
@@ -606,7 +604,8 @@ static void load(uint64_t n, const char *csv_dir)
     cn_stmt_close(company);
 
     phase("load relationships");
-    // One statement per relationship, both ends read by id; a transaction holds those of txn_statements start nodes.
+    // One statement per relationship, with both ends read by id. A transaction holds the relationships of
+    // txn_statements start nodes.
     cn_stmt rel = prepare_or_die("MATCH (a), (b) WHERE id(a) = $a AND id(b) = $b CREATE (a)-[:KNOWS]->(b)");
     rows = 0;
     start = now();
@@ -676,7 +675,7 @@ static void csv_remove(const char *dir)
     RemoveDirectoryA(dir);
 }
 
-/* Runs a COPY and reads its row: the nodes loaded (column 1) and the relationships loaded (column 2). */
+/* Runs a COPY and reads its row: the nodes (col 1) and the relationships (col 2) loaded. */
 static void execute_counts(cn_stmt stmt, int64_t *nodes, int64_t *rels)
 {
     cn_result result;
@@ -690,8 +689,9 @@ static void execute_counts(cn_stmt stmt, int64_t *nodes, int64_t *rels)
         cn_batch_rows(batch, &rows);
         if (rows > 0 && *nodes < 0) {
             cn_value count_nodes, count_rels;
-            if (cn_batch_value(batch, 1, 0, &count_nodes) == CN_OK && cn_batch_value(batch, 2, 0, &count_rels) == CN_OK &&
-                count_nodes.type == CN_TYPE_INT64 && count_rels.type == CN_TYPE_INT64) {
+            if (cn_batch_value(batch, 1, 0, &count_nodes) == CN_OK &&
+                cn_batch_value(batch, 2, 0, &count_rels) == CN_OK && count_nodes.type == CN_TYPE_INT64 &&
+                count_rels.type == CN_TYPE_INT64) {
                 *nodes = count_nodes.u.i64;
                 *rels = count_rels.u.i64;
             }
@@ -705,7 +705,7 @@ static void execute_counts(cn_stmt stmt, int64_t *nodes, int64_t *rels)
 
 static const char person_id_plan[] = "EXPLAIN MATCH (p:Person {id: 1}) RETURN p.name";
 
-/* Whether the plan of the text has a Seek (the operator column of EXPLAIN's rows). */
+/* Whether the plan of the text has a Seek (in the operator column of EXPLAIN's rows). */
 static bool plan_has_seek(const char *text)
 {
     cn_stmt stmt = prepare_or_die(text);
@@ -813,15 +813,16 @@ static const struct query queries[] = {
     {"agg_count_distinct_city", "MATCH (n:Person) RETURN count(DISTINCT n.city)", 1, P_NONE},
     {"agg_group_city", "MATCH (n:Person) RETURN n.city AS city, count(*) AS c, avg(n.age) AS a", 1, P_NONE},
     {"agg_group_age_city", "MATCH (n:Person) RETURN n.age AS age, n.city AS city, count(*) AS c", 1, P_NONE},
-    {"agg_group_having", "MATCH (n:Person) WITH n.city AS city, count(*) AS c, avg(n.age) AS a WHERE a > 47.5 "
-                         "RETURN city, c, a",
+    {"agg_group_having",
+     "MATCH (n:Person) WITH n.city AS city, count(*) AS c, avg(n.age) AS a WHERE a > 47.5 "
+     "RETURN city, c, a",
      1, P_NONE},
     {"agg_global_filtered", "MATCH (n:Person) WHERE n.points < 5000 RETURN count(*), sum(n.score), avg(n.age)", 1,
      P_NONE},
     {"sort_top10_int", "MATCH (n:Person) RETURN n.id AS id, n.age AS age ORDER BY age DESC, id LIMIT 10", 1, P_NONE},
     {"sort_top10_string", "MATCH (n:Person) RETURN n.id AS id, n.name AS name ORDER BY name LIMIT 10", 1, P_NONE},
-    {"sort_top100_two_keys", "MATCH (n:Person) RETURN n.id AS id, n.points AS points ORDER BY points DESC, id LIMIT 100",
-     1, P_NONE},
+    {"sort_top100_two_keys",
+     "MATCH (n:Person) RETURN n.id AS id, n.points AS points ORDER BY points DESC, id LIMIT 100", 1, P_NONE},
     {"sort_all_rows", "MATCH (n:Person) RETURN n.id AS id, n.points AS points ORDER BY points, id", 1, P_NONE},
     {"distinct_low_card_city", "MATCH (n:Person) RETURN DISTINCT n.city", 1, P_NONE},
     {"distinct_high_card_name", "MATCH (n:Person) RETURN DISTINCT n.name", 1, P_NONE},
@@ -858,7 +859,7 @@ static const struct query queries[] = {
 
 static uint64_t *engine_id_of;
 
-/* The engine id of person number p (its id property), from the map_engine_ids read. */
+/* The engine id of person number p (its id property), from what map_engine_ids read. */
 static int64_t engine_id(uint64_t p)
 {
     if (p >= persons_n) {
@@ -868,8 +869,9 @@ static int64_t engine_id(uint64_t p)
     return (int64_t)engine_id_of[p];
 }
 
-/* Reads every person's id property and engine id and keeps the engine id of each person number: a COPY does not number
- * the persons from 1 in creation order, so the queries that start from an engine id bind through this map. */
+/* Reads every person's id property and engine id and keeps the engine id of each person's number: a COPY does not
+ * number the persons from 1 in order of creation, so the queries that starts from an engine id will bind through this
+ * map. */
 static void map_engine_ids(uint64_t n)
 {
     cn_stmt stmt = prepare_or_die("MATCH (p:Person) RETURN p.id, id(p)");
@@ -890,8 +892,7 @@ static void map_engine_ids(uint64_t n)
             if (cn_batch_value(batch, 0, row, &person) != CN_OK || cn_batch_value(batch, 1, row, &engine) != CN_OK ||
                 person.type != CN_TYPE_INT64 || engine.type != CN_TYPE_INT64 || person.u.i64 < 0 ||
                 (uint64_t)person.u.i64 >= n || seen[person.u.i64]) {
-                fprintf(stderr, "map_engine_ids: a person id outside 0..%llu or repeated\n",
-                        (unsigned long long)n - 1);
+                fprintf(stderr, "map_engine_ids: a person id outside 0..%llu or repeated\n", (unsigned long long)n - 1);
                 exit(1);
             }
             seen[person.u.i64] = true;
@@ -916,14 +917,9 @@ static void bind_for(cn_stmt stmt, enum param_kind kind, uint64_t k)
 {
     char text[32];
     switch (kind) {
-    case P_NONE:
-        break;
-    case P_ENGINE:
-        bind_int(stmt, "a", engine_id(starts[k][0]));
-        break;
-    case P_PROP:
-        bind_int(stmt, "a", (int64_t)starts[k][0]);
-        break;
+    case P_NONE: break;
+    case P_ENGINE: bind_int(stmt, "a", engine_id(starts[k][0])); break;
+    case P_PROP: bind_int(stmt, "a", (int64_t)starts[k][0]); break;
     case P_NAME:
         snprintf(text, sizeof text, "p%llu", (unsigned long long)starts[k][0]);
         bind_text(stmt, "s", CN_TYPE_STRING, text, strlen(text));
@@ -946,9 +942,7 @@ static void bind_for(cn_stmt stmt, enum param_kind kind, uint64_t k)
         bind_int(stmt, "a", engine_id(k));
         bind_float(stmt, "s", 0.5 + (double)k);
         break;
-    case P_NODE:
-        bind_int(stmt, "a", engine_id(k));
-        break;
+    case P_NODE: bind_int(stmt, "a", engine_id(k)); break;
     }
 }
 
@@ -991,7 +985,7 @@ static double median3(double a, double b, double c)
     return c < lo ? lo : c > hi ? hi : c;
 }
 
-/* The first pass warms the statement and stops at the budget; the second is reported. Below one second, two more
+/* The first pass warms the statement and stops at the budget, and the second is reported. Below one second, two more
  * passes run and the median of the three is reported. */
 static void report_did_not_finish(const char *name, uint32_t done, double seconds)
 {
@@ -1039,7 +1033,7 @@ static void measure(const struct query *q, cn_stmt stmt)
         }
         reps = 3;
         seconds = median3(times[0], times[1], times[2]);
-        // A short query gives the sampler too little: repeat it for a second, outside the reported times.
+        // A short query gives the sampler too little, so it is repeated for a second, outside the reported times.
         for (double start = now(); profile && now() - start < 1.0;)
             if (run_pass(stmt, q, warm.done, false).failure != CN_OK) break;
     }
@@ -1110,7 +1104,8 @@ static const struct write_op writes[] = {
      P_NONE, 0, 1, false},
 };
 
-/* A transaction is timed statement by statement, without BEGIN and COMMIT; an autocommit statement is timed alone. */
+/* A transaction is timed statement by statement, with no BEGIN or COMMIT; an autocommit statement is timed by
+ * itself. */
 static void write_op_run(const struct write_op *op)
 {
     cn_stmt stmt;
@@ -1128,11 +1123,15 @@ static void write_op_run(const struct write_op *op)
         done++;
     }
     if (op->txn) {
-        if (failure != CN_OK) cn_rollback(conn);
-        else commit();
+        if (failure != CN_OK)
+            cn_rollback(conn);
+        else
+            commit();
     }
-    if (failure != CN_OK) report_failure(op->name, failure);
-    else report_result(op->name, done, total, 1, 0, 0);
+    if (failure != CN_OK)
+        report_failure(op->name, failure);
+    else
+        report_result(op->name, done, total, 1, 0, 0);
     cn_stmt_close(stmt);
 }
 
@@ -1150,8 +1149,10 @@ static void counts(const char *when)
         if (!prepare_text(checks[i].name, checks[i].text, &stmt)) continue;
         struct tally tally = {0};
         cn_status status = execute_tally(stmt, &tally);
-        if (status != CN_OK) report_failure(checks[i].name, status);
-        else printf("COUNT\t%s\t%s\t%.0f\n", when, checks[i].name, tally.sum);
+        if (status != CN_OK)
+            report_failure(checks[i].name, status);
+        else
+            printf("COUNT\t%s\t%s\t%.0f\n", when, checks[i].name, tally.sum);
         cn_stmt_close(stmt);
     }
     fflush(stdout);
@@ -1161,8 +1162,8 @@ static void memory_line(cn_db database, const char *when)
 {
     struct cn_memory_stats memory = {.struct_size = sizeof memory};
     cn_memory_stats(database, &memory);
-    printf("MEMORY\t%s\tlimit\t%llu\tarena\t%llu\tarena_committed\t%llu\tengine_peak\t%llu\tprocess_peak\t%llu\n",
-           when, (unsigned long long)memory.limit, (unsigned long long)memory.arena_bytes,
+    printf("MEMORY\t%s\tlimit\t%llu\tarena\t%llu\tarena_committed\t%llu\tengine_peak\t%llu\tprocess_peak\t%llu\n", when,
+           (unsigned long long)memory.limit, (unsigned long long)memory.arena_bytes,
            (unsigned long long)memory.arena_committed, (unsigned long long)memory.engine_peak,
            (unsigned long long)memory.process_peak_bytes);
     fflush(stdout);
@@ -1218,8 +1219,10 @@ int main(int argc, char **argv)
     report_result("open_new", 1, now() - start, 1, 0, 0);
     if (profile) sampler_start();
     if (do_load) {
-        if (use_copy) load_copy(database, path, n, csv_dir);
-        else load(n, csv_dir);
+        if (use_copy)
+            load_copy(database, path, n, csv_dir);
+        else
+            load(n, csv_dir);
         if (!plan_has_seek(person_id_plan)) person_id_constraint();
         census(database, "after_load");
         memory_line(database, "after_load");

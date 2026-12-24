@@ -46,7 +46,7 @@ CN_TEST(u_sch_latch)
     sch_latch_release_excl(&word, OS_RANK_TREE_LATCH);
     CN_CHECK(word == 0);
 
-    // A waiting writer keeps new readers out; its own acquire clears the bit.
+    // A waiting writer keeps new readers out, and its own acquire clears the bit.
     word = SCH_LATCH_WRITER_WAITS;
     CN_CHECK(!sch_latch_try_shared(&word, OS_RANK_TREE_LATCH));
     CN_CHECK(sch_latch_try_excl(&word, OS_RANK_TREE_LATCH) && word == SCH_LATCH_EXCLUSIVE);
@@ -105,7 +105,7 @@ CN_TEST(u_sch_freeze_gate)
     sch_gate_release(&gate);
     CN_CHECK(gate.latch_word == 0 && gate.freeze_pending == 0);
 
-    // A freeze waits for the open edit; edits that begin while it waits or holds the gate back out.
+    // A freeze waits for the open edit. Edits that begin while it waits or holds the gate back out.
     static struct freeze_run run;
     run.gate = &gate;
     CN_CHECK(sch_edit_begin(nullptr, &gate, &wait) == CN_OK);
@@ -139,7 +139,7 @@ static void spin_ms(uint32_t millis)
 }
 
 /* The first freezer begins an edit the moment it releases, before the second, parked on the gate, wakes. */
-static DWORD WINAPI two_freezers_thread(void *arg)
+static int two_freezers_thread(void *arg)
 {
     struct two_freezers *run = arg;
     sch_gate_freeze(&run->gate);
@@ -162,20 +162,19 @@ static DWORD WINAPI two_freezers_thread(void *arg)
 
 CN_TEST(u_sch_freeze_two)
 {
-    // Host threads, so the edits are not counted against a worker. Both freezers pass the open-edit check while a view
-    // replacement holds the gate, then queue for it.
+    // Host threads: so not counted against worker.  Both freezers pass open-edit check while this thread holds gate,
+    // and queue for it.
     for (uint32_t round = 0; round < 20; round++) {
         static struct two_freezers run;
         run = (struct two_freezers){0};
-        sch_gate_excl(&run.gate);
-        HANDLE threads[2];
-        for (uint32_t i = 0; i < 2; i++) threads[i] = CreateThread(nullptr, 0, two_freezers_thread, &run, 0, nullptr);
+        sch_latch_excl(&run.gate.latch_word, OS_RANK_FREEZE_GATE);
+        cn_test_thread *threads[2];
+        for (uint32_t i = 0; i < 2; i++) threads[i] = cn_test_thread_start(two_freezers_thread, &run);
         CN_CHECK(threads[0] != nullptr && threads[1] != nullptr);
-        // Holding the gate, the host may not park.
+        // Holding the gate, host may not park.
         spin_ms(20);
-        sch_gate_release(&run.gate);
-        CN_CHECK(WaitForMultipleObjects(2, threads, TRUE, 10000) == WAIT_OBJECT_0);
-        for (uint32_t i = 0; i < 2; i++) CloseHandle(threads[i]);
+        sch_latch_release_excl(&run.gate.latch_word, OS_RANK_FREEZE_GATE);
+        for (uint32_t i = 0; i < 2; i++) CN_CHECK(cn_test_thread_wait(threads[i], UINT32_MAX, nullptr));
         CN_CHECK(run.frozen == 2 && run.violations == 0);
         CN_CHECK(run.gate.latch_word == 0 && run.gate.freeze_pending == 0 && run.gate.open_edits == 0);
     }
@@ -185,18 +184,16 @@ enum { WAKE_FREEZERS = 2, WAKE_EDITORS = 3, WAKE_ROUNDS = 20000 };
 
 struct freeze_wake {
     struct sch_gate gate;
-    _Atomic uint32_t round;    /* freezers freeze once per value; WAKE_ROUNDS and above end the threads */
+    _Atomic uint32_t round;    /* freezers freeze once per value; WAKE_ROUNDS ends the threads */
     _Atomic uint32_t finished; /* freezes ended, over all rounds */
 };
 
-static DWORD WINAPI freeze_wake_freezer(void *arg)
+static int freeze_wake_freezer(void *arg)
 {
     struct freeze_wake *run = arg;
     for (uint32_t round = 0; round < WAKE_ROUNDS; round++) {
-        uint32_t open = 0;
-        while ((open = atomic_load_explicit(&run->round, memory_order_acquire)) < round) {
+        while (atomic_load_explicit(&run->round, memory_order_acquire) < round) {
         }
-        if (open > WAKE_ROUNDS) return 0;
         sch_gate_freeze(&run->gate);
         // Long enough for the other freezer to park on the editors' count.
         for (uint32_t i = 0; i < 200; i++) (void)atomic_load_explicit(&run->round, memory_order_relaxed);
@@ -206,7 +203,7 @@ static DWORD WINAPI freeze_wake_freezer(void *arg)
     return 0;
 }
 
-static DWORD WINAPI freeze_wake_editor(void *arg)
+static int freeze_wake_editor(void *arg)
 {
     struct freeze_wake *run = arg;
     struct sch_wait_desc wait = {0};
@@ -217,28 +214,22 @@ static DWORD WINAPI freeze_wake_editor(void *arg)
 
 CN_TEST(u_sch_freeze_wake)
 {
-    // Two freezers per round, with edits beginning and backing out all along. A freezer that read a count above zero
+    // Two freezers per round, with edits that begin and back out all along. A freezer that read a count above zero
     // parks on it, and the edit that brings the count to zero must wake it even when the other freezer released the
     // gate in between: with no freezer left to come, nothing else would.
     static struct freeze_wake run;
-    HANDLE threads[WAKE_FREEZERS + WAKE_EDITORS];
+    cn_test_thread *threads[WAKE_FREEZERS + WAKE_EDITORS];
     for (uint32_t i = 0; i < WAKE_FREEZERS + WAKE_EDITORS; i++) {
-        threads[i] = CreateThread(nullptr, 0, i < WAKE_FREEZERS ? freeze_wake_freezer : freeze_wake_editor, &run, 0,
-                                  nullptr);
+        threads[i] = cn_test_thread_start(i < WAKE_FREEZERS ? freeze_wake_freezer : freeze_wake_editor, &run);
         CN_CHECK(threads[i] != nullptr);
     }
-    bool stuck = false;
-    for (uint32_t round = 0; round < WAKE_ROUNDS && !stuck; round++) {
-        uint64_t limit = os_now_monotonic_ns() + 2000000000u;
-        while (!stuck && atomic_load_explicit(&run.finished, memory_order_acquire) != (round + 1) * WAKE_FREEZERS)
-            stuck = os_now_monotonic_ns() > limit;
-        atomic_store_explicit(&run.round, stuck ? WAKE_ROUNDS + 1 : round + 1, memory_order_release);
+    // A missed wake leaves a freezer parked for good, which the ctest timeout reports.
+    for (uint32_t round = 0; round < WAKE_ROUNDS; round++) {
+        while (atomic_load_explicit(&run.finished, memory_order_acquire) != (round + 1) * WAKE_FREEZERS) {
+        }
+        atomic_store_explicit(&run.round, round + 1, memory_order_release);
     }
-    CN_CHECK(!stuck);
-    // The wake a parked freezer missed, so the threads end.
-    while (WaitForMultipleObjects(WAKE_FREEZERS, threads, TRUE, 10) != WAIT_OBJECT_0)
-        os_unpark_all(&run.gate.open_edits);
-    CN_CHECK(WaitForMultipleObjects(WAKE_FREEZERS + WAKE_EDITORS, threads, TRUE, 10000) == WAIT_OBJECT_0);
-    for (uint32_t i = 0; i < WAKE_FREEZERS + WAKE_EDITORS; i++) CloseHandle(threads[i]);
+    for (uint32_t i = 0; i < WAKE_FREEZERS + WAKE_EDITORS; i++)
+        CN_CHECK(cn_test_thread_wait(threads[i], UINT32_MAX, nullptr));
     CN_CHECK(run.gate.latch_word == 0 && run.gate.freeze_pending == 0 && run.gate.open_edits == 0);
 }

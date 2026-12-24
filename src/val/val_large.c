@@ -1,4 +1,4 @@
-/* Large values read in pieces through lob_read, and spans of bytes that sit in memory or in a large value. */
+/* Large values read in pieces through lob_read, and spans of bytes that are in memory or in a large value. */
 #include "val_internal.h"
 
 void val_large_init(struct val_large *large, struct buf_pool *pool, const val_ref *value)
@@ -53,7 +53,7 @@ int val_span_order(const struct val_span *left, const struct val_span *right)
     return (left->len > right->len) - (left->len < right->len);
 }
 
-/* A LEB128 length at *pos, then the span of that many bytes after it. */
+/* Reads a LEB128 length at *pos, then the span of that many bytes after it. */
 static bool sub_span(const struct val_span *body, uint64_t *pos, struct val_span *out)
 {
     uint8_t buf[10];

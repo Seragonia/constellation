@@ -1,14 +1,13 @@
-/* u_fn_temporal_construct: date, localtime, time, localdatetime and datetime from maps, from other temporals, from the
- * epoch and from the clock, with the zone rules and the errors for bad components.
- * u_fn_temporal_parse: the ISO 8601 text forms the TCK uses, and malformed text.
- * u_fn_temporal_truncate: <type>.truncate for every unit, with and without a map of fields.
- * u_fn_temporal_fields: fn_temporal_field over every accessor of a temporal and a duration.
- * u_fn_temporal_arith: temporal plus and minus duration, duration plus and minus duration, duration times and over a
- * number.
- * u_fn_duration: duration from maps and text with fractions cascading down, duration.between and the in* forms.
- * Rows are TCK rows (Temporal1-10) as step programs: steps split by ';', each "name|arg|arg" where an argument is a
- * literal, a flat map of literals or $n, the result of step n; the names +, -, * and / are the arithmetic helpers and
- * .name a field. A want of !type, !arg or !none is a failure with CN_ERR_TYPE, CN_ERR_ARGUMENT or CN_ERR_NOT_FOUND. */
+/* u_fn_temporal_construct: date, localtime, time, localdatetime and datetime built from maps, from other temporals,
+ * from the epoch and from the clock, with the zone rules and the errors for bad components. u_fn_temporal_parse: the
+ * ISO 8601 text forms that the TCK uses, and malformed text. u_fn_temporal_truncate: <type>.truncate for each unit,
+ * with and without a map of fields. u_fn_temporal_fields: fn_temporal_field over every accessor of a temporal and a
+ * duration. u_fn_temporal_arith: temporal plus and minus duration, duration plus and minus duration, and duration times
+ * and over a number. u_fn_duration: durations from maps and text, with fractions cascading down, duration.between and
+ * the in* forms. Rows are TCK rows (Temporal1-10) written as step programs. Steps are separated by ';', and each is
+ * "name|arg|arg", where an argument is a literal, a flat map of literals, or $n for the result of step n. The names +,
+ * -, * and / are the arithmetic helpers, and .name is a field. A want of !type, !arg or !none is a failure with
+ * CN_ERR_TYPE, CN_ERR_ARGUMENT or CN_ERR_NOT_FOUND. */
 #include "fn_test.h"
 
 #include <stdlib.h>
@@ -32,7 +31,7 @@ static const char *literal_end(const char *pos)
     return pos;
 }
 
-/* One literal or $n; text points into the program, which outlives the call. */
+/* One literal or $n. Its text points into the program, which outlives the call. */
 static val_ref scalar(const char *pos, const char *end)
 {
     if (*pos == '$') return results[strtol(pos + 1, nullptr, 10)];
@@ -80,7 +79,7 @@ static cn_status step(const char *name, size_t len, const val_ref *args, uint32_
     return fn_call(fname, args, n, out);
 }
 
-/* Runs the steps; *last is the final step's result. */
+/* Runs the steps. *last is the result of the last step. */
 static cn_status run_steps(const char *pos, const val_ref **last)
 {
     cn_status status = CN_OK;
@@ -115,8 +114,8 @@ static void render(const val_ref *value, char *text, size_t cap)
     if (fn_render_value(&out, value) != CN_OK) fn_put(&out, "<render failed>");
 }
 
-/* The TCK writes a temporal as text in its shortest form ('12:00' for 12:00:00), so want is that text read by the
- * result's own constructor. */
+/* The TCK writes a temporal as text in its shortest form ('12:00' for 12:00:00), so want is that text as read by the
+ * constructor of the result's own type. */
 static bool same_temporal(const val_ref *got, const char *want)
 {
     static const char *const names[] = {[FMT_TAG_DATE] = "date",         [FMT_TAG_LOCAL_TIME] = "localtime",
@@ -152,7 +151,7 @@ static bool result_is(cn_status status, const val_ref *got, const char *want)
     return fn_is(got, want);
 }
 
-/* One row inside one evaluation, so every step's result keeps its bytes until the row is checked. */
+/* One row in one evaluation, so each step's result keeps its bytes until the row is checked. */
 static cn_status row_body(const void *arg, val_ref *out)
 {
     const struct row *row = arg;
@@ -390,7 +389,7 @@ static const struct row construct_rows[] = {
     {"!arg", "datetime.fromepoch|9223372036854775807|0"},
 };
 
-/* The statement's clock and default zone: 1984-11-11T11:31:14.645876123Z in Europe/Stockholm. */
+/* The clock and default zone of the statement: 1984-11-11T11:31:14.645876123Z in Europe/Stockholm. */
 static const struct row clock_rows[] = {
     {"'1984-11-11T12:31:14.645876123+01:00[Europe/Stockholm]'", "datetime"},
     {"'1984-11-11'", "date.statement"},
@@ -585,7 +584,7 @@ CN_TEST(u_fn_temporal_truncate)
     CN_CHECK(RUN_ROWS(truncate_rows));
 }
 
-/* A source program, then field names and the values they give, split by spaces. */
+/* A source program, then field names and the values they give, separated by spaces. */
 struct field_row {
     const char *program;
     const char *names;
@@ -622,7 +621,7 @@ static const struct field_row field_rows[] = {
     {"time|{hour: 1, timezone: '-01:30'}", "timezone offsetMinutes", "'-01:30' -90"},
 };
 
-/* The next space-separated word of *text into word. */
+/* Reads the next space-separated word of *text into word. */
 static size_t next_word(const char **text, char *word, size_t cap)
 {
     size_t len = 0;

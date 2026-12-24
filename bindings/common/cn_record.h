@@ -3,9 +3,9 @@
  *   BOOL u8 | INT64 i64 | FLOAT64 f64 bits | STRING, BYTES u64 len, bytes
  *   DECIMAL i64 scale, u8 negative, u64 digits_len, digits | DATE..DATETIME i64 days, i64 nanos, i32 offset, u32
  * zone_len, zone DURATION i64 months, i64 days, i64 seconds, i32 nanos | UUID 16 bytes | VECTOR u32 element, u32 dim,
- * data NODE u64 graph, id | RELATIONSHIP u64 graph, id, start, end, type key | PATH, LIST, SET, MAP, RDF_TRIPLE u64 count
- *   RDF_TERM u8 kind, u8 direction, u32 lexical_len, u16 datatype_len, u16 lang_len, lexical, datatype, lang
- *   NULL, UNBOUND and any LARGE value: nothing (a LARGE value is read through cn_lob). */
+ * data NODE u64 graph, id | RELATIONSHIP u64 graph, id, start, end, type key | PATH, LIST, SET, MAP, RDF_TRIPLE u64
+ * count RDF_TERM u8 kind, u8 direction, u32 lexical_len, u16 datatype_len, u16 lang_len, lexical, datatype, lang NULL,
+ * UNBOUND and any LARGE value: nothing (a LARGE value is read through cn_lob). */
 #ifndef CN_RECORD_H
 #define CN_RECORD_H
 
@@ -50,12 +50,12 @@ static inline bool cn_rec_is_count(uint32_t type)
            type == CN_TYPE_RDF_TRIPLE;
 }
 
-/* The one validator of both directions: what the encoder accepts, the decoder accepts, and nothing else. */
+/* The single validator for both directions: the decoder accepts exactly what the encoder accepts, and nothing else. */
 static inline bool cn_record_valid(const cn_value *v)
 {
     if (v->type < CN_TYPE_NULL || v->type > CN_TYPE_UNBOUND || (v->flags & ~CN_VALUE_LARGE)) return false;
-    // A large value has its type only: a string, bytes, decimal, vector or RDF term is read through a lob, a list,
-    // set, map, path or triple through a reader.
+    // Reads a large value, with only its type: a string, bytes, decimal, vector, or RDF term; a lob reads through, a
+    // list, set, map, path, or triple reads through a reader.
     if (v->flags)
         return v->type == CN_TYPE_STRING || v->type == CN_TYPE_BYTES || v->type == CN_TYPE_DECIMAL ||
                v->type == CN_TYPE_VECTOR || v->type == CN_TYPE_RDF_TERM || cn_rec_is_count(v->type);
@@ -77,7 +77,7 @@ static inline bool cn_record_valid(const cn_value *v)
     }
 }
 
-/* Writes the record of v into o (o->p null counts its size). False: v is not valid. */
+/* Writes v's record into o (a null o->p only counts its size). False: v is not valid. */
 static inline bool cn_record_put(const cn_value *v, struct cn_rec_out *o)
 {
     if (!cn_record_valid(v)) return false;
@@ -175,7 +175,7 @@ static inline const void *cn_rec_get_bytes(struct cn_rec_in *in, uint64_t len)
     return len ? at : nullptr;
 }
 
-/* Reads one record of exactly len bytes; the pointers of *v point into r. False: malformed or invalid. */
+/* Reads one record of exactly len bytes. The pointers of *v point into r. False: malformed or invalid. */
 static inline bool cn_record_get(const uint8_t *r, uint64_t len, cn_value *v)
 {
     struct cn_rec_in in = {r, r + len, true};

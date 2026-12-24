@@ -5,8 +5,8 @@
 
 enum : uint8_t { BTW_SOURCE, BTW_FORWARD, BTW_PULL, BTW_EMIT };
 
-/* A count is `small` while len is 0, else len limbs from limb off of the heap; cap is the limbs the node owns there, a
- * multiple of a chunk, 0 when the limbs are shared with the settled node it was copied from. */
+/* A count is `small` while len is 0, else len limbs starting at limb off of the heap. cap is the number of limbs the
+ * node owns there, a multiple of a chunk, or 0 when the limbs are shared with the settled node it was copied from. */
 struct btw_node {
     uint64_t stamp; /* source ordinal + 1 */
     uint64_t hops;  /* unweighted: distance; weighted: 1 once settled */
@@ -16,7 +16,7 @@ struct btw_node {
 
 enum : uint32_t { BTW_DIST = VAL_XACC36_BYTES, BTW_ENTRY = VAL_XACC36_BYTES + 8, LIMB_CHUNK = 64 };
 
-/* One heap chunk read once for the limbs a pass takes from it in order, so a pass costs one array read per chunk. */
+/* One heap chunk, read once for the limbs a pass takes from it in order, so a pass costs one array read per chunk. */
 struct limb_cache {
     uint64_t chunk;
     bool loaded;
@@ -44,12 +44,12 @@ struct btw {
     uint8_t entry[BTW_ENTRY];
 };
 
-// cppcheck-suppress constParameterCallback ; the alg_desc plan signature
 static cn_status btw_plan(struct alg_run *run, struct alg_estimate *out)
 {
     struct alg_core *core = alg_core_of(run);
     CN_TRY(alg_opts_check(core, nullptr, 0));
     bool weighted = core->args.weight_prop != 0;
+    alg_want_adjacency(core, core->args.dir, ALG_W_POSITIVE);
     out->state_bytes = (sizeof(struct btw_node) + 8 + VAL_XACC36_BYTES + (weighted ? BTW_DIST : 0)) * core->est_nodes;
     out->page_reads_per_pass = 2 * core->est_rels;
     out->passes = core->all_sources ? core->est_nodes : core->n_sources;
@@ -62,14 +62,13 @@ static cn_status btw_start(struct alg_run *run)
 {
     struct alg_core *core = alg_core_of(run);
     struct btw *btw = alg_self(run);
-    uint64_t n = core->n_nodes;
     btw->weighted = core->args.weight_prop != 0;
     if (!core->all_sources) CN_TRY(alg_sources(run, &btw->ranks, &btw->n_ranks));
-    CN_TRY(alg_state_array(run, &btw->node, n, sizeof(struct btw_node), false));
-    if (btw->weighted) CN_TRY(alg_state_array(run, &btw->dist, n, BTW_DIST, false));
-    CN_TRY(alg_state_array(run, &btw->order, n, 8, false));
-    CN_TRY(alg_state_array(run, &btw->heap, 0, LIMB_CHUNK * 8, false));
-    return alg_state_array(run, &btw->result, n, VAL_XACC36_BYTES, true);
+    CN_TRY(alg_state_array(run, &btw->node, sizeof(struct btw_node), false));
+    if (btw->weighted) CN_TRY(alg_state_array(run, &btw->dist, BTW_DIST, false));
+    CN_TRY(alg_state_array(run, &btw->order, 8, false));
+    CN_TRY(alg_state_array(run, &btw->heap, LIMB_CHUNK * 8, false));
+    return alg_state_array(run, &btw->result, VAL_XACC36_BYTES, true);
 }
 
 /* The result keeps encodings with the top bit flipped, so an unwritten element reads as the zero sum. */
@@ -166,7 +165,7 @@ static cn_status count_bits(struct btw *btw, const struct btw_node *cnt, uint64_
     return CN_OK;
 }
 
-/* The count's 64 bits from its leading one, its bit length bits. */
+/* The 64 bits of the count from its leading one. Its bit length is bits. */
 static cn_status count_top(struct btw *btw, const struct btw_node *cnt, uint64_t bits, uint64_t *top)
 {
     struct limb_cache cache = {0};
@@ -206,7 +205,7 @@ static cn_status ratio_sign(struct btw *btw, const struct btw_node *num, const s
     return CN_OK;
 }
 
-/* hi * 2^64 + lo over den, hi < den: the target has no 128-bit division. */
+/* Divides hi * 2^64 + lo by den, with hi < den, because the target has no 128-bit division. */
 static uint64_t div_128_64(uint64_t high, uint64_t low, uint64_t den)
 {
     unsigned __int128 rem = high;
@@ -237,7 +236,7 @@ static cn_status count_ratio(struct btw *btw, const struct btw_node *num, const 
     CN_TRY(count_bits(btw, den, &den_bits));
     CN_TRY(count_top(btw, num, num_bits, &num_top));
     CN_TRY(count_top(btw, den, den_bits, &den_top));
-    // num aligned to den's length; one more doubling when it is still below den keeps 55 quotient bits.
+    // num is aligned to the length of den. One more doubling when it is still below den keeps 55 quotient bits.
     uint64_t shift = den_bits - num_bits;
     int sign = num_top > den_top ? 1 : -1;
     if (num_top == den_top) CN_TRY(ratio_sign(btw, num, den, shift, 1, &sign));
@@ -257,7 +256,7 @@ static cn_status count_ratio(struct btw *btw, const struct btw_node *num, const 
         }
     }
     bool sticky = sign != 0;
-    // The value is quot * 2^(-shift - 54), quot in [2^54, 2^55).
+    // The value is quot * 2^(-shift - 54), with quot in [2^54, 2^55).
     int64_t exp = -(int64_t)shift;
     int64_t prec = exp >= -1022 ? 53 : 53 + (exp + 1022);
     if (prec <= 0) {
@@ -272,13 +271,13 @@ static cn_status count_ratio(struct btw *btw, const struct btw_node *num, const 
     return CN_OK;
 }
 
-/* Forward: hop-count breadth first, or Dijkstra over exact sums. */
+/* Forward: hop-count breadth first (or Dijkstra over exact sums). */
 
 static cn_status btw_push(struct btw *btw, uint64_t rank, const uint8_t *dist)
 {
     if (!btw->weighted) return pc_queue_push(&btw->queue, &rank);
     memcpy(btw->entry, dist, BTW_DIST);
-    alg_be64(btw->entry + BTW_DIST, rank);
+    base_put_be64(btw->entry + BTW_DIST, rank);
     return pc_pq_push(&btw->pq, btw->entry);
 }
 
@@ -311,7 +310,7 @@ static cn_status btw_source(struct alg_run *run, struct btw *btw)
     return CN_OK;
 }
 
-/* The next node to expand; false at the end of the source. */
+/* The next node to expand, or false at the end of the source. */
 static cn_status btw_pop(struct alg_run *run, struct btw *btw, bool *got)
 {
     *got = false;
@@ -323,7 +322,7 @@ static cn_status btw_pop(struct alg_run *run, struct btw *btw, bool *got)
         }
         CN_TRY(status);
         if (!btw->weighted) break;
-        btw->cur = alg_rd_be64(btw->entry + BTW_DIST);
+        btw->cur = base_be64(btw->entry + BTW_DIST);
         CN_TRY(alg_get(&btw->node, btw->cur, &btw->cur_node));
         CN_TRY(alg_get(&btw->dist, btw->cur, btw->cur_dist));
         if (btw->cur_node.hops != 0 || memcmp(btw->cur_dist, btw->entry, BTW_DIST) != 0) continue;
@@ -339,17 +338,15 @@ static cn_status btw_pop(struct alg_run *run, struct btw *btw, bool *got)
 }
 
 /* The exact distance through the current node along edge, encoded. */
-static cn_status btw_through(struct alg_core *core, struct btw *btw, const struct alg_edge *edge, uint8_t *out)
+static cn_status btw_through(struct btw *btw, const struct alg_edge *edge, uint8_t *out)
 {
-    double wgt = 0;
-    CN_TRY(alg_weight_checked(core, edge, ALG_W_POSITIVE, &wgt));
     val_xacc_decode(btw->cur_dist, &btw->acc);
-    val_xacc_add(&btw->acc, wgt);
+    val_xacc_add(&btw->acc, alg_edge_weight(edge));
     if (!val_xacc_encode(&btw->acc, out)) return CN_ERR_INTERNAL;
     return CN_OK;
 }
 
-static cn_status btw_relax(struct alg_core *core, struct btw *btw, const struct alg_edge *edge)
+static cn_status btw_relax(struct btw *btw, const struct alg_edge *edge)
 {
     struct btw_node nbr;
     CN_TRY(alg_get(&btw->node, edge->dst, &nbr));
@@ -365,7 +362,7 @@ static cn_status btw_relax(struct alg_core *core, struct btw *btw, const struct 
         return alg_set(&btw->node, edge->dst, &nbr);
     }
     uint8_t *next = btw->entry; /* free until the next pop */
-    CN_TRY(btw_through(core, btw, edge, next));
+    CN_TRY(btw_through(btw, edge, next));
     int cmp = 1;
     if (seen) {
         uint8_t have[BTW_DIST];
@@ -411,10 +408,10 @@ static cn_status btw_forward(struct alg_run *run, struct btw *btw, struct sch_wa
     }
     CN_TRY(status);
     if (edge.dst == btw->cur) return CN_OK;
-    return btw_relax(core, btw, &edge);
+    return btw_relax(btw, &edge);
 }
 
-/* Pull: v in reverse settle order sums its successors' shares in adjacency order. */
+/* Pull: each v, in reverse settle order, sums its successors' shares in adjacency order. */
 static cn_status btw_pull(struct alg_run *run, struct btw *btw, struct sch_wait_desc *wait)
 {
     struct alg_core *core = alg_core_of(run);
@@ -457,7 +454,7 @@ static cn_status btw_pull(struct alg_run *run, struct btw *btw, struct sch_wait_
         if (nbr.hops != btw->cur_node.hops + 1) return CN_OK;
     } else {
         uint8_t have[BTW_DIST];
-        CN_TRY(btw_through(core, btw, &edge, btw->entry));
+        CN_TRY(btw_through(btw, &edge, btw->entry));
         CN_TRY(alg_get(&btw->dist, edge.dst, have));
         if (memcmp(have, btw->entry, BTW_DIST) != 0) return CN_OK;
     }
@@ -482,7 +479,7 @@ static cn_status btw_step(struct alg_run *run, struct sch_wait_desc *wait, bool 
                 return CN_OK;
             }
             CN_TRY(result_get(btw, btw->at));
-            val_ref row[2] = {{0}, alg_float_value(val_xacc_round(&btw->acc))};
+            val_ref row[2] = {{0}, val_float(val_xacc_round(&btw->acc))};
             CN_TRY(alg_node_value(core, btw->at, &row[0]));
             btw->at++;
             ALG_EMIT(run, row, 2);
@@ -494,5 +491,5 @@ static cn_status btw_step(struct alg_run *run, struct sch_wait_desc *wait, bool 
 
 static const struct func_column btw_cols[] = {ALG_COL("node", FMT_TAG_NODE, false),
                                               ALG_COL("score", FMT_TAG_FLOAT, false)};
-const struct alg_desc alg_betweenness = {"betweenness",      2,        ALG_EXACT, btw_cols, 2,
+const struct alg_desc alg_betweenness = {"betweenness",      2,        0,         btw_cols, 2,
                                          sizeof(struct btw), btw_plan, btw_start, btw_step};

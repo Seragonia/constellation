@@ -1,11 +1,15 @@
-/* Private to os_sim: the simulated machine's state and the helpers its files share. */
+/* Private to os_sim: the state of the simulated machine, and the helpers that its files share. */
 #ifndef CN_OS_SIM_INTERNAL_H
 #define CN_OS_SIM_INTERNAL_H
 
 #include "os_sim.h"
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#else
+#include <pthread.h>
+#endif
 
 enum : uint32_t {
     OS_SIM_FILES_MAX = 64,
@@ -24,15 +28,14 @@ enum : uint32_t {
     OS_SIM_SCHEDULE_MAX = 4096,
     OS_SIM_SECTOR = 512,
     OS_SIM_RESERVATIONS = 256, /* a test-only bound that traps when passed */
-    OS_SIM_STD_BYTES = 65536,
     OS_SIM_RANKS = OS_RANK_IO_POOL,
-    OS_SIM_CLEAR_DEPTH = 32, /* subdirectory levels os_dir_clear empties, as the real layer */
     OS_SIM_NONE = UINT32_MAX,
+    OS_SIM_FOREVER = UINT32_MAX, /* a timeout in ms that never passes */
 };
 
 enum : uint8_t { OS_SIM_NO_FAULT = UINT8_MAX }; /* the fault kind of a call no fault targets */
 
-/* The counter slots of struct os_counters; UNCOUNTED calls only move the clock and the trace. */
+/* The counter slots of struct os_counters. UNCOUNTED calls only move the clock and the trace. */
 enum os_sim_kind : uint8_t {
     OS_SIM_KIND_READ,
     OS_SIM_KIND_WRITE,
@@ -90,7 +93,12 @@ enum os_sim_thread_state : uint8_t { OS_SIM_IDLE, OS_SIM_RUNNABLE, OS_SIM_BLOCKE
 enum os_sim_wait : uint8_t { OS_SIM_WAIT_PARK, OS_SIM_WAIT_MUTEX, OS_SIM_WAIT_COLLECT, OS_SIM_WAIT_JOIN };
 
 struct os_sim_thread {
+    bool started; /* a host thread runs it, to be joined */
+#ifdef _WIN32
     HANDLE handle;
+#else
+    pthread_t handle;
+#endif
     void (*entry)(void *);
     void *arg;
     const void *wait_key;
@@ -125,9 +133,13 @@ struct os_sim_volume_state {
     bool present;
 };
 
+/* A reservation with its committed pages, as sorted disjoint [start, end) byte offsets from base. */
 struct os_sim_reservation {
     void *base;
+    uint64_t bytes;
     uint64_t committed;
+    uint64_t (*ranges)[2];
+    uint32_t range_count, range_cap;
 };
 
 struct os_sim_state {
@@ -148,6 +160,7 @@ struct os_sim_state {
     uint64_t write_seq;
     uint64_t next_ident;
     uint64_t disk_limit, disk_used;
+    uint64_t resize_peak;
     uint64_t committed, peak, cap;
     uint64_t wall_offset; /* added to the wall clock, wrapping: the sum of its seeded jumps */
     bool cap_taken;
@@ -158,8 +171,13 @@ struct os_sim_state {
     struct os_counters counters;
     uint32_t schedule_len, schedule_pos;
     uint8_t schedule[OS_SIM_SCHEDULE_MAX];
+#ifdef _WIN32
     SRWLOCK baton_lock;
     CONDITION_VARIABLE baton_turn;
+#else
+    pthread_mutex_t baton_lock;
+    pthread_cond_t baton_turn;
+#endif
     struct os_sim_thread threads[OS_SIM_SLOTS];
     struct os_sim_volume_state volumes[OS_SIM_VOLUMES];
     struct os_sim_node nodes[OS_SIM_NODES];
@@ -172,10 +190,6 @@ struct os_sim_state {
     os_io *inflight[OS_SIM_INFLIGHT];
     os_io *refused; /* requests the port could not take, chained through os_private */
     struct os_sim_reservation reservations[OS_SIM_RESERVATIONS];
-    const uint8_t *std_in;
-    uint32_t std_in_len, std_in_pos;
-    uint32_t std_used[2];
-    uint8_t std_out[2][OS_SIM_STD_BYTES];
     char scratch[2][OS_SIM_PATH];
 };
 
@@ -188,11 +202,12 @@ void os_sim_step(uint8_t kind, uint64_t arg, bool switch_point);
 uint64_t os_sim_mix(uint64_t value);
 uint64_t os_sim_random(void);
 uint64_t os_sim_deadline(uint32_t timeout_ms);
-/* Counts one call of call_class and returns the fault armed for it (after crashing, for a crash), or nullptr. */
+/* Counts one call of call_class. Returns the fault armed for it, or nullptr; for a crash, it crashes before it
+ * returns. */
 const struct os_sim_fault_slot *os_sim_fault_take(uint32_t call_class);
-/* The status a fault makes the call return: CN_OK for none and for faults the caller applies itself. */
+/* The status that a fault makes the call return: CN_OK for no fault and for faults that the caller applies itself. */
 cn_status os_sim_fault_status(const struct os_sim_fault_slot *fault);
-/* The kind of fault the caller applies itself, OS_SIM_NO_FAULT for none and for a crash. */
+/* The kind of a fault that the caller applies itself: OS_SIM_NO_FAULT for no fault and for a crash. */
 uint8_t os_sim_fault_kind(const struct os_sim_fault_slot *fault);
 cn_status os_sim_error(struct base_error *error, cn_status code, const char *utf8_path);
 /* Writes message to standard error and traps. */
@@ -200,11 +215,13 @@ cn_status os_sim_error(struct base_error *error, cn_status code, const char *utf
 
 /* Scheduler: only the baton holder touches the state. */
 void os_sim_preempt(void);
-/* Traps when the calling thread holds a latch: it must not wait for I/O or park. */
+/* Traps when the calling thread holds a latch, because it must not wait for I/O or park. */
 void os_sim_no_latch(void);
+/* Readies the baton's lock and condition on a zeroed state. */
+void os_sim_baton_init(void);
 /* Blocks the calling thread until os_sim_wake or the deadline; false on timeout. */
 bool os_sim_block(uint8_t wait, const void *key, uint64_t deadline);
-/* Makes runnable the oldest thread waiting on (wait, key), or all of them; returns the oldest, or OS_SIM_NONE. */
+/* Makes the oldest thread waiting on (wait, key) runnable, or all of them. Returns the oldest, or OS_SIM_NONE. */
 uint32_t os_sim_wake(uint8_t wait, const void *key, bool all);
 
 /* Names. */
@@ -220,21 +237,21 @@ enum : uint32_t {
     OS_SIM_WALK_SWAP = 4,      /* a link to the volume root takes the name between the probe and the open */
 };
 cn_status os_sim_walk(const char *utf8_path, uint32_t mode, struct os_sim_found *found);
-/* A name for a directory-relative call; unless listed, it must also be one a Win32 path reaches, as a new name must. */
+/* Checks a name for a directory-relative call. Unless listed is set, it must also be a name that a Win32 path reaches,
+ * as a new name must. */
 cn_status os_sim_name_check(const char *name, bool listed);
 uint32_t os_sim_child(uint32_t dir, const char *name, size_t len);
 cn_status os_sim_node_create(uint8_t kind, uint32_t parent, uint32_t volume, const char *name, uint32_t *out);
 void os_sim_node_free(uint32_t node);
-bool os_sim_is_root(uint32_t node);
 /* Writes dir's entries to disk: the names in it and the removals from it become durable. */
 void os_sim_dir_flush(uint32_t dir);
-/* Flushes every directory from node's up to its volume root. */
+/* Flushes every directory from that of node up to its volume root. */
 void os_sim_make_durable(uint32_t node);
-/* Takes node out of its directory; a durable name stays on disk until the directory is flushed. */
+/* Takes node out of its directory. A durable name stays on disk until the directory is flushed. */
 void os_sim_node_remove(uint32_t node);
 void os_sim_identity(uint32_t node, os_file_id *out);
 cn_status os_sim_canonical(uint32_t node, char *out, uint32_t cap);
-/* The namespace half of a crash: names not made durable survive as policy says, and every handle dies. */
+/* The namespace half of a crash: names that were not made durable survive as policy says, and every handle dies. */
 void os_sim_crash_names(uint32_t policy, uint64_t choice);
 
 /* Files. */
@@ -246,12 +263,11 @@ static inline bool os_sim_in_range(uint64_t offset, uint32_t len)
 {
     return offset <= OS_SIM_FILE_MAX && len <= OS_SIM_FILE_MAX - offset;
 }
-/* Creates (create) or checks the file that found names, as an os_file_open or directory-relative open asks. */
+/* Creates (with create) or checks the file that found names, as an os_file_open or a directory-relative open asks. */
 cn_status os_sim_file_place(struct os_sim_found *found, uint32_t flags, bool create);
 cn_status os_sim_file_adopt(uint32_t node, uint32_t flags, bool renamable, os_file **out);
 [[nodiscard]] bool os_sim_locked(const os_file *file, uint64_t offset, uint32_t bytes);
 cn_status os_sim_file_write(uint32_t node, uint64_t offset, const void *src, uint32_t len);
-[[nodiscard]] cn_status os_sim_file_resized(uint32_t node, uint64_t new_size);
 /* Called when the last handle or request on node goes. */
 void os_sim_file_release(uint32_t node);
 
@@ -262,17 +278,21 @@ void os_sim_store_reset(void);
                                            uint64_t write_seq);
 /* False when a sector in the range became unreadable at a crash. */
 [[nodiscard]] bool os_sim_store_read(uint32_t node, uint64_t offset, uint8_t *dst, uint32_t len);
-/* Marks each sector of the range unreadable with a seed coin, as a power cut can leave a sector being written. */
-void os_sim_store_spoil(uint32_t node, uint64_t offset, uint32_t len);
+/* Marks each written sector of the range unreadable: every one, else by a seed coin, as a power cut can leave a sector
+ * being written. */
+void os_sim_store_spoil(uint32_t node, uint64_t offset, uint32_t len, bool every);
 void os_sim_store_persist(uint32_t node, uint64_t offset, uint32_t len);
 void os_sim_store_sync(uint32_t node, uint8_t settle);
 void os_sim_store_truncate(uint32_t node, uint64_t size);
 /* An unsynced shrink: sectors past size read as zeros, while their durable versions stay for a crash to bring back. */
 [[nodiscard]] cn_status os_sim_store_shrink(uint32_t node, uint64_t size);
-/* After a crash chose the file's size and whether its unsynced shrinks stay: what they hid goes or comes back. */
+/* Runs after a crash has chosen the size of the file and whether its unsynced shrinks stay: what they hid goes away or
+ * comes back. */
 void os_sim_store_settle(uint32_t node, uint64_t size, bool shrinks_kept);
 void os_sim_store_crash(uint32_t policy, uint64_t choice);
 
+/* Frees what the reservations hold on the host, before a reset forgets them. */
+void os_sim_mem_reset(void);
 /* Address space for the store, outside the simulated process memory. */
 void *os_sim_region_reserve(uint64_t bytes);
 bool os_sim_region_commit(void *addr, uint64_t bytes);

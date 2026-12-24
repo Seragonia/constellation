@@ -1,9 +1,9 @@
 #include "exec_internal.h"
 
-/* openCypher's temporal functions: constructors from text, maps, other temporals and the clock, truncation, epoch
- * forms and durations, and the field access and arithmetic the evaluator calls. Calendar math is in integers; a
- * duration with fractions is summed exactly in 256-bit totals of 2^-64 nanoseconds before it is split into months,
- * days, seconds and nanoseconds. */
+/* openCypher's temporal functions: constructors from text, maps, other temporals and the clock, truncation, epoch forms
+ * and durations, and the field access and arithmetic that the evaluator calls. Calendar math uses integers. A duration
+ * with fractions is summed exactly in 256-bit totals of 2^-64 nanoseconds before it is split into months, days, seconds
+ * and nanoseconds. */
 
 enum : uint32_t {
     CY = 1u << 1 | 1u << 2, /* openCypher and GQL */
@@ -28,12 +28,12 @@ enum : int64_t {
     SECOND_NANOS = 1000000000,
     HOUR_NANOS = 3600000000000,
     MINUTE_NANOS = 60000000000,
-    /* Instants past this many seconds lie outside every zone and the year range. */
+    /* Instants beyond this many seconds lie outside the year range in every zone. */
     INSTANT_MAX = (VAL_DATE_DAYS_MAX + 2) * DAY_SECONDS,
     NO_OFFSET = INT32_MIN,
 };
 
-/* Nanoseconds per unit of a duration's parts; a month is 30.436875 days. */
+/* Nanoseconds per unit of each part of a duration; one month is 30.436875 days. */
 enum : uint64_t {
     MONTH_NS = 2629746000000000,
     DAY_NS = 86400000000000,
@@ -41,18 +41,6 @@ enum : uint64_t {
     MINUTE_NS = 60000000000,
     SECOND_NS = 1000000000,
 };
-
-static int64_t floor_div(int64_t value, int64_t divisor)
-{
-    int64_t quotient = value / divisor;
-    return quotient - (value % divisor < 0);
-}
-
-static int64_t floor_mod(int64_t value, int64_t divisor)
-{
-    int64_t rest = value % divisor;
-    return rest < 0 ? rest + divisor : rest;
-}
 
 static uint64_t magnitude(int64_t value)
 {
@@ -88,24 +76,12 @@ static bool name_is(cn_slice text, const char *name)
 
 static int64_t get64(const uint8_t *raw)
 {
-    uint64_t value = 0;
-    value |= base_le64(raw);
-    return (int64_t)value;
-}
-
-static uint32_t get32(const uint8_t *raw)
-{
-    return (uint32_t)raw[0] | (uint32_t)raw[1] << 8 | (uint32_t)raw[2] << 16 | (uint32_t)raw[3] << 24;
+    return (int64_t)base_le64(raw);
 }
 
 static void put64(uint8_t *raw, int64_t value)
 {
-    for (uint32_t i = 0; i < 8; i++) raw[i] = (uint8_t)((uint64_t)value >> (8 * i));
-}
-
-static void put32(uint8_t *raw, uint32_t value)
-{
-    for (uint32_t i = 0; i < 4; i++) raw[i] = (uint8_t)(value >> (8 * i));
+    base_put_le64(raw, (uint64_t)value);
 }
 
 /* Errors */
@@ -120,7 +96,7 @@ static cn_status operand_error(struct exec_ctx *ctx)
     return exec_error(ctx, CN_ERR_TYPE, EXEC_DETAIL_OPERAND_TYPE, nullptr, 0);
 }
 
-/* A val status as the statement's error: a result out of range, or a zone id the table lacks. */
+/* Turns a val status into the statement's error: a result out of range, or a zone id that the table lacks. */
 static cn_status val_failed(struct exec_ctx *ctx, cn_status status)
 {
     if (status == CN_ERR_ARGUMENT) return range_error(ctx);
@@ -142,11 +118,11 @@ static int64_t month_days(int64_t year, int64_t month)
     return month == 2 && leap(year) ? 29 : days[month - 1];
 }
 
-/* Days from 1970-01-01, without the year range check of val_date_from_civil (H. Hinnant's algorithm). */
+/* Days since 1970-01-01, without the year range check that val_date_from_civil makes (H. Hinnant's algorithm). */
 static int64_t civil(int64_t year, int64_t month, int64_t day)
 {
     int64_t shifted = month <= 2 ? year - 1 : year;
-    int64_t era = floor_div(shifted, 400);
+    int64_t era = base_floor_div(shifted, 400);
     int64_t year_of_era = shifted - era * 400;
     int64_t day_of_year = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1;
     return era * 146097 + year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year - 719468;
@@ -168,7 +144,7 @@ static struct ymd ymd_of(int64_t days)
 
 static int64_t weekday(int64_t days)
 {
-    return floor_mod(days + 3, 7) + 1;
+    return base_floor_mod(days + 3, 7) + 1;
 }
 
 /* The Monday of ISO week 1: the week holding January 4. */
@@ -193,7 +169,7 @@ struct zone {
     uint16_t id;    /* a named zone, 0 for an offset only */
 };
 
-/* A temporal broken down: the local date in days since 1970-01-01, the local time of day and the zone. */
+/* A temporal broken down into its local date in days since 1970-01-01, its local time of day and its zone. */
 struct point {
     int64_t days;
     int64_t nanos;
@@ -215,8 +191,8 @@ static struct zone default_zone(const struct exec_ctx *ctx)
 
 static void set_local(struct point *point, int64_t seconds, int64_t frac)
 {
-    point->days = floor_div(seconds, DAY_SECONDS);
-    point->nanos = floor_mod(seconds, DAY_SECONDS) * SECOND_NANOS + frac;
+    point->days = base_floor_div(seconds, DAY_SECONDS);
+    point->nanos = base_floor_mod(seconds, DAY_SECONDS) * SECOND_NANOS + frac;
     point->has_date = true;
     point->has_time = true;
 }
@@ -236,7 +212,7 @@ static struct point decode(const val_ref *value)
         point.has_date = true;
         break;
     case FMT_TAG_TIME:
-        point.zone.offset = (int32_t)get32(raw + 8);
+        point.zone.offset = (int32_t)base_le32(raw + 8);
         point.has_zone = true;
         [[fallthrough]];
     case FMT_TAG_LOCAL_TIME:
@@ -244,11 +220,11 @@ static struct point decode(const val_ref *value)
         point.has_time = true;
         break;
     case FMT_TAG_DATETIME:
-        point.zone = (struct zone){(int32_t)get32(raw + 12), (uint16_t)(raw[16] | raw[17] << 8)};
+        point.zone = (struct zone){(int32_t)base_le32(raw + 12), (uint16_t)(raw[16] | raw[17] << 8)};
         point.has_zone = true;
-        set_local(&point, get64(raw) + point.zone.offset, get32(raw + 8));
+        set_local(&point, get64(raw) + point.zone.offset, base_le32(raw + 8));
         break;
-    case FMT_TAG_LOCAL_DATETIME: set_local(&point, get64(raw), get32(raw + 8)); break;
+    case FMT_TAG_LOCAL_DATETIME: set_local(&point, get64(raw), base_le32(raw + 8)); break;
     default: break;
     }
     return point;
@@ -265,20 +241,20 @@ static cn_status encode(struct exec_ctx *ctx, uint8_t tag, const struct point *p
     switch (tag) {
     case FMT_TAG_DATE: put64(raw, point->days); break;
     case FMT_TAG_TIME:
-        put32(raw + 8, (uint32_t)point->zone.offset);
+        base_put_le32(raw + 8, (uint32_t)point->zone.offset);
         put64(raw, point->nanos);
         break;
     case FMT_TAG_LOCAL_TIME: put64(raw, point->nanos); break;
     case FMT_TAG_DATETIME:
         put64(raw, seconds - point->zone.offset);
-        put32(raw + 8, frac);
-        put32(raw + 12, (uint32_t)point->zone.offset);
+        base_put_le32(raw + 8, frac);
+        base_put_le32(raw + 12, (uint32_t)point->zone.offset);
         raw[16] = (uint8_t)point->zone.id;
         raw[17] = (uint8_t)(point->zone.id >> 8);
         break;
     case FMT_TAG_LOCAL_DATETIME:
         put64(raw, seconds);
-        put32(raw + 8, frac);
+        base_put_le32(raw + 8, frac);
         break;
     default: return CN_ERR_INTERNAL;
     }
@@ -286,7 +262,8 @@ static cn_status encode(struct exec_ctx *ctx, uint8_t tag, const struct point *p
     return CN_OK;
 }
 
-/* The local time in a zone: a named zone's offset there, in a gap moved later as val_tz_local does. */
+/* Places the local time in a zone. A named zone gives the offset it has at that time, and a time in a gap is moved
+ * later, as val_tz_local does. */
 static cn_status place(struct exec_ctx *ctx, struct point *point, struct zone zone, int32_t preferred)
 {
     point->zone = zone;
@@ -313,7 +290,7 @@ static cn_status move_zone(struct exec_ctx *ctx, struct point *point, struct zon
     return CN_OK;
 }
 
-/* An instant as a value of tag, seen in zone. */
+/* An instant as a value of type tag, as seen in zone. */
 static cn_status instant_value(struct exec_ctx *ctx, uint8_t tag, int64_t utc, int64_t frac, struct zone zone,
                                val_ref *out)
 {
@@ -330,7 +307,7 @@ static cn_status instant_value(struct exec_ctx *ctx, uint8_t tag, int64_t utc, i
 static cn_status clock_value(struct exec_ctx *ctx, uint8_t tag, struct zone zone, bool realtime, val_ref *out)
 {
     int64_t nanos = realtime ? (int64_t)os_now_wall_ns() : ctx->clock_utc_ns;
-    return instant_value(ctx, tag, floor_div(nanos, SECOND_NANOS), floor_mod(nanos, SECOND_NANOS), zone, out);
+    return instant_value(ctx, tag, base_floor_div(nanos, SECOND_NANOS), base_floor_mod(nanos, SECOND_NANOS), zone, out);
 }
 
 /* Text */
@@ -395,7 +372,7 @@ static bool scan_offset(struct scan *scan, int32_t *offset)
     return true;
 }
 
-/* A timezone argument: an offset, or a zone name of the embedded table. */
+/* A timezone argument: an offset, or a zone name from the embedded table. */
 static cn_status zone_of_text(struct exec_ctx *ctx, const val_ref *value, struct zone *zone)
 {
     *zone = (struct zone){0};
@@ -472,8 +449,8 @@ static const struct key_name map_keys[] = {
     {"datetime", K_DATETIME},
 };
 
-/* What a constructor or truncation builds from: the base parts its sources give, the fields that override them, and
- * the zone a timezone key or the text names. */
+/* What a constructor or truncation builds from: the base parts that its sources give, the fields that override them,
+ * and the zone named by a timezone key or by the text. */
 struct build {
     int64_t field[F_COUNT];
     uint32_t given;
@@ -528,7 +505,7 @@ static cn_status map_entry(struct exec_ctx *ctx, void *state, const val_ref *key
     return CN_OK;
 }
 
-/* date takes a source's date, time its time and zone, datetime all three. */
+/* date takes the date of a source, time takes its time and zone, and datetime takes all three. */
 static cn_status apply_sources(struct exec_ctx *ctx, struct build *build)
 {
     enum : uint8_t { S_DATE = 1, S_TIME = 2, S_DATETIME = 4 };
@@ -555,9 +532,9 @@ static cn_status apply_sources(struct exec_ctx *ctx, struct build *build)
     return CN_OK;
 }
 
-/* The date of the fields over the base date. One form: calendar, week, ordinal or quarter; a form's year is the week
- * year in the week form. A part may be left out only when the base gives it or no smaller part is given; a day the
- * base gives is clamped to the month. */
+/* The date given by the fields over the base date. The fields take one form: calendar, week, ordinal or quarter; in the
+ * week form, the year is the week year. A part may be left out only when the base gives it or no smaller part is given.
+ * A day that comes from the base is clamped to the month. */
 static cn_status resolve_date(struct exec_ctx *ctx, const struct build *build, int64_t *days)
 {
     uint32_t given = build->given;
@@ -612,7 +589,7 @@ static cn_status resolve_date(struct exec_ctx *ctx, const struct build *build, i
     return CN_OK;
 }
 
-/* millisecond, microsecond and nanosecond add up; each is below 1,000 when a larger one is given. */
+/* millisecond, microsecond and nanosecond add up; each must be below 1,000 when a larger one is given. */
 static cn_status sub_second(struct exec_ctx *ctx, uint32_t given, const int64_t *field, int64_t *frac)
 {
     bool milli = given & bit(F_MILLISECOND), micro = given & bit(F_MICROSECOND);
@@ -646,7 +623,8 @@ static cn_status resolve_time(struct exec_ctx *ctx, const struct build *build, i
     return CN_OK;
 }
 
-/* A named zone gives a time the offset it has on the base date, else at the statement's clock. */
+/* A named zone gives a time the offset that the zone has on the base date, or at the statement's clock when there is no
+ * base date. */
 static cn_status time_offset(struct exec_ctx *ctx, const struct build *build, int64_t nanos, struct zone zone,
                              int32_t *offset)
 {
@@ -658,13 +636,13 @@ static cn_status time_offset(struct exec_ctx *ctx, const struct build *build, in
         status = val_tz_local(zones_of(ctx), zone.id, build->base.days * DAY_SECONDS + nanos / SECOND_NANOS,
                               (int32_t)NO_OFFSET, &utc, offset);
     else
-        status = val_tz_offset(zones_of(ctx), zone.id, floor_div(ctx->clock_utc_ns, SECOND_NANOS), offset);
+        status = val_tz_offset(zones_of(ctx), zone.id, base_floor_div(ctx->clock_utc_ns, SECOND_NANOS), offset);
     return status == CN_OK ? CN_OK : val_failed(ctx, status);
 }
 
-/* A zoned source keeps its zone, the offset of a named one taken at the new local time; a timezone key then moves
- * the instant (constructors) or replaces the zone (truncation). Without a zoned source, the key's zone or the
- * default one. */
+/* A zoned source keeps its zone, and the offset of a named zone is taken at the new local time. A timezone key then
+ * moves the instant (constructors) or replaces the zone (truncation). Without a zoned source, the zone is the one of
+ * the key or the default one. */
 static cn_status zone_datetime(struct exec_ctx *ctx, const struct build *build, struct point *point)
 {
     if (build->base.has_zone && (build->convert || !build->tz_given)) {
@@ -689,7 +667,8 @@ static cn_status zone_time(struct exec_ctx *ctx, const struct build *build, stru
         point->zone.offset = offset;
         if (!build->tz_given) return CN_OK;
         CN_TRY(time_offset(ctx, build, point->nanos, zone, &point->zone.offset));
-        point->nanos = floor_mod(point->nanos + (int64_t)(point->zone.offset - offset) * SECOND_NANOS, VAL_DAY_NANOS);
+        point->nanos =
+            base_floor_mod(point->nanos + (int64_t)(point->zone.offset - offset) * SECOND_NANOS, VAL_DAY_NANOS);
         return CN_OK;
     }
     return time_offset(ctx, build, point->nanos, zone, &point->zone.offset);
@@ -720,8 +699,8 @@ static cn_status from_epoch(struct exec_ctx *ctx, uint8_t tag, const struct buil
         return fn_value_error(ctx);
     struct zone zone = build->tz_given ? build->tz : (struct zone){0};
     if (millis)
-        return instant_value(ctx, tag, floor_div(build->field[F_EPOCH_MILLIS], 1000),
-                             floor_mod(build->field[F_EPOCH_MILLIS], 1000) * 1000000, zone, out);
+        return instant_value(ctx, tag, base_floor_div(build->field[F_EPOCH_MILLIS], 1000),
+                             base_floor_mod(build->field[F_EPOCH_MILLIS], 1000) * 1000000, zone, out);
     int64_t frac = 0;
     CN_TRY(sub_second(ctx, given, build->field, &frac));
     return instant_value(ctx, tag, build->field[F_EPOCH_SECONDS], frac, zone, out);
@@ -737,8 +716,8 @@ static cn_status from_map(struct exec_ctx *ctx, uint8_t tag, const val_ref *map,
     return finish(ctx, &build, tag, out);
 }
 
-/* Calendar, week (W), ordinal and quarter (Q) dates, extended or basic, down to the year alone. A year outside 0000
- * to 9999 has a sign and the extended form. */
+/* Calendar, week (W), ordinal and quarter (Q) dates, extended or basic, down to the year alone. A year outside 0000 to
+ * 9999 has a sign and uses the extended form. */
 static bool scan_date(struct scan *scan, struct build *build)
 {
     int64_t value = 0;
@@ -785,7 +764,7 @@ static bool scan_date(struct scan *scan, struct build *build)
     return true;
 }
 
-/* hh, hh:mm, hhmm, hh:mm:ss, hhmmss, the seconds with a fraction after a dot or a comma. */
+/* hh, hh:mm, hhmm, hh:mm:ss or hhmmss; the seconds may have a fraction after a dot or a comma. */
 static bool scan_time(struct scan *scan, struct build *build)
 {
     int64_t value = 0;
@@ -807,7 +786,8 @@ static bool scan_time(struct scan *scan, struct build *build)
     return true;
 }
 
-/* Text of tag; a time of day may carry an offset, a datetime also a zone name in brackets that must agree with it. */
+/* Reads text as a value of type tag. A time of day may carry an offset, and a datetime may also carry a zone name in
+ * brackets that must agree with the offset. */
 static cn_status from_text(struct exec_ctx *ctx, uint8_t tag, const val_ref *text, val_ref *out)
 {
     if (text->tag != FMT_TAG_STRING) return fn_value_error(ctx);
@@ -836,7 +816,7 @@ static cn_status from_text(struct exec_ctx *ctx, uint8_t tag, const val_ref *tex
     return finish(ctx, &build, tag, out);
 }
 
-/* date, localtime, time, localdatetime and datetime: the clock, text, a map or another temporal. */
+/* date, localtime, time, localdatetime and datetime: built from the clock, text, a map or another temporal. */
 static cn_status construct(struct exec_ctx *ctx, uint8_t tag, const val_ref *args, uint32_t n, val_ref *out)
 {
     if (n == 0) return clock_value(ctx, tag, default_zone(ctx), false, out);
@@ -852,7 +832,7 @@ static cn_status construct(struct exec_ctx *ctx, uint8_t tag, const val_ref *arg
     return finish(ctx, &build, tag, out);
 }
 
-/* <type>.transaction, .statement and .realtime, in the default zone or the one given. */
+/* <type>.transaction, .statement and .realtime, in the default zone or in the one given. */
 static cn_status clock_call(struct exec_ctx *ctx, uint8_t tag, const val_ref *args, uint32_t n, bool realtime,
                             val_ref *out)
 {
@@ -861,10 +841,10 @@ static cn_status clock_call(struct exec_ctx *ctx, uint8_t tag, const val_ref *ar
     return clock_value(ctx, tag, zone, realtime, out);
 }
 
-/* timestamp(): the statement's clock in milliseconds since the epoch. */
+/* timestamp(): the statement's clock, in milliseconds since the epoch. */
 static cn_status fn_timestamp(struct exec_ctx *ctx, const val_ref *, uint32_t, val_ref *out)
 {
-    *out = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = floor_div(ctx->clock_utc_ns, 1000000)};
+    *out = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = base_floor_div(ctx->clock_utc_ns, 1000000)};
     return CN_OK;
 }
 
@@ -902,12 +882,12 @@ static int64_t truncate_days(uint32_t unit, int64_t days)
     case U_MONTH: return civil(ymd.year, ymd.month, 1);
     case U_WEEK: return days - weekday(days) + 1;
     case U_DAY: return days;
-    default: return civil(floor_div(ymd.year, years[unit]) * years[unit], 1, 1);
+    default: return civil(base_floor_div(ymd.year, years[unit]) * years[unit], 1, 1);
     }
 }
 
-/* <type>.truncate(unit, temporal[, map]): the map's fields then fill in below the unit, and its timezone replaces
- * the zone, keeping the local time. */
+/* <type>.truncate(unit, temporal[, map]): the map's fields then fill in the parts below the unit, and its timezone
+ * replaces the zone while the local time is kept. */
 static cn_status truncate_to(struct exec_ctx *ctx, uint8_t tag, const val_ref *args, uint32_t n, val_ref *out)
 {
     static const int64_t unit_nanos[] = {HOUR_NANOS, MINUTE_NANOS, SECOND_NANOS, 1000000, 1000};
@@ -943,7 +923,7 @@ static cn_status truncate_to(struct exec_ctx *ctx, uint8_t tag, const val_ref *a
 
 /* Durations */
 
-/* Sign and magnitude in 256 bits. Values stay below 2^250, so sums of a few never carry out. */
+/* Sign and magnitude in 256 bits. Values stay below 2^250, so the sum of a few of them never overflows. */
 struct wide {
     uint64_t limb[WIDE_LIMBS];
     bool neg;
@@ -979,7 +959,7 @@ static bool wide_mul(struct wide *num, uint64_t factor)
     return carry == 0 && wide_bits(num) < 250;
 }
 
-/* Rounds the magnitude toward zero; the target has no 128-bit division, so the long division goes bit by bit. */
+/* Rounds the magnitude toward zero. The target has no 128-bit division, so the long division goes bit by bit. */
 static void wide_div(struct wide *num, uint64_t divisor)
 {
     unsigned __int128 rest = 0;
@@ -998,7 +978,7 @@ static void wide_div(struct wide *num, uint64_t divisor)
     if (wide_zero(num)) num->neg = false;
 }
 
-/* Times 2^bits, toward zero when bits is negative. */
+/* Multiplies by 2^bits, rounding toward zero when bits is negative. */
 static bool wide_shift(struct wide *num, int32_t bits)
 {
     uint64_t moved[WIDE_LIMBS] = {0};
@@ -1027,7 +1007,7 @@ static int wide_cmp(const struct wide *left, const struct wide *right)
     return 0;
 }
 
-/* acc = acc - sub on magnitudes, acc >= sub. */
+/* acc = acc - sub on the magnitudes; requires acc >= sub. */
 static void mag_sub(struct wide *acc, const struct wide *sub)
 {
     uint64_t borrow = 0;
@@ -1065,7 +1045,8 @@ static bool wide_to_i64(const struct wide *num, int64_t *out)
     return true;
 }
 
-/* Takes the whole units of unit nanoseconds out of total (in 2^-64 nanoseconds), toward zero, and leaves the rest. */
+/* Takes the whole units, each of unit nanoseconds, out of total (in 2^-64 nanoseconds), rounding toward zero, and
+ * leaves the rest in total. */
 static bool split(struct wide *total, uint64_t unit, int64_t *whole)
 {
     struct wide part = *total;
@@ -1090,25 +1071,25 @@ struct dur {
 static struct dur dur_of(const val_ref *value)
 {
     const uint8_t *raw = value->u.raw;
-    return (struct dur){get64(raw), get64(raw + 8), get64(raw + 16), (int32_t)get32(raw + 24)};
+    return (struct dur){get64(raw), get64(raw + 8), get64(raw + 16), (int32_t)base_le32(raw + 24)};
 }
 
-/* The nanoseconds normalized into [0, 10^9), the carry into the seconds. */
+/* Normalizes the nanoseconds into [0, 10^9) and carries the excess into the seconds. */
 static cn_status dur_value(struct exec_ctx *ctx, const struct dur *dur, val_ref *out)
 {
     int64_t seconds = 0;
-    if (ckd_add(&seconds, dur->seconds, floor_div(dur->nanos, SECOND_NANOS))) return range_error(ctx);
+    if (ckd_add(&seconds, dur->seconds, base_floor_div(dur->nanos, SECOND_NANOS))) return range_error(ctx);
     val_ref value = {.tag = FMT_TAG_DURATION};
     put64(value.u.raw, dur->months);
     put64(value.u.raw + 8, dur->days);
     put64(value.u.raw + 16, seconds);
-    put32(value.u.raw + 24, (uint32_t)floor_mod(dur->nanos, SECOND_NANOS));
+    base_put_le32(value.u.raw + 24, (uint32_t)base_floor_mod(dur->nanos, SECOND_NANOS));
     *out = value;
     return CN_OK;
 }
 
-/* Each group's fraction carries into the next, as Neo4j's duration building does: months, then days, then seconds,
- * each rounded toward zero; below a nanosecond is cut. */
+/* The fraction of each group carries into the next, as in Neo4j's duration building: months, then days, then seconds,
+ * each rounded toward zero. Anything below a nanosecond is cut. */
 static cn_status cascade(struct exec_ctx *ctx, struct wide *groups, val_ref *out)
 {
     struct dur dur = {0};
@@ -1125,7 +1106,7 @@ static cn_status cascade(struct exec_ctx *ctx, struct wide *groups, val_ref *out
     return dur_value(ctx, &dur, out);
 }
 
-/* A double as sign, integer mantissa and binary exponent; false for NaN and the infinities. */
+/* Splits a double into its sign, integer mantissa and binary exponent; false for NaN and the infinities. */
 static bool float_parts(double value, uint64_t *mantissa, int32_t *exponent, bool *neg)
 {
     uint64_t bits = 0;
@@ -1139,7 +1120,7 @@ static bool float_parts(double value, uint64_t *mantissa, int32_t *exponent, boo
     return true;
 }
 
-/* A number of units of unit nanoseconds into a group, exactly. */
+/* Adds a number of units, each of unit nanoseconds, to a group, exactly. */
 static cn_status term_number(struct exec_ctx *ctx, struct wide *group, const val_ref *value, uint64_t unit)
 {
     struct wide part = wide_of(0, false);
@@ -1219,7 +1200,7 @@ static bool term_text(struct wide *group, const struct number *num, bool neg, ui
     return true;
 }
 
-/* nY nM nW nD, then T nH nM nS, each part signed and with a fraction, in that order and at least one. */
+/* nY nM nW nD, then T nH nM nS, in that order and with at least one part; each part may have a sign and a fraction. */
 static bool scan_duration_parts(struct scan *scan, struct wide *groups, bool neg)
 {
     static const char designators[] = "YMWDHMS";
@@ -1297,8 +1278,8 @@ static cn_status fn_duration(struct exec_ctx *ctx, const val_ref *args, uint32_t
 
 /* Durations between */
 
-/* Makes two temporals comparable: a value without a zone takes the other's, one without a date the other's date, and
- * a missing time is midnight. */
+/* Makes two temporals comparable: a value without a zone takes the zone of the other, a value without a date takes the
+ * other's date, and a missing time is midnight. */
 static cn_status share(struct exec_ctx *ctx, struct point *left, struct point *right)
 {
     struct point *both[2] = {left, right};
@@ -1321,7 +1302,8 @@ static cn_status share(struct exec_ctx *ctx, struct point *left, struct point *r
     return CN_OK;
 }
 
-/* The end date java.time's LocalDateTime.until counts to: a day back or on when the time of day has not come round. */
+/* The end date to which java.time's LocalDateTime.until counts: one day back or on when the time of day has not come
+ * round. */
 static int64_t end_date(const struct point *from, const struct point *upto)
 {
     if (upto->days > from->days && upto->nanos < from->nanos) return upto->days - 1;
@@ -1337,7 +1319,8 @@ static int64_t until_months(const struct point *from, const struct point *upto)
     return (packed_stop - packed_start) / 32;
 }
 
-/* from plus months and days on the calendar, through val_temporal_add so a named zone resolves as it does there. */
+/* from plus months and days on the calendar, computed by val_temporal_add so that a named zone resolves as it does
+ * there. */
 static cn_status add_calendar(struct exec_ctx *ctx, struct point *point, int64_t months, int64_t days)
 {
     val_ref value, moved, amount = {.tag = FMT_TAG_DURATION};
@@ -1364,8 +1347,8 @@ static void elapsed(const struct point *from, const struct point *upto, struct d
 
 enum span : uint8_t { SPAN_ALL, SPAN_MONTHS, SPAN_DAYS, SPAN_SECONDS };
 
-/* duration.between: months, then days, then the time left, as java.time's until counts them, the calendar parts in
- * the first value's zone. */
+/* duration.between: months, then days, then the remaining time, counted as java.time's until does, with the calendar
+ * parts in the zone of the first value. */
 static cn_status between(struct exec_ctx *ctx, const val_ref *args, uint8_t span, val_ref *out)
 {
     if (!is_temporal(args[0].tag) || !is_temporal(args[1].tag)) return fn_type_error(ctx);
@@ -1410,15 +1393,16 @@ static cn_status fn_from_epoch(struct exec_ctx *ctx, const val_ref *args, uint32
 {
     int64_t seconds = 0;
     if (args[0].tag != FMT_TAG_INTEGER || args[1].tag != FMT_TAG_INTEGER) return fn_type_error(ctx);
-    if (ckd_add(&seconds, args[0].u.i, floor_div(args[1].u.i, SECOND_NANOS))) return range_error(ctx);
-    return instant_value(ctx, FMT_TAG_DATETIME, seconds, floor_mod(args[1].u.i, SECOND_NANOS), (struct zone){0}, out);
+    if (ckd_add(&seconds, args[0].u.i, base_floor_div(args[1].u.i, SECOND_NANOS))) return range_error(ctx);
+    return instant_value(ctx, FMT_TAG_DATETIME, seconds, base_floor_mod(args[1].u.i, SECOND_NANOS), (struct zone){0},
+                         out);
 }
 
 static cn_status fn_from_epoch_millis(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
     if (args[0].tag != FMT_TAG_INTEGER) return fn_type_error(ctx);
-    return instant_value(ctx, FMT_TAG_DATETIME, floor_div(args[0].u.i, 1000), floor_mod(args[0].u.i, 1000) * 1000000,
-                         (struct zone){0}, out);
+    return instant_value(ctx, FMT_TAG_DATETIME, base_floor_div(args[0].u.i, 1000),
+                         base_floor_mod(args[0].u.i, 1000) * 1000000, (struct zone){0}, out);
 }
 
 /* Fields */
@@ -1557,7 +1541,8 @@ static const char *const dur_fields[] = {
     "nanosecondsOfSecond",
 };
 
-/* Each group on its own, as Neo4j's accessors: totals and remainders toward zero, sub-second totals exact. */
+/* Reads each group on its own, as Neo4j's accessors do: totals and remainders round toward zero, and sub-second totals
+ * are exact. */
 static cn_status dur_field(struct exec_ctx *ctx, const val_ref *value, uint32_t which, val_ref *out)
 {
     static const int64_t scales[] = {1000, 1000000, SECOND_NANOS};
@@ -1646,7 +1631,8 @@ cn_status fn_temporal_sub(struct exec_ctx *ctx, const val_ref *left, const val_r
     return status == CN_OK ? CN_OK : val_failed(ctx, status);
 }
 
-/* Each part times or over the number, exactly, then cascaded down as a constructor's fractions are. */
+/* Multiplies each part by the number, or divides it, exactly; the result then cascades down as the fractions of a
+ * constructor do. */
 static cn_status dur_scale(struct exec_ctx *ctx, const val_ref *value, const val_ref *factor, bool divide, val_ref *out)
 {
     static const uint64_t units[] = {MONTH_NS, DAY_NS, SECOND_NS, 1};
@@ -1721,14 +1707,14 @@ TEMPORAL_FNS(local_datetime, FMT_TAG_LOCAL_DATETIME)
 TEMPORAL_FNS(datetime, FMT_TAG_DATETIME)
 
 enum : uint8_t {
-    PURE = FUNC_DETERMINISTIC | FUNC_FOLDABLE | FUNC_NULL_IN_NULL_OUT,
+    PURE = FUNC_DETERMINISTIC | FUNC_NULL_IN_NULL_OUT,
     CLOCK = FUNC_DETERMINISTIC | FUNC_READS_CLOCK | FUNC_NULL_IN_NULL_OUT, /* the statement's clock or default zone */
     LIVE = FUNC_READS_CLOCK | FUNC_NULL_IN_NULL_OUT,
 };
 
 #define ROW(fname, fn, low, high, result, extra, ...)                                                                  \
     {.name = (fname),                                                                                                  \
-     .impl = (const void *)(uintptr_t)(fn), /* NOLINT(performance-no-int-to-ptr): a function pointer by contract */    \
+     .impl = (const void *)(uintptr_t)(fn),                                                                            \
      .name_len = sizeof(fname) - 1,                                                                                    \
      .langs = CY,                                                                                                      \
      .arg_types = {__VA_ARGS__},                                                                                       \

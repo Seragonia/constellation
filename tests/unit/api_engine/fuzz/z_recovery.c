@@ -1,13 +1,12 @@
-/* libFuzzer: recovery and cn_check over a database file whose root slots, log blocks and pages carry the input's bytes,
- * with their checksums recomputed when the first byte asks, so the bytes reach the checks behind the checksums. The
- * file is a crash image: a small graph written and committed by a child process that then ends without a close.
- * Opening it succeeds or fails with a public status whose error names it; an open database answers cn_check and a scan
- * with public statuses and closes with no handle left. */
+/* libFuzzer: recovery and cn_check over a database file whose root slots, log blocks and pages carry the bytes of the
+ * input. Their checksums are recomputed when the first byte asks for it, so the bytes reach the checks behind the
+ * checksums. The file is a crash image: a small graph written and committed by a child process that then ends without a
+ * close. Opening it succeeds, or fails with a public status whose error names it. An open database answers cn_check and
+ * a scan with public statuses, and closes with no handle left. */
 #include "fuzz_api.h"
 
+#include "cn_test.h"
 #include "fmt.h"
-
-#include <windows.h>
 
 // NOLINTNEXTLINE(readability-identifier-naming,misc-use-internal-linkage): libFuzzer names its entry point
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
@@ -17,16 +16,16 @@ enum : uint32_t {
     LOG_START = 524288,
     IMAGE_MAX = 8u << 20,
     UNITS_MAX = IMAGE_MAX / FMT_PAGE_SIZE,
-    CRASHED = 77077,
+    CRASHED = 77,
 };
 
-/* Set for the child that writes the crash image: the file it writes. */
+/* Set for the child that writes the crash image: the file that it writes. */
 static const char CHILD_VAR[] = "Z_RECOVERY_CHILD";
 
 static uint8_t pristine[IMAGE_MAX], image[IMAGE_MAX];
 static uint32_t image_len, log_end;
 static bool dirty[UNITS_MAX];
-static char path[MAX_PATH];
+static char path[CN_TEST_PATH];
 
 static void run_text(cn_conn conn, const char *text)
 {
@@ -50,13 +49,15 @@ static void u32_put(uint8_t *p, uint32_t v)
     for (uint32_t i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i));
 }
 
-/* In the child: writes and commits a small graph with a large value on the smallest log, then ends the process with
- * the database open, so the file is left as a crash leaves it. */
+/* In the child: writes and commits a small graph with a large value on the smallest log, then ends the process with the
+ * database open, so the file is left as a crash leaves it. */
 [[noreturn]] static void write_and_die(const char *file)
 {
-    cn_open_options options = {
-        .flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
-        .struct_size = sizeof options, .memory_limit = 64ull << 20, .threads = 2, .log_bytes = 262144};
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options,
+                               .memory_limit = 64ull << 20,
+                               .threads = 2,
+                               .log_bytes = 262144};
     cn_db database;
     cn_conn conn;
     FUZZ_CHECK(cn_open(file, strlen(file), &options, &database, nullptr) == CN_OK);
@@ -66,34 +67,26 @@ static void u32_put(uint8_t *p, uint32_t v)
     run_text(conn, "CREATE (:Big {s: reduce(s = '', x IN range(1, 300) | s + 'abcdefghij')})");
     run_text(conn, "MATCH (n:P) WHERE n.id % 7 = 0 SET n.seven = true");
     run_text(conn, "MATCH (n:P) WHERE n.id > 290 DETACH DELETE n");
-    TerminateProcess(GetCurrentProcess(), CRASHED);
-    abort();
+    cn_test_crash(CRASHED);
 }
 
 /* Runs this program as a child that writes the database and dies, then reads the file it leaves. */
 static void make_pristine(void)
 {
-    char exe[MAX_PATH], line[MAX_PATH + 16];
-    snprintf(path, sizeof path, "z_recovery_%lu.cndb", GetCurrentProcessId());
-    DeleteFileA(path);
-    FUZZ_CHECK(GetModuleFileNameA(nullptr, exe, sizeof exe) < sizeof exe);
-    snprintf(line, sizeof line, "\"%s\" -runs=1", exe);
-    FUZZ_CHECK(SetEnvironmentVariableA(CHILD_VAR, path));
-    STARTUPINFOA start = {.cb = sizeof start};
-    PROCESS_INFORMATION child;
-    FUZZ_CHECK(CreateProcessA(exe, line, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &start, &child));
-    SetEnvironmentVariableA(CHILD_VAR, nullptr);
-    DWORD code = 0;
-    FUZZ_CHECK(WaitForSingleObject(child.hProcess, 120000) == WAIT_OBJECT_0 &&
-               GetExitCodeProcess(child.hProcess, &code) && code == CRASHED);
-    CloseHandle(child.hProcess);
-    CloseHandle(child.hThread);
-    HANDLE file = CreateFileA(path, GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-    FUZZ_CHECK(file != INVALID_HANDLE_VALUE);
-    DWORD got = 0;
-    FUZZ_CHECK(ReadFile(file, pristine, IMAGE_MAX, &got, nullptr) && got < IMAGE_MAX && got > LOG_START);
-    CloseHandle(file);
-    image_len = got / FMT_PAGE_SIZE * FMT_PAGE_SIZE;
+    snprintf(path, sizeof path, "z_recovery_%lu.cndb", cn_test_pid());
+    cn_test_remove(path);
+    // The child is this fuzzer on one input, which the variable turns into the writer.
+    cn_test_set_env(CHILD_VAR, path);
+    uint32_t code = 0;
+    const bool ended = cn_test_child_wait("-runs=1", 120000, &code, nullptr);
+    cn_test_set_env(CHILD_VAR, nullptr);
+    FUZZ_CHECK(ended && code == CRASHED);
+    FILE *file = fopen(path, "rb");
+    FUZZ_CHECK(file != nullptr);
+    const size_t got = fread(pristine, 1, IMAGE_MAX, file);
+    FUZZ_CHECK(!ferror(file) && got < IMAGE_MAX && got > LOG_START);
+    fclose(file);
+    image_len = (uint32_t)(got / FMT_PAGE_SIZE * FMT_PAGE_SIZE);
     log_end = LOG_START + u32_at(pristine + 120) * FMT_PAGE_SIZE;
     FUZZ_CHECK(log_end <= image_len);
 }
@@ -105,7 +98,8 @@ static void seal_root(uint8_t *slot)
     u32_put(slot + 4092, base_crc32c(prologue, slot + 64, 4092 - 64));
 }
 
-/* Reseals every dirty unit; a log block's change reseals the blocks after it in its epoch, whose prev_crc names it. */
+/* Reseals every dirty unit. A change to a log block also reseals the blocks after it in its epoch, since the prev_crc
+ * of each names the one before it. */
 static void reseal(void)
 {
     const uint32_t db_seed = u32_at(image + 16);
@@ -125,7 +119,7 @@ static void reseal(void)
         if (dirty[off / FMT_PAGE_SIZE]) fmt_page_seal(image + off, FMT_PAGE_SIZE, db_seed);
 }
 
-/* Each edit is a region byte, a 16-bit position in it, a length and that many bytes. */
+/* Each edit is a region byte, a 16-bit position in that region, a length, and that many bytes. */
 static uint32_t apply_edits(const uint8_t *data, size_t size)
 {
     uint32_t edits = 0;
@@ -143,7 +137,7 @@ static uint32_t apply_edits(const uint8_t *data, size_t size)
         case 2: base = log_end, span = image_len - log_end; break;
         default: base = 0, span = image_len; break;
         }
-        // A 16-bit position reaches the whole span in steps of its 64 KiB windows, picked by the region byte.
+        // A 16-bit position reaches the whole span because the region byte picks one of its 64 KiB windows.
         const uint32_t off = base + (pos + (uint32_t)(region >> 3) * 65536u) % span;
         const size_t n = len < image_len - off ? len : image_len - off;
         memcpy(image + off, data + at, n);
@@ -157,14 +151,13 @@ static uint32_t apply_edits(const uint8_t *data, size_t size)
 
 static void write_image(void)
 {
-    HANDLE file = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-    FUZZ_CHECK(file != INVALID_HANDLE_VALUE);
-    DWORD put = 0;
-    FUZZ_CHECK(WriteFile(file, image, image_len, &put, nullptr) && put == image_len);
-    CloseHandle(file);
+    FILE *file = fopen(path, "wb");
+    FUZZ_CHECK(file != nullptr);
+    FUZZ_CHECK(fwrite(image, 1, image_len, file) == image_len);
+    FUZZ_CHECK(fclose(file) == 0);
 }
 
-/* Runs the statement to its end; every call answers with a public status. */
+/* Runs the statement to its end. Every call answers with a public status. */
 static void scan(cn_conn conn, const char *text)
 {
     cn_stmt stmt;
@@ -204,11 +197,7 @@ static void print_rows(cn_batch batch, uint32_t n)
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     static bool made;
-    char child[MAX_PATH];
-    if (!made) {
-        const DWORD n = GetEnvironmentVariableA(CHILD_VAR, child, sizeof child);
-        if (n > 0 && n < sizeof child) write_and_die(child);
-    }
+    if (!made && cn_test_env(CHILD_VAR)[0] != 0) write_and_die(cn_test_env(CHILD_VAR));
     if (size < 1) return 0;
     if (!made) {
         make_pristine();
@@ -228,7 +217,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     cn_error err;
     const cn_status opened = cn_open(path, strlen(path), &options, &database, &err);
     fuzz_error_check(opened, &err);
-    // The crash image itself recovers and checks clean; a read-only open may refuse to replay it.
+    // The crash image itself recovers and checks clean. A read-only open may refuse to replay it.
     const bool clean = edits == 0 && (data[0] & 2) == 0;
     if (clean) FUZZ_CHECK(opened == CN_OK);
     if (opened == CN_OK) {
@@ -256,6 +245,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         const cn_status closed = cn_close(database);
         FUZZ_CHECK(fuzz_public(closed));
     }
-    FUZZ_CHECK(DeleteFileA(path));
+    FUZZ_CHECK(cn_test_remove(path));
     return 0;
 }

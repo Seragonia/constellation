@@ -16,7 +16,7 @@ struct gql_test {
     uint32_t turns;
 };
 
-/* Parses text with at most max_tokens steps per turn; the scanner stays open for tree queries until gql_test_end. */
+/* Parses text with at most max_tokens steps per turn. The scanner stays open for tree queries until gql_test_end. */
 static inline cn_status gql_test_parse_n(struct gql_test *gql, struct plan_test *test, const char *text, uint64_t len,
                                          uint32_t max_tokens)
 {
@@ -99,8 +99,8 @@ static inline void gql_test_span(struct gql_test *gql, struct gql_span span, cha
     if (n > 0) *at += (size_t)n;
 }
 
-/* The tree below the document as Kind:name[alias](children), flags as !nonnull, ext, desc. Walks without recursion
- * through the parent links. */
+/* The tree below the document as Kind:name[alias](children), with the flags as !nonnull, ext, desc. Walks through the
+ * parent links, without recursion. */
 static inline bool gql_test_tree(struct gql_test *gql, char *out, size_t cap)
 {
     struct plan_arena *arena = &gql->test->arena;

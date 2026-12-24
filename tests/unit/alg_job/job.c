@@ -1,6 +1,7 @@
 /* Jobs over the real checkpoint layer: submission, the task, TABLE output, the end state, drop and resume_all. */
 #include "alg.h"
 #include "ck_test.h"
+#include "refused.h"
 
 #include "cn_test.h"
 
@@ -12,7 +13,10 @@ struct job_test {
     struct txn *txn;
     bool resumable;
     bool different_version;
-    bool unknown; /* the commit is reported to job_after_commit as CN_COMMIT_UNKNOWN */
+    bool unknown;     /* the commit is reported to job_after_commit as CN_COMMIT_UNKNOWN */
+    bool disk_full;   /* from the commit on, no read-write transaction begins */
+    bool tasks_full;  /* job_after_commit runs while the scheduler has no task left */
+    const char *algo; /* the algorithm submitted; wcc when null */
     uint64_t job;
     uint64_t nodes[NODES];
     uint64_t found[NODES][2]; /* node, component */
@@ -29,7 +33,33 @@ static void await(const struct job_test *test, const struct sch_wait_desc *wait)
     sch_wait_frame(test->tst->base.sch, wait->word, UINT32_MAX, wait->value);
 }
 
-/* ck_commit with api's job_after_commit between the commit and the transaction's end. */
+static enum sch_turn_result hold_turn(void *state, struct sch_wait_desc *wait, cn_status *status)
+{
+    _Atomic uint32_t *released = state;
+    *status = CN_OK;
+    if (atomic_load(released) != 0) return SCH_DONE;
+    sch_wait_arm(wait, released, 0);
+    return SCH_WAIT;
+}
+
+/* job_after_commit with every task of the scheduler taken. */
+static bool after_commit_tasks_full(struct job_test *test, const struct txn *txn, bool committed)
+{
+    struct sch *sch = test->tst->base.sch;
+    struct sch_owner *owner = nullptr;
+    struct sch_task *task = nullptr;
+    _Atomic uint32_t released = 0;
+    if (sch_owner_open(sch, SCH_TICKETS_DEFAULT, nullptr, &owner) != CN_OK) return false;
+    cn_status status = CN_OK;
+    while (status == CN_OK) status = sch_task_spawn(sch, owner, SCH_CLASS_STATEMENT, hold_turn, &released, &task);
+    job_after_commit(&test->env, txn, committed);
+    atomic_store(&released, 1);
+    sch_wake(sch, &released);
+    sch_owner_close(sch, owner);
+    return status == CN_ERR_BUSY;
+}
+
+/* ck_commit, with api's job_after_commit between the commit and the end of the transaction. */
 static cn_status commit(struct job_test *test, struct txn *txn)
 {
     struct ck_commit_run run = {.ckp = test->tst->ckp, .txn = txn};
@@ -38,17 +68,24 @@ static cn_status commit(struct job_test *test, struct txn *txn)
         return CN_ERR_INTERNAL;
     cn_status status = sch_request_run(test->tst->base.sch, &request, 0, nullptr, nullptr);
     sch_owner_close(test->tst->base.sch, request.owner);
-    job_after_commit(&test->env, txn, status == CN_OK && !test->unknown);
+    if (test->disk_full) txn_begin_gate_set(test->env.mgr, TXN_GATE_DELTA, true, CN_ERR_DISK_FULL);
+    const bool committed = status == CN_OK && !test->unknown;
+    bool filled = true;
+    if (test->tasks_full)
+        filled = after_commit_tasks_full(test, txn, committed);
+    else
+        job_after_commit(&test->env, txn, committed);
     if (status == CN_OK)
         txn_end(txn);
     else if (status == CN_COMMIT_UNKNOWN)
         txn_abandon(txn);
     else
         txn_rollback(txn);
-    return status;
+    return filled ? status : CN_ERR_INTERNAL;
 }
 
-/* Runs body in a statement of a new transaction, then commits it from the host thread (read: rolls it back). */
+/* Runs body in a statement of a new transaction, then commits it from the host thread (or rolls it back when read is
+ * set). */
 static cn_status statement(struct job_test *test, void (*body)(void *, uint32_t, int *), bool read)
 {
     CN_TRY(txn_begin(ckpt_txn_mgr(test->tst->ckp), read ? TXN_READ_ONLY : 0, nullptr, 0, &test->txn));
@@ -70,7 +107,7 @@ static struct run_ctx ctx_open(struct job_test *test, mem_account *account, stru
         .runtime = tst->base.runtime, .account = *account, .temp = tst->temp, .pool = tst->base.pool, .error = error};
 }
 
-/* Nodes 0, 1 and 2 in a chain, 3 and 4 a pair, 5 alone, in graph 1. */
+/* Nodes 0, 1 and 2 form a chain, 3 and 4 a pair, and 5 is alone, all in graph 1. */
 static void graph_body(void *arg, uint32_t, int *)
 {
     struct job_test *test = arg;
@@ -105,16 +142,17 @@ static void submit_body(void *arg, uint32_t, int *)
     cn_status status = txn_stmt_begin(test->txn, true, &stmt);
     if (status == CN_OK) status = store_stmt_open(test->txn, &ctx);
     struct alg_args args = {.labels = {.tag = FMT_TAG_NULL},
-                                  .types = {.tag = FMT_TAG_NULL},
-                                  .sources = {.tag = FMT_TAG_NULL},
-                                  .options = {.tag = FMT_TAG_NULL},
-                                  .graph = 1,
-                                  .dir = ALG_DIR_BOTH};
+                            .types = {.tag = FMT_TAG_NULL},
+                            .sources = {.tag = FMT_TAG_NULL},
+                            .options = {.tag = FMT_TAG_NULL},
+                            .graph = 1,
+                            .dir = ALG_DIR_BOTH};
     const struct alg_job_opts opts = {.mode = ALG_MODE_TABLE, .resumable = test->resumable};
     struct store_wstate wst = {0};
     struct sch_wait_desc wait = {0};
     test->job = 0;
-    struct alg_desc desc = *alg_find((cn_slice){(const uint8_t *)"wcc", 3});
+    const char *algo = test->algo != nullptr ? test->algo : "wcc";
+    struct alg_desc desc = *alg_find((cn_slice){(const uint8_t *)algo, strlen(algo)});
     if (test->different_version) desc.version++;
     struct val_builder types = {0};
     if (status == CN_OK) status = val_builder_init(&types, &ctx, FMT_TAG_LIST);
@@ -144,7 +182,7 @@ static void status_body(void *arg, uint32_t, int *)
     mem_account_close(test->tst->base.runtime, account);
 }
 
-/* The job's KS_JOBOUT rows: each a list of a node and its component. */
+/* The job's KS_JOBOUT rows, each of which is a list of a node and its component. */
 static void output_body(void *arg, uint32_t, int *)
 {
     struct job_test *test = arg;
@@ -188,14 +226,14 @@ static void output_body(void *arg, uint32_t, int *)
     mem_account_close(test->tst->base.runtime, account);
 }
 
-/* Host: 1 ms of simulated time, for the workers to run; SwitchToThread is no os_sim switch point. */
+/* Host: 1 ms of simulated time for the workers to run. SwitchToThread is not a switch point of os_sim. */
 static void park_1ms(void)
 {
     _Atomic uint32_t never = 0;
     os_park(&never, 0, 1);
 }
 
-/* The job's status once its task left the running states. */
+/* The job's status once its task has left the running states. */
 static bool wait_end(struct job_test *test)
 {
     for (uint32_t tries = 0; tries < 100000; tries++) {
@@ -223,6 +261,34 @@ static void resume_body(void *arg, uint32_t, int *)
     test->result = job_resume_all(&test->env);
 }
 
+/* A commit that adds a pin and no KS_JOB row. */
+static void orphan_body(void *arg, uint32_t worker, int *failed)
+{
+    struct job_test *test = arg;
+    graph_body(arg, worker, failed);
+    test->job = 4000;
+    if (test->result == CN_OK) test->result = ckpt_pin_add(test->tst->ckp, test->job, test->txn);
+}
+
+static bool pinned(const struct job_test *test)
+{
+    uint64_t csn = 0;
+    return ckpt_pin_view(test->tst->ckp, test->job, &csn) != nullptr;
+}
+
+/* The job table on the database just opened. */
+static cn_status jobs_open(struct job_test *test)
+{
+    struct ck_test *tst = test->tst;
+    test->env = (struct alg_env){.mgr = ckpt_txn_mgr(tst->ckp),
+                                 .ckpt = tst->ckp,
+                                 .sch = tst->base.sch,
+                                 .runtime = tst->base.runtime,
+                                 .temp = tst->temp,
+                                 .pool = tst->base.pool};
+    return job_table_open(&test->env);
+}
+
 static cn_status drop(struct job_test *test)
 {
     struct sch_wait_desc wait = {0};
@@ -242,14 +308,7 @@ CN_TEST(u_job_table_run)
     struct ck_test *tst = &ck_test;
     test->tst = tst;
     CN_CHECK(ck_start_n(tst, 91, "C:\\job.db", 2) && ck_create(tst) && ck_recover(tst, 0) == CN_OK);
-    test->env = (struct alg_env){.mgr = ckpt_txn_mgr(tst->ckp),
-                                 .ckpt = tst->ckp,
-                                 .store = ckpt_store(tst->ckp),
-                                 .sch = tst->base.sch,
-                                 .runtime = tst->base.runtime,
-                                 .temp = tst->temp,
-                                 .pool = tst->base.pool};
-    CN_CHECK(job_table_open(&test->env) == CN_OK);
+    CN_CHECK(jobs_open(test) == CN_OK);
     CN_CHECK(statement(test, graph_body, false) == CN_OK);
 
     // A resumable TABLE job: its rows, DONE, and its pin gone with the commit that ended it.
@@ -263,12 +322,12 @@ CN_TEST(u_job_table_run)
     static const uint32_t root[NODES] = {0, 0, 0, 3, 3, 5};
     for (uint32_t i = 0; i < NODES; i++)
         CN_CHECK(test->found[i][0] == test->nodes[i] && test->found[i][1] == test->nodes[root[i]]);
-    // The drop deletes the row and the output.
+    // Drop deletes row and output.
     CN_CHECK(drop(test) == CN_OK);
     CN_CHECK(statement(test, status_body, true) == CN_ERR_NOT_FOUND);
     CN_CHECK(statement(test, output_body, true) == CN_OK && test->n_found == 0);
 
-    // A saved job from another algorithm version cannot resume its state.
+    // A saved job from another version of the algorithm cannot resume its state.
     test->different_version = true;
     test->unknown = true;
     CN_CHECK(statement(test, submit_body, false) == CN_OK);
@@ -277,8 +336,8 @@ CN_TEST(u_job_table_run)
     CN_CHECK(statement(test, resume_saved, true) == CN_ERR_JOB_VERSION);
     CN_CHECK(drop(test) == CN_OK);
 
-    // A job that is not resumable, committed under an unknown outcome and so never started, is marked failed by the
-    // next open's job_resume_all and loses its pin.
+    // A job that is not resumable, and was committed under an unknown outcome and so never started, is marked failed by
+    // job_resume_all at the next open and loses its pin.
     test->resumable = false;
     test->unknown = true;
     CN_CHECK(statement(test, submit_body, false) == CN_OK);
@@ -287,6 +346,87 @@ CN_TEST(u_job_table_run)
     CN_CHECK(wait_end(test) && test->status.state == ALG_JOB_FAILED);
     CN_CHECK(ckpt_pin_view(tst->ckp, test->job, &csn) == nullptr);
     CN_CHECK(drop(test) == CN_OK);
+
+    // A run that refuses its arguments before its first checkpoint (sssp without a source) ends its job FAILED.
+    test->algo = "sssp";
+    CN_CHECK(statement(test, submit_body, false) == CN_OK);
+    CN_CHECK(wait_end(test) && test->status.state == ALG_JOB_FAILED);
+    CN_CHECK(ckpt_pin_view(tst->ckp, test->job, &csn) == nullptr);
+    CN_CHECK(drop(test) == CN_OK);
+    test->algo = nullptr;
+
+    job_table_close(&test->env);
+    ck_stop(tst);
+}
+
+/* A job with one of its calls refused, each in turn: it goes on from its last checkpoint and ends DONE, its rows and
+ * their number those of an undisturbed one. */
+CN_TEST(u_job_refused)
+{
+    struct job_test *test = &job_fixture;
+    struct ck_test *tst = &ck_test;
+    *test = (struct job_test){.tst = tst, .resumable = true};
+    CN_CHECK(ck_start_n(tst, 95, "C:\\refused.db", 2) && ck_create(tst) && ck_recover(tst, 0) == CN_OK);
+    CN_CHECK(jobs_open(test) == CN_OK);
+    CN_CHECK(statement(test, graph_body, false) == CN_OK);
+    static const uint32_t root[NODES] = {0, 0, 0, 3, 3, 5};
+    uint32_t at = 0;
+    do {
+        refusal = (struct refusal){.at = at};
+        bool same = statement(test, submit_body, false) == CN_OK && wait_end(test) &&
+                    test->status.state == ALG_JOB_DONE && test->status.rows_lo == NODES && !pinned(test);
+        same = same && statement(test, output_body, true) == CN_OK && test->n_found == NODES;
+        for (uint32_t i = 0; same && i < NODES; i++)
+            same = test->found[i][0] == test->nodes[i] && test->found[i][1] == test->nodes[root[i]];
+        if (!same) printf("  call %u refused: state %u, %u rows\n", at, test->status.state, test->n_found);
+        CN_CHECK(same && drop(test) == CN_OK);
+        at++;
+    } while (refusal.calls >= at && *failed == 0);
+    CN_CHECK(at > 10);
+    refusal = (struct refusal){0};
+
+    job_table_close(&test->env);
+    ck_stop(tst);
+}
+
+CN_TEST(u_job_end_recorded)
+{
+    struct job_test *test = &job_fixture;
+    struct ck_test *tst = &ck_test;
+    *test = (struct job_test){.tst = tst, .resumable = true};
+    CN_CHECK(ck_start_n(tst, 93, "C:\\end.db", 2) && ck_create(tst) && ck_recover(tst, 0) == CN_OK);
+    CN_CHECK(jobs_open(test) == CN_OK);
+    CN_CHECK(statement(test, graph_body, false) == CN_OK);
+
+    // No transaction of the job can begin, not even the one that records why it stopped: it is tried again.
+    test->disk_full = true;
+    CN_CHECK(statement(test, submit_body, false) == CN_OK);
+    for (uint32_t i = 0; i < 300; i++) park_1ms();
+    CN_CHECK(statement(test, status_body, true) == CN_OK && test->status.state == ALG_JOB_RUNNING && pinned(test));
+    test->disk_full = false;
+    txn_begin_gate_set(test->env.mgr, TXN_GATE_DELTA, false, CN_OK);
+    CN_CHECK(wait_end(test) && test->status.state == ALG_JOB_PAUSED_DISK_FULL && pinned(test));
+    // A resume while the task that paused still ends does nothing, so it is asked again.
+    for (uint32_t tries = 0; tries < 100000 && test->status.state != ALG_JOB_DONE; tries++) {
+        (void)statement(test, resume_saved, true);
+        CN_CHECK(statement(test, status_body, true) == CN_OK && test->status.state != ALG_JOB_FAILED);
+        park_1ms();
+    }
+    CN_CHECK(test->status.state == ALG_JOB_DONE && test->status.rows_lo == NODES && !pinned(test));
+
+    // A committed submission starts its job even when the scheduler has no task left.
+    test->tasks_full = true;
+    CN_CHECK(statement(test, submit_body, false) == CN_OK);
+    test->tasks_full = false;
+    CN_CHECK(wait_end(test) && test->status.state == ALG_JOB_DONE && !pinned(test));
+
+    // The next open drops a pin that no job row names.
+    CN_CHECK(statement(test, orphan_body, false) == CN_OK && pinned(test));
+    job_table_close(&test->env);
+    CN_CHECK(ck_recover(tst, 0) == CN_OK && jobs_open(test) == CN_OK && pinned(test));
+    CN_CHECK(buf_test_run(&tst->base, 1, resume_body, test) && test->result == CN_OK);
+    for (uint32_t tries = 0; tries < 100000 && pinned(test); tries++) park_1ms();
+    CN_CHECK(!pinned(test));
 
     job_table_close(&test->env);
     ck_stop(tst);
@@ -297,13 +437,36 @@ struct proc_sink {
     struct exec_proc_sink base;
     val_ref row[10];
     uint32_t n_rows;
+    uint32_t n_calls;
     char text[24];    /* the first column when a string */
     uint8_t list[40]; /* the last list column, copied: the procedure's buffer goes with its call */
 };
 
+static bool proc_refuse;                    /* every other row is refused once, as a full batch does */
+static uint64_t proc_output_rows[NODES][4]; /* algo.output's: major, minor, node, component */
+
+/* A row of algo.output from a job with a node and an integer column. */
+static bool proc_output_take(const val_ref *values, uint32_t at)
+{
+    base_cursor items = {values[2].u.s.ptr, values[2].u.s.ptr + values[2].u.s.len};
+    val_ref node, component;
+    uint64_t count = 0, bytes = 0;
+    if (at >= NODES || !base_rd_leb128(&items, &count) || !base_rd_leb128(&items, &bytes) || count != 2 ||
+        !val_decode(&items, &node) || !val_decode(&items, &component) || node.tag != FMT_TAG_NODE)
+        return false;
+    uint64_t *out = proc_output_rows[at];
+    out[0] = (uint64_t)values[0].u.i;
+    out[1] = (uint64_t)values[1].u.i;
+    memcpy(&out[2], node.u.raw + 8, 8);
+    out[3] = (uint64_t)component.u.i;
+    return true;
+}
+
 static cn_status proc_row(struct exec_proc_sink *sink, const val_ref *values, uint32_t n)
 {
     struct proc_sink *self = (struct proc_sink *)(void *)sink;
+    if (proc_refuse && self->n_calls++ % 2 == 0) return CN_PENDING;
+    if (n == 3 && values[2].tag == FMT_TAG_LIST && !proc_output_take(values, self->n_rows)) return CN_ERR_INTERNAL;
     for (uint32_t i = 0; i < n && i < 10; i++) {
         self->row[i] = values[i];
         if (values[i].tag != FMT_TAG_LIST || values[i].u.s.len > sizeof self->list) continue;
@@ -329,7 +492,7 @@ static struct proc_case proc_now;
 static struct proc_sink proc_out;
 static const struct exec_funcs *proc_funcs;
 
-/* One ProcedureCall: the statement opens in the first turn, the procedure runs once per turn, its CN_WAIT parks the
+/* One ProcedureCall: the statement opens in the first turn and the procedure runs once per turn. Its CN_WAIT parks the
  * task and its CN_PENDING asks for another turn. */
 struct proc_run {
     struct job_test *test;
@@ -367,7 +530,6 @@ static enum sch_turn_result proc_turn(void *arg, struct sch_wait_desc *wait, cn_
     }
     if (status == CN_OK) {
         run->ctx.wait = wait;
-        // NOLINTNEXTLINE(performance-no-int-to-ptr): impl holds the procedure's pointer
         exec_proc_fn *call = (exec_proc_fn *)(uintptr_t)run->entry->impl;
         status = call(&run->ctx, proc_now.args, proc_now.n, &proc_out.base);
         if (status == CN_WAIT) return SCH_WAIT;
@@ -379,7 +541,7 @@ static enum sch_turn_result proc_turn(void *arg, struct sch_wait_desc *wait, cn_
     return SCH_DONE;
 }
 
-/* Host: the call as an autocommit statement (or, without autocommit, a statement of an explicit transaction). */
+/* Host: the call as an autocommit statement or, without autocommit, as a statement of an explicit transaction. */
 static cn_status proc_statement(struct job_test *test, bool write)
 {
     CN_TRY(txn_begin(ckpt_txn_mgr(test->tst->ckp), write ? 0 : TXN_READ_ONLY, nullptr, 0, &test->txn));
@@ -429,24 +591,17 @@ CN_TEST(u_job_procedures)
     struct ck_test *tst = &ck_test;
     test->tst = tst;
     CN_CHECK(ck_start_n(tst, 92, "C:\\proc.db", 2) && ck_create(tst) && ck_recover(tst, 0) == CN_OK);
-    test->env = (struct alg_env){.mgr = ckpt_txn_mgr(tst->ckp),
-                                 .ckpt = tst->ckp,
-                                 .store = ckpt_store(tst->ckp),
-                                 .sch = tst->base.sch,
-                                 .runtime = tst->base.runtime,
-                                 .temp = tst->temp,
-                                 .pool = tst->base.pool};
     mem_account funcs_account = 0;
     struct exec_funcs *funcs = nullptr;
     CN_CHECK(mem_account_open(tst->base.runtime, 1, 1, &funcs_account) == CN_OK);
     CN_CHECK(exec_funcs_open(&funcs, tst->base.runtime, funcs_account) == CN_OK && alg_register(funcs) == CN_OK);
     proc_funcs = funcs;
-    CN_CHECK(job_table_open(&test->env) == CN_OK);
+    CN_CHECK(jobs_open(test) == CN_OK);
     CN_CHECK(statement(test, graph_body, false) == CN_OK);
 
     const val_ref wcc = {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)"wcc", 3}};
     const val_ref nope = {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)"nope", 4}};
-    // Submission refuses an explicit transaction and an unknown algorithm.
+    // Submission refuses explicit transaction and unknown algorithm.
     proc_now = (struct proc_case){.name = "algo.submit", .n = 1, .args = {wcc}, .write = true};
     CN_CHECK(proc_statement(test, true) == CN_ERR_SEMANTIC);
     CN_CHECK(proc_call(test, "algo.submit", 1, &nope, true) == CN_ERR_ARGUMENT);
@@ -454,7 +609,7 @@ CN_TEST(u_job_procedures)
              (proc_out.row[0].tag == FMT_TAG_TRUE || proc_out.row[0].tag == FMT_TAG_FALSE) &&
              proc_out.row[1].tag == FMT_TAG_INTEGER);
 
-    // A submission's commit starts the job; status reads it as of its last checkpoint.
+    // The commit of a submission starts the job. status reads the job as of its last checkpoint.
     CN_CHECK(proc_call(test, "algo.submit", 1, &wcc, true) == CN_OK && proc_out.n_rows == 1);
     const val_ref job = proc_out.row[0];
     CN_CHECK(job.tag == FMT_TAG_INTEGER && job.u.i > 0);
@@ -465,6 +620,16 @@ CN_TEST(u_job_procedures)
     }
     CN_CHECK(strcmp(proc_out.text, "DONE") == 0 && proc_out.row[3].tag == FMT_TAG_INTEGER &&
              proc_out.row[3].u.i == NODES);
+
+    // The output comes in order of position, each row once although the caller refuses each at first.
+    proc_refuse = true;
+    CN_CHECK(proc_call(test, "algo.output", 1, &job, false) == CN_OK && proc_out.n_rows == NODES);
+    proc_refuse = false;
+    static const uint32_t root[NODES] = {0, 0, 0, 3, 3, 5};
+    for (uint32_t i = 0; i < NODES; i++) {
+        const uint64_t *row = proc_output_rows[i];
+        CN_CHECK(row[0] == 0 && row[1] == i && row[2] == test->nodes[i] && row[3] == test->nodes[root[i]]);
+    }
 
     // An ack commits its position, which status returns.
     struct list_buf body = {{list_write}, {0}, 0};
@@ -477,11 +642,12 @@ CN_TEST(u_job_procedures)
     CN_CHECK(proc_call(test, "algo.status", 1, &job, false) == CN_OK && proc_out.row[9].tag == FMT_TAG_LIST &&
              proc_out.row[9].u.s.len == 2 + body.len && memcmp(proc_out.row[9].u.s.ptr, list_bytes, 2 + body.len) == 0);
 
-    // A job that ended does not resume; cancel is a no-op on it; drop removes it.
+    // A job that ended does not resume. cancel is a no-op on it, and drop removes it.
     CN_CHECK(proc_call(test, "algo.resume", 1, &job, true) == CN_ERR_ARGUMENT);
     CN_CHECK(proc_call(test, "algo.cancel", 1, &job, true) == CN_OK);
     CN_CHECK(proc_call(test, "algo.drop", 1, &job, true) == CN_OK);
     CN_CHECK(proc_call(test, "algo.status", 1, &job, false) == CN_ERR_ARGUMENT);
+    CN_CHECK(proc_call(test, "algo.output", 1, &job, false) == CN_ERR_ARGUMENT);
 
     job_table_close(&test->env);
     exec_funcs_close(funcs);

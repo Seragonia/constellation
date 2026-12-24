@@ -20,7 +20,7 @@ if(sim_srcs)
     list(TRANSFORM m_srcs PREPEND ${CMAKE_SOURCE_DIR}/src/${m}/)
     list(APPEND sim_libs ${m_srcs})
   endforeach()
-  add_executable(unit_txn_sim ${sim_srcs} ${CMAKE_SOURCE_DIR}/tests/unit/cn_test.c ${TXN_SOURCES} ${sim_libs})
+  add_executable(unit_txn_sim ${sim_srcs} ${CN_TEST_MAIN} ${TXN_SOURCES} ${sim_libs})
   target_include_directories(unit_txn_sim PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit ${CMAKE_SOURCE_DIR}/tests/unit/buf
                                                   ${CMAKE_SOURCE_DIR}/tests/unit/sm ${CMAKE_SOURCE_DIR}/tests/unit/bt
                                                   ${CMAKE_SOURCE_DIR}/tests/unit/txn ${CMAKE_CURRENT_SOURCE_DIR}

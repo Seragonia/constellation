@@ -1,4 +1,4 @@
-/* Bump-pointer chunks over an account's slabs, the third-party allocation hooks, and fixed-size object pools. */
+/* Bump-pointer chunks over the slabs of an account, the third-party allocation hooks, and fixed-size object pools. */
 #include "mem_internal.h"
 
 struct mem_chunk_header {
@@ -8,7 +8,8 @@ struct mem_chunk_header {
 static_assert(sizeof(struct mem_chunk_header) <= MEM_CHUNK_HEADER_BYTES);
 
 enum : uint32_t {
-    /* Left after every chunk allocation in every build, poisoned under ASan, so both builds use the same slabs. */
+    /* Left after every chunk allocation in every build, and poisoned under ASan, so that both builds use the same
+     * slabs. */
     MEM_CHUNK_GAP_BYTES = 16,
     /* Every allocation starts on an ASan granule, so unpoisoning it never opens the gap before it. Every build rounds,
      * so both builds still use the same slabs. */
@@ -150,7 +151,7 @@ uint32_t mem_pool_slabs(uint32_t object_size, uint32_t count)
 
 cn_status mem_pool_init(mem_runtime *runtime, mem_account account, uint32_t object_size, uint32_t count, mem_pool *pool)
 {
-    *pool = (mem_pool){.runtime = runtime, .count = count, .account = account};
+    *pool = (mem_pool){.runtime = runtime, .account = account};
     if (object_size == 0 || object_size > MEM_SLAB_BYTES - MEM_POOL_HEADER_BYTES) return CN_ERR_ARGUMENT;
     uint32_t stride = mem_pool_stride(object_size);
     uint32_t per_slab = (MEM_SLAB_BYTES - MEM_POOL_HEADER_BYTES) / stride;
@@ -167,7 +168,7 @@ cn_status mem_pool_init(mem_runtime *runtime, mem_account account, uint32_t obje
         pool->slabs = slab.ptr;
         mem_poison(slab.ptr, MEM_SLAB_BYTES);
         uint32_t n = remaining < per_slab ? remaining : per_slab;
-        // Pushed from the end, so gets run through each slab in address order.
+        // Pushed from the end, so that gets run through each slab in address order.
         for (uint32_t i = n; i > 0; i--)
             mem_pool_push(pool, (uint8_t *)slab.ptr + MEM_POOL_HEADER_BYTES + (uint64_t)(i - 1) * stride);
         remaining -= n;
@@ -177,7 +178,7 @@ cn_status mem_pool_init(mem_runtime *runtime, mem_account account, uint32_t obje
 
 void *mem_pool_get(mem_pool *pool)
 {
-    /* Host handle admission can fail. The worker pools include reserved task slots. */
+    /* The admission of a host handle can fail. The worker pools include reserved task slots. */
 #ifdef MEM_TEST_FAULTS
     if (os_thread_slot() == OS_THREAD_HOST && mem_test_fail()) return nullptr;
 #endif

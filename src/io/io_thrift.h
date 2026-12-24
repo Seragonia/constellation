@@ -1,5 +1,5 @@
-/* Thrift compact protocol, the encoding of Parquet's footer and page headers. The reader pulls one value at a time from
- * a byte range of a seekable source and checks every length, count and nesting depth against the bytes left; the
+/* The Thrift compact protocol, the encoding of Parquet's footer and page headers. The reader pulls one value at a time
+ * from a byte range of a seekable source and checks every length, count and nesting depth against the bytes left; the
  * caller walks known structs and skips the rest. The writer emits the same encoding through a sink. */
 #ifndef CN_IO_THRIFT_H
 #define CN_IO_THRIFT_H
@@ -39,18 +39,18 @@ struct io_thrift_reader {
     int16_t last_id[IO_THRIFT_DEPTH_MAX + 1];
 };
 
-/* Values of [begin, end) of the source, read into buf (at least 16 bytes). */
+/* Reads the values of [begin, end) of the source through buf, which has at least 16 bytes. */
 void io_thrift_reader_init(struct io_thrift_reader *reader, struct run_ctx *ctx, io_thrift_fetch *fetch,
                            void *fetch_ctx, uint64_t begin, uint64_t end, uint8_t *buf, uint32_t buf_cap);
-/* Enters a struct value, the outermost too; the next io_thrift_field reads its first field. */
+/* Enters a struct value, including the outermost one; the next io_thrift_field reads its first field. */
 cn_status io_thrift_struct_begin(struct io_thrift_reader *reader);
-/* The next field of the open struct: IO_THRIFT_STOP closes it. A bool field's value is its type. */
+/* The next field of the open struct; IO_THRIFT_STOP closes it. The value of a bool field is its type. */
 cn_status io_thrift_field(struct io_thrift_reader *reader, int16_t *id, uint8_t *type);
 cn_status io_thrift_bool(struct io_thrift_reader *reader, uint8_t type, bool *out);
 cn_status io_thrift_i32(struct io_thrift_reader *reader, uint8_t type, int32_t *out);
 cn_status io_thrift_i64(struct io_thrift_reader *reader, uint8_t type, int64_t *out);
-cn_status io_thrift_double(struct io_thrift_reader *reader, uint8_t type, double *out);
-/* The value's source offset and length; the bytes are skipped, the caller fetches them when it needs them. */
+/* The value's offset and length in the source; the bytes are skipped, and the caller fetches them when it needs
+ * them. */
 cn_status io_thrift_binary(struct io_thrift_reader *reader, uint8_t type, uint64_t *off, uint32_t *len);
 /* A list or set header; the caller reads count elements, then calls io_thrift_list_end. */
 cn_status io_thrift_list(struct io_thrift_reader *reader, uint8_t type, uint8_t *elem_type, uint32_t *count);
@@ -69,14 +69,13 @@ struct io_thrift_writer {
 };
 
 void io_thrift_writer_init(struct io_thrift_writer *writer, struct io_sink *sink);
-/* Every struct, the outermost too, opens with begin and closes with end. */
+/* Every struct, including the outermost one, opens with begin and closes with end. */
 cn_status io_thrift_write_struct_begin(struct io_thrift_writer *writer);
 cn_status io_thrift_write_struct_end(struct io_thrift_writer *writer);
 cn_status io_thrift_write_field(struct io_thrift_writer *writer, int16_t id, uint8_t type);
 cn_status io_thrift_write_bool_field(struct io_thrift_writer *writer, int16_t id, bool value);
 cn_status io_thrift_write_i32(struct io_thrift_writer *writer, int32_t value);
 cn_status io_thrift_write_i64(struct io_thrift_writer *writer, int64_t value);
-cn_status io_thrift_write_double(struct io_thrift_writer *writer, double value);
 cn_status io_thrift_write_binary(struct io_thrift_writer *writer, cn_slice bytes);
 cn_status io_thrift_write_list(struct io_thrift_writer *writer, uint8_t elem_type, uint32_t count);
 /* Writes what is buffered to the sink. */

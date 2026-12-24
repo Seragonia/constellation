@@ -1,10 +1,10 @@
-/* Exact accumulators: binary64 values and their products added into a two's-complement fixed-point integer, carried on
- * every add so each sum has one form, and rounded once. */
+/* Exact accumulators: binary64 values and their products are added into a two's-complement fixed-point integer, carried
+ * on every add so that each sum has one form, and rounded once. */
 #include "val_internal.h"
 
 enum : uint32_t { MANT_BITS = 52, ONE_BASE = 1074, TWO_BASE = 2 * 1074 };
 
-/* Adds high:low << (64 * from) as a signed 128-bit term, carrying or borrowing to the top limb. */
+/* Adds high:low << (64 * from) as a signed 128-bit term, carrying or borrowing up to the top limb. */
 static void add_at(uint64_t *limb, uint32_t n, uint32_t from, uint64_t low, uint64_t high, bool negative)
 {
     CN_ASSERT(from + 1 < n);
@@ -22,7 +22,7 @@ static void add_at(uint64_t *limb, uint32_t n, uint32_t from, uint64_t low, uint
     }
 }
 
-/* Adds mant * 2^bit, mant below 2^106, at a bit position from the accumulator's bit 0. */
+/* Adds mant * 2^bit, with mant below 2^106, at a bit position counted from the accumulator's bit 0. */
 static void add_bits(uint64_t *limb, uint32_t n, uint32_t bit, unsigned __int128 mant, bool negative)
 {
     uint32_t shift = bit % 64;
@@ -44,7 +44,7 @@ static void add_all(uint64_t *limb, const uint64_t *other, uint32_t n)
     }
 }
 
-/* A finite double's integer significand and the bit position of its unit from 2^-1074. */
+/* The integer significand of a finite double, and the bit position of its unit counted from 2^-1074. */
 static uint64_t split(double value, uint32_t *bit, bool *negative)
 {
     uint64_t bits;
@@ -69,7 +69,7 @@ static bool bit_of(const uint64_t *mag, uint32_t n, int64_t bit)
     return bit >= 0 && bit < (int64_t)n * 64 && (mag[bit / 64] >> (bit % 64) & 1);
 }
 
-/* value = limbs x 2^-base, to nearest with ties to even; past the binary64 range an infinity. */
+/* value = limbs x 2^-base, rounded to nearest with ties to even. Past the binary64 range it is an infinity. */
 static double round_fixed(const uint64_t *limb, uint32_t n, int64_t base)
 {
     uint64_t mag[72];
@@ -83,7 +83,7 @@ static double round_fixed(const uint64_t *limb, uint32_t n, int64_t base)
     for (uint32_t i = n; i-- > 0 && high < 0;)
         if (mag[i] != 0) high = (int64_t)i * 64 + 63 - __builtin_clzll(mag[i]);
     if (high < 0) return 0.0;
-    // The unit kept is the 53rd bit below the top, never finer than 2^-1074.
+    // The unit kept is the 53rd bit below the top, and never finer than 2^-1074.
     int64_t unit = high - MANT_BITS > base - ONE_BASE ? high - MANT_BITS : base - ONE_BASE;
     uint64_t mant = 0;
     for (int64_t pos = high; pos >= unit; pos--) mant = mant << 1 | bit_of(mag, n, pos);
@@ -98,20 +98,11 @@ static double round_fixed(const uint64_t *limb, uint32_t n, int64_t base)
     return out;
 }
 
-/* Big-endian limbs from the top, the sign bit flipped: memcmp follows the signed order. */
+/* Big-endian limbs from the top, with the sign bit flipped so that memcmp follows the signed order. */
 static void encode(const uint64_t *limb, uint32_t n, uint8_t *out)
 {
-    for (uint32_t i = 0; i < 8 * n; i++) {
-        uint64_t word = limb[n - 1 - i / 8] ^ (i < 8 ? UINT64_C(1) << 63 : 0);
-        out[i] = (uint8_t)(word >> (56 - 8 * (i % 8)));
-    }
-}
-
-static void decode(const uint8_t *bytes, uint32_t n, uint64_t *limb)
-{
-    memset(limb, 0, 8 * (size_t)n);
-    for (uint32_t i = 0; i < 8 * n; i++) limb[n - 1 - i / 8] |= (uint64_t)bytes[i] << (56 - 8 * (i % 8));
-    limb[n - 1] ^= UINT64_C(1) << 63;
+    for (uint32_t i = 0; i < n; i++)
+        base_put_be64(out + 8 * (size_t)i, limb[n - 1 - i] ^ (i == 0 ? UINT64_C(1) << 63 : 0));
 }
 
 void val_xacc_add(struct val_xacc36 *acc, double value)
@@ -144,20 +135,9 @@ double val_xacc_round(const struct val_xacc36 *acc)
     return round_fixed((const uint64_t *)acc->limb, VAL_XACC36_LIMBS, ONE_BASE);
 }
 
-static bool finite(const struct val_xacc36 *acc)
-{
-    return acc->pinf == 0 && acc->ninf == 0 && acc->nan == 0;
-}
-
-int val_xacc_cmp(const struct val_xacc36 *left, const struct val_xacc36 *right)
-{
-    CN_ASSERT(finite(left) && finite(right));
-    return compare((const uint64_t *)left->limb, (const uint64_t *)right->limb, VAL_XACC36_LIMBS);
-}
-
 bool val_xacc_encode(const struct val_xacc36 *acc, uint8_t out[VAL_XACC36_BYTES])
 {
-    if (!finite(acc)) return false;
+    if (acc->pinf != 0 || acc->ninf != 0 || acc->nan != 0) return false;
     encode((const uint64_t *)acc->limb, VAL_XACC36_LIMBS, out);
     return true;
 }
@@ -165,7 +145,9 @@ bool val_xacc_encode(const struct val_xacc36 *acc, uint8_t out[VAL_XACC36_BYTES]
 void val_xacc_decode(const uint8_t bytes[VAL_XACC36_BYTES], struct val_xacc36 *out)
 {
     *out = (struct val_xacc36){0};
-    decode(bytes, VAL_XACC36_LIMBS, (uint64_t *)out->limb);
+    uint64_t *limb = (uint64_t *)out->limb;
+    for (uint32_t i = 0; i < VAL_XACC36_LIMBS; i++) limb[VAL_XACC36_LIMBS - 1 - i] = base_be64(bytes + 8 * (size_t)i);
+    limb[VAL_XACC36_LIMBS - 1] ^= UINT64_C(1) << 63;
 }
 
 void val_xacc_add_product(struct val_xacc72 *acc, double left, double right)
@@ -203,9 +185,4 @@ int val_xacc72_cmp(const struct val_xacc72 *left, const struct val_xacc72 *right
 void val_xacc72_encode(const struct val_xacc72 *acc, uint8_t out[VAL_XACC72_BYTES])
 {
     encode((const uint64_t *)acc->limb, VAL_XACC72_LIMBS, out);
-}
-
-void val_xacc72_decode(const uint8_t bytes[VAL_XACC72_BYTES], struct val_xacc72 *out)
-{
-    decode(bytes, VAL_XACC72_LIMBS, (uint64_t *)out->limb);
 }

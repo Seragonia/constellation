@@ -1,4 +1,4 @@
-/* Boundary scalars and the long decimal literal stream. */
+/* Boundary scalars and the stream of the long decimal literal. */
 #include "tgen.h"
 
 #include <float.h>

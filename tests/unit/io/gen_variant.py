@@ -84,7 +84,7 @@ def v_meta(keys, *, reverse=False):
     return meta, {name: i for i, name in enumerate(names)}
 
 
-def v_value(value, ids, *, forward=False):  # noqa: PLR0911 - one return per kind
+def v_value(value, ids, *, forward=False):
     kind = value[0]
     if kind == "short":
         data = value[1].encode()
@@ -143,7 +143,7 @@ def limbs(magnitude):
     return out
 
 
-def ours(value):  # noqa: PLR0911 - one return per kind
+def ours(value):
     """value in our value encoding."""
     kind = value[0]
     if kind == "null":
@@ -342,7 +342,7 @@ def bad_values():
     obj2 = bytes([2, 2, 0, 1, 0, 1, 2]) + v_value(("true",), {}) + v_value(("false",), {})
     shared = v_value(("i8", 1), {})
     for _ in range(30):
-        # Two elements at the same offset: each level doubles the elements.
+        # Two elements at the same offset, so each level doubles the number of elements.
         shared = bytes([3, 2]) + bytes([0, 0, len(shared)]) + shared
     return {
         "dupkey": ("repeat or are out of order", dup, obj2),
@@ -384,7 +384,7 @@ def write_all(data, thrift, pq, seeds):
         if value[0] in ("bin", "str", "short"):
             content = value[1] if value[0] == "bin" else value[1].encode()
         encoded = ours(value)
-        # A VARIANT null is our null, as is a null cell.
+        # A VARIANT null is an ordinary null, and so is a null cell.
         lines.append("-" if encoded == bytes(1) else expect_line(encoded, content))
         items = b"\x06" + leb(len(pair[0])) + pair[0] + b"\x06" + leb(len(pair[1])) + pair[1]
         raw.append(expect_line(b"\x07" + leb(2) + leb(len(items)) + items))

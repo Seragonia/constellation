@@ -11,8 +11,8 @@ extern "C" {
 struct ArrowArrayStream;
 typedef struct cn_arrow_allocator {
     void *(*alloc)(void *ctx, uint64_t bytes);          /* consumer's thread, inside get_next */
-    void (*free)(void *ctx, void *ptr, uint64_t bytes); /* any thread, from an array's release */
-    void *ctx;                                          /* outlives every array the stream exported */
+    void (*free)(void *ctx, void *ptr, uint64_t bytes); /* any thread, from a release */
+    void *ctx;                                          /* outlives the stream, its schemas and its arrays */
 } cn_arrow_allocator;
 #define CN_ARROW_ERROR     0u
 #define CN_ARROW_REFERENCE 1u

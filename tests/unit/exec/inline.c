@@ -120,7 +120,7 @@ CN_TEST(u_exec_inline_subquery)
     CN_CHECK(ok);
 }
 
-/* wait_once(x): CN_WAIT at its first call, then x; it keeps the argument of each call. */
+/* wait_once(x): CN_WAIT at its first call, then x. It keeps the argument of each call. */
 static double seen[2];
 static uint32_t calls;
 
@@ -137,10 +137,9 @@ static void wait_body(void *, uint32_t, int *failed)
     char text[256];
     uint32_t batches = 0;
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
-    // NOLINTNEXTLINE(performance-no-int-to-ptr): the test registers into its own table
     struct exec_funcs *funcs = (struct exec_funcs *)(uintptr_t)fixture.ctx.funcs;
     const struct func_entry row = {.name = "wait_once",
-                                   .impl = (const void *)(uintptr_t)wait_once, // NOLINT(performance-no-int-to-ptr)
+                                   .impl = (const void *)(uintptr_t)wait_once,
                                    .name_len = 9,
                                    .langs = 1u << 1,
                                    .argc_min = 1,

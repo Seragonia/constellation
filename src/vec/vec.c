@@ -3,6 +3,7 @@
 
 #include "bt.h"
 
+#include <float.h>
 #include <math.h>
 
 enum : uint32_t { SPEC_USED = 7 };
@@ -75,11 +76,13 @@ cn_status vec_body_of(const val_ref *value, const struct run_ctx *run, struct ve
         uint64_t count, bytes;
         if (!base_rd_leb128(&cur, &count) || !base_rd_leb128(&cur, &bytes)) return CN_ERR_CORRUPT_PAGE;
         if (!count || count > UINT32_MAX || bytes != count * 9 || cur.p == cur.end ||
-            (*cur.p != FMT_TAG_INTEGER && *cur.p != FMT_TAG_FLOAT)) return CN_ERR_TYPE;
+            (*cur.p != FMT_TAG_INTEGER && *cur.p != FMT_TAG_FLOAT))
+            return CN_ERR_TYPE;
         out->elem = VEC_F64;
         out->dims = (uint32_t)count;
     } else if (!base_rd_u8(&cur, &out->elem) || !base_rd_u32le(&cur, &out->dims) ||
-               !head_valid(out->elem, out->dims, len - HEAD_BYTES)) return CN_ERR_CORRUPT_PAGE;
+               !head_valid(out->elem, out->dims, len - HEAD_BYTES))
+        return CN_ERR_CORRUPT_PAGE;
     out->header = (uint8_t)(cur.p - start);
     if (!out->large) out->values = cur.p;
     return CN_OK;
@@ -175,7 +178,6 @@ cn_status vec_query_open(struct vec_query *query, const val_ref *value, uint8_t 
     query->vector = *value;
     query->dims = body.dims;
     query->metric = metric;
-    query->elem = body.elem;
     return CN_OK;
 }
 
@@ -194,7 +196,7 @@ cn_status vec_key_compute(const struct vec_query *query, const val_ref *row, con
         CN_TRY(vec_body_at(&qbody, i, &target));
         switch (query->metric) {
         case VEC_L2SQ:
-            // (x - y)^2 = x^2 - 2xy + y^2, each product exact, so no difference can overflow.
+            // (x - y)^2 = x^2 - 2xy + y^2, and each product is exact, so no difference can overflow.
             val_xacc_add_product(acc, coord, coord);
             val_xacc_add_product(acc, coord, -target);
             val_xacc_add_product(acc, coord, -target);
@@ -215,6 +217,49 @@ cn_status vec_key_compute(const struct vec_query *query, const val_ref *row, con
     return CN_OK;
 }
 
+cn_status vec_distance_floor(const struct vec_query *query, const val_ref *row, const struct run_ctx *run, double *out)
+{
+    *out = -INFINITY;
+    struct vec_body qbody, body;
+    CN_TRY(vec_body_of(&query->vector, run, &qbody));
+    CN_TRY(vec_body_of(row, run, &body));
+    CN_ASSERT(body.dims == qbody.dims);
+    // Binary64 sums whose error is at most (dims + 3) units of roundoff of the summed magnitudes, plus one subnormal
+    // step per product; twice that is taken off.
+    double sum = 0, mag = 0, nx = 0, nq = 0;
+    for (uint32_t i = 0; i < body.dims; i++) {
+        double coord = 0, target = 0;
+        CN_TRY(vec_body_at(&body, i, &coord));
+        CN_TRY(vec_body_at(&qbody, i, &target));
+        double term = query->metric == VEC_L2SQ ? (coord - target) * (coord - target)
+                      : query->metric == VEC_L1 ? fabs(coord - target)
+                                                : coord * target;
+        sum += term;
+        mag += fabs(term);
+        nx += coord * coord;
+        nq += target * target;
+    }
+    const double rel = 2.0 * (body.dims + 3) * 0x1p-53, tiny = 2.0 * body.dims * 0x1p-1074;
+    const double err = mag * rel + tiny;
+    if (!isfinite(err) || !isfinite(nx) || !isfinite(nq)) return CN_OK;
+    switch (query->metric) {
+    case VEC_L2SQ:
+    case VEC_L1: *out = sum - err; return CN_OK;
+    case VEC_NEG_IP: *out = -sum - err; return CN_OK;
+    default: {
+        const double top = sum + err, nx_lo = nx - (nx * rel + tiny), nq_lo = nq - (nq * rel + tiny);
+        const double nx_hi = nx + nx * rel + tiny, nq_hi = nq + nq * rel + tiny;
+        if (top >= 0 && (nx_lo <= 0 || nq_lo <= 0)) return CN_OK;
+        // Each norm on its own: their product overflows near DBL_MAX, and a subnormal divisor would lose its bound.
+        const double den = top >= 0 ? sqrt(nx_lo) * sqrt(nq_lo) : sqrt(nx_hi) * sqrt(nq_hi);
+        if (!(den >= DBL_MIN && den <= DBL_MAX)) return CN_OK;
+        const double cos = top / den;
+        if (isfinite(cos)) *out = 1 - (cos + fabs(cos) * 0x1p-48) - 0x1p-50;
+        return CN_OK;
+    }
+    }
+}
+
 void vec_entry_encode(double distance, uint64_t owner, uint8_t out[VEC_ENTRY_BYTES])
 {
     uint64_t bits;
@@ -233,9 +278,9 @@ void vec_entry_decode(const uint8_t src[VEC_ENTRY_BYTES], double *distance, uint
     memcpy(distance, &bits, sizeof bits);
 }
 
-/* Cosine distance is 1 - D / sqrt(Nx * Nq): D the exact dot product, Nx and Nq the exact squared norms, all integers in
- * units of 2^-2148 below 2^4228. Ordering and encoding compare D^2 / Nx with the sign of D; rounding works on
- * floor(sqrt(D^2 * 4^p / P)) with P = Nx * Nq, whose exactness test gives the sticky bit. */
+/* Cosine distance is 1 - D / sqrt(Nx * Nq), where D is the exact dot product and Nx and Nq are the exact squared norms.
+ * All are integers in units of 2^-2148, below 2^4228. Ordering and encoding compare D^2 / Nx with the sign of D.
+ * Rounding works on floor(sqrt(D^2 * 4^p / P)) with P = Nx * Nq, whose exactness test gives the sticky bit. */
 enum : uint32_t {
     COS_SHIFT = 8456,   /* 2^8456 > Nx * Ny: distinct ratios D^2 / N then floor apart */
     COS_Q_BYTES = 1586, /* Q = floor(D^2 * 2^8456 / Nx) < Nq * 2^8456 < 2^12,684 */
@@ -251,7 +296,7 @@ static thread_local struct {
     uint32_t num[VEC_BIG_DIGITS], den[VEC_BIG_DIGITS], quo[VEC_BIG_DIGITS], tmp[VEC_BIG_DIGITS], root[VEC_BIG_DIGITS];
 } big;
 
-/* |D|^2 into big.num; the class of D's sign. */
+/* Writes |D|^2 into big.num and returns the class of D's sign. */
 static uint32_t dot_square(const int64_t dot[VEC_LIMBS], uint32_t *n)
 {
     bool negative = false;
@@ -317,7 +362,7 @@ uint32_t vec_key_encode(const struct vec_key *key, uint8_t out[VEC_KEY_ENCODED_M
     return 3 + len;
 }
 
-/* x * 2^-p to nearest, ties to even; sticky: the exact value lies above x * 2^-p. */
+/* x * 2^-p rounded to nearest, ties to even. sticky means that the exact value lies above x * 2^-p. */
 static double round_scaled(unsigned __int128 fixed, uint32_t prec, bool sticky)
 {
     uint64_t high = (uint64_t)(fixed >> 64), low = (uint64_t)fixed;

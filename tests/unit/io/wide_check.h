@@ -6,8 +6,8 @@
 
 enum : uint32_t { WIDE_NULL_COL = 599, WIDE_TEXT_COL = 699, WIDE_NULL_ROW = 7 };
 
-/* Columns of one file: integers r * 10000 + c, or with flags, booleans (r + c) % 3 == 0. Column 599 is null in row
- * 7 and column 699 is the text "q,<r>" in both. */
+/* The columns of one file: integers r * 10000 + c or, with flags, booleans (r + c) % 3 == 0. In both, column 599 is
+ * null in row 7 and column 699 is the text "q,<r>". */
 struct wide_shape {
     uint32_t cols;
     bool flags;

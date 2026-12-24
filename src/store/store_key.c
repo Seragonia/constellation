@@ -23,7 +23,7 @@ void store_key_u16(struct store_key *key, uint16_t val)
 void store_key_u64(struct store_key *key, uint64_t val)
 {
     uint8_t bytes[8];
-    for (uint32_t i = 0; i < 8; i++) bytes[i] = (uint8_t)(val >> (56 - 8 * i));
+    base_put_be64(bytes, val);
     store_key_bytes(key, (cn_slice){bytes, 8});
 }
 
@@ -39,11 +39,58 @@ void store_key_ids(struct store_key *key, uint16_t tag, const uint64_t *ids, uin
     for (uint32_t i = 0; i < n; i++) store_key_u64(key, ids[i]);
 }
 
+void store_key_prefix(struct store_key *key, uint16_t tag, uint64_t graph, uint64_t index)
+{
+    store_key_tag(key, tag);
+    const uint32_t prefix = store_base_prefix(tag);
+    if (prefix >= 10) store_key_u64(key, graph);
+    if (prefix == 18) store_key_u64(key, index);
+}
+
+void store_key_kind(struct store_key *key, uint16_t tag, uint8_t kind, uint64_t id)
+{
+    store_key_tag(key, tag);
+    store_key_u8(key, kind);
+    store_key_u64(key, id);
+}
+
+uint16_t store_key_owner(struct store_key *key, const struct store_owner *owner)
+{
+    const bool rel = owner->kind == FMT_TAG_RELATIONSHIP;
+    const uint16_t tag = rel ? FMT_KS_OUT : FMT_KS_NODE;
+    const uint64_t ids[] = {owner->graph, owner->node, owner->type, owner->dst, owner->rel_id};
+    store_key_ids(key, tag, ids, rel ? 5 : 2);
+    return tag;
+}
+
+uint16_t store_key_prop(struct store_key *key, const struct store_owner *owner, uint64_t prop)
+{
+    const bool rel = owner->kind == FMT_TAG_RELATIONSHIP;
+    const uint16_t tag = rel ? FMT_KS_EPROP : FMT_KS_NPROP;
+    store_key_ids(key, tag, (const uint64_t[]){owner->graph, prop, rel ? owner->rel_id : owner->node}, 3);
+    return tag;
+}
+
+void store_key_pmeta(struct store_key *key, const struct store_owner *owner)
+{
+    store_key_tag(key, FMT_KS_PMETA);
+    store_key_u64(key, owner->graph);
+    store_key_u8(key, owner->kind);
+    store_key_u64(key, owner->kind == FMT_TAG_RELATIONSHIP ? owner->rel_id : owner->node);
+}
+
+void store_key_after(struct store_key *key)
+{
+    while (key->len > 0 && key->b[key->len - 1] == 0xFF) key->len--;
+    CN_ASSERT(key->len > 0);
+    key->b[key->len - 1]++;
+}
+
 void store_key_suffix(struct store_key *key, uint64_t writer, uint32_t stmt)
 {
     store_key_u64(key, ~writer);
-    const uint32_t inv = ~stmt;
-    const uint8_t bytes[4] = {(uint8_t)(inv >> 24), (uint8_t)(inv >> 16), (uint8_t)(inv >> 8), (uint8_t)inv};
+    uint8_t bytes[4];
+    base_put_be32(bytes, ~stmt);
     store_key_bytes(key, (cn_slice){bytes, 4});
 }
 
@@ -51,13 +98,9 @@ bool store_suffix_split(cn_slice delta_key, cn_slice *logical, uint64_t *writer,
 {
     if (delta_key.len < 2 + FMT_VERSION_SUFFIX_BYTES || delta_key.len > STORE_DKEY_MAX) return false;
     uint32_t pos = (uint32_t)delta_key.len - FMT_VERSION_SUFFIX_BYTES;
-    base_cursor cur = {delta_key.ptr + pos, delta_key.ptr + delta_key.len};
-    uint64_t inv_txn = 0;
-    uint32_t inv_stmt = 0;
-    if (!base_rd_u64be(&cur, &inv_txn) || !base_rd_u32be(&cur, &inv_stmt)) return false;
     *logical = (cn_slice){delta_key.ptr, pos};
-    *writer = ~inv_txn;
-    *stmt = ~inv_stmt;
+    *writer = ~base_be64(delta_key.ptr + pos);
+    *stmt = ~base_be32(delta_key.ptr + pos + 8);
     return true;
 }
 

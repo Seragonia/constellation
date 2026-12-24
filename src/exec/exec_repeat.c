@@ -10,7 +10,7 @@ struct repeat_state {
     mem_slab slabs[N_SLABS];
     struct exec_cursor cur;
     struct exec_expr until, emit, times;
-    /* every row of the frontier has completed this many iterations, so the loop counter is one number for all */
+    /* every row of the frontier has completed this many iterations, so one loop counter serves them all */
     uint64_t loops;
     uint32_t in_at;
     uint32_t n_cols;
@@ -54,7 +54,7 @@ static cn_status spool_start(exec_op *oper, uint32_t idx)
     struct repeat_state *state = repeat_of(oper);
     spool_drop(state, idx);
     CN_TRY(exec_spool_open(&state->spools[idx], exec_op_ctx(oper), TMP_REWINDABLE));
-    // A frontier of a few rows stays in a slab: a round then opens no temp stream.
+    // A frontier of a few rows stays in a slab, so a round opens no temp stream.
     exec_spool_hold(&state->spools[idx]);
     state->spool_open[idx] = 1;
     return CN_OK;
@@ -109,7 +109,8 @@ static cn_status test_expr(struct exec_expr *expr, const struct exec_batch *batc
     return CN_OK;
 }
 
-/* Whether the loop is done after passes completed passes: times(n) is reached at n passes, and at once when n is 0. */
+/* Whether the loop is done after passes completed passes: times(n) is reached at n passes, or immediately when n is
+ * 0. */
 static cn_status times_reached(exec_op *oper, const struct exec_batch *batch, uint32_t row, uint64_t passes,
                                bool *reached)
 {
@@ -255,5 +256,4 @@ static void repeat_close(exec_op *oper)
     priv->state = (mem_slab){0};
 }
 
-const exec_vtab exec_repeat_vtab = {repeat_open,   repeat_push,    repeat_finish, repeat_park,
-                                    repeat_unpark, exec_no_shrink, repeat_close};
+const exec_vtab exec_repeat_vtab = {repeat_open, repeat_push, repeat_finish, repeat_park, repeat_unpark, repeat_close};

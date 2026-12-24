@@ -70,7 +70,8 @@ struct an_rec {
     uint8_t payload[16];
 };
 
-/* Degrees of one (label, type, direction): nodes with at least one, their sum, extremes, log2 buckets, top nodes. */
+/* The degrees of one (label, type, direction): the number of nodes with at least one, their sum, their extremes, the
+ * log2 buckets and the top nodes. */
 struct an_hub {
     uint64_t node, degree;
 };
@@ -85,7 +86,7 @@ struct an_mcv {
     uint64_t count;
 };
 
-/* One property key's histograms, built from its sorted sample of (type class, value prefix). */
+/* The histograms of one property key, built from its sorted sample of (type class, value prefix). */
 struct an_prop {
     uint64_t prop, count, all, sampled;
     uint64_t class_n[AN_CLASSES];
@@ -162,36 +163,24 @@ static struct an_op *an_op_of(exec_op *oper)
 
 /* Keys and integers. */
 
-static void an_put_be64(uint8_t *out, uint64_t value)
-{
-    for (uint32_t i = 0; i < 8; i++) out[i] = (uint8_t)(value >> (56 - 8 * i));
-}
-
-static uint64_t an_be64(const uint8_t *src)
-{
-    uint64_t value = 0;
-    for (uint32_t i = 0; i < 8; i++) value = value << 8 | src[i];
-    return value;
-}
-
 /* The logical key of tag, graph and n id columns; returns its length. */
 static uint32_t an_key(uint8_t *out, uint16_t tag, uint64_t graph, const uint64_t *cols, uint32_t n)
 {
     out[0] = (uint8_t)(tag >> 8);
     out[1] = (uint8_t)tag;
-    an_put_be64(out + 2, graph);
-    for (uint32_t i = 0; i < n; i++) an_put_be64(out + 10 + (size_t)8 * i, cols[i]);
+    base_put_be64(out + 2, graph);
+    for (uint32_t i = 0; i < n; i++) base_put_be64(out + 10 + (size_t)8 * i, cols[i]);
     return 10 + 8 * n;
 }
 
-/* Id column col of a logical key of id columns. */
+/* Id column col of a logical key made of id columns. */
 static uint64_t an_col(cn_slice key, uint32_t col)
 {
-    return an_be64(key.ptr + 10 + (size_t)8 * col);
+    return base_be64(key.ptr + 10 + (size_t)8 * col);
 }
 
-/* The first key above every key that starts with prefix, inside the graph; 0, the end of the graph's tree, when none
- * is: store takes no bound past the (keyspace, graph) prefix. */
+/* The first key above every key that starts with prefix, inside the graph. 0, the end of the graph's tree, when there
+ * is none, because store takes no bound past the (keyspace, graph) prefix. */
 static uint32_t an_key_end(const uint8_t *prefix, uint32_t len, uint8_t *out)
 {
     memcpy(out, prefix, len);
@@ -218,7 +207,7 @@ static void an_range_graph(struct an_state *ana, uint16_t tag)
 static uint64_t an_hash_id(uint64_t id)
 {
     uint8_t bytes[8];
-    an_put_be64(bytes, id);
+    base_put_be64(bytes, id);
     return opt_sample_hash((cn_slice){bytes, sizeof bytes});
 }
 
@@ -270,7 +259,8 @@ static void an_hll_pack(const uint8_t *regs, uint8_t out[AN_VALUE_MAX])
     }
 }
 
-/* Degree aggregates: hubs by degree, then the smaller node; merging in any order gives the same aggregate. */
+/* Degree aggregates: hubs are ordered by degree, then by the smaller node, so merging in any order gives the same
+ * aggregate. */
 
 static bool an_hub_before(const struct an_hub *lhs, const struct an_hub *rhs)
 {
@@ -306,7 +296,7 @@ static void an_degree_merge(struct an_degree *acc, const struct an_degree *next)
     for (uint32_t i = 0; i < next->n_hubs; i++) an_hub_insert(acc, next->hubs[i]);
 }
 
-/* A degree payload: one (node, degree), or a whole aggregate once records combined. */
+/* A degree payload: one (node, degree), or a whole aggregate once records have been combined. */
 static cn_status an_degree_read(const uint8_t *bytes, uint64_t len, struct an_degree *out)
 {
     if (len == sizeof(struct an_hub)) {
@@ -337,14 +327,14 @@ static cn_status an_count_combine(void *, uint8_t *acc, uint32_t *acc_len, const
     return CN_OK;
 }
 
-/* Equi-depth: bucket step of 64 closes once the class's running sample count reaches this. */
+/* Equi-depth: bucket step of 64 closes once the running sample count of the class reaches this. */
 static uint64_t an_threshold(uint64_t sampled, uint32_t step)
 {
     uint64_t whole = sampled / OPT_HIST_BUCKETS, part = sampled % OPT_HIST_BUCKETS;
     return step * whole + (step * part + OPT_HIST_BUCKETS - 1) / OPT_HIST_BUCKETS;
 }
 
-/* The 16 most common values of at least two rows; a later value replaces only a strictly rarer one. */
+/* The 16 most common values that have at least two rows. A later value replaces only a strictly rarer one. */
 static void an_mcv_offer(struct an_prop *prop, const uint8_t *prefix, uint64_t count)
 {
     if (count < 2) return;
@@ -474,7 +464,7 @@ static struct an_rec *an_stage(struct an_state *ana, uint32_t key_len, uint32_t 
     return rec;
 }
 
-/* A full run area starts a spill; the record is added again after it. */
+/* A full run area starts a spill, and the record is added again after it. */
 static cn_status an_flush(struct an_state *ana)
 {
     while (ana->stage_pos < ana->stage_n) {
@@ -492,7 +482,7 @@ static cn_status an_flush(struct an_state *ana)
     return CN_OK;
 }
 
-/* One turn of the sorter's end; true once records can be read. */
+/* One turn of the end of the sorter; true once records can be read. */
 static cn_status an_sort_ready(struct an_state *ana, bool *ready)
 {
     *ready = ana->sort == AN_SORT_OUT;
@@ -504,8 +494,8 @@ static cn_status an_sort_ready(struct an_state *ana, bool *ready)
     return CN_OK;
 }
 
-/* Scans: a turn reads at most AN_TURN_ROWS rows from the resume key and closes the iterator before it returns. The
- * callback consumes a row, or sets *stop to read it again next turn. */
+/* Scans: a turn reads at most AN_TURN_ROWS rows from the resume key, and closes the iterator before it returns. The
+ * callback consumes a row, or sets *stop to read it again in the next turn. */
 
 typedef cn_status an_row_fn(struct an_state *ana, struct exec_ctx *ctx, const struct store_row *row, bool *stop);
 
@@ -533,8 +523,8 @@ static cn_status an_scan(struct an_state *ana, struct exec_ctx *ctx, uint16_t ta
                 *why = AN_SCAN_ROW;
                 break;
             }
-            // The next turn starts at the first key above this one: a packed keyspace compares whole columns, so a
-            // key with a byte appended would find this row again.
+            // The next turn starts at the first key above this one. A packed keyspace compares whole columns, so a key
+            // with a byte appended would find this row again.
             ana->resume_len = an_key_end(row->key.ptr, (uint32_t)row->key.len, ana->resume);
             if (ana->stage_n > 0) status = an_flush(ana);
             if (ana->spilling) *why = AN_SCAN_SPILL;
@@ -546,7 +536,7 @@ static cn_status an_scan(struct an_state *ana, struct exec_ctx *ctx, uint16_t ta
     return status;
 }
 
-/* Every earlier KS_HIST row of the graph goes first. */
+/* Every earlier KS_HIST row of the graph is deleted first. */
 
 static cn_status an_delete_take(struct an_state *ana, struct exec_ctx *, const struct store_row *row, bool *stop)
 {
@@ -573,7 +563,7 @@ static cn_status an_delete_step(struct an_state *ana, struct exec_ctx *ctx)
     return CN_OK;
 }
 
-/* HIST_PROP: per property key, its sample sorted by (type class, value key prefix). */
+/* HIST_PROP: for each property key, its sample sorted by (type class, value key prefix). */
 
 struct an_prefix_sink {
     struct val_sink sink;
@@ -595,13 +585,13 @@ static cn_status an_prop_take(struct an_state *ana, struct exec_ctx *ctx, const 
     struct an_prop *prop = &ana->prop;
     if (row->key.len != AN_PROP_KEY) return CN_ERR_CORRUPT_PAGE;
     if (!prop->active || an_col(row->key, 0) != prop->prop) {
-        // A new key: the previous key's histograms first, then this key's count.
+        // A new key: the histograms of the previous key come first, then the count of this key.
         ana->next_prop = an_col(row->key, 0);
         *stop = true;
         return CN_OK;
     }
     if (!opt_sample_keeps(opt_sample_hash(row->key), prop->count)) return CN_OK;
-    // A delta row has no leaf: the pairs count base rows only.
+    // A delta row has no leaf, so the pairs count base rows only.
     if (row->leaf != 0) {
         if (prop->last_leaf != 0) {
             prop->pairs++;
@@ -613,7 +603,8 @@ static cn_status an_prop_take(struct an_state *ana, struct exec_ctx *ctx, const 
     val_ref value = {0};
     uint8_t tag = 0;
     const struct txn_env *env = txn_env(ctx->txn);
-    // A large value, a lob cell or a LOB_REF, keys as its inline twin read from the database file through the pool.
+    // A large value (a lob cell or a LOB_REF) gets the same key as its inline twin, read from the database file through
+    // the pool.
     lob_loc loc = {0};
     bool large = row->value_is_lob;
     if (large) {
@@ -637,7 +628,7 @@ static cn_status an_prop_take(struct an_state *ana, struct exec_ctx *ctx, const 
     struct an_prefix_sink sink = {{an_prefix_write}, rec->key + 1, 0};
     cn_status status = val_key(&value, VAL_CMP_CYPHER, env->pool, &sink.sink);
     if (status == CN_ERR_TYPE) {
-        // A type Cypher does not order has no histogram.
+        // A type that Cypher does not order has no histogram.
         ana->stage_n--;
         return CN_OK;
     }
@@ -656,7 +647,7 @@ static const uint64_t *an_prop_subject(const struct an_prop *prop, uint64_t subj
     return subject;
 }
 
-/* Ends the run of one value: its rows join the bucket, which closes at the next equi-depth step they reach. */
+/* Ends the run of one value. Its rows join the bucket, which closes at the next equi-depth step that they reach. */
 static cn_status an_group_end(struct an_state *ana)
 {
     struct an_prop *prop = &ana->prop;
@@ -689,7 +680,7 @@ static cn_status an_class_end(struct an_state *ana)
         CN_TRY(an_put_row(ana, HIST_PROP, subject, OPT_HIST_MCV_FIRST + i, &row));
     }
     uint64_t sampled = prop->class_n[prop->cls], rows = sampled;
-    // Under the sample size every row was kept; above it, the class's share of the exact count.
+    // Below the sample size, every row was kept. Above it, this is the class's share of the exact count.
     if (prop->count > OPT_SAMPLE_ROWS && prop->sampled > 0)
         rows = (uint64_t)opt_min((double)sampled * (double)prop->count / (double)prop->sampled + 0.5, 0x1p62);
     struct opt_hist_head head = {.sampled = sampled,
@@ -705,7 +696,7 @@ static cn_status an_class_end(struct an_state *ana)
     return CN_OK;
 }
 
-/* Reads sorted (class, prefix) records while the queue can take what one record closes. */
+/* Reads sorted (class, prefix) records while the queue has room for what one record closes. */
 static cn_status an_prop_emit(struct an_state *ana, bool *done)
 {
     struct an_prop *prop = &ana->prop;
@@ -788,8 +779,8 @@ static cn_status an_prop_step(struct an_state *ana, struct exec_ctx *ctx)
 }
 
 /* Window merges for HIST_DEGREE and HIST_TRIPLE: up to 128 nodes of KS_NODE with their labels, then the KS_OUT (and
- * KS_IN) range of exactly those nodes, in node order. A label set's labels come from a small cache, else from
- * store_element_labels of a node that has it. */
+ * KS_IN) range of exactly those nodes, in node order. The labels of a label set come from a small cache, or else from
+ * store_element_labels of a node that has the set. */
 
 static cn_status an_node_take(struct an_state *ana, struct exec_ctx *, const struct store_row *row, bool *stop)
 {
@@ -815,7 +806,7 @@ static cn_status an_label_seen(void *ctx, uint64_t label)
     return CN_OK;
 }
 
-/* Appends node's labels to the pool after pool_n; set is its label set when known, else UINT64_MAX. */
+/* Appends the labels of node to the pool after pool_n. set is its label set when known, else UINT64_MAX. */
 static cn_status an_labels(struct an_state *ana, struct exec_ctx *ctx, uint64_t node, uint64_t set, uint32_t *n)
 {
     *n = 0;
@@ -838,7 +829,7 @@ static cn_status an_labels(struct an_state *ana, struct exec_ctx *ctx, uint64_t 
     return CN_OK;
 }
 
-/* The next window, with no iterator open while its labels are read. */
+/* Reads the next window, with no iterator open while its labels are read. */
 static cn_status an_window_nodes(struct an_state *ana, struct exec_ctx *ctx)
 {
     ana->window_n = ana->window_at = ana->pool_n = 0;
@@ -881,14 +872,14 @@ static bool an_window_find(struct an_state *ana, uint64_t node)
     return ana->window_at < ana->window_n && ana->window[ana->window_at].node == node;
 }
 
-/* One sorter record per label of the run's node, and one for label 0, any node. */
+/* One sorter record per label of the run's node, and one for label 0, which stands for any node. */
 static void an_run_close(struct an_state *ana)
 {
     const struct an_node *node = &ana->window[ana->run_node];
     for (uint32_t i = 0; i <= node->n; i++) {
         struct an_rec *rec = an_stage(ana, 17, sizeof(struct an_hub));
-        an_put_be64(rec->key, i < node->n ? ana->pool[node->first + i] : 0);
-        an_put_be64(rec->key + 8, ana->run_type);
+        base_put_be64(rec->key, i < node->n ? ana->pool[node->first + i] : 0);
+        base_put_be64(rec->key + 8, ana->run_type);
         rec->key[16] = ana->win == AN_WIN_OUT ? 1 : 2;
         base_put_le64(rec->payload, node->node);
         base_put_le64(rec->payload + 8, ana->run_count);
@@ -912,7 +903,7 @@ static cn_status an_degree_take(struct an_state *ana, struct exec_ctx *, const s
     return CN_OK;
 }
 
-/* A sampled relationship: one record per source label, keyed by its target. */
+/* A sampled relationship: one record per source label, keyed by the target of the relationship. */
 static cn_status an_triple_take(struct an_state *ana, struct exec_ctx *, const struct store_row *row, bool *stop)
 {
     if (row->key.len != AN_EDGE_KEY) return CN_ERR_CORRUPT_PAGE;
@@ -928,14 +919,14 @@ static cn_status an_triple_take(struct an_state *ana, struct exec_ctx *, const s
     const struct an_node *node = &ana->window[ana->window_at];
     for (uint32_t i = 0; i < node->n; i++) {
         struct an_rec *rec = an_stage(ana, 8, 16);
-        an_put_be64(rec->key, dst);
+        base_put_be64(rec->key, dst);
         base_put_le64(rec->payload, ana->pool[node->first + i]);
         base_put_le64(rec->payload + 8, type);
     }
     return CN_OK;
 }
 
-/* One turn of the window merge; *finished once every node was merged. */
+/* One turn of the window merge; *finished is set once every node has been merged. */
 static cn_status an_window_step(struct an_state *ana, struct exec_ctx *ctx, bool *finished)
 {
     *finished = false;
@@ -967,19 +958,19 @@ static cn_status an_window_step(struct an_state *ana, struct exec_ctx *ctx, bool
     return CN_OK;
 }
 
-/* HIST_DEGREE rows of one (label, type, direction): header, degree sketch, top nodes. */
+/* The HIST_DEGREE rows of one (label, type, direction): the header, the degree sketch and the top nodes. */
 static cn_status an_degree_rows(struct an_state *ana, struct exec_ctx *ctx, cn_slice key, cn_slice payload)
 {
     struct an_degree agg;
     if (key.len != 17 || key.ptr[16] < 1 || key.ptr[16] > 2) return CN_ERR_CORRUPT_TEMP;
     CN_TRY(an_degree_read(payload.ptr, payload.len, &agg));
-    const uint64_t subject[3] = {an_be64(key.ptr), an_be64(key.ptr + 8), key.ptr[16]};
+    const uint64_t subject[3] = {base_be64(key.ptr), base_be64(key.ptr + 8), key.ptr[16]};
     uint64_t nodes = 0;
     CN_TRY(an_stat(ana, ctx, STAT_NODES, subject[0], 0, &nodes));
     if (nodes < agg.nodes) nodes = agg.nodes;
     struct opt_hist_head head = {.sampled = nodes, .rows = nodes, .nulls = nodes - agg.nodes};
-    an_put_be64(head.min, agg.min);
-    an_put_be64(head.max, agg.max);
+    base_put_be64(head.min, agg.min);
+    base_put_be64(head.max, agg.max);
     CN_TRY(an_put_head(ana, HIST_DEGREE, subject, &head));
     uint8_t sketch[AN_DEGREE_SKETCH];
     base_put_le64(sketch, agg.sum);
@@ -989,7 +980,7 @@ static cn_status an_degree_rows(struct an_state *ana, struct exec_ctx *ctx, cn_s
     an_put_bytes(ana, HIST_DEGREE, subject, OPT_HIST_SKETCH, sketch, sizeof sketch);
     for (uint32_t i = 0; i < agg.n_hubs; i++) {
         struct opt_hist_row row = {.rows_le = agg.hubs[i].degree, .distinct = 1};
-        an_put_be64(row.bound, agg.hubs[i].node);
+        base_put_be64(row.bound, agg.hubs[i].node);
         CN_TRY(an_put_row(ana, HIST_DEGREE, subject, AN_HUB_FIRST + i, &row));
     }
     return CN_OK;
@@ -1041,8 +1032,8 @@ static cn_status an_merge_step(struct an_state *ana, struct exec_ctx *ctx)
     return CN_OK;
 }
 
-/* HIST_TRIPLE: the sampled relationships in target order get their target's labels; (source label, type, target
- * label) records go to a temp stream, which the sorter then counts. */
+/* HIST_TRIPLE: the sampled relationships, in target order, get the labels of their target. The (source label, type,
+ * target label) records go to a temp stream, and the sorter then counts them. */
 
 static cn_status an_triple_seek(struct an_state *ana, struct exec_ctx *ctx)
 {
@@ -1062,7 +1053,7 @@ static cn_status an_triple_seek(struct an_state *ana, struct exec_ctx *ctx)
         }
         CN_TRY(status);
         if (key.len != 8 || payload.len != 16) return CN_ERR_CORRUPT_TEMP;
-        uint64_t dst = an_be64(key.ptr);
+        uint64_t dst = base_be64(key.ptr);
         if (!ana->dst_known || dst != ana->dst) {
             ana->pool_n = 0;
             CN_TRY(an_labels(ana, ctx, dst, UINT64_MAX, &ana->dst_n));
@@ -1070,10 +1061,10 @@ static cn_status an_triple_seek(struct an_state *ana, struct exec_ctx *ctx)
             ana->dst_known = true;
         }
         uint8_t rec[AN_TRIPLE_KEY];
-        an_put_be64(rec, base_le64(payload.ptr));
-        an_put_be64(rec + 8, base_le64(payload.ptr + 8));
+        base_put_be64(rec, base_le64(payload.ptr));
+        base_put_be64(rec + 8, base_le64(payload.ptr + 8));
         for (uint32_t j = 0; j < ana->dst_n; j++) {
-            an_put_be64(rec + 16, ana->pool[j]);
+            base_put_be64(rec + 16, ana->pool[j]);
             CN_TRY(tmp_stream_append(&ana->stream, (cn_slice){rec, sizeof rec}));
         }
     }
@@ -1092,7 +1083,7 @@ static cn_status an_triple_emit(struct an_state *ana, struct exec_ctx *ctx, bool
         }
         CN_TRY(status);
         if (key.len != AN_TRIPLE_KEY || payload.len != 8) return CN_ERR_CORRUPT_TEMP;
-        const uint64_t subject[3] = {an_be64(key.ptr), an_be64(key.ptr + 8), an_be64(key.ptr + 16)};
+        const uint64_t subject[3] = {base_be64(key.ptr), base_be64(key.ptr + 8), base_be64(key.ptr + 16)};
         uint64_t sampled = base_le64(payload.ptr), rels = 0, rows = sampled;
         CN_TRY(an_stat(ana, ctx, STAT_RELS, subject[1], 0, &rels));
         // Scaled by the type's sampling rate.
@@ -1143,7 +1134,7 @@ static cn_status an_triple_roll(struct an_state *ana, struct exec_ctx *ctx)
     return CN_OK;
 }
 
-/* HIST_PRED_DISTINCT: per predicate of KS_POSG, a header and a sketch for its subjects and its objects. */
+/* HIST_PRED_DISTINCT: for each predicate of KS_POSG, a header, and a sketch each for its subjects and its objects. */
 
 static cn_status an_pred_end(struct an_state *ana)
 {
@@ -1195,7 +1186,7 @@ static cn_status an_pred_step(struct an_state *ana, struct exec_ctx *ctx)
     return CN_OK;
 }
 
-/* The operator. Input rows pass through; the analysis runs once, after them, when there was one. */
+/* The operator. Input rows pass through. The analysis runs once, after them when there was an input. */
 
 static cn_status an_open(exec_op *oper, struct exec_ctx *ctx)
 {
@@ -1207,7 +1198,7 @@ static cn_status an_open(exec_op *oper, struct exec_ctx *ctx)
     plan_ref params = node->params;
     plan_node_unpin(ctx->arena, oper->node);
     if (params == 0) return CN_ERR_INTERNAL;
-    // The statement's bound graph, in its procedure call record.
+    // The graph bound by the statement, in its procedure call record.
     void *pinned = nullptr;
     CN_TRY(plan_arena_pin(ctx->arena, params, &pinned));
     uint64_t graph = ((const struct plan_procedure_call *)pinned)->graph;
@@ -1267,15 +1258,10 @@ static cn_status an_finish(exec_op *oper)
     }
 }
 
-/* State stays in the operator's slabs between turns; nothing is held that a park could give back early. */
+/* The state stays in the operator's slabs between turns. The operator holds nothing that a park could give back
+ * early. */
 static cn_status an_park(exec_op *)
 {
-    return CN_OK;
-}
-
-static cn_status an_shrink(exec_op *, uint32_t, uint32_t *freed)
-{
-    *freed = 0;
     return CN_OK;
 }
 
@@ -1294,9 +1280,9 @@ static void an_close(exec_op *oper)
 
 cn_status opt_register(void)
 {
-    static const exec_vtab vtab = {an_open, an_pass, an_finish, an_park, an_park, an_shrink, an_close};
+    static const exec_vtab vtab = {an_open, an_pass, an_finish, an_park, an_park, an_close};
     struct exec_op_decl decl = {.min_slabs = 6, .want_slabs = 6, .flags = EXEC_OP_WRITES};
-    // The write no plan may cross: the statement is never read-only.
+    // The write that no plan may cross: the statement is never read-only.
     decl.effects.inline_entries[0] = (struct plan_effect){.kind = PLAN_EFFECT_CATALOG, .id = 0};
     return exec_op_register(PLAN_OP_ANALYZE, &vtab, &decl);
 }

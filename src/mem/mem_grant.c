@@ -33,8 +33,8 @@ static uint32_t mem_txn_floor(const mem_runtime *runtime)
     return mem_saturating_sub(MEM_TXN_SLABS, runtime->txn_granted);
 }
 
-/* Free slabs an admission may take. While statements wait, a background task takes only the floor, which is why it
- * never waits behind them for it. */
+/* The free slabs that an admission may take. While statements wait, a background task takes only from the floor, which
+ * is why it never waits behind them for it. */
 static uint32_t mem_admit_available(const mem_runtime *runtime, bool background)
 {
     uint32_t free = mem_saturating_sub(mem_free_slabs(runtime), mem_txn_floor(runtime));
@@ -43,7 +43,8 @@ static uint32_t mem_admit_available(const mem_runtime *runtime, bool background)
     return free;
 }
 
-/* Free slabs an open or a growth may take: none while anyone waits, and never the admission or background floors. */
+/* The free slabs that an open or a growth may take: none while anyone waits, and never the admission or background
+ * floors. */
 static uint32_t mem_grow_available(const mem_runtime *runtime)
 {
     if (mem_anyone_waits(runtime)) return 0;
@@ -58,7 +59,7 @@ static bool mem_is_admitted(const struct mem_account_entry *entry)
            entry->state == MEM_ACCOUNT_TXN;
 }
 
-/* The runtime's totals for a grant that changed by added and removed slabs. */
+/* Updates the runtime's totals for a grant that changed by added and removed slabs. */
 static void mem_grant_count(mem_runtime *runtime, const struct mem_account_entry *entry, uint32_t added,
                             uint32_t removed)
 {
@@ -85,6 +86,7 @@ static void mem_entry_reset(struct mem_account_entry *entry, uint32_t floor, uin
     entry->floor = floor;
     entry->state = state;
     entry->retired = false;
+    entry->owner = nullptr;
 }
 
 /* Bumps the park word when someone waits; the caller unparks after unlocking. */
@@ -131,18 +133,17 @@ cn_status mem_account_open(mem_runtime *runtime, uint32_t min_slabs, uint32_t wa
     return status;
 }
 
-/* The first share is part of the floors, granted at init, so only the databases after it grow the reserves. */
+/* The first share is part of the floors granted at init, so only the databases after it grow the reserves. */
 cn_status mem_reserve_db_add(mem_runtime *runtime)
 {
     os_mutex_lock(&runtime->budget_lock);
     cn_status status = CN_OK;
     if (runtime->db_shares != 0)
-        status =
-            mem_anyone_waits(runtime) ? CN_ERR_NO_GRANT
-            : mem_grow_available(runtime) < MEM_DB_RES_COMMIT_SLABS + MEM_DB_RES_CKPT_SLABS + MEM_DB_RES_SYSTXN_SLABS +
-                                                  runtime->db_fixed_slabs
-                ? CN_ERR_MEMORY_LIMIT
-                : CN_OK;
+        status = mem_anyone_waits(runtime) ? CN_ERR_NO_GRANT
+                 : mem_grow_available(runtime) < MEM_DB_RES_COMMIT_SLABS + MEM_DB_RES_CKPT_SLABS +
+                                                     MEM_DB_RES_SYSTXN_SLABS + runtime->db_fixed_slabs
+                     ? CN_ERR_MEMORY_LIMIT
+                     : CN_OK;
     if (status == CN_OK && runtime->db_shares != 0) {
         mem_grant_change(runtime, &runtime->accounts[MEM_ACC_RES_COMMIT], MEM_DB_RES_COMMIT_SLABS, 0);
         mem_grant_change(runtime, &runtime->accounts[MEM_ACC_RES_CKPT], MEM_DB_RES_CKPT_SLABS, 0);
@@ -208,7 +209,7 @@ void mem_account_retire(mem_runtime *runtime, mem_account account)
     os_mutex_lock(&runtime->budget_lock);
     struct mem_account_entry *entry = mem_account_entry(runtime, account);
     CN_ASSERT(entry->state != MEM_ACCOUNT_TXN && !entry->retired);
-    // A shrink request for the whole grant: the unused part comes back now, and each put returns its slab's share.
+    // A shrink request for the whole grant: the unused part comes back now, and each put returns the share of its slab.
     entry->retired = true;
     entry->floor = 0;
     uint32_t granted = mem_word_granted(atomic_load_explicit(&entry->grant_used, memory_order_relaxed));
@@ -227,15 +228,20 @@ bool mem_grant_grow(mem_runtime *runtime, mem_account account, uint32_t extra_sl
     if (mem_test_fail()) return false;
     os_mutex_lock(&runtime->budget_lock);
     struct mem_account_entry *entry = mem_account_entry(runtime, account);
-    uint32_t granted = mem_word_granted(atomic_load_explicit(&entry->grant_used, memory_order_relaxed));
-    // An account asked to shrink does not grow.
+    // An account that was asked to shrink does not grow.
     bool grown = entry->state != MEM_ACCOUNT_FIXED && entry->state != MEM_ACCOUNT_TXN &&
                  atomic_load_explicit(&entry->shrink_wanted, memory_order_relaxed) == 0 &&
-                 extra_slabs <= mem_grow_available(runtime) &&
-                 (account != MEM_ACC_PLANCACHE || extra_slabs <= runtime->plancache_max - granted);
+                 extra_slabs <= mem_grow_available(runtime);
     if (grown) mem_grant_change(runtime, entry, extra_slabs, 0);
     os_mutex_unlock(&runtime->budget_lock);
     return grown;
+}
+
+void mem_grant_fill(mem_runtime *runtime, mem_account account, uint32_t slabs)
+{
+    // Each slab lowers what admission keeps free of the next, so one call for all of them could be refused.
+    while (mem_grant_of(runtime, account) < slabs && mem_grant_grow(runtime, account, 1)) {
+    }
 }
 
 uint32_t mem_grant_shrink(mem_runtime *runtime, mem_account account, uint32_t slabs)
@@ -258,7 +264,8 @@ uint32_t mem_grant_shrink(mem_runtime *runtime, mem_account account, uint32_t sl
 
 uint32_t mem_grant_of(mem_runtime *runtime, mem_account account)
 {
-    return mem_word_granted(atomic_load_explicit(&mem_account_entry(runtime, account)->grant_used, memory_order_relaxed));
+    return mem_word_granted(
+        atomic_load_explicit(&mem_account_entry(runtime, account)->grant_used, memory_order_relaxed));
 }
 
 uint32_t mem_used_of(mem_runtime *runtime, mem_account account)
@@ -271,7 +278,8 @@ uint32_t mem_grant_shrink_request(mem_runtime *runtime, mem_account account)
     return atomic_load_explicit(&mem_account_entry(runtime, account)->shrink_wanted, memory_order_relaxed);
 }
 
-/* Takes back the unused grant above the floor, up to the shrink request. Caller holds the budget lock. */
+/* Takes back the unused grant above the floor, up to the amount of the shrink request. The caller holds the budget
+ * lock. */
 static uint32_t mem_reclaim_locked(mem_runtime *runtime, struct mem_account_entry *entry)
 {
     uint32_t wanted = atomic_load_explicit(&entry->shrink_wanted, memory_order_relaxed);
@@ -294,7 +302,7 @@ static uint32_t mem_reclaim_locked(mem_runtime *runtime, struct mem_account_entr
 void mem_grant_reclaim(mem_runtime *runtime, mem_account account)
 {
     os_mutex_lock(&runtime->budget_lock);
-    // A concurrent put's reclaim may have closed a retired account since this put's slab went back.
+    // A concurrent put's reclaim might have closed a retired account since this put's slab was put back.
     struct mem_account_entry *entry = &runtime->accounts[account];
     uint32_t freed = entry->state == MEM_ACCOUNT_CLOSED ? 0 : mem_reclaim_locked(runtime, entry);
     if (entry->state != MEM_ACCOUNT_CLOSED && entry->retired &&
@@ -305,9 +313,32 @@ void mem_grant_reclaim(mem_runtime *runtime, mem_account account)
     mem_unlock_and_wake(runtime, freed != 0 && mem_queue_bump(runtime));
 }
 
-_Atomic uint32_t *mem_shrink_word(mem_runtime *runtime)
+uint32_t mem_grant_park(mem_runtime *runtime, mem_account account, uint32_t keep)
 {
-    return &runtime->shrink_word;
+    os_mutex_lock(&runtime->budget_lock);
+    struct mem_account_entry *entry = mem_account_entry(runtime, account);
+    CN_ASSERT(entry->state == MEM_ACCOUNT_ADMITTED && !entry->retired);
+    uint64_t word = atomic_load_explicit(&entry->grant_used, memory_order_seq_cst);
+    uint32_t taken = 0;
+    do {
+        taken = mem_saturating_sub(mem_word_granted(word), mem_word_used(word) + keep);
+    } while (taken != 0 &&
+             !atomic_compare_exchange_weak_explicit(&entry->grant_used, &word, word - ((uint64_t)taken << 32),
+                                                    memory_order_seq_cst, memory_order_seq_cst));
+    runtime->shrink_outstanding -= atomic_load_explicit(&entry->shrink_wanted, memory_order_relaxed);
+    atomic_store_explicit(&entry->shrink_wanted, 0, memory_order_seq_cst);
+    mem_grant_count(runtime, entry, 0, taken);
+    mem_unlock_and_wake(runtime, taken != 0 && mem_queue_bump(runtime));
+    return taken;
+}
+
+void mem_grant_join(mem_runtime *runtime, mem_account account, mem_account from)
+{
+    os_mutex_lock(&runtime->budget_lock);
+    const uint32_t granted = mem_grant_of(runtime, from);
+    mem_account_close_locked(runtime, from);
+    mem_grant_change(runtime, mem_account_entry(runtime, account), granted, 0);
+    os_mutex_unlock(&runtime->budget_lock);
 }
 
 /* Asks one holder for up to *deficit more slabs, lowers *deficit by what it asked, and takes what the holder has
@@ -320,28 +351,25 @@ static uint32_t mem_ask(mem_runtime *runtime, struct mem_account_entry *entry, u
     if (asked == 0) return 0;
     atomic_store_explicit(&entry->shrink_wanted, wanted + asked, memory_order_seq_cst);
     runtime->shrink_outstanding += asked;
-    atomic_fetch_add_explicit(&runtime->shrink_word, 1, memory_order_release);
     *deficit -= asked;
     return mem_reclaim_locked(runtime, entry);
 }
 
-/* Asks for the deficit beyond what is already asked, in order: plan cache, cache above its floor, then running
- * statements and tasks above their minimum. Returns the slabs taken back at once. */
+/* Asks for the part of the deficit that is not already asked for, in this order: the cache above its floor, then
+ * running statements and tasks above their minimum. Returns the number of slabs taken back at once. */
 static uint32_t mem_request_shrink(mem_runtime *runtime, uint32_t deficit)
 {
     deficit = mem_saturating_sub(deficit, runtime->shrink_outstanding - runtime->retired_granted);
-    uint32_t taken = mem_ask(runtime, &runtime->accounts[MEM_ACC_PLANCACHE], &deficit);
-    taken += mem_ask(runtime, &runtime->accounts[MEM_ACC_CACHE], &deficit);
+    uint32_t taken = mem_ask(runtime, &runtime->accounts[MEM_ACC_CACHE], &deficit);
     for (uint32_t id = MEM_ACC_FIRST_DYNAMIC; deficit != 0 && id < runtime->account_high; id++)
         if (mem_is_admitted(&runtime->accounts[id])) taken += mem_ask(runtime, &runtime->accounts[id], &deficit);
     return taken;
 }
 
-/* A retired account keeps its request, its whole grant, which each put lowers. */
+/* A retired account keeps its request, which is for its whole grant and which each put lowers. */
 static void mem_clear_shrink_requests(mem_runtime *runtime)
 {
-    for (uint32_t id = 0; runtime->shrink_outstanding != runtime->retired_granted && id < runtime->account_high;
-         id++) {
+    for (uint32_t id = 0; runtime->shrink_outstanding != runtime->retired_granted && id < runtime->account_high; id++) {
         struct mem_account_entry *entry = &runtime->accounts[id];
         if (entry->retired) continue;
         runtime->shrink_outstanding -= atomic_load_explicit(&entry->shrink_wanted, memory_order_relaxed);
@@ -349,24 +377,23 @@ static void mem_clear_shrink_requests(mem_runtime *runtime)
     }
 }
 
-/* Slabs that free slabs and every grant that ends or shrinks can give an admission: once all admitted accounts end
- * and both caches are at their floors, nothing more ever comes back. */
+/* The slabs that an admission can get from the free slabs and from every grant that ends or shrinks. Once all admitted
+ * accounts have ended and the cache is at its floor, nothing more ever comes back. */
 static uint64_t mem_releasable(const mem_runtime *runtime, bool background)
 {
     const struct mem_account_entry *cache = &runtime->accounts[MEM_ACC_CACHE];
     uint64_t releasable =
         (uint64_t)mem_free_slabs(runtime) + runtime->admitted_total - runtime->retired_granted +
-        mem_word_granted(atomic_load_explicit(&runtime->accounts[MEM_ACC_PLANCACHE].grant_used, memory_order_relaxed)) +
         mem_saturating_sub(mem_word_granted(atomic_load_explicit(&cache->grant_used, memory_order_relaxed)),
                            cache->floor);
     if (!background) releasable -= releasable < MEM_BACKGROUND_MIN_SLABS ? releasable : MEM_BACKGROUND_MIN_SLABS;
-    // Slabs the transaction floor holds or gets back go to transactions only.
+    // Slabs that the transaction floor holds or gets back go only to transactions.
     return releasable > MEM_TXN_SLABS ? releasable - MEM_TXN_SLABS : 0;
 }
 
-/* Serves the head of a lane now, or returns CN_WAIT after asking holders for the missing slabs. Sets *gave_back when
- * an ask took slabs back at once, which may serve the other lane's head. Fails before asking anyone when the
- * account table is full or no release can ever serve it, so no holder is cut for nothing. */
+/* Serves the head of a lane now, or returns CN_WAIT after asking holders for the missing slabs. Sets *gave_back when an
+ * ask took slabs back at once, which may serve the head of the other lane. Fails before asking anyone when the account
+ * table is full or when no release can ever serve the head, so that no holder is cut for nothing. */
 static cn_status mem_admit_head(mem_runtime *runtime, uint32_t min_slabs, uint32_t want_slabs, bool background,
                                 mem_account *out, bool *gave_back)
 {
@@ -383,8 +410,8 @@ static cn_status mem_admit_head(mem_runtime *runtime, uint32_t min_slabs, uint32
                             background ? MEM_ACCOUNT_BACKGROUND : MEM_ACCOUNT_ADMITTED, out);
 }
 
-/* Unlinks queue and clears it. True when a lane's head changed: the requests of a head that asked are dropped and
- * every waiter looks again, the new head asking for what it lacks. */
+/* Unlinks queue and clears it. True when the head of a lane changed: the requests of a head that had asked are dropped,
+ * and every waiter looks again, with the new head asking for what it lacks. */
 static bool mem_queue_leave(mem_runtime *runtime, struct mem_admission *queue)
 {
     uint32_t lane = queue->background ? MEM_LANE_BACKGROUND : MEM_LANE_STATEMENT;
@@ -428,12 +455,13 @@ cn_status mem_admit(mem_runtime *runtime, uint32_t min_slabs, uint32_t want_slab
     uint32_t ceiling = runtime->admit_ceiling - (background ? 0 : MEM_BACKGROUND_MIN_SLABS) - MEM_TXN_SLABS;
     cn_status status = CN_WAIT;
     bool gave_back = false;
-    if (min_slabs == 0 || min_slabs > want_slabs || (flags & ~(MEM_ADMIT_BACKGROUND | MEM_ADMIT_TXN)) != 0 ||
-        (background && (txn || min_slabs > MEM_BACKGROUND_MIN_SLABS)) || (txn && want_slabs > MEM_TXN_SLABS) ||
-        (queue->queued && queue->background != background)) {
+    if (min_slabs == 0 || min_slabs > want_slabs ||
+        (flags & ~(MEM_ADMIT_BACKGROUND | MEM_ADMIT_TXN | MEM_ADMIT_RESUME)) != 0 ||
+        (background && (flags != MEM_ADMIT_BACKGROUND || min_slabs > MEM_BACKGROUND_MIN_SLABS)) ||
+        (txn && want_slabs > MEM_TXN_SLABS) || (queue->queued && queue->background != background)) {
         status = CN_ERR_ARGUMENT;
     } else if (txn && min_slabs <= mem_txn_floor(runtime)) {
-        // The floor no other grant takes: one transaction account is always grantable, ahead of any queue.
+        // The floor that no other grant takes: one transaction account is always grantable, ahead of any queue.
         status =
             mem_account_take(runtime, min_slabs, mem_min(want_slabs, mem_txn_floor(runtime)), MEM_ACCOUNT_TXN, out);
     } else if (min_slabs > ceiling) {
@@ -442,7 +470,9 @@ cn_status mem_admit(mem_runtime *runtime, uint32_t min_slabs, uint32_t want_slab
         status = CN_ERR_BUSY;
     } else {
         if (!queue->queued) mem_queue_join(runtime, queue, background);
-        if (runtime->queue_head[background ? MEM_LANE_BACKGROUND : MEM_LANE_STATEMENT] == queue)
+        // A head that lacks what a parked statement still holds would wait for that one's end, which waits behind it.
+        const bool resumes = (flags & MEM_ADMIT_RESUME) != 0 && mem_admit_available(runtime, false) >= min_slabs;
+        if (resumes || runtime->queue_head[background ? MEM_LANE_BACKGROUND : MEM_LANE_STATEMENT] == queue)
             status = mem_admit_head(runtime, min_slabs, want_slabs, background, out, &gave_back);
     }
     // Slabs an ask took back may serve the other lane's head: move the word before the caller reads it.
@@ -465,6 +495,28 @@ void mem_admit_cancel(mem_runtime *runtime, struct mem_admission *queue)
     mem_unlock_and_wake(runtime, wake);
 }
 
+void mem_account_owner(mem_runtime *runtime, mem_account account, const void *owner)
+{
+    os_mutex_lock(&runtime->budget_lock);
+    mem_account_entry(runtime, account)->owner = owner;
+    os_mutex_unlock(&runtime->budget_lock);
+}
+
+bool mem_admit_blocked(mem_runtime *runtime, const struct mem_admission *queue, uint32_t min_slabs, const void *owner)
+{
+    os_mutex_lock(&runtime->budget_lock);
+    uint64_t needed = min_slabs;
+    for (uint32_t id = MEM_ACC_FIRST_DYNAMIC; id < runtime->account_high; id++) {
+        const struct mem_account_entry *entry = &runtime->accounts[id];
+        if (entry->owner == owner && mem_is_admitted(entry) && !entry->retired)
+            needed += mem_word_granted(atomic_load_explicit(&entry->grant_used, memory_order_relaxed));
+    }
+    // The holders were asked for their unused slabs only for the head.
+    const bool blocked = runtime->queue_head[MEM_LANE_STATEMENT] == queue && mem_releasable(runtime, false) < needed;
+    os_mutex_unlock(&runtime->budget_lock);
+    return blocked;
+}
+
 uint32_t mem_admit_preview(mem_runtime *runtime, uint32_t min_slabs, uint32_t want_slabs)
 {
     os_mutex_lock(&runtime->budget_lock);
@@ -472,4 +524,12 @@ uint32_t mem_admit_preview(mem_runtime *runtime, uint32_t min_slabs, uint32_t wa
     os_mutex_unlock(&runtime->budget_lock);
     if (available < min_slabs || min_slabs > want_slabs) return 0;
     return mem_min(want_slabs, available);
+}
+
+uint32_t mem_grow_preview(mem_runtime *runtime)
+{
+    os_mutex_lock(&runtime->budget_lock);
+    uint32_t slabs = mem_grow_available(runtime);
+    os_mutex_unlock(&runtime->budget_lock);
+    return slabs;
 }

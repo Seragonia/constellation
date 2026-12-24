@@ -6,16 +6,17 @@
 #include <string.h>
 
 enum : uint32_t {
-    JOB_SLOTS = 4, /* the pin limit */
-    JOB_RUN_SLABS = ALG_SLABS_MIN,
+    JOB_SLOTS = CKPT_PINS_MAX,
     JOB_STAGE_ROWS = 128,
     JOB_STAGE_BYTES = 240,
     JOB_ROW_BYTES = 8192,
     JOB_KEY_BYTES = 32,
     JOB_DROP_KEYS = 128,
+    JOB_CLOSE = 3, /* in a slot's cancel, which is 1 for the job alone: the table closes */
 };
+enum : uint64_t { JOB_RETRY_NS = 100000000 }; /* before a job is tried again, or the record of how it ended */
 enum job_mode : uint8_t { MODE_RUN = 1, MODE_FAIL, MODE_DROP };
-enum : uint32_t { SLOT_FREE, SLOT_TASK, SLOT_RESERVED };
+enum : uint32_t { SLOT_FREE, SLOT_TASK, SLOT_RESERVED, SLOT_CLOSED };
 enum job_phase : uint8_t {
     PH_ADMIT = 1,
     PH_VIEW,
@@ -41,7 +42,7 @@ struct job_staged {
     uint8_t bytes[JOB_STAGE_BYTES];
 };
 
-/* The job's work slab: the KS_JOB row's bytes, staged output rows and keys to delete. */
+/* The job's work slab: the bytes of the KS_JOB row, the staged output rows and the keys to delete. */
 struct job_work {
     struct store_iter iter;
     uint8_t row[JOB_ROW_BYTES];
@@ -54,13 +55,12 @@ static_assert(sizeof(struct job_work) <= MEM_SLAB_BYTES);
 struct alg_job {
     _Atomic uint32_t cancel;       /* the run's: job_cancel and job_drop set it */
     _Atomic uint32_t owner_cancel; /* the owner's, never set: the ending writes must not be cancelled */
-    _Atomic uint32_t ended;        /* bumped when the task ends, for a drop that waits */
+    _Atomic uint32_t ended;        /* bumped when the job's turns end, for a drop that waits */
     _Atomic uint32_t acks;         /* bumped by job_ack, for a STREAM job that waits */
-    _Atomic uint32_t busy;         /* SLOT_TASK from spawn until the task's last turn, or SLOT_RESERVED */
+    _Atomic uint32_t busy;         /* SLOT_TASK while the slot's task runs a job; the task waits on it otherwise */
     struct alg_jobs *table;
     const struct txn *reserver; /* SLOT_RESERVED: the submitting transaction, until job_after_commit */
     struct sch_owner *owner;
-    struct sch_task *task;
     uint64_t id;
     uint8_t mode, phase, next, end_state, end_step;
     bool restart, have_state, value_built, run_open, done;
@@ -105,14 +105,8 @@ static uint32_t key_head(uint8_t *out, uint16_t keyspace, uint64_t job)
 {
     out[0] = (uint8_t)(keyspace >> 8);
     out[1] = (uint8_t)keyspace;
-    for (uint32_t i = 0; i < 8; i++) out[2 + i] = (uint8_t)(job >> (56 - 8 * i));
+    base_put_be64(out + 2, job);
     return 10;
-}
-
-static uint32_t key_u64(uint8_t *out, uint64_t value)
-{
-    for (uint32_t i = 0; i < 8; i++) out[i] = (uint8_t)(value >> (56 - 8 * i));
-    return 8;
 }
 
 /* KS_JOBSTATE(job, name), a name without zero bytes. */
@@ -130,8 +124,9 @@ static uint32_t key_state(uint8_t *out, uint64_t job, const char *name)
 static uint32_t key_out(uint8_t *out, uint64_t job, struct alg_pos pos)
 {
     uint32_t len = key_head(out, FMT_KS_JOBOUT, job);
-    len += key_u64(out + len, pos.major);
-    return len + key_u64(out + len, pos.minor);
+    base_put_be64(out + len, pos.major);
+    base_put_be64(out + len + 8, pos.minor);
+    return len + 16;
 }
 
 static cn_slice slice(const uint8_t *bytes, uint32_t len)
@@ -156,8 +151,8 @@ static cn_status byte_write(struct val_sink *sink, const uint8_t *bytes, uint32_
     return CN_OK;
 }
 
-/* The bytes value at key: an inline one copied to dst (cap bytes), a large one as its LOB_REF. CN_ERR_NOT_FOUND when
- * absent. */
+/* The bytes value at key: an inline one is copied to dst (cap bytes), and a large one is returned as its LOB_REF.
+ * CN_ERR_NOT_FOUND when absent. */
 static cn_status find_value(struct store_iter *iter, struct txn *txn, struct run_ctx *ctx, cn_slice key, uint8_t *dst,
                             uint32_t cap, val_ref *out)
 {
@@ -187,7 +182,7 @@ static cn_status find_value(struct store_iter *iter, struct txn *txn, struct run
     return status;
 }
 
-/* The same, a large value read whole into dst. */
+/* The same, but a large value is read whole into dst. */
 static cn_status read_value(struct store_iter *iter, struct txn *txn, struct run_ctx *ctx, cn_slice key, uint8_t *dst,
                             uint32_t cap, uint32_t *len)
 {
@@ -222,7 +217,7 @@ static void build_close(struct alg_job *slot)
     slot->value_built = false;
 }
 
-/* Puts the built value at key; it stays built across CN_WAIT. */
+/* Puts the built value at key. It stays built across CN_WAIT. */
 static cn_status put_built(struct alg_job *slot, struct sch_wait_desc *wait, cn_slice key)
 {
     if (!slot->value_built) {
@@ -255,7 +250,8 @@ static cn_status txn_open(struct alg_job *slot, struct sch_wait_desc *wait)
     if (slot->txn_account == 0)
         CN_TRY(mem_admit(slot->ctx.runtime, MEM_TXN_SLABS, MEM_TXN_SLABS, MEM_ADMIT_TXN, &slot->txn_queue,
                          &slot->txn_account));
-    CN_TRY(txn_begin_task(mgr, 0, slot->txn_account, &slot->owner_cancel, wait, &slot->txn));
+    // The graph it computes from is older than any snapshot a validation could start at (07-mvcc.md).
+    CN_TRY(txn_begin_task(mgr, TXN_SNAPSHOT, slot->txn_account, &slot->owner_cancel, wait, &slot->txn));
     uint32_t stmt = 0;
     cn_status status = txn_stmt_begin(slot->txn, true, &stmt);
     if (status == CN_OK) status = store_stmt_open(slot->txn, &slot->ctx);
@@ -269,10 +265,12 @@ static cn_status txn_open(struct alg_job *slot, struct sch_wait_desc *wait)
 static void txn_close(struct alg_job *slot, bool committed)
 {
     if (slot->txn != nullptr) {
-        if (committed)
+        if (committed) {
             txn_end(slot->txn);
-        else
+        } else {
+            ckpt_pin_forget(slot->table->env->ckpt, slot->txn);
             txn_rollback(slot->txn);
+        }
     }
     slot->txn = nullptr;
     if (slot->txn_account != 0) mem_account_close(slot->ctx.runtime, slot->txn_account);
@@ -280,12 +278,16 @@ static void txn_close(struct alg_job *slot, bool committed)
     slot->txn_queue = (struct mem_admission){0};
 }
 
-/* Commits the open transaction; CN_WAIT with wait armed. */
+/* Commit open transaction.  CN_WAIT, wait armed. */
 static cn_status txn_commit(struct alg_job *slot, struct sch_wait_desc *wait)
 {
     CN_TRY(txn_stmt_end(slot->txn, CN_OK));
     cn_status status = ckpt_commit(slot->table->env->ckpt, slot->txn, wait, nullptr);
     if (status == CN_WAIT) return status;
+    if (status == CN_COMMIT_UNKNOWN) {
+        txn_abandon(slot->txn);
+        slot->txn = nullptr;
+    }
     txn_close(slot, status == CN_OK);
     return status;
 }
@@ -334,13 +336,15 @@ static cn_status job_sink(void *ctx, struct alg_pos pos, const val_ref *row, uin
     return ++slot->n_staged == JOB_STAGE_ROWS ? CN_PENDING : CN_OK;
 }
 
-/* Writes the staged rows into the open transaction. */
+/* Write staged rows into open transaction. */
 static cn_status flush(struct alg_job *slot, struct sch_wait_desc *wait)
 {
     const struct job_work *work = slot->work.ptr;
+    const bool property = slot->row.opts.mode == ALG_MODE_PROPERTY;
+    if (property) CN_TRY(store_search_register(slot->txn, &slot->ctx, slot->row.args.graph));
     for (; slot->n_flushed < slot->n_staged; slot->n_flushed++) {
         const struct job_staged *stage = &work->staged[slot->n_flushed];
-        if (slot->row.opts.mode == ALG_MODE_PROPERTY) {
+        if (property) {
             base_cursor cur = {stage->bytes, stage->bytes + stage->len};
             val_ref value;
             if (!val_decode(&cur, &value)) return CN_ERR_INTERNAL;
@@ -354,6 +358,7 @@ static cn_status flush(struct alg_job *slot, struct sch_wait_desc *wait)
         }
         slot->wst = (struct store_wstate){0};
     }
+    if (property) CN_TRY(store_index_flush(slot->txn, &slot->wst, wait, &slot->ctx));
     slot->n_staged = slot->n_flushed = 0;
     return CN_OK;
 }
@@ -378,7 +383,7 @@ static cn_status image_read(void *ctx, uint8_t *dst, uint32_t n)
     return CN_OK;
 }
 
-/* The acknowledged position, kept apart from the row because algo.ack writes it; zero when none. */
+/* The acknowledged position, or zero when there is none. It is kept apart from the row because algo.ack writes it. */
 static cn_status read_ack(struct store_iter *iter, struct txn *txn, struct run_ctx *ctx, uint64_t job,
                           struct alg_pos *out)
 {
@@ -394,7 +399,7 @@ static cn_status read_ack(struct store_iter *iter, struct txn *txn, struct run_c
                                                                                                  : CN_ERR_CORRUPT_PAGE;
 }
 
-/* The KS_JOB row, the "ack" position and whether a state is stored, from the open transaction. */
+/* Reads the KS_JOB row, the "ack" position and whether a state is stored, from the open transaction. */
 static const char *const arg_names[] = {"labels", "types", "sources", "options"};
 
 static cn_status read_row(struct alg_job *slot)
@@ -427,7 +432,7 @@ static cn_status run_open(struct alg_job *slot)
     if (slot->desc == nullptr || (slot->desc->version != slot->row.def_version && !slot->restart))
         return CN_ERR_JOB_VERSION;
     struct alg_run run;
-    const struct alg_input input = {.view = slot->view, .ctx = &slot->ctx, .budget_slabs = JOB_RUN_SLABS};
+    const struct alg_input input = {.view = slot->view, .ctx = &slot->ctx};
     const struct alg_sink sink = {job_sink, slot};
     CN_TRY(alg_run_open(&run, slot->desc, &slot->row.args, &input, &sink));
     memcpy(&slot->handle, run.state, sizeof slot->handle);
@@ -452,7 +457,8 @@ static void run_close(struct alg_job *slot)
     slot->run_open = false;
 }
 
-/* A checkpoint at a unit end once the time since the last is 4 times what the last took; at every one when STREAM. */
+/* A checkpoint is due at a unit end once the time since the last one is 4 times what the last one took. For a STREAM
+ * job it is due at every unit end. */
 static bool checkpoint_due(const struct alg_job *slot)
 {
     if (slot->row.opts.mode == ALG_MODE_STREAM) return true;
@@ -527,7 +533,16 @@ static enum sch_turn_result ack_step(struct alg_job *slot, struct sch_wait_desc 
     return SCH_WAIT;
 }
 
-/* The last transaction of a job that ends, fails or pauses: its row, and for an end the state and the pin dropped. */
+/* Nothing for a job that has no pin. */
+static cn_status pin_drop(struct alg_job *slot)
+{
+    uint64_t csn = 0;
+    struct ckpt *ckp = slot->table->env->ckpt;
+    return ckpt_pin_view(ckp, slot->id, &csn) != nullptr ? ckpt_pin_drop(ckp, slot->id, slot->txn) : CN_OK;
+}
+
+/* The last transaction of a job that ends, fails or pauses writes its row. When the job ends, it also drops the state
+ * and the pin. */
 static cn_status end_step(struct alg_job *slot, struct sch_wait_desc *wait)
 {
     bool ends = slot->end_state != ALG_JOB_PAUSED_DISK_FULL;
@@ -539,7 +554,7 @@ static cn_status end_step(struct alg_job *slot, struct sch_wait_desc *wait)
         slot->end_step++;
         return CN_OK;
     case 1:
-        if (ends) CN_TRY(ckpt_pin_drop(slot->table->env->ckpt, slot->id, slot->txn));
+        if (ends) CN_TRY(pin_drop(slot));
         slot->row.status.state = slot->end_state;
         CN_TRY(build_row(slot));
         slot->end_step++;
@@ -553,7 +568,7 @@ static cn_status end_step(struct alg_job *slot, struct sch_wait_desc *wait)
     }
 }
 
-/* A drop deletes the output in batches of keys, then the job's rows and its pin, in one transaction. */
+/* A drop deletes the output in batches of keys, then the job's rows and its pin in one transaction. */
 static cn_status drop_scan(struct alg_job *slot)
 {
     struct job_work *work = slot->work.ptr;
@@ -605,34 +620,53 @@ static cn_status drop_del(struct alg_job *slot, struct sch_wait_desc *wait)
     static const char *const names[2] = {"state", "ack"};
     uint8_t key[JOB_KEY_BYTES];
     for (; slot->end_step < 7; slot->end_step++) {
-        uint32_t len = slot->end_step == 0 ? (alg_job_key(key, slot->id), ALG_JOB_KEY_BYTES)
-                                           : key_state(key, slot->id, slot->end_step < 3 ? names[slot->end_step - 1]
-                                                                                     : arg_names[slot->end_step - 3]);
+        uint32_t len = slot->end_step == 0
+                           ? (alg_job_key(key, slot->id), ALG_JOB_KEY_BYTES)
+                           : key_state(key, slot->id,
+                                       slot->end_step < 3 ? names[slot->end_step - 1] : arg_names[slot->end_step - 3]);
         CN_TRY(store_del(slot->txn, &slot->wst, wait, slice(key, len)));
         slot->wst = (struct store_wstate){0};
     }
-    uint64_t csn = 0;
-    if (ckpt_pin_view(slot->table->env->ckpt, slot->id, &csn) != nullptr)
-        CN_TRY(ckpt_pin_drop(slot->table->env->ckpt, slot->id, slot->txn));
+    CN_TRY(pin_drop(slot));
     slot->next = PH_EXIT;
     slot->phase = PH_COMMIT;
     return CN_OK;
 }
 
-/* After an error in a running job: the run and its transaction go, and a new transaction records how it ended. */
+/* Whether the job's row still has to say how it ended. A drop answers its caller, a job without a row was dropped, and
+ * after a halt, a close or a row that cannot be read the next open decides. */
+static bool must_record(struct alg_job *slot, cn_status status)
+{
+    if (slot->mode == MODE_DROP || ckpt_halted(slot->table->env->ckpt) != CN_OK) return false;
+    if (slot->phase == PH_ROW && status == CN_ERR_NOT_FOUND) return false;
+    return slot->mode == MODE_RUN ||
+           (status != CN_ERR_CORRUPT_PAGE && atomic_load_explicit(&slot->cancel, memory_order_acquire) != JOB_CLOSE);
+}
+
+/* error in running job: run and its txn go, followed by a new txn that records the way it ended in the row as the last
+ * checkpoint left it. A refused page ends no job: that one runs again from the checkpoint. */
 static void fail(struct alg_job *slot, cn_status status)
 {
     run_close(slot);
     if (slot->value_built || slot->builder.open) build_close(slot);
     txn_close(slot, false);
+    if (slot->view != nullptr) txn_rollback(slot->view);
+    slot->view = nullptr;
     slot->n_staged = slot->n_flushed = 0;
-    slot->result = status;
-    slot->end_state = status == CN_ERR_CANCELLED   ? ALG_JOB_CANCELLED
-                      : status == CN_ERR_DISK_FULL ? ALG_JOB_PAUSED_DISK_FULL
-                                                   : ALG_JOB_FAILED;
+    slot->done = false;
+    slot->last = (struct alg_pos){0};
+    slot->wst = (struct store_wstate){0};
+    if (slot->mode == MODE_RUN && status != CN_ERR_NO_FRAME) {
+        slot->mode = MODE_FAIL;
+        slot->result = status;
+        slot->end_state = status == CN_ERR_CANCELLED   ? ALG_JOB_CANCELLED
+                          : status == CN_ERR_DISK_FULL ? ALG_JOB_PAUSED_DISK_FULL
+                                                       : ALG_JOB_FAILED;
+    }
+    if (slot->mode == MODE_FAIL) slot->ctx.cancel = &slot->owner_cancel;
     slot->end_step = 0;
-    slot->next = PH_END_ROW;
-    slot->phase = PH_TXN;
+    slot->next = PH_ROW;
+    slot->phase = slot->work.ptr != nullptr ? PH_TXN : PH_ADMIT;
 }
 
 static void finish(struct alg_job *slot)
@@ -653,8 +687,9 @@ static cn_status turn_phase(struct alg_job *slot, struct sch_wait_desc *wait)
     const struct alg_env *env = slot->table->env;
     switch (slot->phase) {
     case PH_ADMIT:
-        CN_TRY(mem_admit(env->runtime, ALG_JOB_SLABS_MIN, ALG_JOB_SLABS_MIN, MEM_ADMIT_BACKGROUND, &slot->queue,
-                         &slot->account));
+        if (slot->account == 0)
+            CN_TRY(mem_admit(env->runtime, ALG_JOB_SLABS_MIN, ALG_JOB_SLABS_MIN, MEM_ADMIT_BACKGROUND, &slot->queue,
+                             &slot->account));
         slot->ctx.account = slot->account;
         CN_TRY(mem_slab_get(env->runtime, slot->account, &slot->work));
         slot->next = PH_ROW;
@@ -664,11 +699,17 @@ static cn_status turn_phase(struct alg_job *slot, struct sch_wait_desc *wait)
         CN_TRY(txn_open(slot, wait));
         slot->phase = slot->next;
         return CN_OK;
-    case PH_ROW:
-        CN_TRY(read_row(slot));
+    case PH_ROW: {
+        cn_status status = read_row(slot);
+        // A pin that no row names is dropped all the same.
+        uint64_t csn = 0;
+        if (status == CN_ERR_NOT_FOUND && slot->mode == MODE_DROP &&
+            ckpt_pin_view(env->ckpt, slot->id, &csn) != nullptr)
+            status = CN_OK;
+        CN_TRY(status);
         slot->phase = slot->mode == MODE_DROP ? PH_DROP_SCAN : slot->mode == MODE_FAIL ? PH_END_ROW : PH_VIEW;
-        slot->end_state = ALG_JOB_FAILED;
         return CN_OK;
+    }
     case PH_VIEW: {
         struct view *view = ckpt_pin_view(env->ckpt, slot->id, &slot->csn);
         if (view == nullptr) return base_error_set(&slot->error, CN_ERR_INTERNAL, 0, "the job has no pin");
@@ -714,6 +755,12 @@ static enum sch_turn_result job_turn(void *state, struct sch_wait_desc *wait, cn
 {
     struct alg_job *slot = state;
     *status = CN_OK;
+    uint32_t busy = atomic_load_explicit(&slot->busy, memory_order_seq_cst);
+    if (busy != SLOT_TASK) {
+        if (atomic_load_explicit(&slot->cancel, memory_order_seq_cst) == JOB_CLOSE) return SCH_DONE;
+        sch_wait_arm(wait, &slot->busy, busy);
+        return SCH_WAIT;
+    }
     if (slot->phase == PH_ACK) {
         enum sch_turn_result turn = ack_step(slot, wait, status);
         if (*status == CN_OK || *status == CN_WAIT) return turn;
@@ -723,21 +770,22 @@ static enum sch_turn_result job_turn(void *state, struct sch_wait_desc *wait, cn
         if (*status == CN_PENDING) *status = CN_OK; /* the stage is full: flushed next turn */
         if (*status == CN_OK && slot->phase != PH_EXIT) return SCH_AGAIN;
     }
-    // A running job records its failure; a failure while it ends, fails or drops ends the task.
-    bool running = slot->mode == MODE_RUN && slot->phase >= PH_VIEW && slot->phase <= PH_ACK && slot->phase != PH_ROW &&
-                   slot->next != PH_EXIT && slot->next != PH_END_ROW && slot->next != PH_ROW;
-    if (*status != CN_OK && running) {
+    if (*status != CN_OK && must_record(slot, *status)) {
+        const bool again = slot->mode == MODE_FAIL || *status == CN_ERR_NO_FRAME;
         fail(slot, *status);
-        return SCH_AGAIN;
+        if (!again) return SCH_AGAIN;
+        uint32_t cancel = atomic_load_explicit(&slot->cancel, memory_order_acquire);
+        sch_wait_arm_until(wait, &slot->cancel, cancel, os_now_monotonic_ns() + JOB_RETRY_NS);
+        return SCH_WAIT;
     }
     if (*status != CN_OK) slot->result = *status;
     finish(slot);
-    *status = slot->result;
     struct sch *sch = slot->table->env->sch;
-    atomic_store_explicit(&slot->busy, SLOT_FREE, memory_order_release);
+    // From here the slot can hold another job. Sequential with the close, which sets cancel and then reads busy.
+    atomic_store_explicit(&slot->busy, SLOT_FREE, memory_order_seq_cst);
     atomic_fetch_add_explicit(&slot->ended, 1, memory_order_release);
     sch_wake(sch, &slot->ended);
-    return SCH_DONE;
+    return SCH_AGAIN;
 }
 
 /* The control calls. */
@@ -766,8 +814,9 @@ static bool slot_running(struct alg_job *slot)
     return atomic_load_explicit(&slot->busy, memory_order_acquire) == SLOT_TASK;
 }
 
-/* Starts job's task in slot, which is free or reserved for it. */
-static cn_status slot_start(const struct alg_env *env, struct alg_job *slot, uint64_t job, uint8_t mode, bool restart)
+/* Gives the job to the task of its slot, which is either free or reserved for this job. The task exists since the table
+ * opened, so a committed submission always starts. */
+static void slot_start(const struct alg_env *env, struct alg_job *slot, uint64_t job, uint8_t mode, bool restart)
 {
     struct sch_owner *owner = slot->owner;
     uint32_t ended = atomic_load_explicit(&slot->ended, memory_order_relaxed);
@@ -779,24 +828,23 @@ static cn_status slot_start(const struct alg_env *env, struct alg_job *slot, uin
     slot->id = job;
     slot->mode = mode;
     slot->restart = restart;
+    slot->end_state = ALG_JOB_FAILED;
     slot->phase = PH_ADMIT;
     slot->ctx = (struct run_ctx){
         .runtime = env->runtime, .temp = env->temp, .pool = env->pool, .cancel = &slot->cancel, .error = &slot->error};
     atomic_store_explicit(&slot->busy, SLOT_TASK, memory_order_release);
-    cn_status status = sch_task_spawn(env->sch, owner, SCH_CLASS_BACKGROUND_JOB, job_turn, slot, &slot->task);
-    if (status != CN_OK) atomic_store_explicit(&slot->busy, SLOT_FREE, memory_order_release);
-    return status;
+    sch_wake(env->sch, &slot->busy);
 }
 
-/* A free slot for job, or job's own when its task has ended; CN_ERR_BUSY past 4 jobs at once. */
+/* A free slot for job, or the job's own slot when its task has ended. CN_ERR_BUSY past 4 jobs at once. */
 static cn_status spawn(const struct alg_env *env, uint64_t job, uint8_t mode, bool restart)
 {
     struct alg_job *slot = slot_of(env, job);
     for (uint32_t i = 0; slot == nullptr && i < JOB_SLOTS; i++)
         if (!slot_busy(&env->jobs->slots[i])) slot = &env->jobs->slots[i];
     if (slot == nullptr) return CN_ERR_BUSY;
-    if (slot_busy(slot)) return CN_OK;
-    return slot_start(env, slot, job, mode, restart);
+    if (!slot_busy(slot)) slot_start(env, slot, job, mode, restart);
+    return CN_OK;
 }
 
 /* The slot txn reserved for the submission in progress, else a free one reserved now. */
@@ -836,8 +884,12 @@ cn_status job_table_open(struct alg_env *env)
     table->account = account;
     table->slab = slab;
     for (uint32_t i = 0; i < JOB_SLOTS && status == CN_OK; i++) {
-        table->slots[i].table = table;
-        status = sch_owner_open(env->sch, SCH_TICKETS_MIN, &table->slots[i].owner_cancel, &table->slots[i].owner);
+        struct alg_job *slot = &table->slots[i];
+        struct sch_task *task = nullptr;
+        slot->table = table;
+        status = sch_owner_open(env->sch, SCH_TICKETS_MIN, &slot->owner_cancel, &slot->owner);
+        if (status == CN_OK)
+            status = sch_task_spawn(env->sch, slot->owner, SCH_CLASS_BACKGROUND_JOB, job_turn, slot, &task);
     }
     env->jobs = table;
     if (status != CN_OK) job_table_close(env);
@@ -850,7 +902,12 @@ void job_table_close(struct alg_env *env)
     if (table == nullptr) return;
     for (uint32_t i = 0; i < JOB_SLOTS; i++) {
         struct alg_job *slot = &table->slots[i];
-        atomic_store_explicit(&slot->cancel, 1, memory_order_release);
+        uint32_t expected = SLOT_FREE;
+        atomic_store_explicit(&slot->cancel, JOB_CLOSE, memory_order_seq_cst);
+        // An idle task is woken by the change; one that runs a job sees cancel once the job has ended.
+        if (atomic_compare_exchange_strong_explicit(&slot->busy, &expected, SLOT_CLOSED, memory_order_seq_cst,
+                                                    memory_order_seq_cst))
+            sch_wake(env->sch, &slot->busy);
         if (slot->owner != nullptr) sch_owner_close(env->sch, slot->owner);
     }
     // The table lives in its own slab, so the account is read before the slab goes back.
@@ -862,11 +919,14 @@ void job_table_close(struct alg_env *env)
 
 void job_after_commit(const struct alg_env *env, const struct txn *txn, bool committed)
 {
+    if (!committed) ckpt_pin_forget(env->ckpt, txn);
     for (uint32_t i = 0; i < JOB_SLOTS; i++) {
         struct alg_job *slot = &env->jobs->slots[i];
         if (!slot_reserved(slot) || slot->reserver != txn) continue;
-        // A start that fails leaves a committed job RUNNING without a task, for algo.resume or the next open.
-        if (committed && slot->id != 0 && slot_start(env, slot, slot->id, MODE_RUN, false) == CN_OK) continue;
+        if (committed && slot->id != 0) {
+            slot_start(env, slot, slot->id, MODE_RUN, false);
+            continue;
+        }
         slot->id = 0;
         slot->reserver = nullptr;
         atomic_store_explicit(&slot->busy, SLOT_FREE, memory_order_release);
@@ -909,13 +969,14 @@ cn_status job_submit(struct txn *txn, struct run_ctx *ctx, const struct alg_env 
     val_ref value = {.tag = FMT_TAG_NULL};
     uint8_t key[ALG_JOB_KEY_BYTES];
     alg_job_key(key, *job);
-    // The row goes in as one bytes value; past an inline value store_put keeps it as a database large value.
+    // The row goes in as one bytes value. When it is longer than an inline value, store_put keeps it as a database
+    // large value.
     cn_status status = alg_job_row_encode(&row, slab.ptr, MEM_SLAB_BYTES, &len);
     if (status == CN_OK) status = val_builder_init(&builder, ctx, FMT_TAG_BYTES);
     if (status == CN_OK) status = val_builder_append(&builder, (cn_slice){slab.ptr, len});
     if (status == CN_OK) status = val_builder_finish(&builder, &value);
     if (status == CN_OK) status = store_put(txn, wst, wait, (cn_slice){key, sizeof key}, &value);
-    // Every job is pinned, so even one that is not resumable reads exactly the submission commit's image.
+    // Every job is pinned, so even one that is not resumable reads exactly the image of the submission commit.
     if (status == CN_OK) status = ckpt_pin_add(env->ckpt, *job, txn);
     if (value.tag == FMT_TAG_LOB_REF) lob_drop_temp(ctx, (const lob_loc *)(const void *)value.u.raw);
     val_builder_close(&builder);
@@ -972,8 +1033,8 @@ cn_status job_ack(struct txn *txn, const struct alg_env *env, uint64_t job, stru
                   struct store_wstate *wst, struct sch_wait_desc *wait)
 {
     uint8_t key[JOB_KEY_BYTES], bytes[16];
-    key_u64(bytes, pos.major);
-    key_u64(bytes + 8, pos.minor);
+    base_put_be64(bytes, pos.major);
+    base_put_be64(bytes + 8, pos.minor);
     const val_ref value = {.tag = FMT_TAG_BYTES, .u.s = {bytes, sizeof bytes}};
     uint32_t len = key_state(key, job, "ack");
     CN_TRY(store_put(txn, wst, wait, slice(key, len), &value));
@@ -1046,8 +1107,16 @@ cn_status job_resume_all(const struct alg_env *env)
                           .error = &error};
     struct txn *txn = nullptr;
     CN_TRY(txn_begin(env->mgr, TXN_READ_ONLY, nullptr, 0, &txn));
-    uint64_t job = 0;
+    uint64_t job = 0, pinned[CKPT_PINS_MAX];
     cn_status status = CN_OK;
+    const uint32_t n_pinned = ckpt_pin_jobs(env->ckpt, pinned);
+    for (uint32_t i = 0; status == CN_OK && i < n_pinned; i++) {
+        uint8_t key[ALG_JOB_KEY_BYTES];
+        uint32_t len = 0;
+        alg_job_key(key, pinned[i]);
+        status = read_value(&table->scan, txn, &ctx, slice(key, sizeof key), table->row, JOB_ROW_BYTES, &len);
+        if (status == CN_ERR_NOT_FOUND) status = spawn(env, pinned[i], MODE_DROP, false);
+    }
     for (uint64_t low = 1; status == CN_OK && low != 0; low = job + 1) {
         status = next_job(table, txn, &ctx, low, &job);
         uint8_t key[ALG_JOB_KEY_BYTES];

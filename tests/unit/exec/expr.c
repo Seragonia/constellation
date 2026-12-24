@@ -98,7 +98,7 @@ static void arith(int *failed)
     CN_CHECK(fails(two(PLAN_EXPR_ARITH, PLAN_ARITH_MOD, seven, zero), CN_ERR_ARGUMENT, EXEC_DETAIL_DIV_ZERO));
 }
 
-/* Columns, a deep tree within the compile stack, and kinds this version refuses at compile. */
+/* Columns, a deep tree within the compile stack, and kinds that this version refuses at compile. */
 static void columns_and_shape(struct exec_batch *batch, int *failed)
 {
     const struct exec_col_def cols[] = {{EXEC_COL_FIXED8, FMT_TAG_INTEGER << EXEC_COL_TAG_SHIFT, 0},
@@ -220,7 +220,7 @@ static void vec_fill(struct exec_batch *batch, const struct exec_col_def *cols, 
     }
 }
 
-/* The term count of expr_ref's vector, and whether batch holds the columns it reads; UINT32_MAX when it does not
+/* The term count of expr_ref's vector, and whether batch holds the columns that it reads. UINT32_MAX when it does not
  * compile. */
 static uint32_t vec_shape(plan_ref expr_ref, const struct exec_batch *batch, bool *fits)
 {
@@ -235,8 +235,8 @@ static uint32_t vec_shape(plan_ref expr_ref, const struct exec_batch *batch, boo
     return vec.n;
 }
 
-/* expr_ref is a vector of n terms that fits batch, and exec_vec_test is true on exactly the rows exec_expr_test gives
- * 1 for. */
+/* expr_ref is a vector of n terms that fits batch, and exec_vec_test is true on exactly the rows for which
+ * exec_expr_test gives 1. */
 static void vec_check(plan_ref expr_ref, struct exec_batch *batch, uint32_t n, uint32_t *hits, int *failed)
 {
     struct exec_expr compiled;
@@ -260,8 +260,9 @@ static void vec_check(plan_ref expr_ref, struct exec_batch *batch, uint32_t n, u
     CN_CHECK(bad == batch->rows);
 }
 
-/* Predicates the batch's vectors test: every comparison and AND of 2 to 4 of them over integer columns, id() of node
- * columns and integer constants, with nulls; then shapes that give no vector, and layouts the vector cannot read. */
+/* Predicates that the batch's vectors test: every comparison, and AND of 2 to 4 of them, over integer columns, id() of
+ * node columns and integer constants, with nulls. Then shapes that give no vector, and layouts that the vector cannot
+ * read. */
 static void vector_tests(struct exec_batch *batch, int *failed)
 {
     static const struct exec_col_def cols[VEC_COLS] = {
@@ -373,7 +374,7 @@ static plan_ref size_of(plan_ref value)
     return exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, vec_func("size", 1), 0, 1, value);
 }
 
-/* The encoding of expr_ref's value, inline or large, in a buffer of the caller's to free; nullptr on an error. */
+/* The encoding of expr_ref's value, inline or large, in a buffer that the caller frees. nullptr on an error. */
 static uint8_t *encoding_of(plan_ref expr_ref, uint64_t *n)
 {
     struct exec_expr compiled;
@@ -405,8 +406,8 @@ static uint8_t *encoding_of(plan_ref expr_ref, uint64_t *n)
     return bytes;
 }
 
-/* inner, wrapped in depth lists of one item as plan nodes, encodes as inner's encoding with a list head put in front
- * of it depth times. */
+/* inner, wrapped in depth lists of one item as plan nodes, encodes as inner's encoding with a list head put in front of
+ * it depth times. */
 static bool wraps_as(plan_ref inner, uint32_t depth)
 {
     uint64_t n = 0, got_n = 0;
@@ -437,8 +438,8 @@ static plan_ref null_at(uint32_t)
     return null_v();
 }
 
-/* A list of one list of one list... is written outward in at once: the same bytes as built a level at a time, inline,
- * past an inline value, and around items that are themselves large. */
+/* A list of one list of one list... is written outward in at once. The bytes are the same as when built a level at a
+ * time, inline, past an inline value, and around items that are themselves large. */
 static void nested_lists(int *failed)
 {
     CN_CHECK(wraps_as(wide(PLAN_EXPR_LIST, 1, int_at), 1));
@@ -447,15 +448,15 @@ static void nested_lists(int *failed)
     CN_CHECK(wraps_as(wide(PLAN_EXPR_LIST, 8, int_at), 3000));
     CN_CHECK(wraps_as(wide(PLAN_EXPR_LIST, 3, null_at), 40));
     CN_CHECK(wraps_as(wide(PLAN_EXPR_LIST, 0, int_at), 5));
-    /* Around a long list, a large value: the levels over the one that holds it are one step. */
+    /* Around a long list, which is a large value, the levels over the one that holds it are one step. */
     CN_CHECK(wraps_as(exec_test_expr(&fixture, PLAN_EXPR_LIST, 0, 0, 0, 1, wide(PLAN_EXPR_LIST, 9, text_at)), 200));
     CN_CHECK(wraps_as(exec_test_expr(&fixture, PLAN_EXPR_LIST, 0, 0, 0, 2, wide(PLAN_EXPR_LIST, 9, text_at),
                                      exec_test_int(&fixture, 7)),
                       20));
 }
 
-/* An expression has no depth or width limit: the compile walk and the value stack continue in paged stacks, a long
- * list adds its items one by one, and each step gives back the bytes of what it popped. */
+/* An expression has no depth or width limit: the compile walk and the value stack continue in paged stacks, a long list
+ * adds its items one by one, and each step gives back the bytes of what it popped. */
 static void deep_body(void *, uint32_t, int *failed)
 {
     enum : uint32_t { TERMS = 100000, TEXTS = 600, ITEMS = 20000 };
@@ -467,7 +468,7 @@ static void deep_body(void *, uint32_t, int *failed)
     }
     CN_CHECK(is_int(left, TERMS));
     CN_CHECK(is_int(right, TERMS));
-    /* 600 strings of 500 bytes joined: each join gives back the bytes of its sides. */
+    /* 600 strings of 500 bytes are joined, and each join gives back the bytes of its sides. */
     plan_ref joined = text_at(0);
     for (uint32_t i = 1; i < TEXTS; i++) joined = two(PLAN_EXPR_ARITH, PLAN_ARITH_ADD, joined, text_at(i));
     CN_CHECK(is_int(size_of(joined), 500 * TEXTS));
@@ -487,8 +488,8 @@ static void deep_body(void *, uint32_t, int *failed)
 enum : uint32_t { ARENA_ROWS = 500, ARENA_RUNS = 100 };
 
 /* ARENA_RUNS statements, each in its own arena as the engine runs them, of a Values node of ARENA_ROWS rows of two
- * integer cells. Every cell is compiled, so the temp file stays within 1 MiB only when a compiled cell takes the arena
- * bytes of its insns, and only when each statement gives its extents back for the next. */
+ * integer cells. Every cell is compiled, so the temp file stays within 1 MiB only when a compiled cell takes just the
+ * arena bytes of its insns, and only when each statement gives its extents back for the next. */
 static void arena_body(void *, uint32_t, int *failed)
 {
     static const uint32_t tags[] = {1u << FMT_TAG_INTEGER, 1u << FMT_TAG_INTEGER};
@@ -499,8 +500,8 @@ static void arena_body(void *, uint32_t, int *failed)
         for (uint32_t i = 0; i < 2 * ARENA_ROWS; i++) cells[i] = exec_test_int(&fixture, i);
         const plan_ref values = exec_test_values(&fixture, ARENA_ROWS, 2, cells, tags);
         uint32_t batches = 0;
-        CN_CHECK(exec_test_rows(&fixture, exec_test_result(&fixture, values, 2, tags), 40, out, sizeof out,
-                                &batches) == CN_OK &&
+        CN_CHECK(exec_test_rows(&fixture, exec_test_result(&fixture, values, 2, tags), 40, out, sizeof out, &batches) ==
+                     CN_OK &&
                  batches > 0);
         CN_CHECK(exec_test_close(&fixture));
     }
@@ -531,7 +532,7 @@ static cn_status fn_twice(struct exec_ctx *, const val_ref *args, uint32_t, val_
     return CN_OK;
 }
 
-/* One adapter for many registrations: the entry its call runs for, as its registry id. */
+/* One adapter for many registrations: it gives the entry that its call runs for, as its registry id. */
 static cn_status fn_which(struct exec_ctx *ctx, const val_ref *, uint32_t, val_ref *out)
 {
     *out = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = (int64_t)exec_func_id(ctx->funcs, ctx->entry)};
@@ -541,7 +542,6 @@ static cn_status fn_which(struct exec_ctx *ctx, const val_ref *, uint32_t, val_r
 static void funcs_body(void *, uint32_t, int *failed)
 {
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
-    // NOLINTNEXTLINE(performance-no-int-to-ptr): the test registers into its own table
     struct exec_funcs *funcs = (struct exec_funcs *)(uintptr_t)fixture.ctx.funcs;
     const struct func_entry *entry = nullptr;
     CN_CHECK(exec_func_find(funcs, 1, (cn_slice){(const uint8_t *)"ABS", 3}, 1, &entry) == CN_OK && entry != nullptr);
@@ -553,7 +553,6 @@ static void funcs_body(void *, uint32_t, int *failed)
     CN_CHECK(exec_func_find(funcs, 5, (cn_slice){(const uint8_t *)"db.analyze", 10}, 0, &entry) == CN_ERR_NOT_FOUND);
 
     const struct func_entry twice = {.name = "twice",
-                                     // NOLINTNEXTLINE(performance-no-int-to-ptr): a function pointer by contract
                                      .impl = (const void *)(uintptr_t)fn_twice,
                                      .name_len = 5,
                                      .langs = 1u << 1,
@@ -581,7 +580,6 @@ static void funcs_body(void *, uint32_t, int *failed)
         (void)snprintf(many_names[i], sizeof many_names[i], "h%05u", i);
         host.name = many_names[i];
         host.name_len = 6;
-        // NOLINTNEXTLINE(performance-no-int-to-ptr): a function pointer by contract
         host.impl = (const void *)(uintptr_t)fn_which;
         CN_CHECK(exec_func_register(funcs, &host) == CN_OK);
     }

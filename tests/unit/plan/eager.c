@@ -11,12 +11,12 @@ static void eager_cases_body(void *arg, uint32_t, int *failed)
     plan_ref create = plan_test_node(test, PLAN_OP_CREATE, 1, 1, scan, PT_WRITE(NODE_EXISTENCE, ANY_ID));
     plan_ref root = plan_test_node(test, PLAN_OP_RESULT, 1, 0, create);
     CN_CHECK(plan_test_shape_is(test, root, "0Result 1Create 2Eager3 3Scan"));
-    // A label scan the created label cannot reach needs none.
+    // A label scan that the created label cannot reach needs none.
     scan = plan_test_node(test, PLAN_OP_SCAN, 0, 1, PT_READ(LABEL, 1));
     create = plan_test_node(test, PLAN_OP_CREATE, 1, 2, scan, PT_WRITE(NODE_EXISTENCE, ANY_ID), PT_WRITE(LABEL, 2));
     root = plan_test_node(test, PLAN_OP_RESULT, 1, 0, create);
     CN_CHECK(plan_test_shape_is(test, root, "0Result 1Create 2Scan"));
-    // Merge1[14] and Merge5[20,21]: MATCH (a) MERGE (b:B); the merge reads its own writes, the scan must not.
+    // Merge1[14] and Merge5[20,21]: MATCH (a) MERGE (b:B). The merge reads its own writes, but the scan must not.
     scan = plan_test_node(test, PLAN_OP_SCAN, 0, 1, PT_READ(NODE_EXISTENCE, ANY_ID));
     plan_ref merge = plan_test_node(test, PLAN_OP_MERGE, 1, 3, scan, PT_READ(LABEL, 3),
                                     PT_WRITE(NODE_EXISTENCE, ANY_ID), PT_WRITE(LABEL, 3));
@@ -30,14 +30,14 @@ static void eager_cases_body(void *arg, uint32_t, int *failed)
     plan_test_set(test, set, PLAN_ROW_ORDER_SEQUENCE);
     root = plan_test_node(test, PLAN_OP_RESULT, 1, 0, set);
     CN_CHECK(plan_test_shape_is(test, root, "0Result 1SetProperty 2Eager3 3Project 4Scan"));
-    // grafeo#808: two CREATE clauses then a read; both writes finish before it, behind one Eager.
+    // grafeo#808: two CREATE clauses, then a read. Both writes finish before it, behind one Eager.
     plan_ref argument = plan_test_node(test, PLAN_OP_ARGUMENT, 0, 0);
     plan_ref first = plan_test_node(test, PLAN_OP_CREATE, 1, 1, argument, PT_WRITE(NODE_EXISTENCE, ANY_ID));
     plan_ref second = plan_test_node(test, PLAN_OP_CREATE, 1, 1, first, PT_WRITE(NODE_EXISTENCE, ANY_ID));
     plan_ref filter = plan_test_node(test, PLAN_OP_FILTER, 1, 1, second, PT_READ(NODE_EXISTENCE, ANY_ID));
     root = plan_test_node(test, PLAN_OP_RESULT, 1, 0, filter);
     CN_CHECK(plan_test_shape_is(test, root, "0Result 1Filter 2Eager1 3Create 4Create 5Argument"));
-    // A SET that reads what it writes, outside Cypher's in-sequence rule, then with it.
+    // A SET that reads what it writes, first outside Cypher's in-sequence rule, then with it.
     scan = plan_test_node(test, PLAN_OP_SCAN, 0, 1, PT_READ(NODE_EXISTENCE, ANY_ID));
     set = plan_test_node(test, PLAN_OP_SET_PROPERTY, 1, 2, scan, PT_READ(PROP_KEY, 3), PT_WRITE(PROP_KEY, 3));
     root = plan_test_node(test, PLAN_OP_RESULT, 1, 0, set);
@@ -54,7 +54,7 @@ static void eager_cases_body(void *arg, uint32_t, int *failed)
     plan_test_set(test, merge, PLAN_ROW_ORDER_SEQUENCE);
     root = plan_test_node(test, PLAN_OP_RESULT, 1, 0, merge);
     CN_CHECK(plan_test_shape_is(test, root, "0Result 1Merge 2Eager1 3Delete 4Eager3 5Scan"));
-    // UNION with a writing branch: the later branch sees the earlier one's writes.
+    // A UNION with a writing branch: the later branch sees the writes of the earlier one.
     argument = plan_test_node(test, PLAN_OP_ARGUMENT, 0, 0);
     create = plan_test_node(test, PLAN_OP_CREATE, 1, 1, argument, PT_WRITE(NODE_EXISTENCE, ANY_ID));
     scan = plan_test_node(test, PLAN_OP_SCAN, 0, 1, PT_READ(NODE_EXISTENCE, ANY_ID));
@@ -102,7 +102,7 @@ CN_TEST(u_plan_eager_cases)
 static void apply_body(void *arg, uint32_t, int *failed)
 {
     struct plan_test *test = arg;
-    // MATCH (n) CALL { CREATE (:N) }: the inner side runs per outer chunk, so the outer scan is read whole first.
+    // MATCH (n) CALL { CREATE (:N) }: the inner side runs once per outer chunk, so the outer scan is read whole first.
     plan_ref scan = plan_test_node(test, PLAN_OP_SCAN, 0, 1, PT_READ(NODE_EXISTENCE, ANY_ID));
     plan_ref argument = plan_test_node(test, PLAN_OP_ARGUMENT, 0, 0);
     plan_ref create =
@@ -117,6 +117,27 @@ static void apply_body(void *arg, uint32_t, int *failed)
     apply = plan_test_node(test, PLAN_OP_APPLY, 2, 0, scan, create);
     root = plan_test_node(test, PLAN_OP_RESULT, 1, 0, apply);
     CN_CHECK(plan_test_shape_is(test, root, "0Result 1Apply 2Scan 2Create 3Argument"));
+    // MATCH (n) FOREACH (x IN list | CREATE (:N)) RETURN n LIMIT 1: the Aggregate that gives the body its one row ends
+    // one run of it. The outer Scan reads on between two runs, and the Limit would stop them.
+    scan = plan_test_node(test, PLAN_OP_SCAN, 0, 1, PT_READ(NODE_EXISTENCE, ANY_ID));
+    argument = plan_test_node(test, PLAN_OP_ARGUMENT, 0, 0);
+    create = plan_test_node(test, PLAN_OP_CREATE, 1, 1, argument, PT_WRITE(NODE_EXISTENCE, ANY_ID));
+    plan_ref one = plan_test_node(test, PLAN_OP_AGGREGATE, 1, 0, create);
+    apply = plan_test_node(test, PLAN_OP_APPLY, 2, 0, scan, one);
+    plan_ref limit = plan_test_node(test, PLAN_OP_LIMIT, 1, 0, apply);
+    root = plan_test_node(test, PLAN_OP_RESULT, 1, 0, limit);
+    const char *want = "0Result 1Limit 2Eager4 3Apply 4Eager3 5Scan 4Aggregate 5Create 6Argument";
+    CN_CHECK(plan_test_shape_is(test, root, want));
+    CN_CHECK(plan_test_shape_is(test, root, want));
+    // An Eager in the body separates no more than an Aggregate: a read of the body, then one after it.
+    argument = plan_test_node(test, PLAN_OP_ARGUMENT, 0, 0);
+    create = plan_test_node(test, PLAN_OP_CREATE, 1, 1, argument, PT_WRITE(NODE_EXISTENCE, ANY_ID));
+    plan_ref read = plan_test_node(test, PLAN_OP_SCAN, 1, 1, create, PT_READ(NODE_EXISTENCE, ANY_ID));
+    argument = plan_test_node(test, PLAN_OP_ARGUMENT, 0, 0);
+    apply = plan_test_node(test, PLAN_OP_APPLY, 2, 0, argument, read);
+    scan = plan_test_node(test, PLAN_OP_SCAN, 1, 1, apply, PT_READ(NODE_EXISTENCE, ANY_ID));
+    root = plan_test_node(test, PLAN_OP_RESULT, 1, 0, scan);
+    CN_CHECK(plan_test_shape_is(test, root, "0Result 1Scan 2Eager1 3Apply 4Argument 4Scan 5Eager1 6Create 7Argument"));
 }
 
 CN_TEST(u_plan_apply_halloween)
@@ -127,13 +148,13 @@ CN_TEST(u_plan_apply_halloween)
     plan_test_stop(&test);
 }
 
-/* A plan holding oper with the inputs it needs, Arguments below. */
+/* A plan that holds oper with the inputs that it needs, with Arguments below. */
 static plan_ref readonly_plan(struct plan_test *test, uint16_t oper, bool write, uint8_t kind)
 {
     uint32_t inputs = 1;
     if (oper == PLAN_OP_ARGUMENT || oper == PLAN_OP_VALUES) inputs = 0;
-    if (oper == PLAN_OP_JOIN || oper == PLAN_OP_HASH_JOIN || oper == PLAN_OP_APPLY || oper == PLAN_OP_INTERSECT ||
-        oper == PLAN_OP_EXCEPT || oper == PLAN_OP_MINUS || oper == PLAN_OP_UNION)
+    if (oper == PLAN_OP_JOIN || oper == PLAN_OP_HASH_JOIN || oper == PLAN_OP_APPLY || oper == PLAN_OP_MINUS ||
+        oper == PLAN_OP_UNION)
         inputs = 2;
     plan_ref node = 0;
     if (plan_node_new(&test->arena, oper, &node) != CN_OK) return 0;
@@ -167,8 +188,8 @@ static void readonly_body(void *arg, uint32_t, int *failed)
             plan_test_node(test, PLAN_OP_EXPLAIN, 1, 0, readonly_plan(test, op, true, PLAN_EFFECT_LABEL));
         CN_CHECK(readonly_of(test, explain, &readonly) && readonly);
     }
-    // A procedure without the read-only flag, a file export, and a transaction-control statement.
-    static const uint8_t kinds[] = {PLAN_EFFECT_ANY, PLAN_EFFECT_FILE, PLAN_EFFECT_TXN};
+    // A procedure that doesn't have the read-only flag, or an export of a file.
+    static const uint8_t kinds[] = {PLAN_EFFECT_ANY, PLAN_EFFECT_FILE};
     for (uint32_t i = 0; i < sizeof kinds; i++) {
         plan_ref call = readonly_plan(test, PLAN_OP_PROCEDURE_CALL, true, kinds[i]);
         plan_ref root = plan_test_node(test, PLAN_OP_RESULT, 1, 0, call);
@@ -183,7 +204,8 @@ static void readonly_body(void *arg, uint32_t, int *failed)
     CN_CHECK(plan_validate(&test->arena, lonely, &error) == CN_ERR_INTERNAL && error.detail == PLAN_OP_JOIN);
     CN_CHECK(!plan_readonly(&test->arena, lonely));
     // Output columns are on every node or on none: a Create without them over a Scan that has one is refused. An
-    // operator that may add no column, and any operator over an empty row, need none. An Eager takes its input's.
+    // operator that may add no column, and any operator over an empty row, need none. An Eager takes those of its
+    // input.
     plan_ref scan = plan_test_node(test, PLAN_OP_SCAN, 0, 1, PT_READ(NODE_EXISTENCE, PLAN_ID_ANY));
     plan_ref create = plan_test_node(test, PLAN_OP_CREATE, 1, 1, scan, PT_WRITE(NODE_EXISTENCE, PLAN_ID_ANY));
     plan_ref column = 0;

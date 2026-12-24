@@ -1,4 +1,4 @@
-/* libFuzzer: gzip members, through zlib; what our writer makes from any input reads back to it. */
+/* libFuzzer: gzip members, through zlib. What the gzip writer makes from any input reads back to that input. */
 #include "z_io_fuzz.h"
 
 // NOLINTNEXTLINE(readability-identifier-naming)

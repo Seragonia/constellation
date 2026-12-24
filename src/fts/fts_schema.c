@@ -1,5 +1,5 @@
-/* CREATE FULLTEXT INDEX and CREATE VECTOR INDEX: their OPTIONS map, {indexConfig: {name: value, ...}}, and the
- * full-text index's part of exec_schema.c. */
+/* CREATE FULLTEXT INDEX and CREATE VECTOR INDEX: their OPTIONS map, {indexConfig: {name: value, ...}}, and the part of
+ * exec_schema.c that belongs to the full-text index. */
 #include <string.h>
 
 #include "exec.h"
@@ -45,7 +45,7 @@ static cn_status config_read(struct exec_ctx *ctx, struct options_work *work, ft
             status = val_items_next(&work->config, &key, &value);
             if (status == CN_EOF) break;
             CN_TRY(status);
-            // A name or value past an inline value is longer than any option takes.
+            // A name or value too long to be inline is longer than any option accepts.
             if (key.u.s.ptr == nullptr) return fts_option_error(ctx, (cn_slice){0}, "unknown index option");
             CN_TRY(fn(arg, key_name(&key), &value));
         }
@@ -126,13 +126,13 @@ static cn_status fts_kind_spec(struct exec_ctx *ctx, const val_ref *options, uin
 {
     struct fts_options opts = {.ctx = ctx, .spec = {.kind = FTS_TOK_UNICODE61}};
     CN_TRY(fts_options_read(ctx, options, fts_option, &opts));
-    // SQLite's default for the word tokenizers; trigram takes none.
+    // This is SQLite's default for the word tokenizers; trigram has no such option.
     if (!opts.diacritics_set && opts.spec.kind != FTS_TOK_TRIGRAM) opts.spec.remove_diacritics = 1;
     const struct fts_tok_spec *spec = &opts.spec;
     const uint64_t need = 5 + base_leb128_size(spec->tokenchars.len) + spec->tokenchars.len +
                           base_leb128_size(spec->separators.len) + spec->separators.len;
     if (need > cap) return fts_option_error(ctx, (cn_slice){0}, "tokenchars and separators do not fit the index entry");
-    // need bounds the encoding, so out's cap bytes hold it.
+    // need bounds the size of the encoding, so the cap bytes of out can hold it.
     const cn_status status = fts_spec_encode(spec, out, len);
     if (status == CN_ERR_ARGUMENT) return fts_option_error(ctx, (cn_slice){0}, "invalid full-text analyzer options");
     return status;

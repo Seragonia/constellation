@@ -1,6 +1,6 @@
-/* The writers: rows written to CSV, TSV and Parquet (each codec) are read back by the readers equal, nulls, empty and
- * large strings included; N-Triples and N-Quads give their exact text; a lossy column fails before any byte, a lossy
- * value after the first and the sink sees finish(false). */
+/* The writers: rows written to CSV, TSV and Parquet (with each codec) are equal when the readers read them back,
+ * including nulls, empty strings and large strings. N-Triples and N-Quads give their exact text. A lossy column fails
+ * before any byte, a lossy value fails after the first byte, and the sink sees finish(false). */
 #include "exec.h"
 #include "io_test.h"
 #include "io_thrift.h"
@@ -55,7 +55,6 @@ static cn_status memory_read(void *ctx, uint8_t *dst, uint32_t cap, uint32_t *n)
     return status;
 }
 
-// cppcheck-suppress constParameterCallback ; io_source fixes the signature
 static cn_status memory_size(void *ctx, uint64_t *bytes)
 {
     *bytes = ((const struct memory_source *)ctx)->len;
@@ -98,7 +97,7 @@ static void fixture_close(struct fixture *fix)
     exec_lobs_close(fix->ctx.lobs);
 }
 
-/* Appends one row of n cells, pushing the batch to the writer first when it is full. */
+/* Appends one row of n cells, first pushing the batch to the writer when it is full. */
 static cn_status row_put(struct fixture *fix, struct io_writer *writer, struct exec_batch *batch, const val_ref *cells,
                          uint32_t n)
 {
@@ -110,7 +109,7 @@ static cn_status row_put(struct fixture *fix, struct io_writer *writer, struct e
     return status != CN_OK ? status : exec_row_append(&fix->ctx, batch, cells, n);
 }
 
-/* A Parquet writer's input row, as a ParquetTranspose gives it: (group, column, row, value). */
+/* An input row of a Parquet writer, as a ParquetTranspose gives it: (group, column, row, value). */
 static cn_status cell_put(struct fixture *fix, struct io_writer *writer, struct exec_batch *batch, int64_t group,
                           int64_t col, int64_t row, val_ref value)
 {
@@ -121,8 +120,9 @@ static cn_status cell_put(struct fixture *fix, struct io_writer *writer, struct 
     return row_put(fix, writer, batch, cells, 4);
 }
 
-/* Writes rows of n_cols cells each through a batch of any-typed columns, for Parquet and Arrow transposed into one group
- * after the columns' notes; the status of the first failing step, and of close with commit when every step passed. */
+/* Writes rows of n_cols cells each through a batch of any-typed columns. For Parquet and Arrow they are transposed into
+ * one group, after the notes of the columns. Returns the status of the first failing step, or of close with commit when
+ * every step passed. */
 static cn_status write_rows(struct fixture *fix, uint8_t format, const struct io_options *options,
                             const struct table *table, const val_ref *cells, uint32_t rows, struct mem_sink *sink)
 {
@@ -204,7 +204,7 @@ static bool same_value(struct fixture *fix, const val_ref *got, const val_ref *w
     }
 }
 
-/* Reads the sink's bytes back; every row equals want, after the reader's sequence column. */
+/* Reads the bytes of the sink back. Every row must equal want, after the reader's sequence column. */
 static bool read_back(struct fixture *fix, uint8_t format, const struct io_options *options,
                       const struct mem_sink *sink, const val_ref *want, uint32_t n_cols, uint32_t rows)
 {
@@ -213,7 +213,7 @@ static bool read_back(struct fixture *fix, uint8_t format, const struct io_optio
     struct io_reader reader;
     uint32_t seen = 0;
     bool same = true;
-    cn_status status = io_reader_open(&reader, &fix->ctx, format, options, &src, nullptr);
+    cn_status status = io_reader_open(&reader, &fix->ctx, format, options, &src);
     while (status == CN_OK && (status = io_reader_next(&reader, fix->out.ptr)) == CN_OK) {
         const struct exec_batch *batch = fix->out.ptr;
         for (uint32_t row = 0; row < batch->rows; row++, seen++)
@@ -248,7 +248,7 @@ static val_ref fixed(uint8_t tag, int64_t first, int64_t second, int64_t third)
     return v;
 }
 
-/* A decimal's body from its digits: sign, scale, then base 10^9 limbs, least significant first. */
+/* The body of a decimal from its digits: the sign, the scale, then base 10^9 limbs, least significant first. */
 static val_ref decimal(uint8_t *body, const char *digits, int64_t scale, bool negative)
 {
     uint32_t len = 0;
@@ -284,9 +284,9 @@ static val_ref long_string(struct fixture *fix)
 static void text_formats(struct fixture *fix, int *failed)
 {
     static const char *const names[] = {"i", "f", "s", "b", "d", "lt", "t", "ldt", "dt", "dur"};
-    static const uint8_t tags[] = {FMT_TAG_INTEGER,    FMT_TAG_FLOAT, FMT_TAG_STRING,         FMT_TAG_TRUE,
-                                   FMT_TAG_DATE,       FMT_TAG_LOCAL_TIME, FMT_TAG_TIME, FMT_TAG_LOCAL_DATETIME,
-                                   FMT_TAG_DATETIME,   FMT_TAG_DURATION};
+    static const uint8_t tags[] = {FMT_TAG_INTEGER,  FMT_TAG_FLOAT,      FMT_TAG_STRING, FMT_TAG_TRUE,
+                                   FMT_TAG_DATE,     FMT_TAG_LOCAL_TIME, FMT_TAG_TIME,   FMT_TAG_LOCAL_DATETIME,
+                                   FMT_TAG_DATETIME, FMT_TAG_DURATION};
     const struct table table = {.n_cols = 10, .names = names, .tags = tags};
     const val_ref null = {.tag = FMT_TAG_NULL};
     val_ref dur = fixed(FMT_TAG_DURATION, 14, 0, 0);
@@ -294,13 +294,36 @@ static void text_formats(struct fixture *fix, int *failed)
     memcpy(dur.u.raw + 16, &(int64_t){3723}, 8);
     memcpy(dur.u.raw + 24, &(int32_t){5000}, 4);
     val_ref cells[] = {
-        {.tag = FMT_TAG_INTEGER, .u.i = 42}, {.tag = FMT_TAG_FLOAT, .u.f = 2.5}, str("a,\"b\"\nc"),
-        {.tag = FMT_TAG_TRUE}, fixed(FMT_TAG_DATE, 19000, 0, 0), fixed(FMT_TAG_LOCAL_TIME, 3600000000005, 0, 0),
-        fixed(FMT_TAG_TIME, 7200000000000, 3600, 0), fixed(FMT_TAG_LOCAL_DATETIME, 1700000000, 123, 0),
-        fixed(FMT_TAG_DATETIME, 1700000000, 5, 3600), dur,
-        null, null, str(""), null, null, null, null, null, null, null,
-        {.tag = FMT_TAG_INTEGER, .u.i = INT64_MIN}, {.tag = FMT_TAG_FLOAT, .u.f = 1e300}, long_string(fix),
-        {.tag = FMT_TAG_FALSE}, fixed(FMT_TAG_DATE, -1, 0, 0), null, null, null, null, null,
+        {.tag = FMT_TAG_INTEGER, .u.i = 42},
+        {.tag = FMT_TAG_FLOAT, .u.f = 2.5},
+        str("a,\"b\"\nc"),
+        {.tag = FMT_TAG_TRUE},
+        fixed(FMT_TAG_DATE, 19000, 0, 0),
+        fixed(FMT_TAG_LOCAL_TIME, 3600000000005, 0, 0),
+        fixed(FMT_TAG_TIME, 7200000000000, 3600, 0),
+        fixed(FMT_TAG_LOCAL_DATETIME, 1700000000, 123, 0),
+        fixed(FMT_TAG_DATETIME, 1700000000, 5, 3600),
+        dur,
+        null,
+        null,
+        str(""),
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        {.tag = FMT_TAG_INTEGER, .u.i = INT64_MIN},
+        {.tag = FMT_TAG_FLOAT, .u.f = 1e300},
+        long_string(fix),
+        {.tag = FMT_TAG_FALSE},
+        fixed(FMT_TAG_DATE, -1, 0, 0),
+        null,
+        null,
+        null,
+        null,
+        null,
     };
     struct mem_sink sink;
     struct io_options options = {.header = true, .schema = &(struct io_schema){10, table_column, (void *)&table}};
@@ -311,7 +334,7 @@ static void text_formats(struct fixture *fix, int *failed)
         CN_CHECK(read_back(fix, IO_FMT_CSV, &options, &sink, cells, 10, 3));
     }
     options.outer_codec = IO_CODEC_NONE;
-    // TSV: no quotes, so a string with a tab or a line break, or one that reads as null, has no exact form.
+    // TSV has no quotes, so a string that contains a tab or a line break, or that reads as null, has no exact form.
     val_ref tsv[10];
     memcpy(tsv, cells, sizeof tsv);
     tsv[2] = str("plain \"text\", with a comma");
@@ -321,7 +344,7 @@ static void text_formats(struct fixture *fix, int *failed)
     CN_CHECK(write_rows(fix, IO_FMT_TSV, &options, &table, tsv, 1, &sink) == CN_ERR_EXPORT_LOSSY);
     CN_CHECK(sink.finished == 1 && !sink.commit);
     CN_CHECK(strcmp(fix->test->base.error.message,
-                    "column 's' holds a tab or a line break, which an unquoted field cannot hold") == 0);
+                    "column 's' holds the delimiter or a line break, which an unquoted field cannot hold") == 0);
     tsv[2] = str("");
     CN_CHECK(write_rows(fix, IO_FMT_TSV, &options, &table, tsv, 1, &sink) == CN_ERR_EXPORT_LOSSY);
     options.null_text = base_src_slice(&(cn_slice){(const uint8_t *)g_long, LONG_BYTES});
@@ -334,25 +357,55 @@ static void text_formats(struct fixture *fix, int *failed)
 static void parquet(struct fixture *fix, int *failed)
 {
     static const char *const names[] = {"i", "f", "s", "b", "by", "u", "d", "lt", "t", "ldt", "dt", "dec", "n"};
-    static const uint8_t tags[] = {FMT_TAG_INTEGER, FMT_TAG_FLOAT,      FMT_TAG_STRING, FMT_TAG_TRUE, FMT_TAG_BYTES,
-                                   FMT_TAG_UUID,    FMT_TAG_DATE,       FMT_TAG_LOCAL_TIME, FMT_TAG_TIME,
-                                   FMT_TAG_LOCAL_DATETIME, FMT_TAG_DATETIME, FMT_TAG_DECIMAL, FMT_TAG_NULL};
+    static const uint8_t tags[] = {FMT_TAG_INTEGER, FMT_TAG_FLOAT,          FMT_TAG_STRING,   FMT_TAG_TRUE,
+                                   FMT_TAG_BYTES,   FMT_TAG_UUID,           FMT_TAG_DATE,     FMT_TAG_LOCAL_TIME,
+                                   FMT_TAG_TIME,    FMT_TAG_LOCAL_DATETIME, FMT_TAG_DATETIME, FMT_TAG_DECIMAL,
+                                   FMT_TAG_NULL};
     const struct table table = {.n_cols = 13, .names = names, .tags = tags};
     const val_ref null = {.tag = FMT_TAG_NULL};
     val_ref uuid = {.tag = FMT_TAG_UUID};
     for (uint32_t i = 0; i < 16; i++) uuid.u.raw[i] = (uint8_t)(i * 17);
     static uint8_t bodies[3][64];
     val_ref cells[] = {
-        {.tag = FMT_TAG_INTEGER, .u.i = 42}, {.tag = FMT_TAG_FLOAT, .u.f = -0.0}, str("caf\xC3\xA9"),
-        {.tag = FMT_TAG_TRUE}, {.tag = FMT_TAG_BYTES, .u.s = {(const uint8_t *)"\0\1\2", 3}}, uuid,
-        fixed(FMT_TAG_DATE, -719162, 0, 0), fixed(FMT_TAG_LOCAL_TIME, 86399999999999, 0, 0),
-        fixed(FMT_TAG_TIME, 1, 0, 0), fixed(FMT_TAG_LOCAL_DATETIME, -1, 999999999, 0),
-        fixed(FMT_TAG_DATETIME, 1700000000, 5, 0), decimal(bodies[0], "12340", 3, true), null,
-        null, null, str(""), {.tag = FMT_TAG_FALSE}, null, null, null, null, null, null, null,
-        decimal(bodies[1], "0", 3, false), null,
-        {.tag = FMT_TAG_INTEGER, .u.i = INT64_MIN}, {.tag = FMT_TAG_FLOAT, .u.f = 1e300}, long_string(fix),
-        {.tag = FMT_TAG_TRUE}, null, null, null, null, null, null, null,
-        decimal(bodies[2], "123456789012345678901234567890", 3, false), null,
+        {.tag = FMT_TAG_INTEGER, .u.i = 42},
+        {.tag = FMT_TAG_FLOAT, .u.f = -0.0},
+        str("caf\xC3\xA9"),
+        {.tag = FMT_TAG_TRUE},
+        {.tag = FMT_TAG_BYTES, .u.s = {(const uint8_t *)"\0\1\2", 3}},
+        uuid,
+        fixed(FMT_TAG_DATE, -719162, 0, 0),
+        fixed(FMT_TAG_LOCAL_TIME, 86399999999999, 0, 0),
+        fixed(FMT_TAG_TIME, 1, 0, 0),
+        fixed(FMT_TAG_LOCAL_DATETIME, -1, 999999999, 0),
+        fixed(FMT_TAG_DATETIME, 1700000000, 5, 0),
+        decimal(bodies[0], "12340", 3, true),
+        null,
+        null,
+        null,
+        str(""),
+        {.tag = FMT_TAG_FALSE},
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        decimal(bodies[1], "0", 3, false),
+        null,
+        {.tag = FMT_TAG_INTEGER, .u.i = INT64_MIN},
+        {.tag = FMT_TAG_FLOAT, .u.f = 1e300},
+        long_string(fix),
+        {.tag = FMT_TAG_TRUE},
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        decimal(bodies[2], "123456789012345678901234567890", 3, false),
+        null,
     };
     struct io_options options = {0};
     struct mem_sink sink;
@@ -369,8 +422,8 @@ static void parquet(struct fixture *fix, int *failed)
         CN_CHECK(write_rows(fix, fmt, &options, &arrow, cells, 1, &sink) == CN_OK);
         CN_CHECK(read_back(fix, fmt, &options, &sink, cells, 8, 1));
     }
-    // A declared list has no Parquet form: refused before any byte. An any-typed column that changes type, and a
-    // datetime with an offset, fail when met and the sink discards what it got.
+    // A declared list has no Parquet form, so it is refused before any byte. An any-typed column that changes type and
+    // a datetime with an offset fail when they are met, and the sink discards what it got.
     static const uint8_t list_tags[] = {FMT_TAG_LIST};
     const struct table list = {.n_cols = 1, .names = names, .tags = list_tags};
     CN_CHECK(write_rows(fix, IO_FMT_PARQUET, &options, &list, cells, 0, &sink) == CN_ERR_EXPORT_LOSSY);
@@ -394,7 +447,6 @@ struct pq_field {
     int32_t converted, scale, precision, unit;
 };
 
-// cppcheck-suppress constParameterCallback ; io_thrift_fetch fixes the signature
 static cn_status out_fetch(void *ctx, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
 {
     const struct mem_sink *sink = ctx;
@@ -434,7 +486,7 @@ static cn_status logical_unit(struct io_thrift_reader *r, int32_t *unit)
     }
 }
 
-/* The footer's schema elements after the root, at most cap. */
+/* The schema elements of the footer after the root, at most cap. */
 static bool footer_fields(struct fixture *fix, const struct mem_sink *sink, struct pq_field *out, uint32_t cap,
                           uint32_t *n)
 {
@@ -467,11 +519,16 @@ static bool footer_fields(struct fixture *fix, const struct mem_sink *sink, stru
             if (id == 4) {
                 status = io_thrift_binary(&r, type, &off, &len);
                 memcpy(field.name, g_out + off, len < sizeof field.name - 1 ? len : sizeof field.name - 1);
-            } else if (id == 6) status = io_thrift_i32(&r, type, &field.converted);
-            else if (id == 7) status = io_thrift_i32(&r, type, &field.scale);
-            else if (id == 8) status = io_thrift_i32(&r, type, &field.precision);
-            else if (id == 10) status = logical_unit(&r, &field.unit);
-            else status = io_thrift_skip(&r, type);
+            } else if (id == 6)
+                status = io_thrift_i32(&r, type, &field.converted);
+            else if (id == 7)
+                status = io_thrift_i32(&r, type, &field.scale);
+            else if (id == 8)
+                status = io_thrift_i32(&r, type, &field.precision);
+            else if (id == 10)
+                status = logical_unit(&r, &field.unit);
+            else
+                status = io_thrift_skip(&r, type);
             if (status != CN_OK) return false;
         }
         if (i > 0) out[(*n)++] = field;
@@ -479,7 +536,7 @@ static bool footer_fields(struct fixture *fix, const struct mem_sink *sink, stru
     return true;
 }
 
-/* The footer's field of that name, or one named "?" when none. */
+/* The footer's field of that name, or a field named "?" when there is none. */
 static struct pq_field field_named(const struct pq_field *fields, uint32_t n, const char *name)
 {
     for (uint32_t i = 0; i < n; i++)
@@ -487,12 +544,12 @@ static struct pq_field field_named(const struct pq_field *fields, uint32_t n, co
     return (struct pq_field){.name = "?"};
 }
 
-/* The ConvertedType of each column class for older readers, with a decimal's scale and precision. */
+/* The ConvertedType that each column class has for older readers, with the scale and precision of a decimal. */
 static void parquet_footer(struct fixture *fix, int *failed)
 {
     static const char *const names[] = {"s", "dec", "d", "t", "ts", "u", "lt", "lts"};
-    static const uint8_t tags[] = {FMT_TAG_STRING, FMT_TAG_DECIMAL, FMT_TAG_DATE,       FMT_TAG_TIME,
-                                   FMT_TAG_DATETIME, FMT_TAG_UUID,  FMT_TAG_LOCAL_TIME, FMT_TAG_LOCAL_DATETIME};
+    static const uint8_t tags[] = {FMT_TAG_STRING,   FMT_TAG_DECIMAL, FMT_TAG_DATE,       FMT_TAG_TIME,
+                                   FMT_TAG_DATETIME, FMT_TAG_UUID,    FMT_TAG_LOCAL_TIME, FMT_TAG_LOCAL_DATETIME};
     const struct table table = {.n_cols = 8, .names = names, .tags = tags};
     static uint8_t body[64];
     val_ref uuid = {.tag = FMT_TAG_UUID};
@@ -523,8 +580,8 @@ static void parquet_footer(struct fixture *fix, int *failed)
     CN_CHECK(field_named(fields, n, "lts").converted == -1 && field_named(fields, n, "lts").unit == 2);
 }
 
-/* One column of decimals of three scales, a negative one included, is written at the largest, exactly; a datetime
- * before 1677 is written in microseconds, and a column with a part finer than a microsecond in nanoseconds. */
+/* One column of decimals of three scales, including a negative one, is written at the largest scale, exactly. A
+ * datetime before 1677 is written in microseconds, and a column with a part finer than a microsecond in nanoseconds. */
 static void parquet_notes(struct fixture *fix, int *failed)
 {
     static const char *const names[] = {"x"};
@@ -555,7 +612,14 @@ static void parquet_notes(struct fixture *fix, int *failed)
     CN_CHECK(field_named(fields, n, "old").unit == 2 && field_named(fields, n, "fine").unit == 3);
     CN_CHECK(write_rows(fix, IO_FMT_ARROW_FILE, &options, &two, times, 1, &sink) == CN_OK);
     CN_CHECK(read_back(fix, IO_FMT_ARROW_FILE, &options, &sink, times, 2, 1));
-    // Nanoseconds needed and outside their range: no Parquet unit holds both.
+    // The smallest instants of an int64 of nanoseconds and of microseconds.
+    const val_ref lowest[] = {fixed(FMT_TAG_LOCAL_DATETIME, -9223372037, 145224192, 0),
+                              fixed(FMT_TAG_LOCAL_DATETIME, -9223372036855, 224192000, 0)};
+    for (uint32_t i = 0; i < sizeof formats; i++) {
+        CN_CHECK(write_rows(fix, formats[i], &options, &two, lowest, 1, &sink) == CN_OK);
+        CN_CHECK(read_back(fix, formats[i], &options, &sink, lowest, 2, 1));
+    }
+    // Nanoseconds are needed, and one value is outside their range, so no Parquet unit holds both.
     const val_ref both[] = {fixed(FMT_TAG_LOCAL_DATETIME, -14831769600, 0, 0),
                             fixed(FMT_TAG_LOCAL_DATETIME, 0, 123, 0)};
     CN_CHECK(write_rows(fix, IO_FMT_PARQUET, &options, &one, both, 2, &sink) == CN_ERR_EXPORT_LOSSY);
@@ -563,7 +627,7 @@ static void parquet_notes(struct fixture *fix, int *failed)
              0);
 }
 
-/* Two row groups, many pages, nulls every third row. */
+/* Two row groups, many pages, and a null in every third row. */
 static void parquet_many(struct fixture *fix, int *failed)
 {
     static const char *const names[] = {"id", "name"};
@@ -583,7 +647,8 @@ static void parquet_many(struct fixture *fix, int *failed)
         const uint32_t n = MANY_ROWS - first < IO_PARQUET_GROUP_ROWS ? MANY_ROWS - first : IO_PARQUET_GROUP_ROWS;
         status = cell_put(fix, &writer, batch, group, -1, n, (val_ref){.tag = FMT_TAG_NULL});
         for (uint32_t row = 0; status == CN_OK && row < n; row++)
-            status = cell_put(fix, &writer, batch, group, 0, row, (val_ref){.tag = FMT_TAG_INTEGER, .u.i = first + row});
+            status =
+                cell_put(fix, &writer, batch, group, 0, row, (val_ref){.tag = FMT_TAG_INTEGER, .u.i = first + row});
         for (uint32_t row = 0; status == CN_OK && row < n; row++) {
             char text[16];
             if ((first + row) % 3 == 0) continue;
@@ -601,7 +666,7 @@ static void parquet_many(struct fixture *fix, int *failed)
     struct io_reader reader;
     uint64_t seen = 0;
     bool same = true;
-    status = io_reader_open(&reader, &fix->ctx, IO_FMT_PARQUET, &(struct io_options){0}, &src, nullptr);
+    status = io_reader_open(&reader, &fix->ctx, IO_FMT_PARQUET, &(struct io_options){0}, &src);
     while (status == CN_OK && (status = io_reader_next(&reader, fix->out.ptr)) == CN_OK) {
         const struct exec_batch *out = fix->out.ptr;
         for (uint32_t row = 0; row < out->rows; row++, seen++) {
@@ -635,11 +700,26 @@ static void ntriples(struct fixture *fix, int *failed)
     const val_ref null = {.tag = FMT_TAG_NULL};
     static uint8_t body[64];
     const val_ref cells[] = {
-        s, p, str("say \"hi\"\n"),                                            s,
-        s, p, {.tag = FMT_TAG_INTEGER, .u.i = -7},                            null,
-        s, p, p,                                                              p,
-        s, p, decimal(body, "180", 2, false),                                 null,
-        s, p, fixed(FMT_TAG_DATETIME, 0, 0, 0),                               null,
+        s,
+        p,
+        str("say \"hi\"\n"),
+        s,
+        s,
+        p,
+        {.tag = FMT_TAG_INTEGER, .u.i = -7},
+        null,
+        s,
+        p,
+        p,
+        p,
+        s,
+        p,
+        decimal(body, "180", 2, false),
+        null,
+        s,
+        p,
+        fixed(FMT_TAG_DATETIME, 0, 0, 0),
+        null,
     };
     struct io_options options = {0};
     struct mem_sink sink;
@@ -657,7 +737,7 @@ static void ntriples(struct fixture *fix, int *failed)
     struct io_source src = {.read = memory_read, .ctx = &memory};
     struct io_reader reader;
     uint32_t rows = 0;
-    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_NQUADS, &options, &src, nullptr);
+    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_NQUADS, &options, &src);
     while (status == CN_OK && (status = io_reader_next(&reader, fix->out.ptr)) == CN_OK) {
         rows += ((const struct exec_batch *)fix->out.ptr)->rows;
         exec_batch_unref(fix->ctx.lobs, fix->out.ptr);
@@ -665,8 +745,8 @@ static void ntriples(struct fixture *fix, int *failed)
     io_reader_close(&reader);
     if (status != CN_EOF) printf("  N-Quads read: %d %s rows %u\n", status, fix->test->base.error.message, rows);
     CN_CHECK(status == CN_EOF && rows == 5);
-    // Three columns for N-Triples; an IRI the import refuses, a predicate that is not an IRI and a fourth column are
-    // refused.
+    // Three columns for N-Triples. An IRI that the import refuses, a predicate that is not an IRI, and a fourth column
+    // are refused.
     CN_CHECK(write_rows(fix, IO_FMT_NTRIPLES, &options, &three, (const val_ref[]){s, p, s}, 1, &sink) == CN_OK);
     CN_CHECK(sink.len == 41 && memcmp(g_out, "<http://a/s> <http://a/p> <http://a/s> .\n", 41) == 0);
     CN_CHECK(write_rows(fix, IO_FMT_NTRIPLES, &options, &three, (const val_ref[]){s, p, odd}, 1, &sink) ==

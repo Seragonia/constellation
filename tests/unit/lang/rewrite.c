@@ -1,6 +1,6 @@
 /* u_lang_distinct_unions: lang_distinct_unions turns each Union with PLAN_NODE_DISTINCT into a Distinct over a copy of
- * the Union without the flag, in place, so the parents keep their reference; a UnionAll is untouched; nested distinct
- * unions both rewrite; a second pass changes nothing. */
+ * the Union without the flag, in place, so the parents keep their reference. A UnionAll is untouched, nested distinct
+ * unions are both rewritten, and a second pass changes nothing. */
 #include "exec.h"
 #include "lang_test.h"
 
@@ -56,7 +56,8 @@ static void rewrite_body(void *arg, uint32_t, int *failed)
     for (uint32_t i = 0; i < 3; i++) v[i] = node_of(PLAN_OP_VALUES, 0, 0, nullptr);
     CN_CHECK(v[0] != 0 && v[1] != 0 && v[2] != 0);
 
-    /* Union(DISTINCT) of two Values under a Result: the Union becomes the Distinct, its child the flagless copy. */
+    /* Union(DISTINCT) of two Values under a Result: the Union becomes the Distinct, and its child is the copy without
+     * the flag. */
     plan_ref kids[2] = {v[0], v[1]};
     plan_ref u = node_of(PLAN_OP_UNION, PLAN_NODE_DISTINCT | PLAN_NODE_ORDERED_BRANCHES, 2, kids);
     plan_ref root = node_of(PLAN_OP_RESULT, 0, 1, &u);
@@ -77,7 +78,7 @@ static void rewrite_body(void *arg, uint32_t, int *failed)
     CN_CHECK(same.op == PLAN_OP_UNION && same.flags == PLAN_NODE_ORDERED_BRANCHES && same.n == 2);
     CN_CHECK(same.kid[0] == v[0] && same.kid[1] == v[2]);
 
-    /* A distinct union under a distinct union: both rewrite, and the outer copy reaches the inner Distinct. */
+    /* A distinct union under a distinct union: both are rewritten, and the outer copy reaches the inner Distinct. */
     plan_ref inner_kids[2] = {v[0], v[1]};
     plan_ref inner = node_of(PLAN_OP_UNION, PLAN_NODE_DISTINCT, 2, inner_kids);
     plan_ref outer_kids[2] = {inner, v[2]};
@@ -109,8 +110,8 @@ CN_TEST(u_lang_distinct_unions)
     CN_CHECK(lang_test_stop(&test));
 }
 
-/* A ConstructGraph becomes a Distinct over a copy of itself with its child, flags and params; a Union without the
- * flag stays a Union. */
+/* A ConstructGraph becomes a Distinct over a copy of itself with its child, flags and params. A Union without the flag
+ * stays a Union. */
 static void construct_body(void *arg, uint32_t, int *failed)
 {
     fixture = arg;
@@ -130,7 +131,7 @@ static void construct_body(void *arg, uint32_t, int *failed)
     CN_CHECK(shape_of(c).op == PLAN_OP_DISTINCT && shape_of(c).kid[0] == top.kid[0]);
     CN_CHECK(shape_of(top.kid[0]).op == PLAN_OP_CONSTRUCT_GRAPH && shape_of(top.kid[0]).kid[0] == v);
 
-    /* Two nested ConstructGraph nodes: both rewrite, the pass ends, and a second pass changes nothing. */
+    /* Two nested ConstructGraph nodes: both are rewritten, the pass ends, and a second pass changes nothing. */
     plan_ref inner = node_of(PLAN_OP_CONSTRUCT_GRAPH, 0, 1, &v);
     plan_ref outer = node_of(PLAN_OP_CONSTRUCT_GRAPH, 0, 1, &inner);
     plan_ref nested = node_of(PLAN_OP_RESULT, 0, 1, &outer);

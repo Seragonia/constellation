@@ -1,5 +1,5 @@
-/* The model's keyed parts over a real delta and transaction manager, with a commit that stands in for ckpt's: RDF
- * quads and named graphs, Gremlin multi-properties past 2^32, foreign keys checked at the statement's end, long
+/* The keyed parts of the model over a real delta and transaction manager, with a commit that stands in for ckpt's: RDF
+ * quads and named graphs, Gremlin multi-properties past 2^32, foreign keys checked at the end of the statement, long
  * foreign-key tuples under one cut, and graph instances replaced under an old reader. */
 #include <string.h>
 
@@ -20,7 +20,7 @@ static cn_status test_commit(struct ckpt *ckpt, struct txn *txn, struct sch_wait
 /* A body runs in one turn, so it waits for the interning task, on another worker, by spinning. */
 static void spin(const struct sch_wait_desc *wait)
 {
-    while (atomic_load_explicit(wait->word, memory_order_acquire) == wait->value) SwitchToThread();
+    while (atomic_load_explicit(wait->word, memory_order_acquire) == wait->value) cn_test_yield();
 }
 
 static struct txn *begin_stmt(struct txn_test *test)
@@ -145,7 +145,8 @@ static bool keys_start(struct txn_test *test, struct store **store)
     return true;
 }
 
-/* The visible rows of [low, high), high empty for the end of the base tree; the last one's key in last. */
+/* The visible rows of [low, high), where an empty high means the end of the base tree. The key of the last one goes to
+ * last. */
 static uint32_t rows_in(struct txn *txn, uint16_t tag, uint64_t index, const struct store_key *low, cn_slice high,
                         struct store_key *last)
 {
@@ -162,7 +163,7 @@ static uint32_t rows_in(struct txn *txn, uint16_t tag, uint64_t index, const str
     }
 }
 
-/* The successor of every key that starts with key. */
+/* Successor of every key starting with key. */
 static struct store_key key_after(const struct store_key *key)
 {
     struct store_key high = *key;
@@ -208,10 +209,8 @@ static uint32_t order_count(struct txn *txn, uint16_t tag, uint64_t named)
                             &more) != CN_OK)
             return UINT32_MAX;
         if (!more) return n;
-        // The graph column is last in the three main orders and first in GSPO.
         uint64_t col = 0;
-        const uint32_t col_at = tag == FMT_KS_GSPO ? 10u : 34u;
-        for (uint32_t i = 0; i < 8; i++) col = col << 8 | last.b[col_at + i];
+        for (uint32_t i = 0; i < 8; i++) col = col << 8 | last.b[34 + i];
         if (named == UINT64_MAX || col == named) n++;
         from = last;
         from.b[from.len++] = 0;
@@ -225,7 +224,7 @@ static bool orders_agree(struct txn *txn, uint64_t named, uint32_t want)
            order_count(txn, FMT_KS_OSPG, named) == want;
 }
 
-/* The visible KS_GRAPHS row of a named graph: found, its flags and its generation. */
+/* The visible KS_GRAPHS row of a named graph: whether it is found, its flags and its generation. */
 static bool graphs_row_is(struct txn *txn, uint64_t named, bool want_found, uint8_t flags, uint64_t generation)
 {
     struct store_key key;
@@ -241,7 +240,7 @@ static bool graphs_row_is(struct txn *txn, uint64_t named, bool want_found, uint
     return !lob && fmt_graphs_row_decode(&cur, &row) && row.flags == flags && row.generation == generation;
 }
 
-/* Loading the same quads again changes nothing and counts nothing; one triple in two named graphs is two quads. */
+/* Loading the same quads again changes nothing and counts nothing. One triple in two named graphs is two quads. */
 static void quads_duplicate(struct txn_test *test, int *failed)
 {
     static const uint64_t load[4][4] = {{1, 7, 8, 0}, {2, 7, 8, 0}, {1, 7, 9, 5}, {3, 7, 8, 6}};
@@ -271,8 +270,8 @@ static void quads_duplicate(struct txn_test *test, int *failed)
     CN_CHECK(end_commit(test, txn));
 }
 
-/* CREATE, CLEAR and DROP with and without SILENT: an explicit graph survives CLEAR empty, an implicit one ends with
- * its last quad or a CLEAR, a drop keeps its row as DROPPED with its generation, and a re-create moves past it. */
+/* CREATE, CLEAR and DROP with and without SILENT: an explicit graph survives CLEAR empty, an implicit one ends with its
+ * last quad or a CLEAR, a drop keeps its row as DROPPED with its generation, and a re-create moves past it. */
 static void quads_named_graphs(struct txn_test *test, int *failed)
 {
     struct txn *txn = begin_stmt(test);
@@ -318,7 +317,7 @@ static void quads_named_graphs(struct txn_test *test, int *failed)
     CN_CHECK(graph_op(txn, 30, STORE_GRAPH_CREATE, false) == CN_OK && graphs_row_is(txn, 30, true, 1, 2));
     CN_CHECK(quad_put(txn, 1, 2, 3, 31, &fresh) == CN_OK && graph_op(txn, 31, STORE_GRAPH_CLEAR, false) == CN_OK);
     CN_CHECK(graph_op(txn, 31, STORE_GRAPH_DROP, false) == CN_ERR_ENTITY_NOT_FOUND);
-    // The default graph always exists: it can be cleared, never created or dropped.
+    // The default graph always exists: it can be cleared, but never created or dropped.
     CN_CHECK(quad_put(txn, 9, 9, 9, 0, &fresh) == CN_OK && graph_op(txn, 0, STORE_GRAPH_CLEAR, false) == CN_OK);
     CN_CHECK(orders_agree(txn, 0, 0) && stat(txn, G, STAT_QUADS, 0, 5) == 2);
     CN_CHECK(graph_op(txn, 0, STORE_GRAPH_CREATE, true) == CN_ERR_ARGUMENT);
@@ -327,9 +326,9 @@ static void quads_named_graphs(struct txn_test *test, int *failed)
     CN_CHECK(end_commit(test, txn));
 }
 
-/* A DROP and an insert into the same named graph conflict in both orders, and so do an earlier insert and a
- * CLEAR, whether the insert is active or committed after the snapshot; an insert into another graph does not
- * conflict with an active DROP. */
+/* A DROP and an insert into the same named graph conflict in both orders, and so do an earlier insert and a CLEAR,
+ * whether the insert is active or committed after the snapshot. An insert into another graph does not conflict with an
+ * active DROP. */
 static void quads_drop_race(struct txn_test *test, int *failed)
 {
     struct txn *txn = begin_stmt(test);
@@ -391,7 +390,7 @@ static cn_status enc_write(struct val_sink *sink, const uint8_t *bytes, uint32_t
     return CN_OK;
 }
 
-/* A term's id gives back its exact encoding. */
+/* The id of a term gives back its exact encoding. */
 static bool term_back(struct txn *txn, uint64_t id, const val_ref *term)
 {
     struct enc_sink want = {{enc_write}, {0}, 0}, got = {{enc_write}, {0}, 0};
@@ -399,8 +398,9 @@ static bool term_back(struct txn *txn, uint64_t id, const val_ref *term)
            got.len == want.len && memcmp(got.buf, want.buf, got.len) == 0;
 }
 
-/* "01"^^xsd:integer, "1"^^xsd:integer and the native 1 are three terms: the first two from the dictionary, the last
- * inline, and each in its own quad. A datetime past the inline form is a dictionary term beside its inline twin. */
+/* "01"^^xsd:integer, "1"^^xsd:integer and the native 1 are three terms: the first two come from the dictionary, the
+ * last is inline, and each is in its own quad. A datetime past the inline form is a dictionary term beside its inline
+ * twin. */
 static void quads_terms(struct txn_test *test, int *failed)
 {
     struct txn *txn = begin_stmt(test);
@@ -526,8 +526,8 @@ static bool pmeta_is(struct txn *txn, const struct store_owner *owner, uint64_t 
            memcmp(got.u.s.ptr, text, got.u.s.len) == 0;
 }
 
-/* The owner's entries of prop (0: of every prop) in key order, as (ordinal, meta) pairs; their number, or UINT32_MAX
- * on an error. */
+/* The owner's entries of prop (0: of every prop) in key order, as (ordinal, meta) pairs. Returns their number, or
+ * UINT32_MAX on an error. */
 static uint32_t pmeta_list(struct txn *txn, const struct store_owner *owner, uint64_t prop, uint64_t pairs[][2],
                            uint32_t max)
 {
@@ -555,8 +555,8 @@ static uint32_t pmeta_list(struct txn *txn, const struct store_owner *owner, uin
 
 enum : uint64_t { META = 501, MULTI = 502 };
 
-/* Ordinals around 2^32 stay apart: a sparse insertion, lookup and deletion at 2^32 - 1, 2^32 and 2^32 + 1 never
- * touches a neighbour, and the entries list in ordinal order. */
+/* Ordinals around 2^32 stay apart: a sparse insertion, lookup and deletion at 2^32 - 1, 2^32 and 2^32 + 1 never touches
+ * a neighbour, and the entries list in ordinal order. */
 static void pmeta_ordinals(struct txn_test *test, const struct store_owner *owner, int *failed)
 {
     static const uint64_t wide[3] = {(1ULL << 32) - 1, 1ULL << 32, (1ULL << 32) + 1};
@@ -589,8 +589,8 @@ static cn_status owner_delete(struct txn *txn, const struct store_owner *owner)
     return store_rel_delete(txn, &wst, &wait, G, owner->node, owner->type, owner->dst, owner->rel_id);
 }
 
-/* A meta write and its owner's delete conflict in both orders, the other side active or committed after the
- * snapshot; once the owner is gone no entry of it is left and a write to it finds no owner. */
+/* A meta write and the delete of its owner conflict in both orders, with the other side active or committed after the
+ * snapshot. Once the owner is gone, no entry of it is left and a write to it finds no owner. */
 static void pmeta_owner_race(struct txn_test *test, const struct store_owner *owner, int *failed)
 {
     struct txn *meta = begin_stmt(test), *drop = begin_stmt(test);
@@ -622,7 +622,7 @@ static void pmeta_owner_race(struct txn_test *test, const struct store_owner *ow
 }
 
 /* A second value with no meta-property, a meta-property on ordinal 0 and one on ordinal 2, beside the ordinary first
- * value; a relationship keeps its own; deletes of the owners tombstone them all. */
+ * value. A relationship keeps its own. Deletes of the owners tombstone them all. */
 static void gremlin_body(void *arg, uint32_t, int *failed)
 {
     struct txn_test *test = arg;
@@ -715,7 +715,7 @@ static bool put_constraint(struct txn *txn, uint64_t id, uint64_t label, uint64_
     return ok && store_put(txn, &wst, &wait, (cn_slice){key, sizeof key}, &val) == CN_OK;
 }
 
-/* The visible entries of tag's index for the tuple values[0..n); *owner is the last one's. */
+/* The visible entries of tag's index for the tuple values[0..n). *owner is the owner of the last one. */
 static uint32_t entries_of(struct txn *txn, uint16_t tag, uint64_t index, const val_ref *values, uint32_t n,
                            uint64_t *owner)
 {
@@ -723,7 +723,7 @@ static uint32_t entries_of(struct txn *txn, uint16_t tag, uint64_t index, const 
     uint8_t high[FMT_KEY_MAX];
     uint32_t low_len = 0, high_len = 0;
     if (store_index_range(txn, G, index, values, n, low.b, &low_len, high, &high_len) != CN_OK) return UINT32_MAX;
-    // KS_KEY and KS_FKEY share the tuple's component, so the probe's range serves both.
+    // KS_KEY and KS_FKEY share the component of the tuple, so the range of the probe serves both.
     low.len = (uint16_t)low_len;
     low.b[0] = high[0] = (uint8_t)(tag >> 8);
     low.b[1] = high[1] = (uint8_t)tag;
@@ -747,8 +747,8 @@ struct fk_world {
     uint64_t ann, bob, cy, o1, o2, bare;
 };
 
-/* KS_FKEY holds one entry per child row with its referenced value present: none for a null or an unlabeled node, and
- * it follows the child's changes, label removal and delete. */
+/* KS_FKEY holds one entry per child row whose referenced value is present, and none for a null or an unlabeled node.
+ * The entry follows the changes, the label removal and the delete of the child. */
 static void fk_entries(struct txn_test *test, struct fk_world *world, int *failed)
 {
     const val_ref key_p = text_of("p"), key_q = text_of("q"), key_r = text_of("r");
@@ -778,7 +778,7 @@ static void fk_entries(struct txn_test *test, struct fk_world *world, int *faile
              child == world->o1);
     CN_CHECK(store_stmt_check(txn) == CN_OK && end_commit(test, txn));
 
-    // A null, a lost label and a delete each take the entry away; no check is left for them.
+    // A null, a lost label and a delete each take the entry away, and no check is left for them.
     for (uint32_t round = 0; round < 3; round++) {
         txn = begin_stmt(test);
         CN_CHECK(txn != nullptr);
@@ -791,13 +791,13 @@ static void fk_entries(struct txn_test *test, struct fk_world *world, int *faile
     }
 }
 
-/* At the statement's end a visible child needs a visible parent (NO ACTION): an orphan child, and a parent deleted or
- * re-keyed under a child, are refused by name; any order inside the statement that ends consistent is accepted. */
+/* At the end of the statement a visible child needs a visible parent (NO ACTION): an orphan child, and a parent deleted
+ * or re-keyed under a child, are refused by name. Any order inside the statement that ends consistent is accepted. */
 static void fk_statement_end(struct txn_test *test, const struct fk_world *world, int *failed)
 {
     const val_ref key_p = text_of("p"), key_q = text_of("q"), none = text_of("none");
     uint64_t late = 0;
-    // The write itself passes; only the end refuses.
+    // The write itself passes, and only the end refuses.
     struct txn *txn = begin_stmt(test);
     CN_CHECK(txn != nullptr && set_prop(txn, world->o2, world->ref, &none) == CN_OK);
     CN_CHECK(refused(txn, store_stmt_check(txn), CN_ERR_CONSTRAINT) && names_constraint(test, "order_member"));
@@ -810,7 +810,7 @@ static void fk_statement_end(struct txn_test *test, const struct fk_world *world
     txn = begin_stmt(test);
     CN_CHECK(txn != nullptr && set_labels(txn, world->ann, 0) == CN_OK);
     CN_CHECK(refused(txn, store_stmt_check(txn), CN_ERR_CONSTRAINT));
-    // One of two parent changes leaves an orphan: the end still finds it.
+    // One of two parent changes leaves an orphan, and the end still finds it.
     txn = begin_stmt(test);
     CN_CHECK(txn != nullptr && delete_node(txn, world->ann) == CN_OK && delete_node(txn, world->o2) == CN_OK);
     CN_CHECK(delete_node(txn, world->bob) == CN_OK);
@@ -845,8 +845,8 @@ static void fk_statement_end(struct txn_test *test, const struct fk_world *world
     txn_rollback(txn);
 }
 
-/* A new child and its parent's delete or re-key conflict across writers, while the other is active and when it
- * committed after the snapshot; a parent change that keeps the value does not. */
+/* A new child conflicts with the delete or re-key of its parent across writers, both while the other is active and when
+ * it committed after the snapshot. A parent change that keeps the value does not conflict. */
 static void fk_conflicts(struct txn_test *test, struct fk_world *world, int *failed)
 {
     const val_ref key_p = text_of("p"), key_r = text_of("r"), gone = text_of("gone");
@@ -856,19 +856,19 @@ static void fk_conflicts(struct txn_test *test, struct fk_world *world, int *fai
         CN_CHECK(parent != nullptr && child != nullptr);
         const bool committed = round >= 2;
         if (round % 2 == 0) {
-            // The parent goes first; the child write meets its tombstone.
+            // The parent goes first, and the child write meets its tombstone.
             CN_CHECK(delete_node(parent, world->cy) == CN_OK);
             if (committed) CN_CHECK(store_stmt_check(parent) == CN_OK && end_commit(test, parent));
             CN_CHECK(refused(child, set_prop(child, world->o2, world->ref, &key_r), CN_ERR_CONFLICT));
         } else {
-            // The child comes first; the parent's re-key meets its entry.
+            // child first, parent re-key meets entry.
             CN_CHECK(set_prop(child, world->o2, world->ref, &key_r) == CN_OK);
             if (committed) CN_CHECK(store_stmt_check(child) == CN_OK && end_commit(test, child));
             CN_CHECK(refused(parent, set_prop(parent, world->cy, world->uid, &gone), CN_ERR_CONFLICT));
         }
         if (!committed) txn_rollback(round % 2 == 0 ? parent : child);
         if (round == 2) {
-            // cy is gone now; a new holder of r takes its place for the last round.
+            // cy is gone now, and a new holder of r takes its place for the last round.
             struct txn *txn = begin_stmt(test);
             uint64_t again = 0;
             CN_CHECK(txn != nullptr && node_in(txn, G, world->members, &again) == CN_OK);
@@ -921,7 +921,7 @@ CN_TEST(u_model_foreign_key)
 
 enum : uint32_t { MIB = 1u << 20, CHUNK = 1u << 16 };
 enum : uint64_t { TUPLE_KEY = 7201, TUPLE_FK = 7203 };
-/* tag, graph and index, the cut tuple, then the owner. */
+/* tag, graph and index, cut tuple, owner. */
 enum : uint32_t { ENTRY_BYTES = 18 + FMT_KEY_CUT_PREFIX + 2 + FMT_KEY_HASH_BYTES + 8 };
 static_assert(ENTRY_BYTES <= FMT_KEY_MAX);
 
@@ -940,7 +940,7 @@ static val_ref mib_string(struct txn_test *test, struct val_builder *builder, ui
     return out;
 }
 
-/* Every visible entry of tag's index, up to max, into keys. */
+/* Puts every visible entry of tag's index, up to max, into keys. */
 static uint32_t all_entries(struct txn *txn, uint16_t tag, uint64_t index, struct store_key *keys, uint32_t max)
 {
     static struct store_key low, from;
@@ -966,14 +966,14 @@ static uint64_t key_owner(const struct store_key *key)
     return owner;
 }
 
-/* The tuple's component of an entry: past tag, graph and index, before the owner. */
+/* The component of the tuple in an entry: past tag, graph and index, before the owner. */
 static bool same_component(const struct store_key *lhs, const struct store_key *rhs)
 {
     return lhs->len == rhs->len && memcmp(lhs->b + 18, rhs->b + 18, lhs->len - 18u - 8u) == 0;
 }
 
-/* Two parents keyed by two 1 MiB strings whose tuples share far more than 400 bytes, under a constant hash: each
- * child entry is cut to the same 418 bytes as the parents' entries, and the end check finds the right parent by the
+/* Two parents keyed by two 1 MiB strings whose tuples share far more than 400 bytes, under a constant hash: each child
+ * entry is cut to the same 418 bytes as the entries of the parents, and the end check finds the right parent by the
  * full tuple. */
 static void long_tuple_body(void *arg, uint32_t, int *failed)
 {
@@ -1071,7 +1071,7 @@ static cn_status see_prop(void *ctx, uint64_t, cn_slice value, bool)
     return CN_OK;
 }
 
-/* The node of graph holds one property, text; or is not visible when text is null. */
+/* The node of graph holds one property, text, or is not visible when text is null. */
 static bool node_holds(struct txn *txn, uint64_t graph, uint64_t node, const char *text)
 {
     const struct store_owner owner = {.kind = FMT_TAG_NODE, .graph = graph, .node = node};
@@ -1108,7 +1108,7 @@ static uint64_t resolved(struct txn *txn, const struct base_src *name)
     return status == CN_OK ? graph : status == CN_ERR_ENTITY_NOT_FOUND ? 0 : UINT64_MAX;
 }
 
-/* An instance's own KS_GRAPHS(instance, 0) row, flags 0xFF when there is none. */
+/* The instance's own KS_GRAPHS(instance, 0) row, with flags 0xFF when there is none. */
 static struct fmt_graphs_row instance_row(struct txn *txn, uint64_t instance)
 {
     struct fmt_graphs_row row = {.flags = 0xFF};
@@ -1126,10 +1126,10 @@ static struct fmt_graphs_row instance_row(struct txn *txn, uint64_t instance)
 }
 
 /* A transaction that began before a DROP and a re-create keeps resolving the old instance and reading its data whole,
- * whether it first resolves before or after them; a read-only resolve that began after the DROP's commit finds no
- * graph and one after the re-create the new instance, even with the old instance cached; the old instance's row
- * turns DROPPED only at a snapshot after the commit; a write from a snapshot before the drop conflicts on the catalog
- * entry. */
+ * whether it first resolves before or after them. A read-only resolve that began after the commit of the DROP finds no
+ * graph, and one after the re-create finds the new instance, even with the old instance cached. The row of the old
+ * instance turns DROPPED only at a snapshot after the commit. A write from a snapshot before the drop conflicts on the
+ * catalog entry. */
 static void instance_body(void *arg, uint32_t, int *failed)
 {
     struct txn_test *test = arg;
@@ -1149,6 +1149,13 @@ static void instance_body(void *arg, uint32_t, int *failed)
     CN_CHECK(resolved(old, &gsrc) == G && node_holds(old, G, old_node, "old"));
     const struct fmt_graphs_row before = instance_row(old, G);
     CN_CHECK(before.flags != 0xFF && (before.flags & FMT_GRAPHS_DROPPED) == 0);
+    // A write into the old instance that has not ended would vanish with it.
+    struct txn *busy = begin_stmt(test);
+    uint64_t kept = 0;
+    CN_CHECK(busy != nullptr && node_in(busy, G, 0, &kept) == CN_OK);
+    txn = begin_stmt(test);
+    CN_CHECK(txn != nullptr && refused(txn, replace(txn, &gsrc, 0), CN_ERR_CONFLICT));
+    txn_rollback(busy);
     txn = begin_stmt(test);
     CN_CHECK(txn != nullptr && replace(txn, &gsrc, 0) == CN_OK);
     struct txn *during = begin_read(test);

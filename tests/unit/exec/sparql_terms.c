@@ -1,6 +1,6 @@
 /* SPARQL's functions that need a dictionary id: STRDT and STRLANG literals, xsd:float literals, derived integer
- * literals, integers past int64, TIMEZONE's duration literal. Each case is a plan of Values, Project and Result over
- * the test store, and its value renders as text: 'text', <iri>, "lexical"@tag, "lexical"^^<datatype>, a number, or
+ * literals, integers past int64, and TIMEZONE's duration literal. Each case is a plan of Values, Project and Result
+ * over the test store, and its value renders as text: 'text', <iri>, "lexical"@tag, "lexical"^^<datatype>, a number, or
  * error for unbound. */
 #include "cn_test.h"
 #include "exec_test.h"
@@ -28,7 +28,7 @@ static cn_status text_write(struct val_sink *sink, const uint8_t *bytes, uint32_
     return CN_OK;
 }
 
-/* The datatype IRI of an RDF literal's datatype id, rendered as <iri>. */
+/* The datatype IRI of the datatype id of an RDF literal, rendered as <iri>. */
 static cn_status datatype_text(uint64_t id, struct text_sink *out)
 {
     struct exec_test_sink iri = {{exec_test_sink_write}, {0}, 0};
@@ -134,8 +134,8 @@ static plan_ref call2(const char *name, plan_ref a, plan_ref b)
     return call(name, 2, (plan_ref[]){a, b});
 }
 
-/* Runs the exprs as the cells of one row of a Values, Project and Result plan; the values are rendered into out, cells
- * by ','. */
+/* Runs the exprs as the cells of one row of a Values, Project and Result plan. The values are rendered into out, with
+ * ',' between cells. */
 static cn_status eval_cells(const plan_ref *exprs, uint32_t n, char *out, size_t cap)
 {
     const uint32_t tags = PLAN_TYPE_ANY_TAGS;
@@ -173,7 +173,7 @@ static cn_status eval_cells(const plan_ref *exprs, uint32_t n, char *out, size_t
     return status == CN_OK ? CN_OK : status == CN_EOF ? CN_OK : status;
 }
 
-/* Runs expr as the one cell of a Values, Project and Result plan; its value is rendered into out. */
+/* Runs expr as the one cell of a Values, Project and Result plan. Its value is rendered into out. */
 static cn_status eval(plan_ref expr, char *out, size_t cap)
 {
     return eval_cells(&expr, 1, out, cap);
@@ -188,7 +188,7 @@ static bool gives(plan_ref expr, const char *want)
     return false;
 }
 
-/* Two expressions evaluated in order in one statement: their values, cells by ','. */
+/* Two expressions evaluated in order in one statement: their values, with ',' between cells. */
 static bool gives2(plan_ref first, plan_ref second, const char *want)
 {
     static char text[RESULT_CAP];
@@ -235,7 +235,6 @@ static void register_host(const char *name, exec_func_fn *fn, uint16_t lo, uint1
 {
     struct exec_funcs *funcs = (struct exec_funcs *)(uintptr_t)fixture.ctx.funcs;
     const struct func_entry row = {.name = name,
-                                   // NOLINTNEXTLINE(performance-no-int-to-ptr): the test registers into its own table
                                    .impl = (const void *)(uintptr_t)fn,
                                    .name_len = (uint32_t)strlen(name),
                                    .langs = 1u << 5,
@@ -305,7 +304,7 @@ static void literals_body(void *, uint32_t, int *failed)
                    "\"2011-01-10-05:00\"^^<" XSD "date>"));
     CN_CHECK(
         gives(call1(XSD "date", call1(XSD "dateTime", str("2011-01-10T14:45:13Z"))), "\"2011-01-10Z\"^^<" XSD "date>"));
-    /* a 3,000-byte lexical form is a temp large value: the literal's length counts it */
+    /* a 3,000-byte lexical form is a temp large value, and the literal's length counts it */
     plan_ref big = call("BIGSTR", 0, nullptr);
     CN_CHECK(gives(call1("STRLEN", call1("STR", call2("STRDT", big, iri(dt)))), "3000"));
     /* the datatype's id is interned on the wait too: the same row comes out after the wait */
@@ -361,7 +360,7 @@ CN_TEST(u_exec_sparql_float)
     CN_CHECK(ok);
 }
 
-/* A 3,000-digit positive integer, built by the host function BIGDIGITS. */
+/* A 3,000-digit positive integer, constructed by the host function BIGDIGITS. */
 static cn_status big_digits(struct exec_ctx *ctx, const val_ref *, uint32_t, val_ref *out)
 {
     struct fn_out result;
@@ -435,7 +434,8 @@ static void bnode_body(void *, uint32_t, int *failed)
     CN_CHECK(store_dbl.seq_calls == 3 && store_dbl.seq_last == FMT_SEQ_TERM && store_dbl.seq_graph == 0);
     store_dbl.read_only = true;
     uint32_t calls = store_dbl.seq_calls;
-    CN_CHECK(gives2(call("BNODE", 0, nullptr), call("BNODE", 0, nullptr), "_:b9223372036854775808,_:b9223372036854775809"));
+    CN_CHECK(
+        gives2(call("BNODE", 0, nullptr), call("BNODE", 0, nullptr), "_:b9223372036854775808,_:b9223372036854775809"));
     CN_CHECK(store_dbl.seq_calls == calls);
     store_dbl.read_only = false;
     CN_CHECK(gives2(call("BNODE", 0, nullptr), call("BNODE", 0, nullptr), "_:b4,_:b5"));

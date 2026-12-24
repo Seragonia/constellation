@@ -1,9 +1,9 @@
-/* The openCypher front-end entry: language flags, tables and the compile step. */
+/* The entry of the openCypher front end: language flags, tables and the compile step. */
 #include "cy_bind.h"
 
 #include <stdio.h>
 
-/* A character the scanner refused: outside ASCII, the TCK calls it an invalid Unicode character. */
+/* A character that the scanner refused. Outside ASCII, the TCK calls it an invalid Unicode character. */
 static void unicode_code(struct lang_compile *compile, struct base_error *err)
 {
     uint8_t byte = 0;
@@ -14,7 +14,7 @@ static void unicode_code(struct lang_compile *compile, struct base_error *err)
         (void)snprintf(err->language_code, sizeof err->language_code, "SyntaxError.InvalidUnicodeCharacter");
 }
 
-/* The compile's state: the parse, then the bind; parse comes first, where the parser takes its state. */
+/* The state of the compile: the parse, then the bind. parse comes first, where the parser takes its state. */
 struct cy_compile {
     struct cy_state parse;
     struct cy_bind bind;
@@ -22,7 +22,7 @@ struct cy_compile {
 };
 static_assert(sizeof(struct cy_compile) <= LANG_FRONTEND_STATE_MAX);
 
-cn_status cy_step(struct lang_compile *compile, bool *done)
+static cn_status cy_step(struct lang_compile *compile, bool *done)
 {
     struct cy_compile *state = lang_compile_state(compile);
     struct base_error *err = compile->ctx->run.error;
@@ -57,19 +57,9 @@ const struct lang_frontend lang_opencypher_frontend = {
     .ops = CY_OPTABLE,
     .sem = {.cmp_mode = VAL_CMP_CYPHER,
             .result_kind = PLAN_RESULT_BAG,
-            .path_mode = PLAN_PATH_TRAIL,
             .missing = PLAN_MISSING_NULL,
-            .bad_type_rule = PLAN_BAD_TYPE_RUNTIME,
-            .null_order = PLAN_NULLS_LARGEST,
             .int_overflow = PLAN_OVERFLOW_ERROR,
-            .div_zero = PLAN_DIV_ERROR_IEEE,
-            .clock = PLAN_CLOCK_STATEMENT,
-            .write_visibility = PLAN_VIS_CLAUSE,
-            .error_scope = PLAN_ERRORS_STATEMENT,
-            .union_columns = PLAN_UNION_BY_NAME,
-            .merge_rule = 1,
-            .empty_agg = CN_LANG_OPENCYPHER,
-            .path_selector = PLAN_SELECT_ALL},
+            .div_zero = PLAN_DIV_ERROR_IEEE},
     .step = cy_step,
     .close = cy_close,
     .quote_name = cy_quote_name,

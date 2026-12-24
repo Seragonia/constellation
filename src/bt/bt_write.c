@@ -19,14 +19,14 @@ void tree_root(const bt_tree *tree, fmt_pref *root, uint32_t *height)
     sch_latch_release_shared(latch, OS_RANK_TREE_LATCH);
 }
 
-uint32_t write_pages(uint32_t height, const struct sm *map)
+static uint32_t write_pages(uint32_t height, const struct sm *map)
 {
     return 2 * (height + 1) + 2 + 2u * (map->height == 0 ? 1u : map->height);
 }
 
 uint32_t bt_op_pages(const bt_tree *tree, const struct sm *map)
 {
-    // A split may add a level, and the height read here may be one below the one the write meets.
+    // A split may add a level, so the height read here may be one below the height the write meets.
     return write_pages(tree->ref.height + 1u, map);
 }
 
@@ -48,7 +48,7 @@ struct fmt_tree_ref bt_tree_ref(const bt_tree *tree)
     return ref;
 }
 
-/* After the first change of an edit a failure halts writes, so no checkpoint captures the half-done edit. */
+/* After the first change of an edit, a failure halts writes, so no checkpoint captures the half-done edit. */
 static cn_status fail_after(struct bt_fix *fix, cn_status status)
 {
     if (fix->edit != nullptr && fix->edit->changed) buf_file_halt(fix->pool, fix->sm->slot, status);
@@ -57,7 +57,7 @@ static cn_status fail_after(struct bt_fix *fix, cn_status status)
 
 static cn_status corrupt(struct bt_fix *fix, fmt_pref pref)
 {
-    // A reference saved before a release may name a reused page: that is a re-seek, not damage.
+    // A reference saved before a release may name a reused page. That calls for a re-seek and is not damage.
     if (sm_release_gen(fix->sm) != fix->release_gen) return BT_RESTART;
     sm_corruption_seen(fix->sm, pref.page_id);
     return fail_after(fix, CN_ERR_CORRUPT_PAGE);
@@ -92,7 +92,7 @@ cn_status fix_missing(struct bt_fix *fix, fmt_pref pref, uint32_t level)
     }
     if (status == CN_ERR_CORRUPT_PAGE) return sm_release_gen(fix->sm) != gen ? BT_RESTART : corrupt(fix, pref);
     if (status == CN_ERR_NO_FRAME) return status; // The descent retries once the caller drops its latches.
-    // A transient error must not stop every writer: one more try once the edit changed a page.
+    // A transient error must not stop every writer, so there is one more try once the edit has changed a page.
     if (status == CN_ERR_IO && fix->edit != nullptr && fix->edit->changed && fix->io_retries++ == 0) return BT_RESTART;
     return fail_after(fix, status);
 }
@@ -109,7 +109,6 @@ struct wop {
     bool del;
     uint8_t kind;
     uint32_t stop;
-    uint32_t need; /* bytes the splice adds at its level */
     cn_slice to;
     const struct fmt_inner_cell *cells;
     uint32_t n_cells;
@@ -137,7 +136,8 @@ static void held_drop(struct wop *wop, struct held *held)
     *held = (struct held){0};
 }
 
-/* A new page from the reservation; under latches buf_new or buf_cow may refuse a frame, and the page goes back. */
+/* A new page from the reservation. Under latches, buf_new or buf_cow may refuse a frame, and the page then goes
+ * back. */
 static cn_status page_new(struct wop *wop, buf_frame *source, uint8_t type, uint64_t near, buf_frame **out)
 {
     struct sm *map = wop->fx.sm;
@@ -167,7 +167,7 @@ static cn_status make_current(struct wop *wop, buf_frame **frame, buf_frame *par
     return CN_OK;
 }
 
-/* Under root_latch held exclusive: a new root above node, whose one entry is node. */
+/* Under root_latch held exclusive: makes a new root above node, whose one entry is node. */
 static cn_status grow_root(struct wop *wop, struct held *held)
 {
     buf_frame *root = nullptr;
@@ -315,7 +315,8 @@ static cn_status split_leaf(struct wop *wop, struct held *held, uint32_t entry, 
     return CN_OK;
 }
 
-/* The lower bound is the only slot we may reuse: moving its suffix earlier cannot cross a separator or a live key. */
+/* The lower bound is the only slot that may be reused: moving its suffix earlier cannot cross a separator or a live
+ * key. */
 static uint32_t reuse_aborted(struct wop *wop, uint8_t *leaf, uint32_t pos)
 {
     uint32_t i = 0;
@@ -325,7 +326,8 @@ static uint32_t reuse_aborted(struct wop *wop, uint8_t *leaf, uint32_t pos)
         cn_slice key = wop->items[i].key, value = wop->items[i].value;
         if (key_cmp(old.key, key) < 0) continue;
         if (old.value_is_lob || old.value.len != value.len || old.key.len != key.len ||
-            key.len < FMT_VERSION_SUFFIX_BYTES) break;
+            key.len < FMT_VERSION_SUFFIX_BYTES)
+            break;
         uint64_t prefix = key.len - FMT_VERSION_SUFFIX_BYTES;
         base_cursor suffix = {old.key.ptr + prefix, old.key.ptr + key.len};
         uint64_t writer;
@@ -337,7 +339,28 @@ static uint32_t reuse_aborted(struct wop *wop, uint8_t *leaf, uint32_t pos)
     return i;
 }
 
-/* The change itself, on the latched current leaf: nothing after it can miss or fail. */
+static bool lob_of(cn_slice value, struct fmt_lob *out)
+{
+    base_cursor cur = {value.ptr + value.len - LOB_BYTES, value.ptr + value.len};
+    return fmt_lob_decode(&cur, out);
+}
+
+/* The delta's page count includes its large values, which its drain gives back. */
+static void lob_added(struct wop *wop, const struct new_cell *cell)
+{
+    struct fmt_lob lob;
+    if (cell->lob && wop->tree->tree_id == BT_TREE_ID_DELTA && lob_of(cell->val, &lob))
+        atomic_fetch_add_explicit(&wop->tree->n_pages, lob_all_pages(&lob), memory_order_relaxed);
+}
+
+static void lob_removed(struct wop *wop, const struct fmt_lob *lob)
+{
+    sm_free_lob(wop->fx.edit, lob);
+    if (wop->tree->tree_id == BT_TREE_ID_DELTA)
+        atomic_fetch_sub_explicit(&wop->tree->n_pages, lob_all_pages(lob), memory_order_relaxed);
+}
+
+/* The change itself, on the latched current leaf. Nothing after it can miss or fail. */
 static cn_status leaf_apply(struct wop *wop, struct held *held, uint32_t entry, bool pess)
 {
     uint8_t *leaf = buf_data(held->node);
@@ -357,8 +380,7 @@ static cn_status leaf_apply(struct wop *wop, struct held *held, uint32_t entry, 
     bool free_old = false;
     if (equal && old.value_is_lob) {
         if (wop->done) return BT_PESSIMISTIC;
-        base_cursor cur = {old.value.ptr + old.value.len - LOB_BYTES, old.value.ptr + old.value.len};
-        free_old = fmt_lob_decode(&cur, &old_lob);
+        free_old = lob_of(old.value, &old_lob);
         if (!free_old) {
             held_drop(wop, held);
             return corrupt(&wop->fx, here);
@@ -371,14 +393,15 @@ static cn_status leaf_apply(struct wop *wop, struct held *held, uint32_t entry, 
             while (!free_old && removed < wop->count && pos + removed < pg_n(leaf)) {
                 struct fmt_leaf_cell next;
                 if (!leaf_cell(leaf, pos + removed, &next) || next.value_is_lob ||
-                    key_cmp(next.key, wop->items[removed].key)) break;
+                    key_cmp(next.key, wop->items[removed].key))
+                    break;
                 removed++;
             }
             wop->done = removed;
         }
         for (uint32_t i = removed; i; i--) slot_remove(leaf, pos + i - 1, false);
         buf_mark_dirty(wop->fx.pool, held->node);
-        if (free_old) sm_free_lob(wop->fx.edit, &old_lob);
+        if (free_old) lob_removed(wop, &old_lob);
         atomic_fetch_sub_explicit(&wop->tree->n_entries, removed, memory_order_relaxed);
         return CN_OK;
     }
@@ -415,7 +438,8 @@ static cn_status leaf_apply(struct wop *wop, struct held *held, uint32_t entry, 
         CN_TRY(split_leaf(wop, held, entry, pos, equal, &cell));
     }
     buf_mark_dirty(wop->fx.pool, held->node);
-    if (free_old) sm_free_lob(wop->fx.edit, &old_lob);
+    if (free_old) lob_removed(wop, &old_lob);
+    lob_added(wop, &cell);
     if (!equal) atomic_fetch_add_explicit(&wop->tree->n_entries, 1, memory_order_relaxed);
     return CN_OK;
 }
@@ -427,6 +451,7 @@ static cn_status first_leaf(struct wop *wop, struct held *held)
     leaf_init(buf_data(leaf));
     struct new_cell cell = {.val = wop->val, .lob = wop->flags == BT_PUT_LOB};
     leaf_insert(buf_data(leaf), 0, wop->key, cell.val, cell.lob);
+    lob_added(wop, &cell);
     wop->tree->ref =
         (struct fmt_tree_ref){.root = pg_pref(buf_data(leaf)), .height = 1, .leaf_kind = FMT_PAGE_LEAF_SLOTTED};
     atomic_fetch_add_explicit(&wop->tree->n_pages, 1, memory_order_relaxed);
@@ -437,6 +462,8 @@ static cn_status first_leaf(struct wop *wop, struct held *held)
 
 static uint32_t room_wanted(const struct wop *wop, uint32_t level)
 {
+    // A left trim adds nothing, and a split on its way would move children of its plan out of the page it trims.
+    if (wop->kind == WOP_TRIM_LEFT) return 0;
     // A splice splits its own page only once it knows where the replaced range lies.
     return wop->kind == WOP_SPLICE && level == wop->stop ? 0 : INNER_ROOM;
 }
@@ -488,7 +515,7 @@ static bool underfull(const uint8_t *page, bool packed_leaves)
 }
 
 /* Moves the first k cells of the right page to the end of the left one, or the last k of the left to the front of the
- * right; the parent's separator follows. False, with nothing changed, when a page has no room. */
+ * right. The parent's separator follows. False, with nothing changed, when a page has no room. */
 static bool cells_shift(uint8_t *parent, uint32_t left_at, uint8_t *left, uint8_t *right, uint32_t count, bool to_left)
 {
     struct fmt_inner_cell sep_cell, edge;
@@ -500,7 +527,7 @@ static bool cells_shift(uint8_t *parent, uint32_t left_at, uint8_t *left, uint8_
     const uint8_t *from = to_left ? right : left;
     uint32_t first = to_left ? 0 : n_left - count;
     for (uint32_t i = first; i < first + count; i++) moved += cell_size(from, i, true) + 2;
-    // The cell that becomes the right page's first gives its key dst_page the parent.
+    // The cell that becomes the right page's first gives its key to the parent.
     if (!inner_cell(from, to_left ? count : first, &edge)) return false;
     memcpy(next, edge.key.ptr, edge.key.len);
     uint32_t next_len = (uint32_t)edge.key.len;
@@ -540,8 +567,9 @@ static bool cells_shift(uint8_t *parent, uint32_t left_at, uint8_t *left, uint8_
 }
 
 /* Children le and le + 1 of the parent, all latched exclusive and current. When one is underfull, the right page
- * merges into the left if both fit in one page, or inner pages trade cells until each has 3. *merged when the right
- * page went; it is freed in the edit unchanged, so a cursor saved on it reads it as it was, like a copied page. */
+ * merges into the left if both fit in one page, or inner pages trade cells until each has 3. *merged is set when the
+ * right page went. That page is freed in the edit unchanged, so a cursor saved on it reads it as it was, like a
+ * copied page. */
 static void pair_balance(struct wop *wop, buf_frame *parent_frame, uint32_t left_at, buf_frame *left_frame,
                          buf_frame *right_frame, bool *merged)
 {
@@ -590,7 +618,7 @@ static void pair_balance(struct wop *wop, buf_frame *parent_frame, uint32_t left
     buf_mark_dirty(wop->fx.pool, parent_frame);
 }
 
-/* The splice's result does not fit in its page: a new right page takes the cells from a cut outside [ent0, ent1),
+/* The splice's result does not fit in its page, so a new right page takes the cells from a cut outside [ent0, ent1):
  * the one that balances bytes best and leaves both halves 3 children when it can. The node becomes the half that holds
  * the range, the other half goes to extra, and *left_entry is the left half's entry in the parent. */
 static cn_status splice_split(struct wop *wop, struct held *held, uint32_t entry, uint32_t added, uint32_t *ent0,
@@ -673,8 +701,8 @@ static cn_status splice_split(struct wop *wop, struct held *held, uint32_t entry
     return CN_OK;
 }
 
-/* Splice or left trim on the latched, current page at level stop, entry in the held parent. Every check comes before
- * the first change. */
+/* A splice or left trim on the latched, current page at level stop. entry is its entry in the held parent. Every check
+ * comes before the first change. */
 static cn_status inner_apply(struct wop *wop, struct held *held, uint32_t entry)
 {
     uint8_t *page = buf_data(held->node);
@@ -722,7 +750,7 @@ static cn_status inner_apply(struct wop *wop, struct held *held, uint32_t entry)
             need += INNER_CELL_HEAD + key + (uint32_t)wop->cells[i].summary.len + 2;
             rows_in += wop->cells[i].rows;
         }
-        // A splice that empties its page removes it from the parent; the root, or a parent's only child, stays.
+        // A splice that empties its page removes it from the parent. The root, or a parent's only child, stays.
         gone = n - (ent1 - ent0) + wop->n_cells == 0;
         if (ent1 <= ent0 || (gone && (held->parent == nullptr || pg_n(buf_data(held->parent)) < 2)))
             return CN_ERR_ARGUMENT;
@@ -835,7 +863,7 @@ static cn_status write_try(struct wop *wop, bool pess)
             status = grow_root(wop, &held);
             if (status == CN_OK) status = split_inner(wop, &held, 0);
         }
-        // Past the root only a root leaf, or a splice's own root page, can still change the tree's reference.
+        // Past the root, only a root leaf or a splice's own root page can still change the tree's reference.
         if (status == CN_OK && level > 0 && held.parent == nullptr &&
             !(wop->kind == WOP_SPLICE && level == wop->stop)) {
             sch_latch_release_excl(&tree->root_latch, OS_RANK_TREE_LATCH);
@@ -888,7 +916,7 @@ static cn_status write_try(struct wop *wop, bool pess)
     if (status == CN_OK && wop->kind != WOP_ENTRY) {
         status = inner_apply(wop, &held, entry);
     } else if (status == CN_OK) {
-        // After a split of the parent the key's entry may have moved one to the right.
+        // After a split of the parent, the key's entry may have moved one to the right.
         if (held.parent != nullptr) {
             bool found = inner_find(buf_data(held.parent), wop->key, false, &entry);
             CN_ASSERT(found);
@@ -913,12 +941,14 @@ static cn_status write_try(struct wop *wop, bool pess)
     return status;
 }
 
-/* No clean frame. Cleaning submits writes, which no key guard may hold across: under one, the caller cleans in
+/* No clean frame. Cleaning submits writes, which no key guard may be held across. Under one, the caller cleans in
  * bt_miss_wait once it holds nothing. */
 static cn_status no_frame(struct bt_fix *fix)
 {
-    if (fix->miss == nullptr)
-        return buf_clean_step(fix->pool, BT_CLEAN_BATCH) == CN_ERR_IO_HALTED ? CN_ERR_IO_HALTED : BT_RESTART;
+    if (fix->miss == nullptr) {
+        buf_clean_step(fix->pool, BT_CLEAN_BATCH);
+        return BT_RESTART;
+    }
     cursor_set_miss(fix->miss, fix->pool, fix->sm, fix->tree, (fmt_pref){0}, 0);
     return CN_MISS;
 }
@@ -949,8 +979,8 @@ struct rebalance_at {
     bool bad;
 };
 
-/* Holding root_latch exclusive: from the root down to level along the key, each page current, coupling so that only
- * the page at level and its parent stay fixed exclusive; *entry is the parent's entry of that page. */
+/* Holding root_latch exclusive: goes from the root down to level along the key, each page current, coupling so that
+ * only the page at level and its parent stay fixed exclusive. *entry is the parent's entry of that page. */
 static cn_status path_to(struct wop *wop, uint32_t level, buf_frame **upper, buf_frame **node, uint32_t *entry,
                          struct rebalance_at *where)
 {
@@ -991,9 +1021,9 @@ static cn_status rebalance_try(struct wop *wop, uint32_t low)
     bool packed = tree->ref.leaf_kind == FMT_PAGE_LEAF_PACKED;
     struct rebalance_at where = {.want = tree->ref.root, .resident = true};
     cn_status status = CN_OK;
-    // Bottom-up, the path walked again for each level, so a level holds its parent and two children, never the path.
-    // A level frees at most two pages and copies a few space-map pages; a pathologically tall tree stops before the
-    // edit's pending-free buffer would overflow and keeps an underfull page.
+    // Bottom-up, with the path walked again for each level, so a level holds its parent and two children, never the
+    // path. A level frees at most two pages and copies a few space-map pages. A pathologically tall tree stops before
+    // the edit's pending-free buffer would overflow and keeps an underfull page.
     for (uint32_t level = low;
          status == CN_OK && where.resident && !where.bad && level < top && fix->edit->n_pending + 8 <= SM_PENDING_MAX;
          level++) {
@@ -1087,11 +1117,17 @@ cn_status bt_put_leaf(buf_pool *pool, struct sm *map, struct sm_edit *edit, bt_t
     if (!count || tree->ref.leaf_kind != FMT_PAGE_LEAF_SLOTTED) return CN_ERR_ARGUMENT;
     for (uint32_t i = 0; i < count; i++) {
         if (!items[i].key.len || items[i].key.len > FMT_LEAF_KEY_MAX || items[i].value.len > VAL_MAX ||
-            (i && key_cmp(items[i - 1].key, items[i].key) >= 0)) return CN_ERR_ARGUMENT;
+            (i && key_cmp(items[i - 1].key, items[i].key) >= 0))
+            return CN_ERR_ARGUMENT;
     }
     struct wop wop = {.fx = {.pool = pool, .sm = map, .tree = tree, .miss = miss, .edit = edit},
-                      .tree = tree, .key = items[0].key, .val = items[0].value, .flags = BT_PUT_UPSERT,
-                      .items = items, .count = count, .aborted = aborted};
+                      .tree = tree,
+                      .key = items[0].key,
+                      .val = items[0].value,
+                      .flags = BT_PUT_UPSERT,
+                      .items = items,
+                      .count = count,
+                      .aborted = aborted};
     CN_TRY(write_run(&wop, false));
     *done = wop.done ? wop.done : 1;
     return CN_OK;
@@ -1102,7 +1138,11 @@ cn_status bt_del_leaf(buf_pool *pool, struct sm *map, struct sm_edit *edit, bt_t
 {
     CN_ASSERT(count && items && tree->ref.leaf_kind == FMT_PAGE_LEAF_SLOTTED);
     struct wop wop = {.fx = {.pool = pool, .sm = map, .tree = tree, .edit = edit},
-                      .tree = tree, .key = items[0].key, .del = true, .items = items, .count = count};
+                      .tree = tree,
+                      .key = items[0].key,
+                      .del = true,
+                      .items = items,
+                      .count = count};
     CN_TRY(write_run(&wop, false));
     *done = wop.done;
     return CN_OK;
@@ -1113,7 +1153,7 @@ cn_status bt_del(buf_pool *pool, struct sm *map, struct sm_edit *edit, bt_tree *
     return bt_write(pool, map, edit, tree, key, (cn_slice){0}, 0, true, miss);
 }
 
-/* A tree of one leaf, or none, gets a new root over the cells; the old leaf is the caller's to free. */
+/* A tree of one leaf, or none, gets a new root over the cells. The old leaf is the caller's to free. */
 static cn_status splice_root(struct wop *wop, const struct fmt_inner_cell *cells, uint32_t n)
 {
     struct held held = {0};
@@ -1156,7 +1196,6 @@ cn_status bt_splice(buf_pool *pool, struct sm *map, struct sm_edit *edit, bt_tre
                       .key = from,
                       .kind = WOP_SPLICE,
                       .stop = 1,
-                      .need = need + KEY_BUF,
                       .to = dst,
                       .cells = cells,
                       .n_cells = n};

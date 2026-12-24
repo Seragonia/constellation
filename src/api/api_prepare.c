@@ -1,6 +1,6 @@
 /* Statements added in pieces: cn_prepare_begin opens a builder on a connection, cn_prepare_append adds the text in
  * order, and cn_prepare_end compiles it as cn_prepare does. The pieces are the builder's (api_builder.c), shared with
- * the template builder; each end refuses the other kind. */
+ * the template builder. Each end refuses the other kind. */
 #include "api_builder.h"
 
 static enum sch_turn_result seal_turn(void *state, struct sch_wait_desc *, cn_status *status)
@@ -39,26 +39,18 @@ cn_status cn_prepare_begin(cn_conn handle, uint32_t lang, uint32_t flags, cn_stm
     }
     out->v = 0;
     struct api_runtime *runtime = nullptr;
-    cn_status status = api_enter(&runtime);
-    if (status != CN_OK) {
-        base_error_set(&error, status, 0, "no open database runs in this process, or a wrong thread called");
-        return api_error_out(err, &error);
-    }
     void *object = nullptr;
-    status = api_acquire(runtime, handle.v, CN_KIND_CONN, &object);
-    if (status != CN_OK) {
-        base_error_set(&error, status, 0, "the connection handle is closed");
-    } else {
-        struct api_conn *conn = object;
-        if (conn->dead)
-            status = base_error_set(&error, CN_ERR_MISUSE, 0, "the connection's commit outcome is unknown: disconnect");
-        else if (atomic_load_explicit(&conn->restrict_mode, memory_order_acquire) & CN_CONN_TEMPLATES_ONLY)
-            status = base_error_set(&error, CN_ERR_NOT_ALLOWED, 0, "this connection runs templates only");
-        if (status == CN_OK)
-            status = prepare_begin_on(runtime, conn, api_slot_of(handle.v), handle.v, lang, flags, out, &error);
-        api_release(runtime, api_slot_of(handle.v));
-    }
-    api_leave();
+    cn_status status =
+        api_object_begin(handle.v, CN_KIND_CONN, "the connection handle is closed", &runtime, &object, &error);
+    if (status != CN_OK) return api_error_out(err, &error);
+    struct api_conn *conn = object;
+    if (conn->dead)
+        status = base_error_set(&error, CN_ERR_MISUSE, 0, "the connection's commit outcome is unknown: disconnect");
+    else if (atomic_load_explicit(&conn->restrict_mode, memory_order_acquire) & CN_CONN_TEMPLATES_ONLY)
+        status = base_error_set(&error, CN_ERR_NOT_ALLOWED, 0, "this connection runs templates only");
+    if (status == CN_OK)
+        status = prepare_begin_on(runtime, conn, api_slot_of(handle.v), handle.v, lang, flags, out, &error);
+    api_object_end(runtime, handle.v);
     return api_error_out(err, &error);
 }
 
@@ -71,30 +63,22 @@ cn_status cn_prepare_append(cn_stmt_builder handle, const char *text, uint64_t l
         return api_error_out(err, &error);
     }
     struct api_runtime *runtime = nullptr;
-    cn_status status = api_enter(&runtime);
-    if (status != CN_OK) {
-        base_error_set(&error, status, 0, "no open database runs in this process, or a wrong thread called");
-        return api_error_out(err, &error);
-    }
     void *object = nullptr;
-    status = api_acquire(runtime, handle.v, CN_KIND_STMT_BUILDER, &object);
-    if (status != CN_OK) {
-        base_error_set(&error, status, 0, "the statement builder is closed");
-    } else {
-        struct api_builder *b = object;
-        if (b->kind != API_BUILDER_PREPARE)
-            base_error_set(&error, CN_ERR_MISUSE, 0, "this builder adds a template: use cn_template_add_append");
-        else if (b->failed)
-            base_error_set(&error, CN_ERR_MISUSE, 0, "an earlier append of this statement failed");
-        else
-            status = api_builder_append(b, &b->text, (const uint8_t *)text, len, &error);
-        api_release(runtime, api_slot_of(handle.v));
-    }
-    api_leave();
-    return api_error_out(err, &error);
+    cn_status status =
+        api_object_begin(handle.v, CN_KIND_STMT_BUILDER, "the statement builder is closed", &runtime, &object, &error);
+    if (status != CN_OK) return api_error_out(err, &error);
+    struct api_builder *b = object;
+    if (b->kind != API_BUILDER_PREPARE)
+        base_error_set(&error, CN_ERR_MISUSE, 0, "this builder adds a template: use cn_template_add_append");
+    else if (b->failed)
+        base_error_set(&error, CN_ERR_MISUSE, 0, "an earlier append of this statement failed");
+    else
+        status = api_builder_append(b, &b->text, (const uint8_t *)text, len, &error);
+    api_object_end(runtime, handle.v);
+    return api_error_end(err, &error, status, "the text could not be added");
 }
 
-/* Under the connection's call, as cn_prepare: the text compiles against the connection's state. */
+/* Runs under the connection's call, like cn_prepare: the text compiles against the connection's state. */
 static cn_status prepare_end_on(struct api_runtime *runtime, struct api_builder *b, cn_stmt *out,
                                 struct base_error *error)
 {
@@ -123,8 +107,8 @@ static cn_status prepare_end_on(struct api_runtime *runtime, struct api_builder 
             mem_grant_shrink(b->engine->mem, b->account, 1);
         }
         if (status == CN_OK)
-            status = api_stmt_compile(runtime, conn, conn_slot, b->lang, b->flags, b->text.len + b->tail.length,
-                                      api_pieces_fill, &cursor, b->tail.length ? &b->tail : nullptr, &stmt, error);
+            status = api_stmt_compile(runtime, conn, b->lang, b->flags, b->text.len + b->tail.length, api_pieces_fill,
+                                      &cursor, b->tail.length ? &b->tail : nullptr, &stmt, error);
         if (status == CN_OK) {
             status = api_handle_new(runtime, CN_KIND_STMT, stmt, conn_slot, &out->v);
             if (status != CN_OK) {
@@ -148,33 +132,21 @@ cn_status cn_prepare_end(cn_stmt_builder handle, cn_stmt *out, cn_error *err)
     }
     out->v = 0;
     struct api_runtime *runtime = nullptr;
-    cn_status status = api_enter(&runtime);
-    if (status != CN_OK) {
-        base_error_set(&error, status, 0, "no open database runs in this process, or a wrong thread called");
-        return api_error_out(err, &error);
-    }
     void *object = nullptr;
-    status = api_acquire(runtime, handle.v, CN_KIND_STMT_BUILDER, &object);
-    if (status != CN_OK) {
-        base_error_set(&error, status, 0, "the statement builder is closed");
-        api_leave();
-        return api_error_out(err, &error);
-    }
+    cn_status status =
+        api_object_begin(handle.v, CN_KIND_STMT_BUILDER, "the statement builder is closed", &runtime, &object, &error);
+    if (status != CN_OK) return api_error_out(err, &error);
     struct api_builder *b = object;
     if (b->kind != API_BUILDER_PREPARE) {
-        // Not ours to end: the template builder stays open for its own end.
+        // Not a statement builder: the template builder stays open for its own end.
         base_error_set(&error, CN_ERR_MISUSE, 0, "this builder adds a template: end it with cn_template_add_end");
-        api_release(runtime, api_slot_of(handle.v));
-        api_leave();
+        api_object_end(runtime, handle.v);
         return api_error_out(err, &error);
     }
     status = prepare_end_on(runtime, b, out, &error);
-    if (status != CN_OK && error.code != status)
-        base_error_set(&error, status, 0, "the statement could not be prepared");
-    api_release(runtime, api_slot_of(handle.v));
-    api_leave();
+    api_object_end(runtime, handle.v);
     (void)api_handle_close(handle.v, CN_KIND_STMT_BUILDER, nullptr);
-    return api_error_out(err, &error);
+    return api_error_end(err, &error, status, "the statement could not be prepared");
 }
 
 cn_status cn_stmt_builder_abort(cn_stmt_builder handle)

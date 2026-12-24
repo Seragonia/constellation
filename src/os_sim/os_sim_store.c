@@ -120,14 +120,14 @@ static void os_sim_block_free(uint32_t block)
     store.free_head = block;
 }
 
-/* The node's first unsynced version from block on that the OS may still write back. */
+/* The first unsynced version of the node, from block on, that the OS may still write back. */
 static uint32_t os_sim_first_live(uint32_t block)
 {
     while (block != OS_SIM_NONE && store.blocks[block].dropped) block = store.blocks[block].pend_next;
     return block;
 }
 
-/* The OS may write back on its own: the oldest unsynced version becomes durable, freeing the one below it. */
+/* The OS may write back on its own: the oldest unsynced version becomes durable, which frees the one below it. */
 static bool os_sim_writeback_oldest(void)
 {
     uint32_t oldest = OS_SIM_NONE;
@@ -176,7 +176,7 @@ cn_status os_sim_store_write(uint32_t node, uint64_t offset, const uint8_t *src,
         uint64_t sector = offset / OS_SIM_SECTOR;
         uint32_t within = (uint32_t)(offset % OS_SIM_SECTOR);
         uint32_t piece = OS_SIM_SECTOR - within < len ? OS_SIM_SECTOR - within : len;
-        // Allocation may write back other versions but never changes which version is newest.
+        // Allocation may write back other versions but never changes which version is the newest.
         uint32_t older = os_sim_newest(node, sector);
         // Part of a sector is written by reading the rest first, which fails on an unreadable sector.
         bool merge = piece < OS_SIM_SECTOR && older != OS_SIM_NONE && !store.blocks[older].hidden;
@@ -215,15 +215,15 @@ cn_status os_sim_store_write(uint32_t node, uint64_t offset, const uint8_t *src,
     return CN_OK;
 }
 
-void os_sim_store_spoil(uint32_t node, uint64_t offset, uint32_t len)
+void os_sim_store_spoil(uint32_t node, uint64_t offset, uint32_t len, bool every)
 {
     for (uint64_t sector = offset / OS_SIM_SECTOR; sector * OS_SIM_SECTOR < offset + len; sector++) {
         uint32_t block = os_sim_newest(node, sector);
-        if (block != OS_SIM_NONE && (os_sim_random() & 1) != 0) store.blocks[block].unreadable = true;
+        if (block != OS_SIM_NONE && (every || (os_sim_random() & 1) != 0)) store.blocks[block].unreadable = true;
     }
 }
 
-/* Keeps survivor (a version of newest's chain, or none) as the sector's only, durable version. */
+/* Keeps survivor (a version in the chain of newest, or none) as the only version of the sector, and durable. */
 static void os_sim_chain_resolve(uint32_t newest, uint32_t survivor)
 {
     uint32_t node = store.blocks[newest].node;
@@ -292,9 +292,10 @@ void os_sim_store_persist(uint32_t node, uint64_t offset, uint32_t len)
 void os_sim_store_sync(uint32_t node, uint8_t settle)
 {
     for (uint32_t block = os_sim.nodes[node].pending_head; block != OS_SIM_NONE;) {
-        // Resolving frees only this sector's versions, which are this block or older ones already passed.
+        // Resolving frees only versions of this sector, which are this block or older ones that were already passed.
         uint32_t next = store.blocks[block].pend_next;
-        // A failed sync leaves the pages in the cache marked clean: reads still see them, no later sync writes them.
+        // A failed sync leaves the pages in the cache, marked clean: reads still see them, but no later sync writes
+        // them.
         if (settle == OS_SIM_SETTLE_DROP) store.blocks[block].dropped = true;
         bool newest = os_sim_newest(node, store.blocks[block].sector) == block && !store.blocks[block].dropped;
         if (newest && (settle == OS_SIM_SETTLE_ALL || (settle == OS_SIM_SETTLE_SOME && (os_sim_random() & 1) != 0)))
@@ -302,7 +303,7 @@ void os_sim_store_sync(uint32_t node, uint8_t settle)
         block = next;
     }
     if (settle != OS_SIM_SETTLE_ALL) return;
-    // The shrinks are durable now: what they hid is gone.
+    // The shrinks are durable now, so what they hid is gone.
     for (uint32_t block = os_sim.nodes[node].blocks; block != OS_SIM_NONE;) {
         uint32_t next = store.blocks[block].node_next;
         if (store.blocks[block].hidden) {
@@ -337,8 +338,8 @@ cn_status os_sim_store_shrink(uint32_t node, uint64_t size)
 {
     uint64_t kept_sectors = (size + OS_SIM_SECTOR - 1) / OS_SIM_SECTOR;
     const struct os_sim_node *file = &os_sim.nodes[node];
-    // The cut leaves the tail sector's versions as they are, so its zeroing write is judged first: one that fails on
-    // an unreadable sector fails the shrink before anything past the cut changes.
+    // The cut leaves the versions of the tail sector as they are, so its zeroing write is judged first. If that write
+    // fails on an unreadable sector, the shrink fails before anything past the cut changes.
     uint32_t tail = (uint32_t)(size % OS_SIM_SECTOR);
     uint32_t newest = tail == 0 ? OS_SIM_NONE : os_sim_newest(node, size / OS_SIM_SECTOR);
     if (newest != OS_SIM_NONE && store.blocks[newest].hidden) newest = OS_SIM_NONE;
@@ -346,7 +347,8 @@ cn_status os_sim_store_shrink(uint32_t node, uint64_t size)
     bool rewrite =
         bytes != nullptr && !store.blocks[newest].pending && !os_sim_all_zero(bytes + tail, OS_SIM_SECTOR - tail);
     if (rewrite && store.blocks[newest].unreadable) return CN_ERR_IO;
-    // Unsynced versions past the cut go, in write order, so a sector's older versions are already passed.
+    // Unsynced versions past the cut are removed in write order, so the older versions of a sector have already been
+    // passed.
     for (uint32_t block = file->pending_head; block != OS_SIM_NONE;) {
         uint32_t next = store.blocks[block].pend_next;
         uint64_t sector = store.blocks[block].sector;
@@ -361,7 +363,7 @@ cn_status os_sim_store_shrink(uint32_t node, uint64_t size)
         memset(bytes + tail, 0, OS_SIM_SECTOR - tail);
         return CN_OK;
     }
-    // The durable tail stays for a crash; a zeroed copy above it is what the file now holds.
+    // The durable tail stays for a crash. A zeroed copy above it is what the file now holds.
     static const uint8_t zeros[OS_SIM_SECTOR];
     if (!rewrite) return CN_OK;
     cn_status written = os_sim_store_write(node, size, zeros, OS_SIM_SECTOR - tail, ++os_sim.write_seq);
@@ -384,8 +386,8 @@ void os_sim_store_settle(uint32_t node, uint64_t size, bool shrinks_kept)
     os_sim_store_truncate(node, size);
 }
 
-/* The write_seq of the first unsynced write past the first count of them in write order, UINT64_MAX if there are no
- * more: a merge of the nodes' pending lists, which are each in write order. */
+/* The write_seq of the first unsynced write after the first count of them in write order, or UINT64_MAX if there are no
+ * more. This is a merge of the pending lists of the nodes, each of which is in write order. */
 static uint64_t os_sim_prefix_end(uint64_t count)
 {
     static uint32_t cursor[OS_SIM_NODES];

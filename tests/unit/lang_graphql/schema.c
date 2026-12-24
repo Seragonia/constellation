@@ -1,4 +1,4 @@
-/* The stored schema: its descriptor and the Catalog write of a type system document. */
+/* The stored schema: its descriptor, and the Catalog write of a type system document. */
 #include "graphql_test.h"
 
 #include "fmt_cursor.h"
@@ -32,7 +32,7 @@ CN_TEST(u_graphql_schema_descriptor)
     static struct bytes_sink out;
     const char *sdl = "type Person @node(label: \"Person\") { name: String }";
     CN_CHECK(encode_text(sdl, strlen(sdl), &out) == CN_OK);
-    // Trailing bytes stay for the caller: the decoder reads one value.
+    // Trailing bytes stay for the caller, because the decoder reads one value.
     out.bytes[out.len] = 0x55;
     base_cursor input = {out.bytes, out.bytes + out.len + 1};
     val_ref value;
@@ -44,7 +44,7 @@ CN_TEST(u_graphql_schema_descriptor)
     memset(big, 'a', sizeof big);
     CN_CHECK(encode_text(big, sizeof big, &out) == CN_ERR_UNSUPPORTED && out.len == 0);
 
-    // Values the encoder never writes: an empty value and another type, each refused with the cursor kept.
+    // Values that the encoder never writes: an empty value and another type, each refused with the cursor kept.
     static struct bytes_sink other;
     memset(&other, 0, sizeof other);
     other.sink.write = bytes_write;
@@ -87,7 +87,7 @@ static void schema_write_body(void *arg, uint32_t, int *failed)
     memcpy(&expr, raw, sizeof expr);
     plan_arena_unpin(&test->arena, expr_ref);
     CN_CHECK(expr.kind == PLAN_EXPR_CONST && expr.type.tags == 1u << FMT_TAG_BYTES);
-    // The constant is the stored descriptor itself: it decodes back to the SDL.
+    // The constant is the stored descriptor itself, and it decodes back to the SDL.
     static uint8_t encoded[FMT_INLINE_VALUE_MAX + 16];
     CN_CHECK(expr.aux <= sizeof encoded && plan_arena_pin(&test->arena, expr.arg, &raw) == CN_OK);
     memcpy(encoded, raw, expr.aux);
@@ -107,8 +107,8 @@ CN_TEST(u_graphql_schema_write)
     plan_test_stop(&test);
 }
 
-/* An SDL above the inline limit: the write's constant is a LOB_REF head of a temp large value holding the whole text,
- * and the descriptor's validator takes a large value of bytes only. */
+/* An SDL above the inline limit: the constant of the write is the LOB_REF head of a temp large value that holds the
+ * whole text, and the validator of the descriptor accepts a large value of bytes only. */
 static void schema_large_body(void *arg, uint32_t, int *failed)
 {
     struct plan_test *test = arg;
@@ -125,12 +125,12 @@ static void schema_large_body(void *arg, uint32_t, int *failed)
     struct plan_catalog catalog;
     struct plan_expr expr;
     static uint8_t encoded[64];
-    CN_CHECK(gql_rec_get(&test->arena, root, &node, sizeof node) == CN_OK);
-    CN_CHECK(gql_rec_get(&test->arena, node.params, &catalog, sizeof catalog) == CN_OK);
+    CN_CHECK(plan_arena_read(&test->arena, root, &node, sizeof node) == CN_OK);
+    CN_CHECK(plan_arena_read(&test->arena, node.params, &catalog, sizeof catalog) == CN_OK);
     CN_CHECK(plan_list_get(&test->arena, catalog.args, 0, &expr_ref) == CN_OK);
-    CN_CHECK(gql_rec_get(&test->arena, expr_ref, &expr, sizeof expr) == CN_OK);
+    CN_CHECK(plan_arena_read(&test->arena, expr_ref, &expr, sizeof expr) == CN_OK);
     CN_CHECK(expr.type.tags == 1u << FMT_TAG_LOB_REF && expr.aux <= sizeof encoded);
-    CN_CHECK(gql_rec_get(&test->arena, expr.arg, encoded, (uint32_t)expr.aux) == CN_OK);
+    CN_CHECK(plan_arena_read(&test->arena, expr.arg, encoded, (uint32_t)expr.aux) == CN_OK);
     base_cursor input = {encoded, encoded + expr.aux};
     val_ref value;
     CN_CHECK(lang_graphql_schema_decode(&input, &value) && value.tag == FMT_TAG_LOB_REF);
@@ -139,7 +139,7 @@ static void schema_large_body(void *arg, uint32_t, int *failed)
     memcpy(&lob.loc.lob, value.u.raw, sizeof lob.loc.lob);
     lob.loc.file = tmp_space_slot(test->base.ctx.temp);
     lob.loc.lease = buf_file_lease(test->base.ctx.pool, lob.loc.file);
-    // The content is the LEB128 length, then the bytes.
+    // Content: LEB128 length, then bytes.
     CN_CHECK(lob.loc.lob.len == SDL_BYTES + base_leb128_size(SDL_BYTES) && lob.loc.lob.inner_tag == FMT_TAG_BYTES);
     struct base_src read;
     CN_CHECK(gql_lob_source(&lob, &read) == CN_OK && read.len == SDL_BYTES);
@@ -151,7 +151,7 @@ static void schema_large_body(void *arg, uint32_t, int *failed)
     CN_CHECK(memcmp(back, sdl, SDL_BYTES) == 0);
     lob_drop_temp(&test->base.ctx, &lob.loc);
 
-    // A database large value of bytes passes; one of strings, or one at the inline size, does not.
+    // A database large value of bytes passes. One of strings, or one at the inline size, does not.
     struct fmt_lob stored = {.root = {.page_id = 5}, .len = SDL_BYTES, .depth = 1, .inner_tag = FMT_TAG_BYTES};
     for (int i = 0; i < 3; i++) {
         if (i == 1) stored.inner_tag = FMT_TAG_STRING;

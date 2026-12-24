@@ -1,4 +1,4 @@
-/* Large values through cn_lob and value readers, and the element calls' argument checks, over real files. */
+/* Large values through cn_lob and value readers, and the argument checks of the element calls, over real files. */
 #include "engine_test.h"
 
 #include <stdlib.h>
@@ -60,7 +60,7 @@ static cn_status prepare(cn_conn conn, const char *text, uint64_t len, cn_stmt *
     return cn_prepare(conn, CN_LANG_OPENCYPHER, text, len, 0, out, nullptr);
 }
 
-/* Executes a prepared statement and closes its result. */
+/* Calls execute statement and close result. */
 static cn_status run_stmt(cn_stmt stmt)
 {
     cn_result result;
@@ -83,7 +83,7 @@ static cn_status first_batch(cn_stmt stmt, cn_result *result, cn_batch *batch)
 
 CN_TEST(u_lob_stored_pieces)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -128,14 +128,14 @@ CN_TEST(u_lob_stored_pieces)
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
     free(letters);
     free(bytes);
 }
 
 CN_TEST(u_lob_literal_reverse)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -173,7 +173,7 @@ CN_TEST(u_lob_literal_reverse)
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
     free(text);
     free(letters);
     free(expect);
@@ -181,7 +181,7 @@ CN_TEST(u_lob_literal_reverse)
 
 CN_TEST(u_lob_template_text)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -219,14 +219,14 @@ CN_TEST(u_lob_template_text)
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
     free(text);
     free(letters);
 }
 
 CN_TEST(u_lob_small_and_args)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -273,12 +273,12 @@ CN_TEST(u_lob_small_and_args)
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
 CN_TEST(u_lob_outlives_statement)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -307,12 +307,12 @@ CN_TEST(u_lob_outlives_statement)
     CN_CHECK(cn_lob_close(lob) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
 CN_TEST(u_lob_value_reader)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -342,6 +342,10 @@ CN_TEST(u_lob_value_reader)
     CN_CHECK(cn_value_reader_lob(reader, &lob) == CN_OK);
     CN_CHECK(cn_lob_size(lob, &size) == CN_OK && size == LOB_LITERAL);
     CN_CHECK(read_pieces(lob, letters, LOB_LITERAL));
+    cn_error error;
+    uint32_t n = 0;
+    CN_CHECK(cn_lob_read(lob, LOB_LITERAL + 1, letters, 1, &n, &error) == CN_ERR_ARGUMENT);
+    CN_CHECK(strstr(cn_error_message(&error), "past the end") != nullptr);
     CN_CHECK(cn_lob_close(lob) == CN_OK);
     CN_CHECK(cn_value_reader_next(reader, &event, &scalar, nullptr) == CN_OK && event == CN_VE_END);
     CN_CHECK(cn_value_reader_lob(reader, &lob) == CN_ERR_MISUSE && lob.v == 0);
@@ -352,7 +356,7 @@ CN_TEST(u_lob_value_reader)
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
     free(letters);
     free(text);
 }
@@ -386,7 +390,7 @@ static bool run_expect(cn_stmt stmt, uint8_t type, const uint8_t *want, uint64_t
 
 CN_TEST(u_api_engine_param_large_value)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -419,13 +423,13 @@ CN_TEST(u_api_engine_param_large_value)
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
     free(big);
 }
 
 CN_TEST(u_api_engine_param_large_writer)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -443,13 +447,13 @@ CN_TEST(u_api_engine_param_large_writer)
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
     free(big);
 }
 
 CN_TEST(u_lob_element_args)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -474,17 +478,54 @@ CN_TEST(u_lob_element_args)
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
+}
+
+/* A batch that outlives its result still reads the large parameter it was made from after the parameter is rebound; a
+ * rebind once the batch is gone gives the old value back. */
+CN_TEST(u_api_engine_rebind_under_batch)
+{
+    char path[CN_TEST_PATH];
+    cn_db database;
+    cn_conn conn;
+    cn_stmt stmt;
+    cn_result result;
+    cn_batch batch;
+    cn_lob lob;
+    static const char text[] = "RETURN $p AS v";
+    uint8_t *big = malloc(LOB_PARAM), *other = malloc(LOB_PARAM);
+    CN_CHECK(big != nullptr && other != nullptr);
+    fill_letters(big, LOB_PARAM);
+    memset(other, 'z', LOB_PARAM);
+    scratch_path(path, sizeof path, "rebind_under_batch");
+    CN_CHECK(db_open_at(path, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(prepare(conn, text, sizeof text - 1, &stmt) == CN_OK);
+    CN_CHECK(bind_bytes(stmt, "p", CN_TYPE_STRING, big, LOB_PARAM) == CN_OK);
+    CN_CHECK(first_batch(stmt, &result, &batch) == CN_OK);
+    CN_CHECK(cn_result_close(result) == CN_OK);
+    for (uint32_t i = 0; i < 3; i++) CN_CHECK(bind_bytes(stmt, "p", CN_TYPE_STRING, other, LOB_PARAM) == CN_OK);
+    CN_CHECK(cn_lob_open(batch, 0, 0, &lob, nullptr) == CN_OK);
+    CN_CHECK(read_pieces(lob, big, LOB_PARAM));
+    CN_CHECK(cn_lob_close(lob) == CN_OK && cn_batch_release(batch) == CN_OK);
+    CN_CHECK(bind_bytes(stmt, "p", CN_TYPE_STRING, big, LOB_PARAM) == CN_OK);
+    CN_CHECK(run_expect(stmt, CN_TYPE_STRING, big, LOB_PARAM));
+    CN_CHECK(cn_stmt_close(stmt) == CN_OK);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK);
+    CN_CHECK(cn_test_remove(path));
+    free(big);
+    free(other);
 }
 
 cn_status api_stmt_temp_extents(cn_stmt handle, uint64_t *out); /* api's test hook */
 enum : uint32_t { LOB_REBIND = 100000 };
 
-/* A parameter rebound again and again keeps one temp value at most: its old value goes at the rebind, and a small
- * value after a large one gives the large one back. */
+/* A parameter that is rebound again and again keeps at most one temp value: its old value goes at the rebind, and a
+ * small value after a large one gives the large one back. */
 CN_TEST(u_api_engine_rebind_large)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt, probe;
@@ -520,6 +561,6 @@ CN_TEST(u_api_engine_rebind_large)
     CN_CHECK(cn_stmt_close(probe) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
     free(big);
 }

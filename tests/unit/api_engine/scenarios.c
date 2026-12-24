@@ -1,4 +1,5 @@
-/* The C runner of tests/bindings/scenarios.txt (x_api_scenarios), the script the Java and Python runners also run. */
+/* The C runner of tests/bindings/scenarios.txt (x_api_scenarios), the script that the Java and Python runners also
+ * run. */
 #include "engine_test.h"
 
 #include <stdarg.h>
@@ -19,12 +20,12 @@ struct name {
 };
 
 struct run {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     bool open;
     struct name names[NAMES_MAX];
     uint32_t n_names;
-    HANDLE canceller;
+    cn_test_thread *canceller;
     const char *scenario;
     uint32_t line;
     struct source {
@@ -83,7 +84,7 @@ static const struct {
     {"DATE", CN_TYPE_DATE},       {"DATETIME", CN_TYPE_DATETIME}, {"JSON", CN_TYPE_JSON},
 };
 
-/* The handle named name; kind, when not 0, creates the name as a handle of that kind. */
+/* The handle named name. A kind other than 0 creates the name as a handle of that kind. */
 static struct name *name_of(struct run *run, const char *name, uint32_t kind)
 {
     if (name == nullptr) return nullptr;
@@ -144,7 +145,7 @@ static uint32_t crc_add(uint32_t crc, const uint8_t *bytes, uint64_t n)
     return ~crc;
 }
 
-/* A large string or bytes value through its lob: its length and CRC-32. */
+/* A large string or bytes value read through its lob: its length and CRC-32. */
 static void put_lob(struct out *o, cn_lob lob, bool string)
 {
     static uint8_t buf[4096];
@@ -160,7 +161,7 @@ static void put_lob(struct out *o, cn_lob lob, bool string)
 
 static void put_civil(struct out *o, int64_t days)
 {
-    // Days since 1970-01-01 to a proleptic Gregorian date (H. Hinnant's civil_from_days).
+    // Converts days since 1970-01-01 to a proleptic Gregorian date (H. Hinnant's civil_from_days).
     const int64_t z = days + 719468, era = (z >= 0 ? z : z - 146096) / 146097;
     const int64_t doe = z - era * 146097, yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
     const int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
@@ -305,7 +306,7 @@ static void put_reader(struct out *o, cn_status opened, cn_value_reader reader)
     (void)cn_value_reader_close(reader);
 }
 
-/* A cell, or with part not 0 that part of the node or relationship in the cell. */
+/* A cell or, when part is not 0, that part of the node or relationship in the cell. */
 static void put_cell(struct out *o, cn_batch batch, uint32_t col, uint32_t row, uint32_t part)
 {
     cn_value v;
@@ -333,19 +334,21 @@ static void put_cell(struct out *o, cn_batch batch, uint32_t col, uint32_t row, 
 
 struct cancel_arg {
     cn_conn conn;
-    DWORD ms;
+    uint32_t ms;
 };
 
-static DWORD WINAPI cancel_later(void *arg)
+static int cancel_later(void *arg)
 {
     struct cancel_arg *c = arg;
-    Sleep(c->ms);
+    cn_test_sleep(c->ms);
+    struct cn_progress progress = {.struct_size = sizeof progress};
+    while (cn_progress(c->conn, &progress) == CN_OK && progress.state < CN_PROGRESS_RUNNING) cn_test_yield();
     (void)cn_cancel(c->conn);
     free(c);
     return 0;
 }
 
-/* The next space-separated word of *at; rest takes the whole remainder. */
+/* The next space-separated word of *at. rest takes the whole remainder. */
 static char *word(char **at, bool rest)
 {
     char *w = *at;
@@ -381,8 +384,8 @@ static cn_status step(struct run *run, char *at, cn_error *error)
         }
         struct cancel_arg *arg = malloc(sizeof *arg);
         if (arg == nullptr) return CN_ERR_ARGUMENT;
-        *arg = (struct cancel_arg){conn, (DWORD)atoi(word(&at, false))};
-        run->canceller = CreateThread(nullptr, 0, cancel_later, arg, 0, nullptr);
+        *arg = (struct cancel_arg){conn, (uint32_t)atoi(word(&at, false))};
+        run->canceller = cn_test_thread_start(cancel_later, arg);
         return run->canceller != nullptr ? CN_OK : CN_ERR_ARGUMENT;
     }
     if (strcmp(verb, "prepare") == 0) {
@@ -496,7 +499,7 @@ static cn_status step(struct run *run, char *at, cn_error *error)
         return cn_bind_source((cn_stmt){*s}, name, strlen(name), &source);
     }
     if (strcmp(verb, "diag") == 0) {
-        // The error of the step before, which this verb does not overwrite.
+        // The error of the previous step, which this verb does not overwrite.
         static char buf[CANON_MAX];
         uint32_t n = 0;
         const char *name = word(&at, false);
@@ -537,20 +540,19 @@ static bool scenario_end(struct run *run)
 {
     if (!run->open) return true;
     if (run->canceller != nullptr) {
-        WaitForSingleObject(run->canceller, INFINITE);
-        CloseHandle(run->canceller);
+        cn_test_thread_wait(run->canceller, UINT32_MAX, nullptr);
         run->canceller = nullptr;
     }
     for (uint32_t i = run->n_names; i-- > 0;) (void)close_name(&run->names[i]);
     run->open = false;
     run->n_names = 0;
     const bool closed = all_closed(run->database);
-    return cn_close(run->database) == CN_OK && DeleteFileA(run->path) && closed;
+    return cn_close(run->database) == CN_OK && cn_test_remove(run->path) && closed;
 }
 
 static char *script(void)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     snprintf(path, sizeof path, "%s/../../tests/bindings/scenarios.txt", CN_SCRATCH_DIR);
     FILE *file = fopen(path, "rb");
     if (file == nullptr) return nullptr;

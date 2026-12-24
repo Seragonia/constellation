@@ -116,17 +116,18 @@ static struct exec_hg_rec *hg_rec_at(const struct exec_hg *hg, uint32_t ref)
     return (struct exec_hg_rec *)(void *)(slab + (uint32_t)(ref & 0xFFFu) * HG_REF_UNIT);
 }
 
-/* Slabs kept for the spill path: two writers and more as the grant grows, and what a read back takes. */
+/* The slabs kept for the spill path: at least two writers, more as the grant grows, and the slabs that reading back
+ * takes. */
 static uint64_t hg_reserve(const struct exec_hg *hg)
 {
     uint64_t extra = hg->allowed / 8;
     return 2 + HG_READ_SLABS + (extra < 14 ? extra : 14);
 }
 
-/* Whether one more slab may be taken for the input: the grant grows by one when it can. */
+/* Whether one more slab may be taken for the input; the grant grows by one when it can. */
 static bool hg_room(struct exec_hg *hg)
 {
-    // The reserve grows with the grant, so one more slab of grant is not always one more for the input.
+    // The reserve grows with the grant, so one more slab of grant does not always give one more slab for the input.
     while (hg->held + hg_reserve(hg) >= hg->allowed) {
         if (exec_hg_test_fixed || !mem_grant_grow(hg->run->runtime, hg->run->account, 1)) return false;
         hg->allowed++;
@@ -134,15 +135,15 @@ static bool hg_room(struct exec_hg *hg)
     return true;
 }
 
-/* A slab of the account: *out is nullptr when there is no room and force is false. */
+/* A slab of the account; *out is nullptr when there is no room and force is false. */
 static cn_status hg_take(struct exec_hg *hg, bool force, void **out)
 {
     *out = nullptr;
     if (!force && !hg_room(hg)) return CN_OK;
     mem_slab slab;
     cn_status status = mem_slab_get(hg->run->runtime, hg->run->account, &slab);
-    // Above the minimum the allowance may be gone (the grant asked back, a paged array's slabs): then the grant grows
-    // or there is no room.
+    // Above the minimum, the allowance may already be used up (the grant was asked back, or a paged array holds the
+    // slabs). Then either the grant grows or there is no room.
     if (status == CN_ERR_NO_GRANT && !force) {
         if (exec_hg_test_fixed || !mem_grant_grow(hg->run->runtime, hg->run->account, 1)) return CN_OK;
         status = mem_slab_get(hg->run->runtime, hg->run->account, &slab);
@@ -213,14 +214,14 @@ static uint64_t hg_home(uint64_t hash, uint64_t n_slots)
     return (uint64_t)(((unsigned __int128)hash * (n_slots - HG_TAIL)) >> 64);
 }
 
-/* The hash the table places and orders by: the bits the partitions above have not used. Without this the records of a
- * partition, which share their high bits, would all fall in one part of the table. */
+/* The hash by which the table places and orders records: the bits that the partitions above have not used. Without
+ * this, the records of a partition, which share their high bits, would all fall in one part of the table. */
 static uint64_t hg_placed(const struct exec_hg *hg, uint64_t hash)
 {
     return hg->t_shift < 64 ? hash << hg->t_shift : 0;
 }
 
-/* The record of a slot's reference, and how its hash orders against a placed hash: -1, 0 or 1. */
+/* The record that a slot refers to, and how its hash orders against a placed hash: -1, 0 or 1. */
 static int hg_cmp_hash(const struct exec_hg *hg, uint64_t slot, uint64_t hash)
 {
     if ((slot >> 32) != (hash >> 32)) return (slot >> 32) < (hash >> 32) ? -1 : 1;
@@ -241,7 +242,7 @@ static uint64_t hg_lower(const struct exec_hg *hg, uint64_t hash, uint64_t seq)
 {
     uint64_t n = hg_slots(hg);
     uint64_t i = hg_home(hash, n);
-    // Past a hole every home is greater than this hash's home.
+    // Past a hole, every home is greater than the home of this hash.
     uint64_t end = i;
     for (uint64_t step = 1; end < n; step *= 2) {
         uint64_t slot = *hg_slot(&hg->segs, end);
@@ -280,23 +281,22 @@ static bool hg_key_eq(struct exec_hg_rec *rec, const uint8_t *key, uint32_t len)
     return rec->key_len == len && (len == 0 || memcmp(exec_hg_key(rec), key, len) == 0);
 }
 
-/* The record of the key among the cluster of hash, nullptr when it has none. */
-static cn_status hg_find(struct exec_hg *hg, uint64_t hash, const uint8_t *key, uint32_t len,
-                         cn_slice values, struct exec_hg_rec **out)
+/* The record with this key in the cluster of hash, or nullptr when there is none. */
+static cn_status hg_find(struct exec_hg *hg, uint64_t hash, const uint8_t *key, uint32_t len, cn_slice values,
+                         struct exec_hg_rec **out)
 {
     *out = nullptr;
     uint64_t n = hg_slots(hg);
     if (n == 0) return CN_OK;
     hash = hg_placed(hg, hash);
-    // A partition arrives in sorted stretches. Even a sparse table can have a long cluster in that range.
+    // A partition arrives in sorted stretches, so even a sparse table can have a long cluster in that range.
     uint64_t i = hg->t_shift || hg->grow_refused ? hg_lower(hg, hash, 0) : hg_home(hash, n);
     while (i < n && *hg_slot(&hg->segs, i) != 0 && hg_cmp_hash(hg, *hg_slot(&hg->segs, i), hash) < 0) i++;
     while (i < n && *hg_slot(&hg->segs, i) != 0 && hg_cmp_hash(hg, *hg_slot(&hg->segs, i), hash) == 0) {
         struct exec_hg_rec *rec = hg_rec_at(hg, (uint32_t)*hg_slot(&hg->segs, i));
         if (hg_key_eq(rec, key, len)) {
             bool same = true;
-            if (len > EXEC_KEY_WINDOW && hg->spec.equal)
-                CN_TRY(hg->spec.equal(hg->spec.ctx, rec, values, &same));
+            if (len > EXEC_KEY_WINDOW && hg->spec.equal) CN_TRY(hg->spec.equal(hg->spec.ctx, rec, values, &same));
             if (same) {
                 *out = rec;
                 break;
@@ -307,8 +307,8 @@ static cn_status hg_find(struct exec_hg *hg, uint64_t hash, const uint8_t *key, 
     return CN_OK;
 }
 
-/* Doubles the table: the new segments come first, then the old slots go over in order, each at the first place at
- * or after its home. grown is false when a segment has no room. */
+/* Doubles the table: the new segments are taken first, then the old slots move over in order, each to the first free
+ * place at or after its home. grown is false when there is no room for a segment. */
 static cn_status hg_grow(struct exec_hg *hg, bool *grown)
 {
     *grown = false;
@@ -342,25 +342,24 @@ static cn_status hg_grow(struct exec_hg *hg, bool *grown)
     return CN_OK;
 }
 
-/* Puts the slot of a new record: past 3/4 load the table grows first, and a full table grows when it can. */
+/* Inserts a new record's slot: past 3/4 load, table grows first, and when full grows again. More than HG_TAIL records
+ * of one hash at the top of the range have no room in a table of any size: they are partitioned. */
 static cn_status hg_place(struct exec_hg *hg, uint64_t hash, uint64_t seq, uint32_t ref, bool *placed)
 {
     bool grown = false;
     uint64_t n = hg_slots(hg);
-    // A refused growth is not asked again for every record: the table fills, then its records are partitioned.
+    // After a refused growth, the table does not ask again for every record: it fills up, and then its records are
+    // partitioned.
     if (hg->n_records * 4 > (n - HG_TAIL) * 3 && !hg->grow_refused) CN_TRY(hg_grow(hg, &grown));
     *placed = hg_slot_put(hg, hash, seq, ref);
     if (*placed) return CN_OK;
-    if (!grown) {
-        CN_TRY(hg_grow(hg, &grown));
-        if (!grown) return CN_OK;
-    }
-    *placed = hg_slot_put(hg, hash, seq, ref);
-    return *placed ? CN_OK : CN_ERR_INTERNAL;
+    if (!grown) CN_TRY(hg_grow(hg, &grown));
+    if (grown) *placed = hg_slot_put(hg, hash, seq, ref);
+    return CN_OK;
 }
 
-/* Bytes for a record of size in the current record slab, a new slab when it has no room; rec is nullptr when no slab
- * can be taken. */
+/* Takes size bytes for a record in the current record slab, or in a new slab when that one has no room; rec is nullptr
+ * when no slab can be taken. */
 static cn_status hg_rec_alloc(struct exec_hg *hg, uint32_t size, bool force, struct exec_hg_rec **rec, uint32_t *ref)
 {
     *rec = nullptr;
@@ -377,8 +376,8 @@ static cn_status hg_rec_alloc(struct exec_hg *hg, uint32_t size, bool force, str
     return CN_OK;
 }
 
-/* A new record with its slot: *out is nullptr when the record or its slot has no room. The table is then as it
- * was, apart from the record bytes that the next flush gives back. */
+/* Adds a new record with its slot; *out is nullptr when there is no room for the record or its slot. The table is then
+ * as it was, apart from the record bytes, which the next flush gives back. */
 static cn_status hg_put(struct exec_hg *hg, const struct hg_rec_in *in, bool force, struct exec_hg_rec **out)
 {
     *out = nullptr;
@@ -424,14 +423,14 @@ static void drop_saved(struct exec_hg *hg, const uint8_t saved[TMP_SAVED_BYTES])
 
 static cn_status hg_stack_push(struct exec_hg *hg, const struct hg_elem *elem)
 {
-    cn_status status = pc_stack_push(&hg->stack, elem);
+    cn_status status = exec_no_retry(pc_stack_push(&hg->stack, elem));
     if (status != CN_OK) drop_saved(hg, elem->saved);
     return status;
 }
 
 static cn_status hg_part_append(struct exec_hg *hg, struct hg_part *part, const uint8_t *bytes, uint32_t n)
 {
-    CN_TRY(tmp_stream_append(&part->stream, (cn_slice){bytes, n}));
+    CN_TRY(exec_no_retry(tmp_stream_append(&part->stream, (cn_slice){bytes, n})));
     if (!part->buffered) {
         part->buffered = true;
         hg->held++;
@@ -441,7 +440,7 @@ static cn_status hg_part_append(struct exec_hg *hg, struct hg_part *part, const 
 
 static cn_status hg_part_seal(struct exec_hg *hg, struct hg_part *part)
 {
-    CN_TRY(tmp_stream_seal(&part->stream));
+    CN_TRY(exec_no_retry(tmp_stream_seal(&part->stream)));
     if (part->batch) {
         hg->held -= TMP_DEPTH;
         part->batch = false;
@@ -465,16 +464,16 @@ static void hg_part_drop(struct exec_hg *hg, struct hg_part *part)
 static cn_status hg_part_push(struct exec_hg *hg, struct hg_part *part, uint8_t shift, uint8_t same)
 {
     struct hg_elem elem = {.shift = shift, .same = same};
-    // A small partition shares the stack's pages instead of writing a mostly empty extent.
+    // A small partition shares the pages of the stack instead of writing a mostly empty extent.
     if (!hg->spec.multi && part->stream.length <= TMP_PAYLOAD_BYTES) {
         uint32_t length = (uint32_t)part->stream.length;
         for (uint32_t end = length; end;) {
             uint32_t start = (end - 1) / TMP_SAVED_BYTES * TMP_SAVED_BYTES;
             uint32_t got;
-            CN_TRY(tmp_stream_read_at(&part->stream, start, elem.saved, end - start, &got));
+            CN_TRY(exec_no_retry(tmp_stream_read_at(&part->stream, start, elem.saved, end - start, &got)));
             if (got != end - start) return CN_ERR_INTERNAL;
             elem.remaining = (uint16_t)(length - start);
-            CN_TRY(pc_stack_push(&hg->stack, &elem));
+            CN_TRY(exec_no_retry(pc_stack_push(&hg->stack, &elem)));
             end = start;
         }
         hg_part_drop(hg, part);
@@ -520,8 +519,8 @@ static cn_status hg_writers_open(struct exec_hg *hg, uint8_t shift)
     return CN_OK;
 }
 
-/* The first record slab stays: at the smallest grant the room rule would not give it back, and a table without one
- * takes each record of a pass alone. */
+/* The first record slab stays. At the smallest grant the room rule would not give it back, and a table without one
+ * would take the records of a pass one at a time. */
 static void hg_clear_records(struct exec_hg *hg)
 {
     hg_vec_truncate(hg, &hg->recs, hg->recs.count < 1 ? hg->recs.count : 1);
@@ -529,7 +528,7 @@ static void hg_clear_records(struct exec_hg *hg)
     hg->n_records = 0;
 }
 
-/* Empties the table: its first segment stays, zeroed. */
+/* Empties the table; its first segment stays, zeroed. */
 static cn_status hg_clear(struct exec_hg *hg)
 {
     hg_clear_records(hg);
@@ -544,8 +543,8 @@ static cn_status hg_clear(struct exec_hg *hg)
     return CN_OK;
 }
 
-/* Short aggregate records are mostly zero bytes, even after trimming the accumulator. One mask per eight
- * bytes keeps their cost small through repeated splits. The key determines the hash. */
+/* Short aggregate records are mostly zero bytes, even after the accumulator is trimmed. One mask per eight bytes keeps
+ * their cost small through repeated splits. The key determines the hash. */
 static uint8_t *hg_pack(uint8_t *dst, const uint8_t *src, uint32_t n)
 {
     while (n) {
@@ -575,7 +574,7 @@ static cn_status hg_writer_add(struct exec_hg *hg, struct hg_part *part, struct 
     } else if (part->hash != rec->hash) {
         part->same = false;
     }
-    // Integer sums leave the floating accumulator and decimal buffer empty.
+    // Integer sums leave the floating accumulator and the decimal buffer empty.
     static const uint8_t zeros[16] = {0};
     uint32_t size = exec_hg_record_bytes(rec->key_len, rec->body_len);
     uint32_t end = exec_hg_record_bytes(rec->key_len, hg->spec.state_bytes);
@@ -603,12 +602,12 @@ static cn_status hg_writer_add(struct exec_hg *hg, struct hg_part *part, struct 
     return hg_part_append(hg, part, bytes + end, size - end);
 }
 
-/* Every record of the table goes to its partition's writer, in table order, and the table is emptied. */
+/* Every record of the table goes to the writer of its partition, in table order, and the table is then emptied. */
 static cn_status hg_flush(struct exec_hg *hg)
 {
     uint64_t n = hg_slots(hg);
     for (uint64_t i = 0; i < n; i++) {
-        // Recycle consumed segments for later partition writers. hg_clear keeps the first segment.
+        // Recycles the consumed segments for later partition writers. hg_clear keeps the first segment.
         if (i >= 2 * HG_SEG_SLOTS && i % HG_SEG_SLOTS == 0) {
             uint64_t seg = i / HG_SEG_SLOTS - 1;
             hg_give_scratch(hg, &((void **)hg->segs.top[seg / HG_DIR_SLOTS])[seg % HG_DIR_SLOTS]);
@@ -622,7 +621,8 @@ static cn_status hg_flush(struct exec_hg *hg)
     return hg_clear(hg);
 }
 
-/* Seals every writer, drops the empty ones and pushes the others, highest index first so the lowest pops first. */
+/* Seals all writers, discards empty ones, and pushes the others (highest index first, so that the lowest is popped
+ * first). */
 static cn_status hg_writers_end(struct exec_hg *hg)
 {
     for (uint32_t k = 1u << hg->w_bits; k-- > 0;) {
@@ -636,7 +636,7 @@ static cn_status hg_writers_end(struct exec_hg *hg)
     return CN_OK;
 }
 
-/* Makes room in the table: writers open at shift when none is open, then the table's records are partitioned. */
+/* Makes room in the table: opens writers at shift when none is open, then partitions the table's records. */
 static cn_status hg_spill(struct exec_hg *hg, uint8_t shift)
 {
     if (!hg->writers_open) CN_TRY(hg_writers_open(hg, shift));
@@ -652,8 +652,9 @@ static cn_status hg_rest_add(struct exec_hg *hg, const struct exec_hg_rec *rec)
     return hg_part_append(hg, &hg->rest, (const uint8_t *)rec, exec_hg_record_bytes(rec->key_len, rec->body_len));
 }
 
-/* A record of a partition the table does not hold: placed, else the partition splits, or the record waits in the
- * rest. A partition of one hash splits no further, and the table always takes one record of a pass. */
+/* Handles a record of a partition whose key the table does not hold: it is placed if there is room; otherwise the
+ * partition splits, or the record waits in the rest. A partition with a single hash is not split further, and the table
+ * always takes at least one record per pass. */
 static cn_status hg_load_put(struct exec_hg *hg, struct exec_hg_rec *rec, uint8_t shift, bool same)
 {
     struct hg_rec_in in = hg_rec_in_of(rec);
@@ -668,7 +669,8 @@ static cn_status hg_load_put(struct exec_hg *hg, struct exec_hg_rec *rec, uint8_
     return out != nullptr ? CN_OK : CN_ERR_INTERNAL;
 }
 
-/* A record read from a partition: merged into the table's record of its key, else placed. */
+/* A record read from a partition: it is merged into the table's record of the same key, or placed when there is
+ * none. */
 static cn_status hg_pass_record(struct exec_hg *hg, struct exec_hg_rec *rec, uint8_t shift, bool same)
 {
     if (hg->spec.multi) return hg_load_put(hg, rec, shift, same);
@@ -697,7 +699,7 @@ static cn_status hg_read_exact(struct exec_hg *hg, uint8_t *dst, uint32_t n)
         while (n) {
             if (hg->pos == TMP_SAVED_BYTES) {
                 uint32_t left = hg->piece.remaining - hg->pos;
-                CN_TRY(pc_stack_pop(&hg->stack, &hg->piece));
+                CN_TRY(exec_no_retry(pc_stack_pop(&hg->stack, &hg->piece)));
                 if (hg->piece.remaining != left) return hg_corrupt(hg);
                 hg->pos = 0;
             }
@@ -715,7 +717,7 @@ static cn_status hg_read_exact(struct exec_hg *hg, uint8_t *dst, uint32_t n)
         cn_status status = tmp_stream_read(&hg->reader, dst + done, n - done, &got);
         if (status == CN_EOF)
             return done == 0 ? CN_EOF : base_error_set(hg->run->error, CN_ERR_CORRUPT_TEMP, 0, "hash group record cut");
-        CN_TRY(status);
+        CN_TRY(exec_no_retry(status));
         done += got;
     }
     return CN_OK;
@@ -727,14 +729,16 @@ static bool hg_unpack(base_cursor *cur, uint8_t *dst, uint32_t n)
         uint8_t mask;
         if (!base_rd_u8(cur, &mask)) return false;
         for (uint32_t i = 0; i < 8 && n; i++, n--, dst++) {
-            if (!(mask & (1u << i))) *dst = 0;
-            else if (!base_rd_u8(cur, dst)) return false;
+            if (!(mask & (1u << i)))
+                *dst = 0;
+            else if (!base_rd_u8(cur, dst))
+                return false;
         }
     }
     return true;
 }
 
-/* The next record of the open reader, read into the read slab; *rec is nullptr at the end of the stream. */
+/* Reads the next record of the open reader into the read slab; *rec is nullptr at the end of the stream. */
 static cn_status hg_read_one(struct exec_hg *hg, struct exec_hg_rec **rec)
 {
     if ((hg->read_count++ & 4095u) == 0 && hg->run->cancel && atomic_load(hg->run->cancel))
@@ -799,7 +803,7 @@ static cn_status hg_reader_open(struct exec_hg *hg, struct tmp_stream *stream)
 {
     CN_TRY(tmp_reader_open(stream, &hg->reader));
     if (hg->allowed >= 64 * TMP_DEPTH && hg->held + hg_reserve(hg) + TMP_DEPTH <= hg->allowed) {
-        tmp_reader_buffer(&hg->reader);
+        tmp_reader_buffer(&hg->reader, TMP_DEPTH);
         if (hg->reader.ahead) {
             hg->ahead = true;
             hg->held += TMP_DEPTH;
@@ -822,8 +826,8 @@ static void hg_reader_close(struct exec_hg *hg)
     hg_give_scratch(hg, &hg->read_slab);
 }
 
-/* After a partition's records went in: a writer's partitions are pushed, else the rest is pushed, and the table is
- * scanned from its first slot. */
+/* Runs once a partition's records are in: the partitions of a writer are pushed, or the rest if no writer is open, and
+ * the table is then scanned from its first slot. */
 static cn_status hg_pass_end(struct exec_hg *hg, uint8_t shift)
 {
     if (hg->writers_open) {
@@ -858,7 +862,7 @@ static cn_status hg_load(struct exec_hg *hg, const struct hg_elem *elem)
     return hg_pass_end(hg, elem->shift);
 }
 
-/* Empties the table and loads the next pending partition; CN_EOF when none is left. */
+/* Empties the table and loads the next pending partition; returns CN_EOF when none is left. */
 static cn_status hg_next_part(struct exec_hg *hg)
 {
     CN_TRY(hg_clear(hg));
@@ -917,8 +921,8 @@ cn_status exec_hg_open(struct exec_hg **out, struct run_ctx *run, const struct e
     return CN_OK;
 }
 
-cn_status exec_hg_find(struct exec_hg *hg, uint64_t hash, const uint8_t *key, uint32_t key_len,
-                       cn_slice values, struct exec_hg_rec **rec)
+cn_status exec_hg_find(struct exec_hg *hg, uint64_t hash, const uint8_t *key, uint32_t key_len, cn_slice values,
+                       struct exec_hg_rec **rec)
 {
     CN_ASSERT(!hg->finished);
     return hg_find(hg, hash & exec_hg_test_mask, key, key_len, values, rec);
@@ -1132,8 +1136,8 @@ cn_status exec_hg_next_probe(struct exec_hg *hg, struct exec_hg_rec **rec)
             CN_TRY(hg_writer_add(hg, &hg->writers[hg_part_index(next->hash, hg->w_shift, hg->w_bits)], next));
             continue;
         }
-        // With no build record in the pass nothing of the partition can match, which only an outer join reads.
-        if (hg->n_records == 0 && !hg->spec.outer) {
+        // If there's no build record in this pass nothing of the partition will match.
+        if (hg->n_records == 0) {
             CN_TRY(hg_probe_pass_end(hg));
             continue;
         }
@@ -1142,13 +1146,10 @@ cn_status exec_hg_next_probe(struct exec_hg *hg, struct exec_hg_rec **rec)
     }
 }
 
-cn_status exec_hg_probe_done(struct exec_hg *hg, struct exec_hg_rec *rec, uint32_t flags, bool *last)
+cn_status exec_hg_probe_done(struct exec_hg *hg, struct exec_hg_rec *rec)
 {
     CN_ASSERT(hg->spec.multi && hg->finished && (rec->flags & EXEC_HG_PROBE));
-    *last = !hg->rest_used;
-    if (*last) return CN_OK;
-    rec->flags |= flags;
-    return hg_rest_add(hg, rec);
+    return hg->rest_used ? hg_rest_add(hg, rec) : CN_OK;
 }
 
 static uint64_t hg_mix(uint64_t a, uint64_t b)

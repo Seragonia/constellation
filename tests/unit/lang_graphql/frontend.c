@@ -1,4 +1,4 @@
-/* The GraphQL front end object and the stored schema's descriptor. */
+/* The GraphQL front end object and the descriptor of the stored schema. */
 #include "graphql_test.h"
 
 #include "exec.h"
@@ -21,7 +21,7 @@ CN_TEST(u_graphql_frontend_table)
         if (i > 0) CN_CHECK(frontend->errors[i - 1].detail < frontend->errors[i].detail);
     }
     CN_CHECK(frontend->production_count == GQL_GRAMMAR_COUNT && frontend->grammar == gql_grammar);
-    CN_CHECK(frontend->sem.result_kind == PLAN_RESULT_TREE && frontend->sem.error_scope == PLAN_ERRORS_FIELD);
+    CN_CHECK(frontend->sem.result_kind == PLAN_RESULT_TREE);
 }
 
 struct bytes_sink {

@@ -17,7 +17,8 @@ static void scan_start(struct scan_case *tcase, struct lang_test *test, const st
     lang_scan_open(tcase->s, &test->base.ctx, &test->arena, src, &tcase->table);
 }
 
-/* Scans text and prints each token as kind:text, text resolved by lang_token_text; an error prints !detail@pos. */
+/* Scans text and prints each token as kind:text, with the text resolved by lang_token_text. An error prints
+ * !detail@pos. */
 static void scan_print(struct lang_test *test, const char *text, uint32_t flags, uint8_t ident_class,
                        struct lang_test_text *out)
 {
@@ -68,19 +69,19 @@ static bool scan_is(struct lang_test *test, const char *text, uint32_t flags, ui
 static void forms_body(void *arg, uint32_t, int *failed)
 {
     struct lang_test *test = arg;
-    // Names, keywords with their words joined across space and comments, a reserved keyword's text kept.
+    // Names, keywords whose words are joined across space and comments, and a reserved keyword whose text is kept.
     CN_CHECK(scan_is(test, "match x is  /* c */ NOT\n null", CY, LANG_IDENT_XID,
                      "262:match 2:x 260:is  /* c */ NOT\n null"));
     CN_CHECK(scan_is(test, "is foo", CY, LANG_IDENT_XID, "2:is 2:foo"));
     CN_CHECK(scan_is(test, "a STARTS  WITH b ends with", CY, LANG_IDENT_XID, "2:a 266:STARTS  WITH 2:b 258:ends with"));
-    // Numbers: ranges are not fractions, .5 is a float, radix prefixes, a leading zero, a letter after digits.
+    // Numbers: ranges are not fractions, .5 is a float, radix prefixes, a leading zero, and a letter after digits.
     CN_CHECK(scan_is(test, "1..3 .5 1.5e-3 0x1F 0o17 0", CY, LANG_IDENT_XID,
                      "4:1 32:.. 4:3 5:.5 5:1.5e-3 4:0x1F 4:0o17 4:0"));
     CN_CHECK(scan_is(test, "012", CY, LANG_IDENT_XID, "!3@0"));
     CN_CHECK(scan_is(test, "01.5", CY, LANG_IDENT_XID, "5:01.5"));
     CN_CHECK(scan_is(test, "12abc", CY, LANG_IDENT_XID, "!3@0"));
     CN_CHECK(scan_is(test, "1e", CY, LANG_IDENT_XID, "!3@0"));
-    // Strings and names: escapes resolved, a doubled backtick, no doubled quote in Cypher strings.
+    // Strings and names: escapes resolved, a doubled backtick, and no doubled quote in Cypher strings.
     CN_CHECK(
         scan_is(test, "'a\\tb\\u00e9\\U01F600' `x``y`", CY, LANG_IDENT_XID, "6:a\tb\xc3\xa9\xf0\x9f\x98\x80 3:x`y"));
     CN_CHECK(scan_is(test, "'it''s'", CY, LANG_IDENT_XID, "6:it 6:s"));
@@ -101,7 +102,7 @@ static void forms_body(void *arg, uint32_t, int *failed)
                      "c",
                      CY, LANG_IDENT_XID, "2:a 2:b 2:c"));
     CN_CHECK(scan_is(test, "x\xff", CY, LANG_IDENT_XID, "!1@1"));
-    // Gremlin: suffixes, C octal, underscores, Java escapes, plain white space and // comments only.
+    // Gremlin: suffixes, C octal, underscores, Java escapes, and only plain white space and // comments.
     uint32_t gremlin = LANG_SCAN_NUMBER_SUFFIX | LANG_SCAN_NUMBER_OCTAL_0 | LANG_SCAN_NUMBER_HEX |
                        LANG_SCAN_NUMBER_UNDERSCORE | LANG_SCAN_ESCAPE_JAVA | LANG_SCAN_SPACE_PLAIN |
                        LANG_SCAN_COMMENT_SLASH | LANG_SCAN_QUOTE_SINGLE | LANG_SCAN_QUOTE_DOUBLE |
@@ -115,7 +116,7 @@ static void forms_body(void *arg, uint32_t, int *failed)
     CN_CHECK(scan_is(test, "'\\U00000041'", gremlin, LANG_IDENT_GREMLIN, "!2@1"));
     CN_CHECK(scan_is(test, "a\xc2\xa0", gremlin, LANG_IDENT_GREMLIN, "2:a !2@1"));
     CN_CHECK(scan_is(test, "a /* b */", gremlin, LANG_IDENT_GREMLIN, "2:a 49:/ 48:* 2:b 48:* 49:/"));
-    // Case-sensitive keywords; a blank line ends a statement; dash, hash and colon forms.
+    // Case-sensitive keywords, a blank line that ends a statement, and the dash, hash and colon forms.
     CN_CHECK(scan_is(test, "match MATCH", LANG_SCAN_QUOTE_SINGLE, LANG_IDENT_XID, "2:match 262:MATCH"));
     CN_CHECK(scan_is(test, "a\n \nb\n", LANG_SCAN_BLANK_LINE_END, LANG_IDENT_XID, "2:a 10:\n 2:b"));
     CN_CHECK(scan_is(test, "a -- x\nb # y\n:p", LANG_SCAN_COMMENT_DASH | LANG_SCAN_COMMENT_HASH | LANG_SCAN_PARAM_COLON,
@@ -135,7 +136,7 @@ CN_TEST(u_lang_scan_forms)
 static void ident_body(void *arg, uint32_t, int *failed)
 {
     struct lang_test *test = arg;
-    // XID takes any XID name; SPARQL names take PN_CHARS, variables their own rule; GraphQL is ASCII only.
+    // XID takes any XID name. SPARQL names take PN_CHARS, and variables have their own rule. GraphQL is ASCII only.
     CN_CHECK(scan_is(test, "\xce\xb1\xce\xb2 _x \xe2\x84\xae", CY, LANG_IDENT_XID,
                      "2:\xce\xb1\xce\xb2 2:_x 2:\xe2\x84\xae"));
     uint32_t sparql = LANG_SCAN_VAR_QUESTION | LANG_SCAN_IRI_MODE | LANG_SCAN_COMMENT_HASH | LANG_SCAN_QUOTE_DOUBLE;
@@ -154,7 +155,7 @@ CN_TEST(u_lang_ident_classes)
     CN_CHECK(lang_test_stop(&test));
 }
 
-/* Text: filler spaces, then one token whose bytes straddle the 4 KiB window at every split point. */
+/* A text of filler spaces, then one token whose bytes straddle the 4 KiB window at every split point. */
 struct split_text {
     const char *token;
     uint64_t pad;
@@ -162,7 +163,6 @@ struct split_text {
 
 static uint8_t split_gen(uint64_t off, uint64_t arg)
 {
-    // NOLINTNEXTLINE(performance-no-int-to-ptr): the generator's one argument carries the case.
     const struct split_text *split = (const struct split_text *)(uintptr_t)arg;
     return off < split->pad ? ' ' : (uint8_t)split->token[off - split->pad];
 }
@@ -185,7 +185,8 @@ static void split_body(void *arg, uint32_t, int *failed)
             struct lang_token token;
             cn_status status = lang_scan_next(tcase.s, &token);
             if (kinds[k] == 0) {
-                // A 4-byte character that is no identifier start: an error at its first byte, wherever the cut is.
+                // A 4-byte character that does not start an identifier is an error at its first byte, wherever the cut
+                // is.
                 CN_CHECK(status == CN_ERR_SYNTAX && test->base.error.position == split.pad);
             } else {
                 CN_CHECK(status == CN_OK && token.kind == kinds[k] && token.offset == split.pad && token.len == n);
@@ -194,7 +195,7 @@ static void split_body(void *arg, uint32_t, int *failed)
             lang_scan_close(tcase.s);
         }
     }
-    // Invalid UTF-8 at its exact offset, also past the first window.
+    // Invalid UTF-8 is reported at its exact offset, also past the first window.
     struct split_text bad = {"\xe2\x82", LANG_WINDOW_BYTES * 3 + 1};
     struct lang_test_gen gen = {split_gen, (uint64_t)(uintptr_t)&bad};
     struct base_src src = lang_test_gen_src(&gen, bad.pad + 2);
@@ -223,9 +224,15 @@ static void paren_body(void *arg, uint32_t, int *failed)
         scan_is(test, "(a)-[r]->(b)", CY, LANG_IDENT_XID, "37p:( 2:a 38:) 47:- 39:[ 2:r 40:] 47:- 54:> 37:( 2:b 38:)"));
     CN_CHECK(scan_is(test, "((a)<--(b)) - (1)", CY, LANG_IDENT_XID,
                      "37:( 37p:( 2:a 38:) 53:< 47:- 47:- 37:( 2:b 38:) 38:) 47:- 37:( 4:1 38:)"));
+    // A content no node pattern holds keeps a comparison or a subtraction with a negative number an expression.
+    CN_CHECK(scan_is(test, "(n.x) < -3", CY, LANG_IDENT_XID, "37:( 2:n 44:. 2:x 38:) 53:< 47:- 4:3"));
+    CN_CHECK(scan_is(test, "(1) - -3", CY, LANG_IDENT_XID, "37:( 4:1 38:) 47:- 47:- 4:3"));
+    CN_CHECK(scan_is(test, "(n + 1) <-3", CY, LANG_IDENT_XID, "37:( 2:n 46:+ 4:1 38:) 53:< 47:- 4:3"));
+    CN_CHECK(
+        scan_is(test, "(n:A) <-- (m)", CY, LANG_IDENT_XID, "37p:( 2:n 45:: 2:A 38:) 53:< 47:- 47:- 37:( 2:m 38:)"));
 }
 
-/* ((((…1…)))) of depth d, then ")-->()" to make the outermost a pattern: every '(' decided once. */
+/* ((((…1…)))) of depth d, then ")-->()" to make the outermost a pattern. Every '(' is decided once. */
 static uint8_t nest_gen(uint64_t off, uint64_t depth)
 {
     if (off < depth) return '(';
@@ -268,7 +275,7 @@ static void prepass_body(void *arg, uint32_t, int *failed)
     struct lang_test *test = arg;
     uint32_t sparql = LANG_SCAN_ESCAPE_PREPASS | LANG_SCAN_VAR_QUESTION | LANG_SCAN_IRI_MODE | LANG_SCAN_COMMENT_HASH |
                       LANG_SCAN_QUOTE_DOUBLE | LANG_SCAN_QUOTE_SINGLE | LANG_SCAN_QUOTE_TRIPLE;
-    // Escapes outside strings and IRIs become their characters; inside them the string and IRI rules apply.
+    // Escapes outside strings and IRIs become their characters. Inside them, the string and IRI rules apply.
     CN_CHECK(scan_is(test, "?\\u0061b \\u0028 \"\\u0022\" <ex:\\u00e9>", sparql, LANG_IDENT_SPARQL_PN,
                      "8:ab 37:( 6:\" 9:ex:\xc3\xa9"));
     CN_CHECK(scan_is(test, "# \\u0028\n'''a\\u0027''' x", sparql, LANG_IDENT_SPARQL_PN, "6:a' 2:x"));
@@ -296,21 +303,23 @@ static void graphql_body(void *arg, uint32_t, int *failed)
     CN_CHECK(scan_is(test, "\"\\u{110000}\"", graphql, LANG_IDENT_ASCII, "!4@1"));
     CN_CHECK(scan_is(test, "\"\\U00000041\"", graphql, LANG_IDENT_ASCII, "!2@1"));
     CN_CHECK(scan_is(test, "\"\\'\"", graphql, LANG_IDENT_ASCII, "!2@1"));
-    // Numbers: an integer part without a leading zero, and nothing that reads on as a number.
+    // Numbers: an integer part without a leading zero, and nothing after it that reads on as a number.
     uint32_t numbers = graphql | LANG_SCAN_NUMBER_GRAPHQL;
     CN_CHECK(scan_is(test, "0 10 0.5 1.5e3", numbers, LANG_IDENT_ASCII, "4:0 4:10 5:0.5 5:1.5e3"));
-    // A number never starts at '.': here the table's '.' and 5; GraphQL has no '.' token, so its parser refuses it.
+    // A number never starts at '.', so this gives the '.' of the table and 5. GraphQL has no '.' token, so its parser
+    // refuses it.
     CN_CHECK(scan_is(test, ".5", numbers, LANG_IDENT_ASCII, "44:. 4:5"));
     CN_CHECK(scan_is(test, "01", numbers, LANG_IDENT_ASCII, "!3@0"));
     CN_CHECK(scan_is(test, "01.5", numbers, LANG_IDENT_ASCII, "!3@0"));
     CN_CHECK(scan_is(test, "1.", numbers, LANG_IDENT_ASCII, "!3@0"));
     CN_CHECK(scan_is(test, "1.5.", numbers, LANG_IDENT_ASCII, "!3@0"));
-    // Block strings: common indent removed, blank first and last lines dropped, \""" kept as """, no other escape.
+    // Block strings: the common indent is removed, blank first and last lines are dropped, \""" is kept as """, and
+    // there is no other escape.
     CN_CHECK(scan_is(test, "\"\"\"\n    Hello,\n      World!\n\n    Yours,\n      \\\"\"\" \\n\n  \"\"\"", graphql,
                      LANG_IDENT_ASCII, "6:Hello,\n  World!\n\nYours,\n  \"\"\" \\n"));
     CN_CHECK(scan_is(test, "\"\"\"  one line  \"\"\"", graphql, LANG_IDENT_ASCII, "6:  one line  "));
     CN_CHECK(scan_is(test, "\"\"\"\n  \n\"\"\"", graphql, LANG_IDENT_ASCII, "6:"));
-    // White space is tab, space, LF, CR and comma; a form feed is no white space; a BOM is skipped only at the start.
+    // White space is tab, space, LF, CR and comma. A form feed is not white space. A BOM is skipped only at the start.
     uint32_t space = graphql | LANG_SCAN_SPACE_GRAPHQL | LANG_SCAN_BOM;
     CN_CHECK(scan_is(test,
                      "\xef\xbb\xbf"
@@ -332,7 +341,7 @@ CN_TEST(u_lang_graphql_strings)
     CN_CHECK(lang_test_stop(&test));
 }
 
-/* Reads the first token's content in pieces of size piece and compares it with the whole. */
+/* Reads the content of the first token in pieces of size piece and compares it with the whole. */
 static bool pieces_match(struct lang_test *test, const char *text, uint32_t flags, uint32_t piece)
 {
     cn_slice slice = {(const uint8_t *)text, strlen(text)};
@@ -349,7 +358,7 @@ static bool pieces_match(struct lang_test *test, const char *text, uint32_t flag
         if (off + got > whole) ok = false;
     }
     ok = ok && off == whole && memcmp(test->out[0].text, test->out[1].text, whole) == 0;
-    // Out of order: the last byte, then the first.
+    // Out of order: last byte, then first.
     uint8_t byte = 0;
     uint32_t n = 0;
     if (ok && whole > 0) {
@@ -381,7 +390,7 @@ static void pieces_body(void *arg, uint32_t, int *failed)
         CN_CHECK(pieces_match(test, "\"\"\"\n    Hello,\n      World!\n\n    \\\"\"\" end\n  \"\"\"", graphql, piece));
         CN_CHECK(pieces_match(test, "\"a\\u{1F600}\\/b\"", graphql, piece));
     }
-    // 100,000 escapes read in pieces that split the characters they decode to.
+    // 100,000 escapes read in pieces that break up the characters they decode into.
     uint64_t count = 100000;
     struct lang_test_gen gen = {escaped_gen, count};
     struct base_src src = lang_test_gen_src(&gen, 7 * count + 2);

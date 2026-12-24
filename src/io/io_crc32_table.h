@@ -1,4 +1,4 @@
-/* CRC-32 (IEEE 802.3, reflected 0xEDB88320) slicing tables, generated. */
+/* Generated slicing tables for CRC-32 (IEEE 802.3, reflected 0xEDB88320). */
 static const uint32_t io_crc32_table[4][256] = {
     {
         0x00000000, 0x77073096, 0xEE0E612C, 0x990951BA, 0x076DC419, 0x706AF48F, 0xE963A535, 0x9E6495A3, 0x0EDB8832,

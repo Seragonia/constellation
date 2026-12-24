@@ -3,7 +3,7 @@
 
 enum : uint8_t { ITEM_MARK = 0x01, END_MARK = 0x00, ESCAPE = 0xFF, TAG_COUNT = FMT_TAG_OBJECT_PATH + 1 };
 
-/* Ranks of the other modes; Cypher's are fmt's. A rank of 0 marks a type the mode does not order. */
+/* The ranks of the other modes. Cypher's are those of fmt. A rank of 0 marks a type that the mode does not order. */
 static const uint8_t cypher_ranks[TAG_COUNT] = {
     [FMT_TAG_NULL] = FMT_RANK_NULL,
     [FMT_TAG_FALSE] = FMT_RANK_BOOLEAN,
@@ -36,14 +36,14 @@ static const uint8_t sql_ranks[TAG_COUNT] = {
 
 /* TinkerPop's type order: null, boolean, number, date, string, UUID, vertex, edge, property, path, set, list, map. */
 static const uint8_t gremlin_ranks[TAG_COUNT] = {
-    [FMT_TAG_NULL] = 0x10,           [FMT_TAG_FALSE] = 0x11,      [FMT_TAG_TRUE] = 0x11,
-    [FMT_TAG_INTEGER] = 0x12,        [FMT_TAG_FLOAT] = 0x12,      [FMT_TAG_DECIMAL] = 0x12,
-    [FMT_TAG_DATE] = 0x13,           [FMT_TAG_LOCAL_TIME] = 0x14, [FMT_TAG_TIME] = 0x15,
-    [FMT_TAG_LOCAL_DATETIME] = 0x16, [FMT_TAG_DATETIME] = 0x17,   [FMT_TAG_DURATION] = 0x18,
-    [FMT_TAG_STRING] = 0x19,         [FMT_TAG_UUID] = 0x1A,       [FMT_TAG_NODE] = 0x1B,
-    [FMT_TAG_RELATIONSHIP] = 0x1C,   [FMT_TAG_PROPERTY] = 0x1D,   [FMT_TAG_PATH] = 0x1E,
+    [FMT_TAG_NULL] = 0x10,           [FMT_TAG_FALSE] = 0x11,       [FMT_TAG_TRUE] = 0x11,
+    [FMT_TAG_INTEGER] = 0x12,        [FMT_TAG_FLOAT] = 0x12,       [FMT_TAG_DECIMAL] = 0x12,
+    [FMT_TAG_DATE] = 0x13,           [FMT_TAG_LOCAL_TIME] = 0x14,  [FMT_TAG_TIME] = 0x15,
+    [FMT_TAG_LOCAL_DATETIME] = 0x16, [FMT_TAG_DATETIME] = 0x17,    [FMT_TAG_DURATION] = 0x18,
+    [FMT_TAG_STRING] = 0x19,         [FMT_TAG_UUID] = 0x1A,        [FMT_TAG_NODE] = 0x1B,
+    [FMT_TAG_RELATIONSHIP] = 0x1C,   [FMT_TAG_PROPERTY] = 0x1D,    [FMT_TAG_PATH] = 0x1E,
     [FMT_TAG_VALUE_MAP] = 0x21,      [FMT_TAG_OBJECT_PATH] = 0x1E, [FMT_TAG_SET] = 0x1F,
-    [FMT_TAG_LIST] = 0x20,           [FMT_TAG_MAP] = 0x21,        [FMT_TAG_BYTES] = 0x22,
+    [FMT_TAG_LIST] = 0x20,           [FMT_TAG_MAP] = 0x21,         [FMT_TAG_BYTES] = 0x22,
 };
 
 /* SPARQL's ORDER BY: unbound, blank nodes, IRIs, then literals; a dateTime or time with or without zone share a rank.
@@ -86,7 +86,7 @@ static void put_be(struct val_out *out, uint64_t value, uint32_t size)
     val_out_put(out, bytes, size);
 }
 
-/* Signed fields with the sign bit flipped, so memcmp order is numeric order. */
+/* Signed fields have the sign bit flipped, so memcmp order is numeric order. */
 static void put_i64(struct val_out *out, int64_t value)
 {
     put_be(out, (uint64_t)value ^ (1ull << 63), 8);
@@ -124,7 +124,7 @@ static void put_string(struct val_out *out, cn_slice text)
     val_out_put(out, end, sizeof end);
 }
 
-/* As put_string; a large value's text is read in pieces, and a read error stays in its status. */
+/* Like put_string, but the text of a large value is read in pieces, and a read error stays in its status. */
 static void put_span(struct val_out *out, const struct val_span *text)
 {
     static const uint8_t end[2] = {0x00, 0x00};
@@ -142,7 +142,7 @@ static void put_span(struct val_out *out, const struct val_span *text)
     val_out_put(out, end, sizeof end);
 }
 
-/* Gremlin keeps the numeric type after the value, so 1 and 1.0 are not equivalent; a term keeps -0.0 apart, and a
+/* Gremlin keeps the numeric type after the value, so 1 and 1.0 are not equivalent. A term keeps -0.0 apart, and also a
  * decimal's scale. */
 static void put_number(struct val_out *out, uint8_t mode, const val_ref *value, const struct val_num *num)
 {
@@ -172,7 +172,8 @@ static void put_interval(struct val_out *out, const uint8_t *raw)
     val_num_key(&interval.daytime, out);
 }
 
-/* SPARQL values put a dateTime or time with a zone and one without on one time line, the zoned one first on a tie. */
+/* SPARQL values put a dateTime or time with a zone and one without on the same time line, with the zoned one first on a
+ * tie. */
 static void put_temporal(struct val_out *out, uint8_t mode, uint8_t tag, const uint8_t *raw)
 {
     int64_t first = val_rd_i64(raw);
@@ -203,7 +204,7 @@ static bool put_literal(struct val_out *out, const struct val_span *body)
     return true;
 }
 
-/* A relationship is its graph and rel_id; its endpoints and type do not take part in its identity. */
+/* A relationship is its graph and rel_id. Its endpoints and type are not part of its identity. */
 static void put_relationship(struct val_out *out, const uint8_t *raw)
 {
     put_ids(out, raw, 1);
@@ -276,7 +277,8 @@ bool val_keyable(uint8_t mode, const val_ref *item)
     return interval.order_class != VAL_INTERVAL_MIXED;
 }
 
-/* An item longer than an inline value, read from its span in pieces; a read error stays in the large value's status. */
+/* An item longer than an inline value, read from its span in pieces. A read error stays in the status of the large
+ * value. */
 static void put_big(struct val_out *out, uint8_t mode, const struct val_item *item)
 {
     struct val_num num;
@@ -293,7 +295,7 @@ static void put_big(struct val_out *out, uint8_t mode, const struct val_item *it
     }
 }
 
-/* Out of line, so its walk never shares a frame with a large value's window. */
+/* Out of line, so its walk never shares a frame with the window of a large value. */
 [[gnu::noinline]] static cn_status key_walk(struct val_out *out, uint8_t mode, const val_ref *value,
                                             struct val_large *large)
 {
@@ -328,7 +330,7 @@ static void put_big(struct val_out *out, uint8_t mode, const struct val_item *it
     return val_out_flush(out);
 }
 
-/* Holds the large value's window apart from the walk's frame. */
+/* Holds the window of the large value apart from the frame of the walk. */
 [[gnu::noinline]] static cn_status key_large(struct val_out *out, uint8_t mode, const val_ref *value,
                                              struct buf_pool *pool)
 {

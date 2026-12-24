@@ -1,4 +1,5 @@
-/* Status reads that fail, and failures at each fallible call of the manager's open and of a redo list's life. */
+/* Status reads that fail, and failures at each fallible call when the manager opens and during the life of a redo
+ * list. */
 #include "os_sim.h"
 #include "txn_test.h"
 
@@ -16,7 +17,7 @@ static void fail_next(uint32_t call_class)
     os_sim_fail_nth(call_class, os_sim_calls(call_class) + 1, OS_SIM_FAIL, CN_ERR_IO, false);
 }
 
-/* The page holding the status rows is not resident and its next read fails. */
+/* The page that holds the status rows is not resident and its next read fails. */
 static bool status_page_fails(struct txn_test *test)
 {
     if (!txn_test_evict(test, test->b.meta.tree.ref.root)) return false;
@@ -40,13 +41,13 @@ static void status_body(void *arg, uint32_t, int *failed)
     CN_CHECK(txn_status_get(reader, wid, false, &outcome) == CN_ERR_IO);
     CN_CHECK(txn_status_get(reader, wid, false, &outcome) == CN_OK && outcome.state == TXN_COMMITTED &&
              outcome.csn == 1);
-    // A visibility check neither hides nor shows the version on the error.
+    // On the error, a visibility check neither hides nor shows the version.
     bool visible = true;
     uint64_t csn = 7;
     CN_CHECK(status_page_fails(test));
     CN_CHECK(txn_version_visible(reader, wid, 1, false, &visible, &csn) == CN_ERR_IO && !visible && csn == 0);
     CN_CHECK(txn_version_visible(reader, wid, 1, false, &visible, &csn) == CN_OK && visible && csn == 1);
-    // An install walk: the guarded lookup misses, its read fails, the statement fails; a new writer installs.
+    // An install walk: the guarded lookup misses, its read fails, and the statement fails. A new writer installs.
     CN_CHECK(status_page_fails(test));
     CN_CHECK(txn_test_write(test, other, 1, 12) == CN_ERR_IO);
     uint32_t stmt_no;
@@ -75,7 +76,8 @@ static uint64_t extents_used(struct txn_test *test)
     return stats.extents_used;
 }
 
-/* A writer's whole redo list life: appends past several extents, the seal, a full read back. The first error. */
+/* The whole life of a writer's redo list: appends past several extents, the seal, and a full read back. Returns the
+ * first error. */
 static cn_status redo_life(struct txn_test *test, int *failed)
 {
     struct txn *txn = begin(test, 0);

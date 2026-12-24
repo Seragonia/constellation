@@ -13,13 +13,11 @@ struct latch_run {
     _Atomic uint32_t violations;
 };
 
-/* Spins until run->step reaches step, at most 10 s. */
-static inline bool latch_reach(struct latch_run *run, uint32_t step)
+/* Spins until run->step reaches step. */
+static inline void latch_reach(struct latch_run *run, uint32_t step)
 {
-    uint64_t deadline = os_now_monotonic_ns() + 10000000000ull;
-    while (atomic_load_explicit(&run->step, memory_order_acquire) < step)
-        if (os_now_monotonic_ns() > deadline) return false;
-    return true;
+    while (atomic_load_explicit(&run->step, memory_order_acquire) < step) {
+    }
 }
 
 static inline void latch_spin(uint64_t nanoseconds)

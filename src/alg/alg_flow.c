@@ -3,7 +3,7 @@
 
 #include "alg_internal.h"
 
-/* An amount: an exact 128-bit count of 10^-scale units, or float64 when any capacity is a float. */
+/* An amount: an exact 128-bit count of 10^-scale units, or a float64 when any capacity is a float. */
 struct amount {
     __int128 i;
     double f;
@@ -40,7 +40,7 @@ struct flow_graph {
     uint8_t text[64];
 };
 
-/* Below this every sum of capacities, and so every excess, stays exact. */
+/* Below this bound every sum of capacities, and so every excess, stays exact. */
 static const __int128 amount_max = (__int128)1 << 126;
 
 struct digit_sink {
@@ -65,7 +65,7 @@ static bool times_ten(__int128 *value, int64_t times)
     return true;
 }
 
-/* A decimal capacity as a count of 10^-scale units, trailing zeros dropped. */
+/* A decimal capacity as a count of 10^-scale units, with trailing zeros dropped. */
 static cn_status decimal_units(struct alg_core *core, struct flow_graph *graph, const struct alg_edge *edge,
                                struct amount *out, int64_t *scale)
 {
@@ -95,9 +95,9 @@ static cn_status graph_open(struct alg_run *run, struct flow_graph *graph)
 {
     graph->first_ord = graph->n_rels = graph->scaled = alg_flow_first_ord;
     const struct sort_spec spec = {.slabs = ALG_SORT_SLABS, .prefix_len = ARC_KEY, .limit = UINT64_MAX};
-    CN_TRY(alg_state_array(run, &graph->rels, 0, sizeof(struct flow_rel), true));
-    CN_TRY(alg_state_array(run, &graph->arcs, 0, sizeof(struct flow_arc), true));
-    CN_TRY(alg_state_array(run, &graph->off, alg_node_count(run) + 1, 8, true));
+    CN_TRY(alg_state_array(run, &graph->rels, sizeof(struct flow_rel), true));
+    CN_TRY(alg_state_array(run, &graph->arcs, sizeof(struct flow_arc), true));
+    CN_TRY(alg_state_array(run, &graph->off, 8, true));
     CN_TRY(alg_state_sorter(run, &graph->sort, &spec));
     return alg_edges_open(run, &graph->it, UINT64_MAX, ALG_DIR_OUT);
 }
@@ -106,14 +106,14 @@ static cn_status arc_add(struct alg_core *core, struct flow_graph *graph, uint64
                          uint8_t reverse)
 {
     uint8_t key[ARC_KEY], payload[8];
-    alg_be64(key, node);
-    alg_be64(key + 8, graph->by_neighbour ? other : ord);
+    base_put_be64(key, node);
+    base_put_be64(key + 8, graph->by_neighbour ? other : ord);
     key[16] = reverse;
     memcpy(payload, graph->by_neighbour ? &ord : &other, 8);
     return alg_sort_add(core, &graph->sort, key, ARC_KEY, payload, 8);
 }
 
-// Integers and decimals stay exact; a float capacity puts the whole graph in float64, decimals rounded to it.
+// Integers and decimals stay exact. A float capacity puts the whole graph in float64, with decimals rounded to it.
 static cn_status capacity(struct alg_core *core, struct flow_graph *graph, const struct alg_edge *edge,
                           struct flow_rel *rel)
 {
@@ -133,7 +133,7 @@ static cn_status capacity(struct alg_core *core, struct flow_graph *graph, const
     return CN_OK;
 }
 
-/* One relationship's capacity to the common scale; the total bounds every excess. */
+/* Brings one relationship's capacity to the common scale. The total bounds every excess. */
 static cn_status scale_step(struct alg_core *core, struct flow_graph *graph)
 {
     struct flow_rel rel;
@@ -146,7 +146,7 @@ static cn_status scale_step(struct alg_core *core, struct flow_graph *graph)
     return alg_set(&graph->rels, graph->scaled++, &rel);
 }
 
-/* One step of the build; *ready once the arcs and offsets are in place. */
+/* One step of the build. *ready is set once the arcs and offsets are in place. */
 static cn_status graph_step(struct alg_run *run, struct flow_graph *graph, bool *ready)
 {
     struct alg_core *core = alg_core_of(run);
@@ -186,7 +186,7 @@ static cn_status graph_step(struct alg_run *run, struct flow_graph *graph, bool 
     if (graph->phase == BUILD_READ) {
         cn_slice key, payload;
         cn_status status = sort_next(&graph->sort, &key, &payload);
-        uint64_t node = status == CN_EOF ? core->n_nodes : alg_rd_be64(key.ptr);
+        uint64_t node = status == CN_EOF ? core->n_nodes : base_be64(key.ptr);
         if (status != CN_EOF) CN_TRY(status);
         while (graph->next_node <= node && graph->next_node <= core->n_nodes)
             CN_TRY(alg_set_u64(&graph->off, graph->next_node++, graph->n_arcs));
@@ -196,7 +196,7 @@ static cn_status graph_step(struct alg_run *run, struct flow_graph *graph, bool 
             *ready = true;
             return CN_OK;
         }
-        uint64_t second = alg_rd_be64(key.ptr + 8), third = 0;
+        uint64_t second = base_be64(key.ptr + 8), third = 0;
         memcpy(&third, payload.ptr, 8);
         struct flow_arc arc = {.ord = graph->by_neighbour ? third : second,
                                .other = graph->by_neighbour ? second : third,
@@ -309,7 +309,7 @@ static cn_status max_flow_start(struct alg_run *run)
                         (unsigned long long)flow->target_id);
     CN_TRY(status);
     if (flow->source == flow->target) return alg_fail(core, CN_ERR_ARGUMENT, "the source is the target");
-    CN_TRY(alg_state_array(run, &flow->node, core->n_nodes, sizeof(struct flow_node), false));
+    CN_TRY(alg_state_array(run, &flow->node, sizeof(struct flow_node), false));
     CN_TRY(alg_state_queue(run, &flow->queue, 8));
     return graph_open(run, &flow->g);
 }
@@ -424,7 +424,7 @@ static cn_status flow_discharge(struct max_flow *flow)
     return alg_set(&flow->node, flow->cur, &n);
 }
 
-/* The target has no 128-bit division: long division by 10 over 32-bit pieces. Returns the remainder. */
+/* The target has no 128-bit division, so this is a long division by 10 over 32-bit pieces. Returns the remainder. */
 static uint32_t div10(unsigned __int128 *value)
 {
     uint64_t rem = 0;
@@ -438,15 +438,15 @@ static uint32_t div10(unsigned __int128 *value)
     return (uint32_t)rem;
 }
 
-/* An exact amount past int64 or with a scale is a decimal, its encoding in the graph's text buffer. */
+/* An exact amount past int64 or with a scale becomes a decimal, encoded in the graph's text buffer. */
 static cn_status amount_value(struct flow_graph *graph, struct amount lhs, val_ref *out)
 {
     if (graph->floats) {
-        *out = alg_float_value(lhs.f);
+        *out = val_float(lhs.f);
         return CN_OK;
     }
     if (graph->scale == 0 && lhs.i <= INT64_MAX) {
-        *out = alg_int_value((int64_t)lhs.i);
+        *out = val_int((int64_t)lhs.i);
         return CN_OK;
     }
     char text[64];
@@ -466,7 +466,7 @@ static cn_status amount_value(struct flow_graph *graph, struct amount lhs, val_r
     return CN_OK;
 }
 
-/* min_cut: the source side is what the residual graph reaches; cut rows are the relationships leaving it. */
+/* min_cut: the source side is what the residual graph reaches. The cut rows are the relationships leaving it. */
 static cn_status cut_search(struct max_flow *flow)
 {
     if (flow->cur == UINT64_MAX) {
@@ -526,7 +526,7 @@ static cn_status flow_phase(struct alg_run *run, struct max_flow *flow, bool *do
         if (!flow->cut_open) {
             flow->cut_open = true;
             alg_state_close(run, &flow->queue);
-            CN_TRY(alg_state_array(run, &flow->seen, core->n_nodes, 8, false));
+            CN_TRY(alg_state_array(run, &flow->seen, 8, false));
             CN_TRY(alg_state_queue(run, &flow->queue, 8));
             CN_TRY(alg_set_u64(&flow->seen, flow->source, 1));
             CN_TRY(pc_queue_push(&flow->queue, &flow->source));
@@ -563,12 +563,12 @@ static cn_status max_flow_step(struct alg_run *run, struct sch_wait_desc *, bool
 static const struct func_column flow_cols[] = {ALG_COL("value", FMT_TAG_FLOAT, false)};
 static const struct func_column cut_cols[] = {ALG_COL("relationship", FMT_TAG_RELATIONSHIP, false)};
 const struct alg_desc alg_max_flow = {
-    "max_flow", 1, ALG_EXACT, flow_cols, 1, sizeof(struct max_flow), max_flow_plan, max_flow_start, max_flow_step};
+    "max_flow", 1, 0, flow_cols, 1, sizeof(struct max_flow), max_flow_plan, max_flow_start, max_flow_step};
 const struct alg_desc alg_min_cut = {
-    "min_cut", 1, ALG_EXACT, cut_cols, 1, sizeof(struct max_flow), min_cut_plan, max_flow_start, max_flow_step};
+    "min_cut", 1, 0, cut_cols, 1, sizeof(struct max_flow), min_cut_plan, max_flow_start, max_flow_step};
 
-/* matching_bipartite: sides by 2-colouring in id order, then Hopcroft-Karp phases with left nodes and neighbours in id
- * order; the arc taken to a neighbour is its smallest ordinal. */
+/* matching_bipartite: the sides come from 2-colouring in id order, followed by Hopcroft-Karp phases with left nodes and
+ * neighbours in id order. The arc taken to a neighbour is the one with the smallest ordinal. */
 
 struct match_node {
     uint64_t mate; /* rank + 1; 0 unmatched */
@@ -589,10 +589,9 @@ struct matching {
     struct pc_stack stack;
     uint64_t at, cur, lo, hi, nil_dist;
     uint8_t phase;
-    bool found, queue_open;
+    bool queue_open;
 };
 
-// cppcheck-suppress constParameterCallback ; the alg_desc plan signature
 static cn_status matching_plan(struct alg_run *run, struct alg_estimate *out)
 {
     struct alg_core *core = alg_core_of(run);
@@ -611,7 +610,7 @@ static cn_status matching_start(struct alg_run *run)
 {
     struct matching *match = alg_self(run);
     match->g.by_neighbour = true;
-    CN_TRY(alg_state_array(run, &match->node, alg_node_count(run), sizeof(struct match_node), true));
+    CN_TRY(alg_state_array(run, &match->node, sizeof(struct match_node), true));
     return graph_open(run, &match->g);
 }
 
@@ -668,7 +667,7 @@ static cn_status hk_color(struct alg_run *run, struct matching *match)
     return pc_queue_push(&match->queue, &arc.other);
 }
 
-/* Layers from the free left nodes; nil_dist is the length of the shortest augmenting path. */
+/* Layers from the free left nodes. nil_dist is the length of the shortest augmenting path. */
 static cn_status hk_bfs(struct alg_run *run, struct matching *match)
 {
     const struct alg_core *core = alg_core_of(run);
@@ -754,7 +753,7 @@ static cn_status hk_dfs(struct alg_run *run, struct matching *match)
     struct match_node n;
     if (match->phase == HK_DFS_ROOT) {
         if (match->at == core->n_nodes) {
-            // A phase is one unit; its stack is empty here and the next phase opens its own queue.
+            // A phase is one unit. Its stack is empty here, and the next phase opens its own queue.
             alg_state_close(run, &match->stack);
             alg_unit_end(run);
             match->phase = HK_BFS_SEED;
@@ -773,7 +772,7 @@ static cn_status hk_dfs(struct alg_run *run, struct matching *match)
     uint64_t low = 0, high = 0;
     CN_TRY(arc_range(&match->g, match->cur, &low, &high));
     if (low + n.cur == high) {
-        // A dead end: drop it from the layers and resume its parent at the next arc.
+        // A dead end: drops it from the layers and resumes its parent at the next arc.
         uint64_t top = 0;
         n.dist = HK_INF;
         CN_TRY(alg_set(&match->node, match->cur, &n));
@@ -855,12 +854,12 @@ static cn_status matching_step(struct alg_run *run, struct sch_wait_desc *, bool
 
 static const struct func_column matching_cols[] = {ALG_COL("relationship", FMT_TAG_RELATIONSHIP, false)};
 const struct alg_desc alg_matching_bipartite = {
-    "matching_bipartite", 1, ALG_EXACT, matching_cols, 1, sizeof(struct matching), matching_plan, matching_start,
+    "matching_bipartite", 1, 0, matching_cols, 1, sizeof(struct matching), matching_plan, matching_start,
     matching_step};
 
-/* matching_general: Edmonds' blossom search from each free root in rank order, over the same arcs. A node's tree
- * fields count only when its stamp is the current root's, so a search clears nothing; base reads as the node itself
- * otherwise. */
+/* matching_general: Edmonds' blossom search from each free root in rank order, over the same arcs. A node's tree fields
+ * count only when its stamp is that of the current root, so a search clears nothing. Otherwise base reads as the node
+ * itself. */
 
 struct blossom_node {
     uint64_t mate, mate_ord;     /* mate: rank + 1, 0 unmatched */
@@ -881,7 +880,6 @@ struct matching_general {
     uint8_t phase;
 };
 
-// cppcheck-suppress constParameterCallback ; the alg_desc plan signature
 static cn_status general_plan(struct alg_run *run, struct alg_estimate *out)
 {
     struct alg_core *core = alg_core_of(run);
@@ -899,11 +897,10 @@ static cn_status general_plan(struct alg_run *run, struct alg_estimate *out)
 static cn_status general_start(struct alg_run *run)
 {
     struct matching_general *gen = alg_self(run);
-    uint64_t n = alg_node_count(run);
     gen->g.by_neighbour = true;
-    CN_TRY(alg_state_array(run, &gen->node, n, sizeof(struct blossom_node), true));
-    CN_TRY(alg_state_array(run, &gen->queue, n, 8, false));
-    CN_TRY(alg_state_array(run, &gen->touched, n, 8, false));
+    CN_TRY(alg_state_array(run, &gen->node, sizeof(struct blossom_node), true));
+    CN_TRY(alg_state_array(run, &gen->queue, 8, false));
+    CN_TRY(alg_state_array(run, &gen->touched, 8, false));
     return graph_open(run, &gen->g);
 }
 
@@ -1023,7 +1020,7 @@ static cn_status bl_contract(struct alg_core *core, struct matching_general *gen
     return CN_OK;
 }
 
-/* Flips the path ending at the free node end; the matched pairs keep the ordinal of the arc between them. */
+/* Flips the path that ends at the free node end. The matched pairs keep the ordinal of the arc between them. */
 static cn_status bl_augment(struct matching_general *gen, uint64_t end)
 {
     uint64_t vtx = end + 1;
@@ -1144,5 +1141,5 @@ static cn_status general_step(struct alg_run *run, struct sch_wait_desc *, bool 
 }
 
 const struct alg_desc alg_matching_general = {
-    "matching_general", 1,           ALG_EXACT, matching_cols, 1, sizeof(struct matching_general), general_plan,
+    "matching_general", 1,           0, matching_cols, 1, sizeof(struct matching_general), general_plan,
     general_start,      general_step};

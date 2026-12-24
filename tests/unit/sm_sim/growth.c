@@ -1,5 +1,5 @@
-/* Growth of the space map on os_sim: the size limit, refused resizes, a full volume, and a large sparse map whose
- * hints lead a reservation straight to its one free leaf. */
+/* Growth of the space map on os_sim: the size limit, refused resizes, a full volume, and a large sparse map whose hints
+ * lead a reservation straight to its one free leaf. */
 #include "os_sim.h"
 #include "sm_test.h"
 
@@ -11,7 +11,7 @@ static bool growth_start(uint64_t max_file_bytes)
     return sm_test_start(&growth_test, 1, max_file_bytes) == CN_OK;
 }
 
-/* The counters and slots an edit may hold, to compare before and after a refused one. */
+/* The counters and slots that an edit may hold, to compare before and after a refused one. */
 struct growth_counts {
     uint64_t free_pages, reserved, file_pages;
     uint32_t slots;
@@ -46,7 +46,7 @@ static void ceiling_body(void *arg, uint32_t, int *failed)
         resizes = os_sim_calls(OS_SIM_CALL_RESIZE);
         status = sm_test_alloc(test, 1000, SM_ORDINARY, 0, nullptr);
     }
-    // The growth that reached the limit succeeded; the next one fails before os_file_resize, naming the limit.
+    // The growth that reached the limit succeeded. The next one fails before os_file_resize and names the limit.
     uint64_t limit = 3ull * FMT_SM_LEAF_PAGES * FMT_PAGE_SIZE;
     char want[96];
     snprintf(want, sizeof want, "the database file reached its size limit of %llu bytes", (unsigned long long)limit);
@@ -68,7 +68,8 @@ static void refused_body(void *arg, uint32_t, int *failed)
 {
     struct sm_test *test = arg;
     CN_CHECK(sm_test_alloc(test, 100, SM_ORDINARY, 0, nullptr) == CN_OK);
-    // The OS refuses the next resize, as NTFS refuses a file past its largest size: that status, with the target.
+    // The OS refuses the next resize, as NTFS refuses a file past its largest size: the result is that status, with the
+    // target.
     struct growth_counts before = growth_counts(test->sm);
     uint64_t resizes = os_sim_calls(OS_SIM_CALL_RESIZE);
     os_sim_fail_nth(OS_SIM_CALL_RESIZE, resizes + 1, OS_SIM_FAIL, CN_ERR_IO, false);
@@ -80,7 +81,7 @@ static void refused_body(void *arg, uint32_t, int *failed)
     struct buf_file_stats stats;
     buf_file_stats(test->base.pool, test->file.slot, &stats);
     CN_CHECK(stats.halted == CN_OK);
-    // The volume fills: the same, with CN_ERR_DISK_FULL, and writes go on once there is room again.
+    // The volume fills: the same happens with CN_ERR_DISK_FULL, and writes go on once there is room again.
     os_sim_disk_limit(test->sm->file_pages * FMT_PAGE_SIZE + (size_t)8 * FMT_PAGE_SIZE);
     while ((status = sm_test_alloc(test, 1000, SM_ORDINARY, 0, nullptr)) == CN_OK) before = growth_counts(test->sm);
     CN_CHECK(status == CN_ERR_DISK_FULL && growth_same(before, growth_counts(test->sm)));
@@ -99,7 +100,7 @@ CN_TEST(f_sm_growth_disk_full)
     sm_test_stop(&growth_test);
 }
 
-/* Fixes the map page at depth on the path to leaf_no, exclusive; nothing else is latched. */
+/* Fixes the map page at depth on the path to leaf_no, exclusive. Nothing else is latched. */
 static buf_frame *hint_fix(struct sm_test *test, uint64_t leaf_no, uint32_t depth, uint32_t *entry)
 {
     const struct sm *map = test->sm;
@@ -124,7 +125,7 @@ static buf_frame *hint_fix(struct sm_test *test, uint64_t leaf_no, uint32_t dept
     }
 }
 
-/* Marks every page of leaf_no below the file allocated, as a test can: the map stays exact, hints included. */
+/* Marks every page of leaf_no below the file as allocated, as a test can: the map stays exact, hints included. */
 static bool hint_fill(struct sm_test *test, uint64_t leaf_no)
 {
     struct sm *map = test->sm;
@@ -196,18 +197,18 @@ static void hint_random_body(void *arg, uint32_t, int *failed)
 static void hint_large_body(void *arg, uint32_t, int *failed)
 {
     struct sm_test *test = arg;
-    // A map of height 3, every leaf full but the last, built one growth at a time within one epoch.
+    // A map of height 3 with every leaf full but the last, built one growth at a time within one epoch.
     uint64_t filled = 0;
     CN_CHECK(sm_test_alloc(test, 1, SM_ORDINARY, 0, nullptr) == CN_OK);
     while (test->sm->height < 3) {
         uint64_t leaves = (test->sm->file_pages - 1) / FMT_SM_LEAF_PAGES + 1;
-        // The last leaf again too: a growth inside it added free pages.
+        // The last leaf again too, because a growth inside it added free pages.
         for (filled = filled > 0 ? filled - 1 : 0; filled < leaves; filled++) CN_CHECK(hint_fill(test, filled));
         CN_CHECK(sm_test_alloc(test, 1, SM_ORDINARY, 0, nullptr) == CN_OK);
     }
     uint64_t leaves = (test->sm->file_pages - 1) / FMT_SM_LEAF_PAGES + 1;
     for (filled = filled - 1; filled + 1 < leaves; filled++) CN_CHECK(hint_fill(test, filled));
-    // Every frame of the map written and dropped: what a reservation reads now comes from the file.
+    // Every frame of the map is written and dropped, so what a reservation reads now comes from the file.
     sm_test_publish(test);
     CN_CHECK(buf_flush_gen(test->base.pool, test->file.slot, buf_epoch(test->base.pool, test->file.slot) - 1) == CN_OK);
     uint32_t most = 0;
@@ -230,8 +231,8 @@ CN_TEST(u_sm_free_hint)
     sm_test_stop(&growth_test);
 }
 
-/* Writes one sealed map page of generation 1 at id: an SM_INDEX page of n entries, every one but the last naming
- * page 200 with hint 0, or, with n 0, an SM_LEAF whose last free pages are clear. */
+/* Writes one sealed map page of generation 1 at id: an SM_INDEX page of n entries, where every one but the last names
+ * page 200 with hint 0, or, when n is 0, an SM_LEAF whose last free pages are clear. */
 static cn_status max_page(struct sm_test *test, uint64_t id, uint32_t n, uint64_t last_child, uint32_t free,
                           uint32_t skew)
 {
@@ -264,7 +265,8 @@ static cn_status max_page(struct sm_test *test, uint64_t id, uint32_t n, uint64_
 static void size_max_body(void *arg, uint32_t, int *failed)
 {
     struct sm_test *test = arg;
-    // A map of height 4 over the largest file, all full but the last leaf, which is the last entry of every index.
+    // A map of height 4 over the largest file, where every leaf is full but the last, which is under the last entry of
+    // every index.
     const uint32_t free = 200;
     CN_CHECK(max_page(test, 201, FMT_SM_INDEX_ENTRIES, 202, free, 0) == CN_OK);
     CN_CHECK(max_page(test, 202, FMT_SM_INDEX_ENTRIES, 203, free, 0) == CN_OK);
@@ -290,7 +292,7 @@ static void size_max_body(void *arg, uint32_t, int *failed)
     CN_CHECK(sm_reserve_pages(test->sm, edit, 100, SM_RELEASE) == CN_OK);
     for (uint32_t i = 0; i < 90; i++) CN_CHECK(sm_alloc(test->sm, edit, 0) >= FMT_SM_PAGES_MAX - free);
     sm_unreserve_pages(test->sm, edit);
-    // The rest cannot cover the next reservation: growth stops at the limit before os_file_resize.
+    // The rest cannot cover the next reservation, so growth stops at the limit before os_file_resize.
     struct growth_counts before = growth_counts(test->sm);
     memset(edit, 0, sizeof *edit);
     char want[96];

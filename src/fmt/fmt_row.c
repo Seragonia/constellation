@@ -22,7 +22,7 @@ enum : uint8_t {
     VEC_CENT_FLAGS_KNOWN = FMT_VEC_CENT_NO_SPLIT,
 };
 
-/* Leaf m covers pages m x FMT_SM_LEAF_PAGES onward. Pages before the log run hold the root slots and are never
+/* Leaf m covers the pages from m x FMT_SM_LEAF_PAGES onward. Pages before the log run hold the root slots and are never
  * allocated. */
 enum : uint64_t { FIRST_ALLOCATABLE_PAGE = FMT_LOG_RUN_OFFSET / FMT_PAGE_SIZE };
 
@@ -96,7 +96,7 @@ bool fmt_freed_row_decode(base_cursor *input, struct fmt_freed_row *out)
     return fmt_rd_commit(input, cur, ok, out, sizeof *out);
 }
 
-/* The range end is a delta key, at most a logical key and its version suffix. */
+/* The end of the range is a delta key, at most a logical key and its version suffix. */
 bool fmt_drain_row_encode(const struct fmt_drain_row *row, base_wcursor *out)
 {
     base_wcursor cur = *out;
@@ -134,7 +134,7 @@ bool fmt_vec_owner_row_decode(base_cursor *input, struct fmt_vec_owner_row *out)
 bool fmt_posting_head_encode(const struct fmt_posting_head *head, base_wcursor *out)
 {
     base_wcursor cur = *out;
-    bool ok = base_wr_leb128(&cur, head->tf) && base_wr_leb128(&cur, head->position_count);
+    bool ok = base_wr_leb128(&cur, head->tf) && base_wr_leb128(&cur, head->doc_tokens);
     return fmt_wr_commit(out, cur, ok);
 }
 
@@ -142,7 +142,7 @@ bool fmt_posting_head_decode(base_cursor *input, struct fmt_posting_head *out)
 {
     *out = (struct fmt_posting_head){0};
     base_cursor cur = *input;
-    bool ok = base_rd_leb128(&cur, &out->tf) && base_rd_leb128(&cur, &out->position_count);
+    bool ok = base_rd_leb128(&cur, &out->tf) && base_rd_leb128(&cur, &out->doc_tokens);
     return fmt_rd_commit(input, cur, ok, out, sizeof *out);
 }
 

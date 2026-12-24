@@ -14,7 +14,7 @@ CN_TEST(f_os_sim_io_faults)
     CN_CHECK(slab != nullptr && file != nullptr);
     memset(slab, 0xA1, 8192);
     CN_CHECK(sim_test_io(file, OS_IO_WRITE, 0, slab, 8192, nullptr) == CN_OK && os_file_sync(file) == CN_OK);
-    // A failed write is reported once; the next one goes through.
+    // A failed write is reported once, and the next one goes through.
     os_sim_fail_nth(OS_SIM_CALL_WRITE, next_call(OS_SIM_CALL_WRITE), OS_SIM_FAIL, CN_ERR_IO, false);
     CN_CHECK(sim_test_io(file, OS_IO_WRITE, 0, slab, 4096, nullptr) == CN_ERR_IO);
     CN_CHECK(sim_test_io(file, OS_IO_WRITE, 0, slab, 4096, nullptr) == CN_OK);
@@ -46,7 +46,7 @@ CN_TEST(f_os_sim_io_faults)
     CN_CHECK(file != nullptr);
     CN_CHECK(sim_test_io(file, OS_IO_READ, 0, slab, 8192, nullptr) == CN_OK && sim_test_filled(slab, 4096, 0xA1));
     CN_CHECK(sim_test_filled(slab + 4096, 4096, 0xC3)); // KEEP keeps what the lying sync left unsynced
-    // A lost write reports success; a misdirected one lands one length further.
+    // A lost write reports success. A misdirected one lands one length further.
     memset(slab, 0xD4, 4096);
     os_sim_fail_nth(OS_SIM_CALL_WRITE, next_call(OS_SIM_CALL_WRITE), OS_SIM_LOST, CN_OK, false);
     CN_CHECK(sim_test_io(file, OS_IO_WRITE, 0, slab, 4096, nullptr) == CN_OK);
@@ -64,7 +64,7 @@ CN_TEST(f_os_sim_io_faults)
     CN_CHECK(sim_test_io(file, OS_IO_WRITE, 0, slab, 8192, nullptr) == CN_OK);
     os_sim_fail_nth(OS_SIM_CALL_SYNC, next_call(OS_SIM_CALL_SYNC), OS_SIM_SYNC_PARTIAL, CN_ERR_IO, false);
     CN_CHECK(os_file_sync(file) == CN_ERR_IO);
-    // A file sync and a create made durable need write access.
+    // A file sync and a create made durable both need write access.
     os_file *reader = nullptr;
     bool verified = true;
     CN_CHECK(os_file_open("C:\\f.db", OS_READ, &reader, nullptr) == CN_OK && os_file_sync(reader) == CN_ERR_IO);
@@ -77,8 +77,8 @@ CN_TEST(f_os_sim_io_faults)
     os_file_close(writer);
     os_file_close(file);
 
-    // A request is bound to its file: one still in flight when its handle closes completes into that file, never into
-    // the next file the handle's slot holds.
+    // A request is bound to its file: one that is still in flight when its handle closes completes into that file,
+    // never into the next file that the slot of the handle holds.
     os_file *first = sim_test_open("C:\\first.db", true);
     CN_CHECK(first != nullptr);
     memset(slab, 0xAB, 4096);
@@ -95,7 +95,7 @@ CN_TEST(f_os_sim_io_faults)
     CN_CHECK(first != nullptr && os_file_size(first, &size) == CN_OK && size == 4096);
     os_file_close(first);
 
-    // A completion port that cannot be created fails the submit, with no request handed over.
+    // A completion port that cannot be created fails the submit, and no request is handed over.
     first = sim_test_open("C:\\first.db", false);
     os_sim_fail_nth(OS_SIM_CALL_PORT, next_call(OS_SIM_CALL_PORT), OS_SIM_FAIL, CN_ERR_IO, false);
     req = (os_io){.file = first, .offset = 0, .buf = slab, .len = 4096, .op = OS_IO_READ};
@@ -126,7 +126,7 @@ CN_TEST(f_os_sim_disk_full)
     CN_CHECK(os_dir_publish(root, staged, "final", &published) == CN_ERR_DISK_FULL && !published);
     os_file_close(staged);
     os_dir_close(root);
-    // A full NTFS-like volume still takes overwrites; a copy-on-write one does not.
+    // A full NTFS-like volume still takes overwrites, but a copy-on-write one does not.
     CN_CHECK(sim_test_io(file, OS_IO_WRITE, 0, slab, 4096, nullptr) == CN_OK);
     CN_CHECK(os_file_resize(file, 4096) == CN_OK);
     CN_CHECK(sim_test_io(cow, OS_IO_WRITE, 0, slab, 4096, nullptr) == CN_OK);
@@ -167,8 +167,8 @@ CN_TEST(f_os_sim_resource_faults)
     os_sim_fail_nth(OS_SIM_CALL_OPEN, next_call(OS_SIM_CALL_OPEN), OS_SIM_FAIL, CN_ERR_IO, false);
     CN_CHECK(os_file_open("C:\\r.db", OS_READ | OS_WRITE | OS_CREATE_NEW, &file, nullptr) == CN_ERR_IO);
     CN_CHECK(os_file_open("C:\\r.db", OS_READ | OS_WRITE | OS_CREATE_NEW, &file, nullptr) == CN_OK);
-    bool verified = true;
-    CN_CHECK(os_file_create_durable(file, "C:\\r.db", &verified) == CN_OK && !verified);
+    bool verified = false;
+    CN_CHECK(os_file_create_durable(file, "C:\\r.db", &verified) == CN_OK && verified);
     // The path is probed as os_path_identity probes it: it must name this file, and probe faults reach it.
     os_file *other = nullptr;
     CN_CHECK(os_file_create_durable(file, "C:\\other.db", &verified) == CN_ERR_NOT_FOUND);
@@ -179,8 +179,8 @@ CN_TEST(f_os_sim_resource_faults)
     os_sim_fail_nth(OS_SIM_CALL_PROBE, probes + 1, OS_SIM_FAIL, CN_ERR_IO, false);
     CN_CHECK(os_file_create_durable(file, "C:\\r.db", &verified) == CN_ERR_IO);
     CN_CHECK(os_sim_calls(OS_SIM_CALL_PROBE) == probes + 1);
-    // A path replaced between the identity probe and the open: the opened file has another identity, and a crash
-    // before the replacer flushed the directory brings the durable original back.
+    // A path replaced between the identity probe and the open: the opened file has another identity, and a crash before
+    // the replacer has flushed the directory brings the durable original back.
     os_file_id probed, opened;
     os_file_close(file);
     os_sim_fail_nth(OS_SIM_CALL_PROBE, next_call(OS_SIM_CALL_PROBE), OS_SIM_REPLACE, CN_OK, false);
@@ -201,15 +201,15 @@ CN_TEST(f_os_sim_resource_faults)
     CN_CHECK(os_mem_commit(base, 65536) == CN_ERR_OS_COMMIT);
     os_mem_release(base, 1 << 20);
 
-    // The process holds more than the engine's memory, the C runtime and its image at least, so a cap that only the
-    // engine's commits fit under is refused.
+    // The process holds more than the memory of the engine, at least the C runtime and its image, so a cap that only
+    // the engine's commits fit under is refused.
     os_sim_reset(11);
     uint64_t private_bytes = 0, peak = 0, start_bytes = 0;
     CN_CHECK(os_process_memory(&start_bytes, &peak) == CN_OK && start_bytes >= 1200000 && start_bytes <= 2400000);
     CN_CHECK(os_process_cap_set(65536) == CN_OK && os_mem_reserve(1 << 20, &base) == CN_OK);
     CN_CHECK(os_mem_commit(base, 65536) == CN_ERR_OS_COMMIT);
     os_mem_release(base, 1 << 20);
-    // Under a cap, a commit or a thread stack past it is refused.
+    // Under a cap, a commit or a thread stack that goes past it is refused.
     uint64_t other_seed_bytes = start_bytes;
     os_sim_reset(12);
     CN_CHECK(os_process_memory(&start_bytes, &peak) == CN_OK && start_bytes != other_seed_bytes); // seeded extra
@@ -235,7 +235,7 @@ CN_TEST(f_os_sim_resource_faults)
     uint8_t entropy[16];
     CN_CHECK(os_random(entropy, sizeof(entropy)) == CN_ERR_NO_ENTROPY);
     CN_CHECK(os_random(entropy, sizeof(entropy)) == CN_OK);
-    // This copy claims the runtime mark and may claim it again; another copy's mark refuses it.
+    // This copy claims the runtime mark and may claim it again. The mark of another copy refuses it.
     CN_CHECK(os_runtime_claim() == CN_OK && os_runtime_claim() == CN_OK);
     os_sim_reset(13);
     os_sim_runtime_claimed_elsewhere();
@@ -270,7 +270,7 @@ static void idle_stack(void *arg)
 
 CN_TEST(f_os_sim_thread_memory)
 {
-    // A thread's stack counts as private bytes while it runs and goes back when it ends.
+    // A thread's stack is counted as private bytes while the thread runs and goes back when the thread ends.
     os_sim_reset(26);
     uint64_t before = 0, during = 0, after = 0, peak = 0;
     CN_CHECK(os_process_memory(&before, &peak) == CN_OK);
@@ -282,8 +282,8 @@ CN_TEST(f_os_sim_thread_memory)
 
 CN_TEST(f_os_sim_test_bounds)
 {
-    // Bounds only the simulation has trap rather than return a status the real OS could give; a thread started while
-    // a latch is held traps as on the real layer.
+    // Bounds that only the simulation has trap rather than return a status that the real OS could give. A thread
+    // started while a latch is held traps as on the real layer.
     const char *mode = sim_test_mode();
     if (mode[0] != 0) {
         os_sim_reset(27);
@@ -292,13 +292,13 @@ CN_TEST(f_os_sim_test_bounds)
                 char path[32];
                 os_file *file = nullptr;
                 snprintf(path, sizeof(path), "C:\\n%u", i);
-                if (os_file_open(path, OS_WRITE | OS_CREATE_NEW, &file, nullptr) != CN_OK) ExitProcess(2);
+                if (os_file_open(path, OS_WRITE | OS_CREATE_NEW, &file, nullptr) != CN_OK) _Exit(2);
                 os_file_close(file);
             }
         if (strcmp(mode, "reservations") == 0)
             for (uint32_t i = 0; i < 300; i++) {
                 void *base = nullptr;
-                if (os_mem_reserve(65536, &base) != CN_OK) ExitProcess(2);
+                if (os_mem_reserve(65536, &base) != CN_OK) _Exit(2);
             }
         if (strcmp(mode, "requests") == 0) {
             os_file *file = nullptr;
@@ -308,14 +308,14 @@ CN_TEST(f_os_sim_test_bounds)
             for (uint32_t i = 0; i < 300; i++) {
                 reqs[i] = (os_io){.file = file, .offset = i, .buf = byte, .len = 1, .op = OS_IO_READ};
                 os_io *batch = &reqs[i];
-                if (file == nullptr || os_io_submit(&batch, 1) != CN_OK) ExitProcess(2);
+                if (file == nullptr || os_io_submit(&batch, 1) != CN_OK) _Exit(2);
             }
         }
         if (strcmp(mode, "latch") == 0) {
             os_rank_enter(OS_RANK_TREE_LATCH, true);
             (void)os_thread_start(0, idle_stack, nullptr, 262144);
         }
-        ExitProcess(0);
+        _Exit(0);
     }
     for (uint32_t i = 0; i < 4; i++) {
         const char *modes[] = {"names", "reservations", "requests", "latch"};
@@ -333,8 +333,8 @@ CN_TEST(f_os_sim_keepalive)
     os_file_id id;
     uint64_t size = 1;
     CN_CHECK(slab != nullptr && os_dir_open("C:\\", &root, nullptr) == CN_OK);
-    // A temp file loses its name at its last close, but lives until its last write in flight completes, so no new
-    // file takes its place.
+    // A temp file loses its name at its last close, but lives until its last write in flight completes, so no new file
+    // takes its place.
     os_file *temp = nullptr;
     CN_CHECK(os_file_open("C:\\t.tmp", OS_READ | OS_WRITE | OS_TEMP, &temp, nullptr) == CN_OK);
     memset(slab, 0xAB, 8192);
@@ -353,7 +353,7 @@ CN_TEST(f_os_sim_keepalive)
     os_io req = {0};
     os_io *batch = &req;
 
-    // A file whose last handle closed is removed at once, though a write on it is still in flight.
+    // A file whose last handle has closed is removed at once, even though a write on it is still in flight.
     os_file *file = sim_test_open("C:\\k.db", true);
     CN_CHECK(file != nullptr);
     req = (os_io){.file = file, .offset = 0, .buf = slab, .len = 4096, .op = OS_IO_WRITE};

@@ -1,4 +1,4 @@
-/* Value head: the tag and what precedes a value's variable body. */
+/* The value head: the tag and what precedes the variable body of a value. */
 #include "fmt_cursor.h"
 
 static const uint16_t value_heads[] = {
@@ -41,8 +41,8 @@ uint16_t fmt_value_head_layout(uint8_t tag)
     return tag < sizeof value_heads / sizeof value_heads[0] ? value_heads[tag] : 0;
 }
 
-/* A vector's raw values follow its head, so the element type must be one whose size is known. A decimal's sign is 0 or
- * 1 and its scale is never INT64_MIN, so the scale can be negated. A large value may be a temp one, so only its
+/* The raw values of a vector follow its head, so the element type must be one whose size is known. A decimal's sign is
+ * 0 or 1, and its scale is never INT64_MIN, so the scale can be negated. A large value may be a temp one, so only its
  * structure is checked here. */
 static bool fixed_valid(uint8_t tag, cn_slice fixed)
 {
@@ -59,7 +59,7 @@ static bool fixed_valid(uint8_t tag, cn_slice fixed)
     }
 }
 
-/* Everything after the tag up to the variable body. */
+/* Everything after the tag until the variable body. */
 static bool head_rest_read(base_cursor *cur, struct fmt_value_head *head)
 {
     uint16_t layout = fmt_value_head_layout(head->tag);
@@ -88,7 +88,7 @@ bool fmt_value_head_decode(base_cursor *input, struct fmt_value_head *out)
     return fmt_rd_commit(input, cur, ok, out, sizeof *out);
 }
 
-/* Limbs are base 10^9 digits; zero has no limbs and no sign, and the top limb of any other value is non-zero. */
+/* Limbs are base 10^9 digits. Zero has no limbs and no sign, and the top limb of any other value is non-zero. */
 static bool decimal_limbs_valid(const struct fmt_value_head *head, base_cursor *cur)
 {
     enum : uint32_t { LIMB_BASE = 1000000000 };
@@ -108,8 +108,8 @@ static bool utf8_read(base_cursor *cur, uint64_t n)
     return base_rd_bytes(cur, n, &text) && base_utf8_check(text, n) == n;
 }
 
-/* After the lexical form: the datatype term id, the language tag as a string body, the direction byte. Only a literal
- * with a language tag has a direction. */
+/* The parts after the lexical form: the datatype term id, the language tag as a string body, and the direction byte.
+ * Only a literal with a language tag has a direction. */
 static bool rdf_literal_valid(const struct fmt_value_head *head, base_cursor *cur)
 {
     uint64_t datatype = 0;
@@ -120,13 +120,12 @@ static bool rdf_literal_valid(const struct fmt_value_head *head, base_cursor *cu
            (direction == FMT_DIR_NONE || lang_len != 0) && base_cursor_remaining(cur) == 0;
 }
 
-/* A meta-property's owner is itself a vertex property. */
+/* The owner of a meta-property is itself a vertex property. */
 static bool property_valid(base_cursor *cur)
 {
     uint8_t owner = 0;
     if (!base_rd_u8(cur, &owner)) return false;
-    if (owner == FMT_TAG_PROPERTY)
-        return base_cursor_remaining(cur) == 49 && *cur->p == FMT_TAG_NODE;
+    if (owner == FMT_TAG_PROPERTY) return base_cursor_remaining(cur) == 49 && *cur->p == FMT_TAG_NODE;
     return (owner == FMT_TAG_NODE || owner == FMT_TAG_RELATIONSHIP) &&
            base_cursor_remaining(cur) ==
                (uint64_t)(fmt_value_head_layout(owner) & FMT_HEAD_FIXED_MASK) + 2 * sizeof(uint64_t);
@@ -145,7 +144,7 @@ bool fmt_value_body_valid(uint8_t tag, cn_slice body)
     case FMT_TAG_STRING:
     case FMT_TAG_IRI: return rest == head.count && utf8_read(&cur, rest);
     case FMT_TAG_BYTES: return rest == head.count;
-    // Each item takes at least one byte, and no items take none.
+    // Each item takes at least one byte, and zero items take no bytes.
     case FMT_TAG_VALUE_MAP:
     case FMT_TAG_OBJECT_PATH:
     case FMT_TAG_LIST:

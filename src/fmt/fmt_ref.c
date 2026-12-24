@@ -21,7 +21,8 @@ enum : uint64_t {
     LOB_FANOUT = (FMT_PAGE_SIZE - FMT_PAGE_HDR_BYTES) / (2 * sizeof(uint64_t)),
 };
 
-/* The depth the writer reaches for len bytes: 0 while one data page holds them, one more per index level. */
+/* The depth that the writer reaches for len bytes: 0 while one data page holds them, and one more for each index
+ * level. */
 static uint32_t lob_depth(uint64_t len)
 {
     uint64_t reach = LOB_PAGE_BYTES;
@@ -31,10 +32,10 @@ static uint32_t lob_depth(uint64_t len)
     return depth;
 }
 
-/* A large value has content. Its depth is the one its length needs, or for a freed one any depth from that up to the
- * largest length's: release shortens it from its end and keeps its index pages. In the database file page 0 is a root
- * slot, and 1,000 bytes or fewer are stored inline. The content is a value whose encoding can pass 1,000 bytes: one
- * with a count, or a vector. */
+/* A large value has content. Its depth is the one that its length needs or, for a freed one, any depth from that up to
+ * the depth of the largest length, because release shortens it from its end and keeps its index pages. In the database
+ * file, page 0 is a root slot, and values of 1,000 bytes or fewer are stored inline. The content is a value whose
+ * encoding can exceed 1,000 bytes: one with a count, or a vector. */
 static bool lob_valid(const struct fmt_lob *lob, enum fmt_lob_place place)
 {
     uint32_t depth = lob_depth(lob->len);
@@ -73,8 +74,8 @@ bool fmt_lob_decode(base_cursor *input, struct fmt_lob *out)
     return fmt_lob_read(input, FMT_LOB_DB, out);
 }
 
-/* No tree is the all-zero reference. A tree has slotted or packed leaves, 1 to 35 levels and no flag; a slotted tree
- * has no columns, a packed one 1 <= key_cols <= arity <= 6. */
+/* The all-zero reference means no tree. A tree has slotted or packed leaves, 1 to 35 levels and no flag; a slotted tree
+ * has no columns, and a packed one has 1 <= key_cols <= arity <= 6. */
 static bool tree_ref_valid(const struct fmt_tree_ref *ref)
 {
     if (ref->root.page_id == 0)

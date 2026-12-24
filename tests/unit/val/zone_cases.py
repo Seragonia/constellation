@@ -36,7 +36,7 @@ def transitions_near(zone: zoneinfo.ZoneInfo, rng: random.Random) -> int:
 
 def main() -> None:
     zoneinfo.reset_tzpath(to=[])
-    rng = random.Random(20261205)  # noqa: S311 - a fixed seed keeps the cases reproducible; nothing here is secret
+    rng = random.Random(20261205)
     names = sorted(zoneinfo.available_timezones())
     offsets = []
     for _ in range(INSTANTS):

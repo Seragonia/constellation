@@ -32,7 +32,8 @@ static cn_status rx_probe_run(const struct rx_probe *p, struct rx_out *out)
         status = fn_text_open(&flg, &fixture.ctx, &flags_value);
     }
     if (status == CN_OK)
-        status = exec_regex_compile(&fixture.ctx, p->dialect, &pat, p->flags != nullptr ? &flg : nullptr, &rx);
+        status =
+            exec_regex_compile_in(&fixture.ctx, p->dialect, &pat, p->flags != nullptr ? &flg : nullptr, &rx, false);
     if (status == CN_OK) status = exec_regex_find(&rx, &sub, 0, p->mode, true, &out->found);
     if (status == CN_OK && out->found) status = exec_regex_group(&rx, p->group, &out->start, &out->end, &out->set);
     out->steps = rx.steps;
@@ -356,7 +357,8 @@ static void functions_body(void *arg, uint32_t n, int *failed)
     CN_CHECK(rx_fn(SPARQL, "REGEX", (val_ref[]){fn_s("abc"), fn_s("a"), fn_s("z")}, 3, "error"));
     CN_CHECK(rx_fn(SPARQL, "REGEX", (val_ref[]){fn_s("abc"), fn_s("(")}, 2, "error"));
     CN_CHECK(rx_fn(SPARQL, "REPLACE", (val_ref[]){fn_s("abc"), fn_s("("), fn_s("x")}, 3, "error"));
-    CN_CHECK(fn_call_in(CYPHER, "regex_match", (val_ref[]){fn_s("abc"), fn_s("(")}, 2, &(val_ref){0}) == CN_ERR_ARGUMENT);
+    CN_CHECK(fn_call_in(CYPHER, "regex_match", (val_ref[]){fn_s("abc"), fn_s("(")}, 2, &(val_ref){0}) ==
+             CN_ERR_ARGUMENT);
     CN_CHECK(carried_text("at byte 1"));
     CN_CHECK(rx_fn(SPARQL, "REPLACE", (val_ref[]){fn_s("abcabc"), fn_s("b(c)"), fn_s("[$1]")}, 3, "'a[c]a[c]'"));
     CN_CHECK(rx_fn(SPARQL, "REPLACE", (val_ref[]){rx_lang("abc", "fr"), fn_s("b"), fn_s("X")}, 3, "'aXc'@fr"));
@@ -461,7 +463,7 @@ static void blowup_body(void *arg, uint32_t n, int *failed)
         struct exec_regex rx;
         memset(&rx, 0, sizeof rx);
         if (status == CN_OK) status = fn_text_open(&sub, &fixture.ctx, &big_copy);
-        if (status == CN_OK) status = exec_regex_compile(&fixture.ctx, EXEC_REGEX_JAVA, &pat, nullptr, &rx);
+        if (status == CN_OK) status = exec_regex_compile_in(&fixture.ctx, EXEC_REGEX_JAVA, &pat, nullptr, &rx, false);
         bool found = true;
         if (status == CN_OK) status = exec_regex_find(&rx, &sub, 0, EXEC_REGEX_SEARCH, false, &found);
         if (status != CN_OK || found || rx.steps > 512 * ((1ull << 20) + 1)) {

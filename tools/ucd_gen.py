@@ -24,17 +24,72 @@ PER_LINE = 6
 # The script-specific and post-composition-version exclusions of CompositionExclusions.txt, which downloads/ lacks;
 # singletons and non-starter decompositions, the rest of Full_Composition_Exclusion, are derived from UnicodeData.txt.
 COMPOSITION_EXCLUSIONS = (
-    (0x0958, 0x095F), (0x09DC, 0x09DD), (0x09DF, 0x09DF), (0x0A33, 0x0A33), (0x0A36, 0x0A36), (0x0A59, 0x0A5B),
-    (0x0A5E, 0x0A5E), (0x0B5C, 0x0B5D), (0x0F43, 0x0F43), (0x0F4D, 0x0F4D), (0x0F52, 0x0F52), (0x0F57, 0x0F57),
-    (0x0F5C, 0x0F5C), (0x0F69, 0x0F69), (0x0F76, 0x0F76), (0x0F78, 0x0F78), (0x0F93, 0x0F93), (0x0F9D, 0x0F9D),
-    (0x0FA2, 0x0FA2), (0x0FA7, 0x0FA7), (0x0FAC, 0x0FAC), (0x0FB9, 0x0FB9), (0xFB1D, 0xFB1D), (0xFB1F, 0xFB1F),
-    (0xFB2A, 0xFB36), (0xFB38, 0xFB3C), (0xFB3E, 0xFB3E), (0xFB40, 0xFB41), (0xFB43, 0xFB44), (0xFB46, 0xFB4E),
-    (0x2ADC, 0x2ADC), (0x1D15E, 0x1D164), (0x1D1BB, 0x1D1C0),
+    (0x0958, 0x095F),
+    (0x09DC, 0x09DD),
+    (0x09DF, 0x09DF),
+    (0x0A33, 0x0A33),
+    (0x0A36, 0x0A36),
+    (0x0A59, 0x0A5B),
+    (0x0A5E, 0x0A5E),
+    (0x0B5C, 0x0B5D),
+    (0x0F43, 0x0F43),
+    (0x0F4D, 0x0F4D),
+    (0x0F52, 0x0F52),
+    (0x0F57, 0x0F57),
+    (0x0F5C, 0x0F5C),
+    (0x0F69, 0x0F69),
+    (0x0F76, 0x0F76),
+    (0x0F78, 0x0F78),
+    (0x0F93, 0x0F93),
+    (0x0F9D, 0x0F9D),
+    (0x0FA2, 0x0FA2),
+    (0x0FA7, 0x0FA7),
+    (0x0FAC, 0x0FAC),
+    (0x0FB9, 0x0FB9),
+    (0xFB1D, 0xFB1D),
+    (0xFB1F, 0xFB1F),
+    (0xFB2A, 0xFB36),
+    (0xFB38, 0xFB3C),
+    (0xFB3E, 0xFB3E),
+    (0xFB40, 0xFB41),
+    (0xFB43, 0xFB44),
+    (0xFB46, 0xFB4E),
+    (0x2ADC, 0x2ADC),
+    (0x1D15E, 0x1D164),
+    (0x1D1BB, 0x1D1C0),
 )
 CASE_SEQUENCE = 3
 CATEGORY_ORDER = (
-    "Lu", "Ll", "Lt", "Lm", "Lo", "Mn", "Mc", "Me", "Nd", "Nl", "No", "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po",
-    "Sm", "Sc", "Sk", "So", "Zs", "Zl", "Zp", "Cc", "Cf", "Cs", "Co", "Cn",
+    "Lu",
+    "Ll",
+    "Lt",
+    "Lm",
+    "Lo",
+    "Mn",
+    "Mc",
+    "Me",
+    "Nd",
+    "Nl",
+    "No",
+    "Pc",
+    "Pd",
+    "Ps",
+    "Pe",
+    "Pi",
+    "Pf",
+    "Po",
+    "Sm",
+    "Sc",
+    "Sk",
+    "So",
+    "Zs",
+    "Zl",
+    "Zp",
+    "Cc",
+    "Cf",
+    "Cs",
+    "Co",
+    "Cn",
 )
 
 
@@ -78,8 +133,8 @@ def folds_of(path):
 
 
 def case_maps(unicode_data, special_casing):
-    """Code point -> (upper, lower), each a tuple of 1 to 3 code points: the simple mappings of UnicodeData.txt, replaced
-    by the unconditional full mappings of SpecialCasing.txt (the lines with a condition field are skipped)."""
+    """Code point -> (upper, lower), each a tuple of 1 to 3 code points: the simple mappings of UnicodeData.txt,
+    replaced by the unconditional full mappings of SpecialCasing.txt (the lines with a condition field are skipped)."""
     maps = {}
     for line in unicode_data.read_text(encoding="utf-8").splitlines():
         fields = line.split(";")
@@ -112,7 +167,7 @@ def case_rows(maps, index):
 
 
 def categories_of(path):
-    """(first, last, category name) of the listed code points of UnicodeData.txt; a First and a Last line are one range."""
+    """(first, last, category name) of listed code points of UnicodeData.txt; First and Last lines make one range."""
     entries = []
     first = 0
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -215,7 +270,7 @@ def property_values(path, prefix):
 
 
 def runs_of(entries):
-    """Sorted (first, last, value) runs of entries that do not overlap; runs that are adjacent and share a value merge."""
+    """Sorted (first, last, value) runs of entries that do not overlap; adjacent runs that share a value merge."""
     runs = []
     for first, last, value in sorted(entries):
         if runs and first <= runs[-1][1]:

@@ -1,4 +1,4 @@
-/* Layer 6: the space map, a copy-on-write bitmap of the database file's pages. Engine workers. */
+/* Layer 6: the space map, a copy-on-write bitmap of the pages of the database file. Engine workers. */
 #ifndef CN_SM_H
 #define CN_SM_H
 
@@ -11,15 +11,15 @@ enum : uint32_t {
     SM_PENDING_MAX = 80,
     /* An edit flushes its frees before a tree operation once more than this many are pending. */
     SM_PENDING_FLUSH_AT = 8,
-    /* Pages one sm_reserve_pages may ask for: a few operations and flushes of at most 82 pages each. */
+    /* The most pages that one sm_reserve_pages may ask for: a few operations and flushes of at most 82 pages each. */
     SM_RESERVE_MAX = 1024,
-    /* The part of the maintenance reserve only release, reclaim and retirement may use. */
+    /* The part of the maintenance reserve that only release, reclaim and retirement may use. */
     SM_RELEASE_FLOOR = 64,
     SM_SLOTS_MAX = 1024,
 };
 
-/* Who reserves: ordinary writes stop above the maintenance reserve, maintenance above its last 64 pages, and release,
- * reclaim and retirement may use all of it. */
+/* Who reserves: ordinary writes stop above the maintenance reserve, maintenance stops above its last 64 pages, and
+ * release, reclaim and retirement may use all of it. */
 enum sm_class : uint8_t { SM_ORDINARY, SM_MAINTENANCE, SM_RELEASE };
 
 /* One reservation or claim of an open edit in a leaf; kind 0 is a free slot. */
@@ -30,7 +30,7 @@ struct sm_slot {
     uint8_t kind;
 };
 
-/* Plain data in one MEM_ACC_FIXED slab; fields are sm's, read by callers only where stated. */
+/* Plain data in one MEM_ACC_FIXED slab. The fields belong to sm, and callers read them only where stated. */
 struct sm {
     mem_runtime *runtime;
     buf_pool *pool;        /* read by bt */
@@ -60,9 +60,9 @@ struct sm {
     struct sm_slot slots[SM_SLOTS_MAX];
 };
 
-/* One per open edit, in the caller's task state, zeroed before first use: the reservation, the pins of at most two
- * SM_LEAF pages (the allocation leaf and the leaf a clear or claim targets) and the pending frees. A refused growth
- * names its limit or target size in error. changed is set by the edit's first page change of any kind. */
+/* One per open edit, in the task state of the caller, zeroed before first use: the reservation, the pins of at most two
+ * SM_LEAF pages (the allocation leaf and the leaf that a clear or claim targets), and the pending frees. A refused
+ * growth names its limit or target size in error. changed is set by the first page change of the edit, of any kind. */
 struct sm_edit {
     struct base_error error;
     buf_frame *alloc_leaf;
@@ -81,6 +81,8 @@ struct sm_edit {
     struct fmt_freed_row pending[SM_PENDING_MAX];
 };
 
+/* The pages max_file_bytes (0 for none) lets the file reach, the limit growth stops at. */
+uint64_t sm_max_pages(uint64_t max_file_bytes);
 /* Host or worker thread; reads no page and takes the root's corruption_page as its record. A root whose sm_root is
  * page 0 is a new database: the first reservation lays out the map. max_file_bytes 0 means no limit. CN_ERR_NO_GRANT or
  * the slab errors of mem_slab_get. */
@@ -92,32 +94,35 @@ void sm_close(struct sm *map);
 /* C3, under the exclusive freeze gate: sm_root, sm_height, sm_free_pages, file_pages, maint_reserve_pages and the
  * corruption record. */
 void sm_capture(struct sm *map, struct fmt_root *root);
-/* The caller judged a verification failure real; the first page recorded stays. Never fails. */
+/* The caller has judged a verification failure to be real; the first page recorded stays. Never fails. */
 void sm_corruption_seen(struct sm *map, uint64_t page);
-/* A counter of records, taken by a full check at its start. */
+/* A counter of the records, which a full check takes at its start. */
 uint64_t sm_corruption_mark(struct sm *map);
 /* A clean full check that took mark at its start: clears the record only if none came since. */
 void sm_corruption_clear(struct sm *map, uint64_t mark);
-/* Any thread, no lock: the live record, the first corrupt page since open or the last clean full check; 0 when none,
- * UINT64_MAX for page 0. */
+/* Any thread, no lock: the live record, which is the first corrupt page since the open or since the last clean full
+ * check; 0 when there is none, UINT64_MAX for page 0. */
 uint64_t sm_corruption_page(const struct sm *map);
-/* Acquire. Advanced (release) before any release or reclaim detaches a run. */
+/* Acquire. It is advanced (release) before any release or reclaim detaches a run. */
 uint64_t sm_release_gen(const struct sm *map);
 void sm_release_gen_advance(struct sm *map);
 
-/* Inside the edit, before its first change, holding nothing; once per edit. May read and copy space-map pages and grow
- * the file. CN_ERR_DISK_FULL, the status of os_file_resize, or a read error, with nothing reserved and no bit set. */
+/* Inside the edit, before its first change, holding nothing, and once per edit. It may read and copy space-map pages
+ * and grow the file. CN_ERR_DISK_FULL, the status of os_file_resize, or a read error, with nothing reserved and no bit
+ * set. */
 [[nodiscard]] cn_status sm_reserve_pages(struct sm *map, struct sm_edit *edit, uint32_t n, enum sm_class cls);
-/* End of the edit, on every path: returns the unused part, drops a claim, unpins; never fails. */
+/* End of the edit, on every path: returns the unused part, drops a claim, and unpins. Never fails. */
 void sm_unreserve_pages(struct sm *map, struct sm_edit *edit);
-/* One page of the reservation near near_hint; latches only the pinned allocation leaf, never waits or fails. */
+/* One page of the reservation, close to near_hint. Latches only the pinned allocation leaf, and never waits or
+ * fails. */
 uint64_t sm_alloc(struct sm *map, struct sm_edit *edit, uint64_t near_hint);
-/* A page this edit allocated and never linked: its bit is cleared at once and it goes back to the reservation. */
+/* For a page that this edit allocated and never linked: its bit is cleared at once, and it goes back to the
+ * reservation. */
 void sm_unalloc(struct sm *map, struct sm_edit *edit, uint64_t page);
-/* Pending, split at SM_LEAF boundaries and merged with the previous run inside one leaf; touches no page. write_gen
- * is the oldest generation of the run's pages. Traps past SM_PENDING_MAX. */
+/* Pending, split at SM_LEAF boundaries and merged with the previous run inside one leaf. Touches no page. write_gen is
+ * the oldest generation of the pages of the run. Traps past SM_PENDING_MAX. */
 void sm_free(struct sm_edit *edit, uint64_t first_page, uint64_t n_pages, uint64_t write_gen);
-/* One pending free naming every page of a large value. */
+/* One pending free that names every page of a large value. */
 void sm_free_lob(struct sm_edit *edit, const struct fmt_lob *lob);
 uint32_t sm_pending_count(const struct sm_edit *edit);
 /* Moves up to max pending frees to the caller, oldest first. */
@@ -125,11 +130,11 @@ uint32_t sm_pending_take(struct sm_edit *edit, struct fmt_freed_row *out, uint32
 /* Pending frees held by open edits of the map: zero when no edit holds one. Any thread. */
 uint64_t sm_frees_held(const struct sm *map);
 /* After the reservation, holding nothing: the SM_LEAF of page, copied into this epoch if needed and pinned as the
- * edit's target in place of an earlier one, with the hints above it raised to the most a clear can give. Errors as
- * buf_fix. */
+ * target of the edit in place of an earlier one, with the hints above it raised to the most that a clear can give.
+ * Errors as buf_fix. */
 [[nodiscard]] cn_status sm_pin_leaf(struct sm *map, struct sm_edit *edit, uint64_t page);
-/* After the reservation, holding nothing: n_pages contiguous free pages claimed in RAM, no bit set; other allocators
- * skip them. Pins their leaf as sm_pin_leaf does. CN_ERR_DISK_FULL as sm_reserve_pages. */
+/* After the reservation, holding nothing: n_pages contiguous free pages are claimed in RAM, with no bit set, and other
+ * allocators skip them. Pins their leaf as sm_pin_leaf does. CN_ERR_DISK_FULL as for sm_reserve_pages. */
 [[nodiscard]] cn_status sm_claim_run(struct sm *map, struct sm_edit *edit, uint32_t n_pages, uint64_t *first_page);
 /* Sets the claimed bits in the pinned leaf, which it latches. */
 void sm_claim_commit(struct sm *map, struct sm_edit *edit);
@@ -137,14 +142,14 @@ void sm_claim_commit(struct sm *map, struct sm_edit *edit);
 void sm_claim_drop(struct sm *map, struct sm_edit *edit);
 /* Release and reclaim: clears the bits of a run that lies in the pinned target leaf, which it latches. */
 void sm_clear_run(struct sm *map, struct sm_edit *edit, uint64_t first_page, uint64_t n_pages);
-/* Allocatable now by ordinary writes: free pages less the reservations and the maintenance reserve. */
+/* The pages that ordinary writes can allocate now: the free pages less the reservations and the maintenance reserve. */
 uint64_t sm_free_pages(struct sm *map);
 /* The file's size in pages, growths included. */
 uint64_t sm_file_pages(struct sm *map);
 /* The pool slot of the database file, fixed at open. */
 uint8_t sm_slot(const struct sm *map);
 
-/* The page check's walks of the map (sm_check.c), each from a zeroed cursor of its own. */
+/* The walks of the map by the page check (sm_check.c), each from a zeroed cursor of its own. */
 struct sm_check_node {
     fmt_pref pref;
     uint64_t first_leaf;
@@ -158,14 +163,16 @@ struct sm_check_cursor {
     uint32_t depth, pos;
     bool started, leaf_open, run_open;
 };
-/* Each page of the map, index and leaf, before it is read; tree_id 0. CN_WAIT ends the call before the page's visit. */
+/* Visits each page of the map, index and leaf, before it is read, with tree_id 0. CN_WAIT ends the call before the
+ * visit of the page. */
 typedef cn_status sm_check_visit_fn(void *ctx, uint64_t page, uint32_t tree_id);
-/* One leaf of the map per call, its pages visited on the way: done once the map's last leaf was given. A corrupt page
- * is named in corrupt_page and its subtree left out; CN_ERR_CORRUPT_PAGE, and the next call goes on. */
+/* One leaf of the map per call, with its pages visited on the way; done once the last leaf of the map was given. A
+ * corrupt page is named in corrupt_page and its subtree is left out: the call returns CN_ERR_CORRUPT_PAGE, and the next
+ * call goes on. */
 [[nodiscard]] cn_status sm_check_pages(struct sm *map, struct sm_check_cursor *c, sm_check_visit_fn *visit, void *ctx,
                                        bool *done);
-/* The next maximal run of allocated pages, in page order (*found), from the bits of each leaf: the pages below
- * first_page are allocated too. A leaf that cannot be read ends the run before it, as sm_check_pages. */
+/* The next maximal run of allocated pages, in page order (*found), from the bits of each leaf. The pages below
+ * first_page are allocated too. A leaf that cannot be read ends the run before it, as in sm_check_pages. */
 [[nodiscard]] cn_status sm_check_runs(struct sm *map, struct sm_check_cursor *c, uint64_t *first, uint64_t *n,
                                       bool *found);
 

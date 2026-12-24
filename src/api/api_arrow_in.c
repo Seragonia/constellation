@@ -1,7 +1,7 @@
-/* The stream of cn_bind_arrow_source (11-values-api.md, Arrow), read on the host thread inside the statement's call:
- * each array the stream gives goes out in the arrow_c byte form (io_arrow.h), a slab at a time through the handoff
- * slot. A row's cells are measured, and checked, before its first byte goes out, so a value the engine cannot hold
- * rejects the row whole; the worker never sees a pointer into the caller's memory. */
+/* The stream of cn_bind_arrow_source (11-values-api.md, Arrow), read on the host thread inside the statement's call.
+ * Each array the stream gives goes out in the arrow_c byte form (io_arrow.h), a slab at a time through the handoff
+ * slot. A row's cells are measured and checked before its first byte goes out, so a value the engine cannot hold
+ * rejects the whole row. The worker never sees a pointer into the caller's memory. */
 #include "api_stmt.h"
 #include "io_arrow.h"
 
@@ -48,7 +48,7 @@ enum ai_kind : uint8_t {
     AI_DICT,
 };
 
-/* One node of the caller's schema. Children are consecutive nodes from first. */
+/* One node of the caller's schema. Its children are consecutive nodes from first. */
 struct ai_node {
     const struct ArrowSchema *schema;
     const int8_t *ids; /* AI_UNION: type id to child, -1 for none */
@@ -66,21 +66,21 @@ struct ai_node {
     bool is_signed, zoned, dense;
 };
 
-/* Fixed-size elements in slabs, the slabs listed in one slab. */
+/* Fixed-size elements in slabs, with the slabs listed in one slab. */
 struct ai_vec {
     mem_slab table;
     uint32_t elem, per_page, pages;
 };
 
-/* A value's place: a node, an array of it and a logical index in the array. */
+/* The place of a value: a node, an array of it and a logical index in the array. */
 struct ai_at {
     uint32_t node;
     const struct ArrowArray *arr;
     int64_t i;
 };
 
-/* The items of a list or the entries of a map: item k is at index start + k of the child (a map's entries struct,
- * whose keys and values are its two children). */
+/* The items of a list or the entries of a map. Item k is at index start + k of the child (for a map, the entries
+ * struct, whose keys and values are its two children). */
 struct ai_items {
     uint32_t node;
     const struct ArrowArray *arr;
@@ -89,14 +89,14 @@ struct ai_items {
 
 enum : uint8_t { F_BYTES, F_LIST, F_MAP, F_STRUCT, F_DECIMAL };
 
-/* A value being written: a run of bytes, or a container's items. */
+/* A value being written: a run of bytes, or the items of a container. */
 struct ai_frame {
     struct ai_at at;
     struct ai_items items;
     const uint8_t *bytes;
     uint64_t left;
     int64_t next;
-    struct ai_vec order; /* a map's entries in key order; also measure's at this depth */
+    struct ai_vec order;       /* a map's entries in key order; also measure's at this depth */
     struct val_dec_stream dec; /* a decimal text's encoding, written in pieces from src over text */
     struct base_src src;
     cn_slice text;
@@ -132,19 +132,27 @@ static_assert(sizeof(struct api_arrow_in) <= MEM_SLAB_BYTES);
 
 /* Memory */
 
-static cn_status vec_at(struct api_arrow_in *ai, struct ai_vec *v, uint64_t index, void **out)
+static cn_status slab_take(struct api_arrow_in *ai, mem_slab *out)
 {
     mem_runtime *mem = ai->run->runtime->mem;
+    cn_status status = mem_slab_get(mem, ai->run->account, out);
+    while (status == CN_ERR_NO_GRANT && mem_grant_grow(mem, ai->run->account, 1))
+        status = mem_slab_get(mem, ai->run->account, out);
+    return status;
+}
+
+static cn_status vec_at(struct api_arrow_in *ai, struct ai_vec *v, uint64_t index, void **out)
+{
     const uint64_t page = index / v->per_page;
     if (page >= MEM_SLAB_BYTES / sizeof(mem_slab))
         return base_error_set(&ai->run->error, CN_ERR_MEMORY_LIMIT, 0, "an Arrow value with too many items");
     if (v->table.ptr == nullptr) {
-        CN_TRY(mem_slab_get(mem, ai->run->account, &v->table));
+        CN_TRY(slab_take(ai, &v->table));
         v->pages = 0;
     }
     mem_slab *pages = v->table.ptr;
     while (v->pages <= page) {
-        CN_TRY(mem_slab_get(mem, ai->run->account, &pages[v->pages]));
+        CN_TRY(slab_take(ai, &pages[v->pages]));
         memset(pages[v->pages].ptr, 0, MEM_SLAB_BYTES);
         v->pages++;
     }
@@ -206,7 +214,7 @@ static cn_status broken(struct api_arrow_in *ai)
 
 /* The schema */
 
-/* The value of key in Arrow metadata, a borrowed slice; empty when it is not there. */
+/* The value of key in Arrow metadata, as a borrowed slice, or empty when it is not there. */
 static cn_slice metadata_find(const char *metadata, const char *key)
 {
     if (metadata == nullptr) return (cn_slice){nullptr, 0};
@@ -237,7 +245,7 @@ static bool format_is(const struct ArrowSchema *schema, const char *format)
     return strcmp(schema->format, format) == 0;
 }
 
-/* Whether the children of schema have exactly these names and formats; a format "u" also takes "U". */
+/* Whether the children of schema have exactly these names and formats. A format "u" also takes "U". */
 static bool fields_are(const struct ArrowSchema *schema, uint32_t n, const char *const *names,
                        const char *const *formats)
 {
@@ -279,7 +287,7 @@ static cn_status unknown_type(struct api_arrow_in *ai, const struct ArrowSchema 
                 schema->format);
 }
 
-/* Integer formats: width and sign; false for another format. */
+/* Integer formats: gives the width and sign, or false for another format. */
 static bool int_format(const char *format, uint32_t *width, bool *is_signed)
 {
     if (format[0] == 0 || format[1] != 0) return false;
@@ -302,7 +310,7 @@ static cn_status zone_parse(struct api_arrow_in *ai, struct ai_node *n, const ch
     const size_t len = strlen(zone);
     n->zoned = len != 0;
     if (len == 0) return CN_OK;
-    // A fixed offset is +HH:MM or -HH:MM; anything else names a zone.
+    // A fixed offset is +HH:MM or -HH:MM. Anything else names a zone.
     if (len == 6 && (zone[0] == '+' || zone[0] == '-') && zone[3] == ':') {
         int h = 0, m = 0;
         if (sscanf(zone + 1, "%2d:%2d", &h, &m) == 2 && h <= 18 && m < 60) {
@@ -331,7 +339,7 @@ static cn_status kids_build(struct api_arrow_in *ai, struct ai_node *n, const st
     }
     const uint32_t first = n->first;
     for (uint32_t k = 0; k < (uint32_t)schema->n_children; k++)
-        CN_TRY(node_build(ai, first + k, schema->children[k], depth));
+        CN_TRY(node_build(ai, first + k, schema->children[k], depth + 1));
     return CN_OK;
 }
 
@@ -340,7 +348,7 @@ static int name_order(const struct ArrowSchema *a, const struct ArrowSchema *b)
     return strcmp(a->name != nullptr ? a->name : "", b->name != nullptr ? b->name : "");
 }
 
-/* A struct's fields in name order, for the map it reads as; names must be UTF-8 and distinct. */
+/* A struct's fields in name order, for the map it reads as. Names must be UTF-8 and distinct. */
 static cn_status struct_order(struct api_arrow_in *ai, struct ai_node *n, const struct ArrowSchema *schema)
 {
     void *slot = nullptr;
@@ -354,7 +362,7 @@ static cn_status struct_order(struct api_arrow_in *ai, struct ai_node *n, const 
             return fail(ai, true, CN_ERR_ARROW_SCHEMA, "column %u: a struct field name is not UTF-8", ai->col + 1);
         CN_TRY(vec_at(ai, &ai->orders, base + k, &slot));
         uint32_t j = k;
-        // Insertion: field names are few next to the rows.
+        // Insertion sort: field names are few compared with the rows.
         while (j > 0) {
             const uint32_t prev = *(uint32_t *)vec_get(&ai->orders, base + j - 1);
             const int order = name_order(schema->children[prev], schema->children[k]);
@@ -371,6 +379,8 @@ static cn_status struct_order(struct api_arrow_in *ai, struct ai_node *n, const 
 
 static cn_status node_build(struct api_arrow_in *ai, uint32_t index, const struct ArrowSchema *schema, uint32_t depth)
 {
+    if (depth == API_ARROW_DEPTH)
+        return fail(ai, true, CN_ERR_ARROW_SCHEMA, "column %u: the Arrow schema nests too deeply", ai->col + 1);
     struct ai_node *n = node_of(ai, index);
     *n = (struct ai_node){.schema = schema};
     const char *f = schema->format;
@@ -381,7 +391,7 @@ static cn_status node_build(struct api_arrow_in *ai, uint32_t index, const struc
         n->values = ai->n_nodes;
         void *slot = nullptr;
         CN_TRY(vec_at(ai, &ai->nodes, ai->n_nodes++, &slot));
-        return node_build(ai, n->values, schema->dictionary, depth);
+        return node_build(ai, n->values, schema->dictionary, depth + 1);
     }
     const cn_slice type = metadata_find(schema->metadata, "cn:type");
     if (int_format(f, &n->width, &n->is_signed)) {
@@ -412,8 +422,8 @@ static cn_status node_build(struct api_arrow_in *ai, uint32_t index, const struc
     }
     if (f[0] == 'w' && f[1] == ':') {
         n->width = (uint32_t)strtoul(f + 2, nullptr, 10);
-        const bool uuid = slice_is(type, "uuid") ||
-                          slice_is(metadata_find(schema->metadata, "ARROW:extension:name"), "arrow.uuid");
+        const bool uuid =
+            slice_is(type, "uuid") || slice_is(metadata_find(schema->metadata, "ARROW:extension:name"), "arrow.uuid");
         n->kind = n->width == 16 && uuid ? AI_UUID : AI_FIXED_BYTES;
         return CN_OK;
     }
@@ -456,7 +466,7 @@ static cn_status node_build(struct api_arrow_in *ai, uint32_t index, const struc
         n->width = f[strlen(f) - 1] == 'l' ? 4 : 8;
         n->tag = slice_is(type, "set") ? FMT_TAG_SET : FMT_TAG_LIST;
         if (schema->n_children != 1) return unknown_type(ai, schema);
-        return kids_build(ai, n, schema, depth + 1);
+        return kids_build(ai, n, schema, depth);
     }
     if (f[1] == 'w' && f[2] == ':') {
         n->width = (uint32_t)strtoul(f + 3, nullptr, 10);
@@ -470,16 +480,16 @@ static cn_status node_build(struct api_arrow_in *ai, uint32_t index, const struc
                                         : 0;
         n->kind = n->elem != 0 ? AI_VECTOR : AI_FIXED_LIST;
         n->tag = FMT_TAG_LIST;
-        return kids_build(ai, n, schema, depth + 1);
+        return kids_build(ai, n, schema, depth);
     }
     if (format_is(schema, "+m")) {
         n->kind = AI_MAP;
         if (schema->n_children != 1 || schema->children[0]->n_children != 2) return unknown_type(ai, schema);
-        return kids_build(ai, n, schema, depth + 1);
+        return kids_build(ai, n, schema, depth);
     }
     if (format_is(schema, "+s")) {
         n->kind = struct_kind(schema);
-        CN_TRY(kids_build(ai, n, schema, depth + 1));
+        CN_TRY(kids_build(ai, n, schema, depth));
         return n->kind == AI_STRUCT ? struct_order(ai, node_of(ai, index), schema) : CN_OK;
     }
     if (f[1] == 'u' && (f[2] == 'd' || f[2] == 's') && f[3] == ':') {
@@ -540,7 +550,7 @@ static const struct ArrowArray *kid(struct api_arrow_in *ai, const struct ArrowA
     return a->children[k];
 }
 
-/* The value at at, through dictionaries, unions and run ends; *null when it is null. */
+/* The value at at, through dictionaries, unions and run ends. *null is set when it is null. */
 static cn_status resolve(struct api_arrow_in *ai, struct ai_at *at, bool *null)
 {
     for (;;) {
@@ -615,7 +625,7 @@ static cn_status text_of(struct api_arrow_in *ai, const struct ai_node *n, const
         }
         memcpy(&index, view + 8, 4);
         memcpy(&offset, view + 12, 4);
-        // The data buffers follow the validity and views buffers; the last buffer holds their sizes.
+        // The data buffers follow the validity and views buffers. The last buffer holds their sizes.
         if (index < 0 || offset < 0 || 2 + (int64_t)index >= a->n_buffers - 1) return broken(ai);
         const uint8_t *data = buffer(ai, a, 2 + index);
         if (data == nullptr) return ai->status;
@@ -623,13 +633,15 @@ static cn_status text_of(struct api_arrow_in *ai, const struct ai_node *n, const
         return CN_OK;
     }
     const void *offsets = buffer(ai, a, 1);
-    const uint8_t *data = buffer(ai, a, 2);
     if (offsets == nullptr) return ai->status;
     const int64_t start = int_at(offsets, p, n->width, true), end = int_at(offsets, p + 1, n->width, true);
     if (start < 0 || end < start) return broken(ai);
-    if (end > start && data == nullptr) return ai->status;
-    *ptr = data != nullptr ? data + start : (const uint8_t *)"";
+    *ptr = (const uint8_t *)"";
     *len = (uint64_t)(end - start);
+    if (*len == 0) return CN_OK; // the data buffer of empty texts may be null
+    const uint8_t *data = buffer(ai, a, 2);
+    if (data == nullptr) return ai->status;
+    *ptr = data + start;
     return CN_OK;
 }
 
@@ -638,7 +650,7 @@ static bool text_kind(uint8_t kind)
     return kind == AI_TEXT || kind == AI_TEXT_VIEW || kind == AI_FIXED_BYTES;
 }
 
-/* A map key or an RDF term's text: a string, through a dictionary or union, not null. */
+/* The text of a map key or an RDF term: a string, possibly through a dictionary or union, and not null. */
 static cn_status key_of(struct api_arrow_in *ai, struct ai_at at, const uint8_t **ptr, uint64_t *len)
 {
     bool null = false;
@@ -731,44 +743,6 @@ static uint32_t put_fixed(uint8_t *dst, uint8_t tag, const void *body, uint32_t 
     return len + 1;
 }
 
-static int64_t floor_div(int64_t a, int64_t b)
-{
-    return a / b - (a % b != 0 && (a < 0) != (b < 0));
-}
-
-/* A 32- to 256-bit two's complement integer as decimal digits. */
-static uint32_t decimal_digits(const uint8_t *bytes, uint32_t width, char *out, bool *negative)
-{
-    uint32_t limbs[8] = {0};
-    const uint32_t n = width / 4;
-    memcpy(limbs, bytes, width);
-    *negative = (limbs[n - 1] >> 31) != 0;
-    if (*negative) {
-        uint64_t carry = 1;
-        for (uint32_t i = 0; i < n; i++) {
-            carry += (uint32_t)~limbs[i];
-            limbs[i] = (uint32_t)carry;
-            carry >>= 32;
-        }
-    }
-    char reversed[80];
-    uint32_t len = 0;
-    for (bool zero = false; !zero;) {
-        uint64_t rest = 0;
-        zero = true;
-        for (uint32_t i = n; i-- > 0;) {
-            const uint64_t cur = rest << 32 | limbs[i];
-            limbs[i] = (uint32_t)(cur / 10);
-            rest = cur % 10;
-            zero &= limbs[i] == 0;
-        }
-        reversed[len++] = (char)('0' + rest);
-    }
-    for (uint32_t i = 0; i < len; i++) out[i] = reversed[len - 1 - i];
-    if (len == 1 && out[0] == '0') *negative = false;
-    return len;
-}
-
 /* The datetime encoding of utc seconds and nanos in node n's zone or offset. */
 static cn_status zoned(struct api_arrow_in *ai, uint16_t zone, int32_t offset, int64_t seconds, uint32_t nanos,
                        uint8_t *dst, uint32_t *len)
@@ -781,19 +755,6 @@ static cn_status zoned(struct api_arrow_in *ai, uint16_t zone, int32_t offset, i
     memcpy(dst + 13, &offset, 4);
     memcpy(dst + 17, &zone, 2);
     *len = 19;
-    return CN_OK;
-}
-
-static cn_status duration_put(uint8_t *dst, uint32_t *len, int64_t months, int64_t days, int64_t seconds, int64_t nanos)
-{
-    seconds += floor_div(nanos, 1000000000);
-    const int32_t rest = (int32_t)(nanos - floor_div(nanos, 1000000000) * 1000000000);
-    dst[0] = FMT_TAG_DURATION;
-    memcpy(dst + 1, &months, 8);
-    memcpy(dst + 9, &days, 8);
-    memcpy(dst + 17, &seconds, 8);
-    memcpy(dst + 25, &rest, 4);
-    *len = 29;
     return CN_OK;
 }
 
@@ -826,20 +787,11 @@ static cn_status field_text(struct api_arrow_in *ai, const struct ai_node *n, co
     return text_of(ai, node_of(ai, n->first + (uint32_t)k), child, q, ptr, len);
 }
 
-static void half_value(uint16_t h, double *out)
-{
-    const int sign = h >> 15, exp = (h >> 10) & 31, frac = h & 1023;
-    double v = exp == 0    ? frac / 1024.0 / 16384.0
-               : exp == 31 ? (frac ? __builtin_nan("") : __builtin_inf())
-                           : (1 + frac / 1024.0) * (double)(1u << exp) / 32768.0;
-    *out = sign ? -v : v;
-}
-
 /* The whole encoding of a value that is neither a text, a vector nor a container, into dst (AI_SCRATCH bytes). */
 static cn_status small(struct api_arrow_in *ai, const struct ai_node *n, const struct ArrowArray *a, int64_t p,
                        uint8_t *dst, uint32_t *len)
 {
-    // The struct forms read their children; the others, but booleans and decimal text, buffer 1.
+    // The struct forms read their children. The others, except booleans and decimal text, read buffer 1.
     const bool plain = n->kind < AI_S_TIME && n->kind != AI_BOOL;
     const void *data = plain ? buffer(ai, a, 1) : nullptr;
     if (plain && data == nullptr) return ai->status;
@@ -862,7 +814,7 @@ static cn_status small(struct api_arrow_in *ai, const struct ai_node *n, const s
     case AI_FLOAT: {
         double v = 0;
         if (n->kind == AI_HALF)
-            half_value(((const uint16_t *)data)[p], &v);
+            v = io_arrow_half(((const uint16_t *)data)[p]);
         else
             v = n->width == 4 ? ((const float *)data)[p] : ((const double *)data)[p];
         *len = put_fixed(dst, FMT_TAG_FLOAT, &v, 8);
@@ -870,7 +822,7 @@ static cn_status small(struct api_arrow_in *ai, const struct ai_node *n, const s
     }
     case AI_DECIMAL: {
         bool negative = false;
-        const uint32_t digits = decimal_digits((const uint8_t *)data + p * n->width, n->width, ai->digits, &negative);
+        const uint32_t digits = io_arrow_digits((const uint8_t *)data + p * n->width, n->width, ai->digits, &negative);
         const cn_value value = {
             .type = CN_TYPE_DECIMAL,
             .u.decimal = {.digits = ai->digits, .digits_len = digits, .scale = n->scale, .negative = negative}};
@@ -885,7 +837,7 @@ static cn_status small(struct api_arrow_in *ai, const struct ai_node *n, const s
     case AI_DATE64:
     case AI_DATE_DAYS: {
         const int64_t raw = n->kind == AI_DATE32 ? ((const int32_t *)data)[p] : ((const int64_t *)data)[p];
-        const int64_t days = n->kind == AI_DATE64 ? floor_div(raw, 86400000) : raw;
+        const int64_t days = n->kind == AI_DATE64 ? base_floor_div(raw, 86400000) : raw;
         *len = put_fixed(dst, FMT_TAG_DATE, &days, 8);
         return CN_OK;
     }
@@ -897,8 +849,8 @@ static cn_status small(struct api_arrow_in *ai, const struct ai_node *n, const s
     }
     case AI_TIMESTAMP: {
         const int64_t v = ((const int64_t *)data)[p];
-        const int64_t seconds = floor_div(v, n->per_second);
-        const uint32_t nanos = (uint32_t)((v - seconds * n->per_second) * (1000000000 / n->per_second));
+        const int64_t seconds = base_floor_div(v, n->per_second);
+        const uint32_t nanos = (uint32_t)(base_floor_mod(v, n->per_second) * (1000000000 / n->per_second));
         if (n->zoned) return zoned(ai, n->zone, n->offset, seconds, nanos, dst, len);
         dst[0] = FMT_TAG_LOCAL_DATETIME;
         memcpy(dst + 1, &seconds, 8);
@@ -908,14 +860,15 @@ static cn_status small(struct api_arrow_in *ai, const struct ai_node *n, const s
     }
     case AI_DURATION: {
         const int64_t v = ((const int64_t *)data)[p];
-        const int64_t seconds = floor_div(v, n->per_second);
-        return duration_put(dst, len, 0, 0, seconds, (v - seconds * n->per_second) * (1000000000 / n->per_second));
+        io_arrow_duration(dst, len, 0, 0, base_floor_div(v, n->per_second),
+                          base_floor_mod(v, n->per_second) * (1000000000 / n->per_second));
+        return CN_OK;
     }
-    case AI_MONTHS: return duration_put(dst, len, ((const int32_t *)data)[p], 0, 0, 0);
+    case AI_MONTHS: io_arrow_duration(dst, len, ((const int32_t *)data)[p], 0, 0, 0); return CN_OK;
     case AI_DAY_TIME: {
         const int32_t *pair = (const int32_t *)data + 2 * p;
-        return duration_put(dst, len, 0, pair[0], floor_div(pair[1], 1000),
-                            (pair[1] - floor_div(pair[1], 1000) * 1000) * 1000000);
+        io_arrow_duration(dst, len, 0, pair[0], base_floor_div(pair[1], 1000), base_floor_mod(pair[1], 1000) * 1000000);
+        return CN_OK;
     }
     case AI_MONTH_DAY_NANO: {
         const uint8_t *at = (const uint8_t *)data + 16 * p;
@@ -924,7 +877,8 @@ static cn_status small(struct api_arrow_in *ai, const struct ai_node *n, const s
         memcpy(&months, at, 4);
         memcpy(&days, at + 4, 4);
         memcpy(&nanos, at + 8, 8);
-        return duration_put(dst, len, months, days, 0, nanos);
+        io_arrow_duration(dst, len, months, days, 0, nanos);
+        return CN_OK;
     }
     case AI_S_TIME: {
         const int64_t nanos = field_int(ai, a, p, 0, 8);
@@ -945,7 +899,7 @@ static cn_status small(struct api_arrow_in *ai, const struct ai_node *n, const s
         return ai->status == CN_OK ? CN_OK : ai->status;
     }
     case AI_S_DT: {
-        // seconds is the local time, the engine keeps the instant.
+        // seconds is the local time, while the engine keeps the instant.
         const int64_t local = field_int(ai, a, p, 0, 8);
         const uint32_t nanos = (uint32_t)field_int(ai, a, p, 1, 4);
         const int32_t offset = (int32_t)field_int(ai, a, p, 2, 4);
@@ -956,7 +910,8 @@ static cn_status small(struct api_arrow_in *ai, const struct ai_node *n, const s
         if (zone_len != 0 && !val_tz_find(val_tz_table(), (cn_slice){zone, zone_len}, &id))
             return fail(ai, false, CN_ERR_UNKNOWN_ZONE, "unknown time zone '%.*s'",
                         (int)(zone_len < 60 ? zone_len : 60), (const char *)zone);
-        const int64_t seconds = local - offset;
+        int64_t seconds = 0;
+        if (ckd_sub(&seconds, local, offset)) seconds = INT64_MAX; // refused as any instant out of range
         dst[0] = FMT_TAG_DATETIME;
         memcpy(dst + 1, &seconds, 8);
         memcpy(dst + 9, &nanos, 4);
@@ -968,7 +923,9 @@ static cn_status small(struct api_arrow_in *ai, const struct ai_node *n, const s
     case AI_S_DURATION: {
         const int64_t months = field_int(ai, a, p, 0, 8), days = field_int(ai, a, p, 1, 8);
         const int64_t seconds = field_int(ai, a, p, 2, 8), nanos = field_int(ai, a, p, 3, 4);
-        return ai->status != CN_OK ? ai->status : duration_put(dst, len, months, days, seconds, nanos);
+        if (ai->status != CN_OK) return ai->status;
+        io_arrow_duration(dst, len, months, days, seconds, nanos);
+        return CN_OK;
     }
     default: return broken(ai);
     }
@@ -996,7 +953,7 @@ static uint8_t shape_of(uint8_t kind)
     }
 }
 
-/* A text's tag and bytes: a string, bytes, or an RDF term that is an IRI. */
+/* The tag and bytes of a text: a string, bytes, or an RDF term that is an IRI. */
 static cn_status text_value(struct api_arrow_in *ai, const struct ai_node *n, const struct ArrowArray *a, int64_t p,
                             uint8_t *tag, const uint8_t **ptr, uint64_t *len)
 {
@@ -1024,7 +981,7 @@ static int key_compare(const uint8_t *a, uint64_t a_len, const uint8_t *b, uint6
     return order != 0 ? order : a_len < b_len ? -1 : a_len > b_len ? 1 : 0;
 }
 
-/* Whether entry x's key sorts before entry y's. */
+/* Whether the key of entry x sorts before the key of entry y. */
 static cn_status key_less(struct api_arrow_in *ai, const struct ai_items *items, uint32_t x, uint32_t y, bool *less)
 {
     const uint8_t *a = nullptr, *b = nullptr;
@@ -1056,7 +1013,7 @@ static cn_status sift(struct api_arrow_in *ai, struct ai_vec *order, const struc
     }
 }
 
-/* A map's entries in key order into order, by heapsort; keys are UTF-8 and distinct. */
+/* Puts a map's entries into order, sorted by key with a heapsort. Keys are UTF-8 and distinct. */
 static cn_status keys_sort(struct api_arrow_in *ai, struct ai_vec *order, const struct ai_items *items)
 {
     const uint64_t n = (uint64_t)items->count;
@@ -1102,7 +1059,7 @@ static cn_status depth_frame(struct api_arrow_in *ai, uint32_t depth, struct ai_
 
 static cn_status measure(struct api_arrow_in *ai, struct ai_at at, uint32_t depth, uint64_t *size);
 
-/* A container's item count and the bytes of its items; a map's order left in its depth's frame. */
+/* A container's item count and the bytes of its items. A map's order is left in the frame of its depth. */
 static cn_status content(struct api_arrow_in *ai, const struct ai_node *n, struct ai_at at, uint32_t depth,
                          uint64_t *count, uint64_t *byte_len)
 {
@@ -1166,7 +1123,7 @@ static cn_status vector_of(struct api_arrow_in *ai, const struct ai_node *n, str
     return CN_OK;
 }
 
-/* A decimal text cell opened as the encoding it gives, of any length, and that encoding's size. */
+/* A decimal text cell of any length, opened as the encoding it gives, and the size of that encoding. */
 static cn_status decimal_open(struct api_arrow_in *ai, const struct ai_node *n, struct ai_at at,
                               struct val_dec_stream *dec, struct base_src *src, cn_slice *text, uint64_t *size)
 {
@@ -1242,7 +1199,8 @@ static void pend_put(struct api_arrow_in *ai, const void *bytes, uint32_t n)
 
 static void pend_u32(struct api_arrow_in *ai, uint32_t v)
 {
-    const uint8_t b[4] = {(uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)};
+    uint8_t b[4];
+    base_put_le32(b, v);
     pend_put(ai, b, 4);
 }
 
@@ -1271,7 +1229,8 @@ static cn_status push_bytes(struct api_arrow_in *ai, const uint8_t *bytes, uint6
     return CN_OK;
 }
 
-/* Starts the value at at, of depth: its head, or all of it when small, into pend; a frame for the rest. */
+/* Starts the value at at, of depth: puts its head, or all of it when small, into pend, and opens a frame for the
+ * rest. */
 static cn_status start(struct api_arrow_in *ai, struct ai_at at, uint32_t depth)
 {
     bool null = false;
@@ -1309,7 +1268,7 @@ static cn_status start(struct api_arrow_in *ai, struct ai_at at, uint32_t depth)
         return push_bytes(ai, ptr, len);
     }
     case SHAPE_DECIMAL: {
-        // The head goes to pend, where a large cell's tag is taken from; the limbs follow in pieces.
+        // The head goes to pend, from which a large cell's tag is taken. The limbs follow in pieces.
         struct ai_frame *frame = nullptr;
         uint64_t size = 0;
         uint32_t got = 0;
@@ -1344,7 +1303,8 @@ static cn_status start(struct api_arrow_in *ai, struct ai_at at, uint32_t depth)
     }
 }
 
-/* Writes what is started into the slab, starting the next item of each container in turn; *done once all is out. */
+/* Writes what is started into the slab, starting the next item of each container in turn. *done is set once all is
+ * out. */
 static cn_status pump(struct api_arrow_in *ai, bool *done)
 {
     *done = false;
@@ -1468,10 +1428,10 @@ static uint8_t column_tag(const struct api_arrow_in *ai, const struct ai_node *n
     }
 }
 
-/* A failure record from the reason fail kept. */
+/* Puts a failure record built from the reason that fail kept. */
 static void failure_put(struct api_arrow_in *ai, uint8_t kind)
 {
-    const uint32_t len = (uint32_t)strlen(ai->reason);
+    const uint32_t len = (uint32_t)base_utf8_keep(ai->reason, strlen(ai->reason));
     pend_put(ai, &kind, 1);
     pend_u32(ai, (uint32_t)ai->status);
     pend_u32(ai, kind == IO_ARROW_REJECT ? ai->err_col : 0);
@@ -1495,7 +1455,7 @@ static void array_drop(struct api_arrow_in *ai)
     ai->array.release = nullptr;
 }
 
-/* The stream ends: everything of the caller's is released. */
+/* The stream ends: everything that belongs to the caller is released. */
 static void stream_drop(struct api_arrow_in *ai)
 {
     array_drop(ai);
@@ -1505,7 +1465,7 @@ static void stream_drop(struct api_arrow_in *ai)
     if (ai->stream != nullptr) ai->stream->release = nullptr;
 }
 
-/* The schema read and its nodes built, the header put. */
+/* Reads the schema, builds its nodes and puts the header. */
 static cn_status begin(struct api_arrow_in *ai)
 {
     pend_put(ai, IO_ARROW_MAGIC, IO_ARROW_MAGIC_BYTES);
@@ -1559,7 +1519,7 @@ static cn_status begin(struct api_arrow_in *ai)
     return CN_OK;
 }
 
-/* The next array; false at the end of the stream. */
+/* The next array, or false at the end of the stream. */
 static cn_status next_array(struct api_arrow_in *ai, bool *more)
 {
     array_drop(ai);
@@ -1586,7 +1546,7 @@ static struct ai_at cell_at(const struct api_arrow_in *ai, uint32_t col)
     return (struct ai_at){1 + col, ai->array.children[col], ai->array.offset + ai->row};
 }
 
-/* Every cell of the row measured; a failure rejects the row or ends the stream. */
+/* Measures every cell of the row. A failure rejects the row or ends the stream. */
 static cn_status row_check(struct api_arrow_in *ai)
 {
     for (ai->col = 0; ai->col < ai->n_cols; ai->col++) {
@@ -1601,7 +1561,7 @@ static cn_status row_check(struct api_arrow_in *ai)
     return CN_OK;
 }
 
-/* A cell's head, then its value started: inline with its length, or long with its tag and the length after it. */
+/* Writes a cell's head, then starts its value: inline with its length, or long with its tag and the length after it. */
 static cn_status cell_start(struct api_arrow_in *ai)
 {
     uint64_t size = 0;
@@ -1616,11 +1576,10 @@ static cn_status cell_start(struct api_arrow_in *ai)
     uint8_t head[10] = {IO_ARROW_LONG};
     pend_put(ai, head, sizeof head);
     CN_TRY(start(ai, at, 0));
-    // The value's tag moves into the head: the body after it is what the large value holds.
+    // The value's tag moves into the head. The body after it is what the large value holds.
     uint8_t *h = ai->pend + at_head;
     h[1] = h[10];
-    const uint64_t body = size - 1;
-    for (uint32_t i = 0; i < 8; i++) h[2 + i] = (uint8_t)(body >> (8 * i));
+    base_put_le64(h + 2, size - 1);
     memmove(h + 10, h + 11, ai->pend_len - at_head - 11);
     ai->pend_len--;
     return CN_OK;
@@ -1692,7 +1651,7 @@ static cn_status produce(struct api_arrow_in *ai)
         default: return CN_OK;
         }
         if (status == CN_OK) continue;
-        // Engine errors (memory) fail the read; the stream's and the values' go out as records.
+        // Engine errors (memory) fail the read. Errors of the stream and of its values go out as records.
         if (ai->status != status) return status;
         ai->top = 0;
         if (ai->fatal || ai->phase == PH_CELLS) {
@@ -1706,7 +1665,7 @@ static cn_status produce(struct api_arrow_in *ai)
     }
 }
 
-/* The state and the memory it holds, and its stream if it was not read to the end. */
+/* Frees the state and the memory it holds, and its stream if it was not read to the end. */
 static void state_free(struct api_arrow_in *ai)
 {
     struct api_run *run = ai->run;

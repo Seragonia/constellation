@@ -1,6 +1,6 @@
-/* A random model over admit, cancel, get, put, grow, open, close, cache traffic and a full account table, checking
+/* A random model over admit, cancel, get, put, grow, open, close, cache traffic and a full account table. It checks
  * after every step: FIFO per lane, the lane rules, grant bounds, failures only when nothing can serve and with no grant
- * cut or request added, no request with an empty queue and no lost wake-up. */
+ * cut or request added, no request with an empty queue, and no lost wake-up. */
 #include "mem_test.h"
 
 enum {
@@ -9,7 +9,7 @@ enum {
     MEM_MODEL_STEPS = 50000,
     MEM_MODEL_SEEDS = 6,
     MEM_MODEL_ACCOUNTS = 512,
-    /* Large enough minimums to reach CN_ERR_MEMORY_LIMIT at small arenas. */
+    /* Minimums large enough to hit CN_ERR_MEMORY_LIMIT at small arenas. */
     MEM_MODEL_OPEN_MIN = 20,
     MEM_MODEL_STATEMENT_MIN = 70,
 };
@@ -29,8 +29,7 @@ struct mem_model {
     struct mem_model_holder holders[MEM_MODEL_HOLDERS];
     uint32_t cache_count;
     mem_slab cache[MEM_MODEL_HELD];
-    mem_account cache_owner[MEM_MODEL_HELD];
-    /* Empty accounts that fill the table, so admissions meet CN_ERR_BUSY. */
+    /* Empty accounts that fill the account table, so that admissions hit CN_ERR_BUSY. */
     uint32_t filler_count;
     mem_account fillers[MEM_MODEL_ACCOUNTS];
     uint32_t grants[MEM_MODEL_ACCOUNTS];
@@ -49,7 +48,7 @@ static uint32_t mem_model_txn_floor(const mem_runtime *runtime)
     return runtime->txn_granted >= MEM_TXN_SLABS ? 0 : MEM_TXN_SLABS - runtime->txn_granted;
 }
 
-/* What a lane's head could take now without asking anyone. */
+/* What the head of a lane could take now without asking anyone. */
 static uint32_t mem_model_available(const mem_runtime *runtime, bool background)
 {
     uint32_t free = mem_test_free(runtime), floor = mem_model_floor(runtime), txn_floor = mem_model_txn_floor(runtime);
@@ -59,12 +58,10 @@ static uint32_t mem_model_available(const mem_runtime *runtime, bool background)
     return free;
 }
 
-/* Slabs that could ever reach an admission: free, admitted grants, the plan cache and the cache above its floor. */
+/* Slabs that could ever reach an admission: free slabs, admitted grants, and the cache above its floor. */
 static uint64_t mem_model_releasable(mem_runtime *runtime, bool background)
 {
-    uint64_t releasable =
-        (uint64_t)mem_test_free(runtime) + runtime->admitted_total - runtime->retired_granted +
-        mem_test_granted(runtime, MEM_ACC_PLANCACHE);
+    uint64_t releasable = (uint64_t)mem_test_free(runtime) + runtime->admitted_total - runtime->retired_granted;
     uint32_t cache = mem_test_granted(runtime, MEM_ACC_CACHE), floor = runtime->accounts[MEM_ACC_CACHE].floor;
     releasable += cache > floor ? cache - floor : 0;
     if (!background) releasable = releasable > MEM_BACKGROUND_MIN_SLABS ? releasable - MEM_BACKGROUND_MIN_SLABS : 0;
@@ -94,7 +91,7 @@ static bool mem_model_admit(struct mem_model *model, struct mem_model_holder *ho
 {
     mem_runtime *runtime = model->runtime;
     bool background = (holder->flags & MEM_ADMIT_BACKGROUND) != 0;
-    // A transaction the transaction floor covers is served at once, ahead of every queue, or finds the table full.
+    // A transaction that the transaction floor covers is served at once, ahead of every queue, or finds the table full.
     if ((holder->flags & MEM_ADMIT_TXN) != 0 && holder->min_slabs <= mem_model_txn_floor(runtime)) {
         bool full = runtime->closed_head == 0;
         uint32_t txn_floor = mem_model_txn_floor(runtime);
@@ -126,15 +123,15 @@ static bool mem_model_admit(struct mem_model *model, struct mem_model_holder *ho
     bool untouched = mem_model_unchanged(model) && runtime->shrink_outstanding <= requested;
     switch (status) {
     case CN_ERR_MEMORY_LIMIT:
-        // Count only failures at the head, not those above the ceiling that fail on arrival.
+        // Count only failures at the head, not those above the ceiling, which fail on arrival.
         model->limits += holder->min_slabs <= ceiling;
         // Only when no release could ever serve it.
         return (head || newcomer) && available < holder->min_slabs && releasable < holder->min_slabs && untouched;
     case CN_ERR_BUSY: model->busy++; return full && (head || newcomer) && untouched;
     case CN_WAIT:
         model->waits++;
-        // A newcomer finding the table full is refused; a waiting head can still be served some day; a background
-        // head behind statements and a waiter behind a head ask nobody.
+        // A newcomer that finds the table full is refused. A waiting head can still be served some day. A background
+        // head behind statements, and a waiter behind a head, ask nobody.
         if (newcomer && full && holder->min_slabs <= ceiling) return false;
         if (head && releasable < holder->min_slabs) return false;
         if (!head || capped) return mem_model_unchanged(model) && runtime->shrink_outstanding == requested;
@@ -148,7 +145,7 @@ static bool mem_model_admit(struct mem_model *model, struct mem_model_holder *ho
     }
 }
 
-/* Fills the account table with empty accounts, or empties it again. */
+/* Fills the account table with empty accounts; or empties the account table again. */
 static void mem_model_fillers(struct mem_model *model)
 {
     if (model->filler_count != 0) {
@@ -158,7 +155,7 @@ static void mem_model_fillers(struct mem_model *model)
     while (model->filler_count < MEM_MODEL_ACCOUNTS &&
            mem_account_open(model->runtime, 0, 0, &model->fillers[model->filler_count]) == CN_OK)
         model->filler_count++;
-    // Leave up to two entries, so admissions fill the table while others wait.
+    // Leave up to two entries, so that admissions fill the table while others wait.
     for (uint32_t spare = mem_test_next(&model->seed) % 3; spare != 0 && model->filler_count != 0; spare--)
         mem_account_close(model->runtime, model->fillers[--model->filler_count]);
 }
@@ -170,20 +167,17 @@ static void mem_model_close(struct mem_model *model, struct mem_model_holder *ho
     holder->account = 0;
 }
 
-/* The caches take and give slabs, and give back whatever they are asked. */
+/* The cache takes and gives slabs, and gives back whatever it is asked for. */
 static bool mem_model_cache(struct mem_model *model, uint32_t action)
 {
     mem_runtime *runtime = model->runtime;
-    mem_account account = mem_test_next(&model->seed) % 2 ? MEM_ACC_CACHE : MEM_ACC_PLANCACHE;
     if (action == 0 && model->cache_count < MEM_MODEL_HELD) {
-        if (mem_slab_get(runtime, account, &model->cache[model->cache_count]) == CN_OK)
-            model->cache_owner[model->cache_count++] = account;
+        if (mem_slab_get(runtime, MEM_ACC_CACHE, &model->cache[model->cache_count]) == CN_OK) model->cache_count++;
     } else if (action == 1 && model->cache_count != 0) {
-        model->cache_count--;
-        mem_slab_put(runtime, model->cache_owner[model->cache_count], model->cache[model->cache_count]);
+        mem_slab_put(runtime, MEM_ACC_CACHE, model->cache[--model->cache_count]);
     } else if (action == 2) {
         bool waiting = runtime->waiting != 0;
-        if (mem_grant_grow(runtime, account, 1) && waiting) return false;
+        if (mem_grant_grow(runtime, MEM_ACC_CACHE, 1) && waiting) return false;
     }
     return true;
 }
@@ -230,16 +224,13 @@ static bool mem_model_step(struct mem_model *model)
     } else {
         mem_model_close(model, holder);
     }
-    while (model->cache_count != 0 && (mem_grant_shrink_request(runtime, MEM_ACC_CACHE) != 0 ||
-                                       mem_grant_shrink_request(runtime, MEM_ACC_PLANCACHE) != 0)) {
-        model->cache_count--;
-        mem_slab_put(runtime, model->cache_owner[model->cache_count], model->cache[model->cache_count]);
-    }
+    while (model->cache_count != 0 && mem_grant_shrink_request(runtime, MEM_ACC_CACHE) != 0)
+        mem_slab_put(runtime, MEM_ACC_CACHE, model->cache[--model->cache_count]);
     if (!fine || !mem_test_invariants(runtime) ||
         mem_test_free(runtime) < mem_model_floor(runtime) + mem_model_txn_floor(runtime))
         return false;
     if (runtime->waiting == 0 && runtime->shrink_outstanding != 0) return false;
-    // A head whose word did not move must not be servable without asking anyone: that is a lost wake-up.
+    // A head whose word did not move must not be servable without asking anyone, because that is a lost wake-up.
     for (uint32_t lane = 0; lane < MEM_LANES; lane++) {
         struct mem_admission *head = runtime->queue_head[lane];
         if (head == nullptr || atomic_load_explicit(head->word, memory_order_relaxed) != head->value) continue;
@@ -249,7 +240,7 @@ static bool mem_model_step(struct mem_model *model)
     return true;
 }
 
-/* Too large for a worker-sized stack frame; tests run one at a time. */
+/* Too large for a worker-sized stack frame. Tests run one at a time. */
 static struct mem_model mem_model_state;
 
 static void mem_model_run(uint64_t seed, uint32_t extra_slabs, int *failed)

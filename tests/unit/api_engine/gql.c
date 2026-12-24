@@ -1,11 +1,11 @@
-/* GQL through cn_prepare: graphs of the catalog, USE and the session graph, the program's transaction commands and
- * the GQLSTATUS of its errors. */
+/* GQL through cn_prepare: the graphs of the catalog, USE and the session graph, the transaction commands of a program
+ * and the GQLSTATUS of its errors. */
 #include "engine_test.h"
 
 static uint32_t last_rows; // rows of the last program gql_run ran
 
-/* Runs a GQL program to its end: the int64 of its first cell in *first (-1 for none), the GQLSTATUS of its error in
- * code; the status of the first call that failed. */
+/* Runs a GQL program to its end. *first gets the int64 of its first cell (-1 for none) and code gets the GQLSTATUS of
+ * its error. Returns the status of the first call that failed. */
 static cn_status gql_run(cn_conn conn, cn_stmt *kept, const char *text, int64_t *first, char *code)
 {
     cn_stmt stmt = {0};
@@ -15,9 +15,8 @@ static cn_status gql_run(cn_conn conn, cn_stmt *kept, const char *text, int64_t 
     *first = -1;
     code[0] = '\0';
     last_rows = 0;
-    cn_status status = kept != nullptr && kept->v != 0
-                           ? CN_OK
-                           : cn_prepare(conn, CN_LANG_GQL, text, strlen(text), 0, &stmt, &error);
+    cn_status status =
+        kept != nullptr && kept->v != 0 ? CN_OK : cn_prepare(conn, CN_LANG_GQL, text, strlen(text), 0, &stmt, &error);
     if (kept != nullptr && kept->v != 0) stmt = *kept;
     if (status == CN_OK) status = cn_execute(stmt, &result, &error);
     if (status == CN_OK) {
@@ -58,16 +57,21 @@ static bool fails(cn_conn conn, const char *text, cn_status want, const char *wa
     return status == want && strcmp(code, want_code) == 0;
 }
 
-/* A graph made with CREATE GRAPH holds its own nodes; USE and SESSION SET GRAPH read it, the default graph keeps its
- * own; a prepared statement follows the session graph. */
+/* A graph made with CREATE GRAPH holds its own nodes. USE and SESSION SET GRAPH read it, and the default graph keeps
+ * its own nodes. A prepared statement follows the session graph. */
 CN_TEST(u_api_engine_gql_graphs)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     scratch_path(path, sizeof path, "gql_graphs");
     CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
     CN_CHECK(gives(conn, "RETURN ABS(DURATION('-P1D')).days AS d", 1));
+    CN_CHECK(gives(conn, "FOR x IN [2, 2, 2] RETURN x GROUP BY x", 2) && last_rows == 1);
+    CN_CHECK(gives(conn, "FOR x IN [1, 1, 2] RETURN x GROUP BY x", 1) && last_rows == 2);
+    CN_CHECK(gives(conn, "FOR x IN [3, 4] RETURN 7 AS n GROUP BY ()", 7) && last_rows == 1);
+    CN_CHECK(gives(conn, "FOR x IN [3, 3] RETURN x + 1 AS y, x GROUP BY x", 4) && last_rows == 1);
+    CN_CHECK(fails(conn, "FOR x IN [1, 1] LET y = x RETURN x, y, count(*) AS c GROUP BY x", CN_ERR_SEMANTIC, "42000"));
     CN_CHECK(gives(conn, "INSERT (:P {k: 1}), (:P {k: 2})", -1));
     CN_CHECK(gives(conn, "CREATE GRAPH g ANY", -1) && last_rows == 0);
     CN_CHECK(fails(conn, "CREATE GRAPH g ANY", CN_ERR_SEMANTIC, "42000"));
@@ -109,14 +113,14 @@ CN_TEST(u_api_engine_gql_graphs)
     cn_stmt stmt;
     CN_CHECK(cn_prepare(conn, 3, "RETURN 1", 8, 0, &stmt, nullptr) == CN_ERR_ARGUMENT);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }
 
-/* START TRANSACTION opens a transaction on the connection, COMMIT and ROLLBACK end it, and a COMMIT with none open ends
- * the one its program began. */
+/* START TRANSACTION opens a transaction on the connection, and COMMIT and ROLLBACK end it. A COMMIT with none open ends
+ * the one that its program began. */
 CN_TEST(u_api_engine_gql_transactions)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     scratch_path(path, sizeof path, "gql_transactions");
@@ -138,5 +142,5 @@ CN_TEST(u_api_engine_gql_transactions)
     CN_CHECK(gives(conn, "MATCH (n:P) RETURN count(*) AS c", 2));
     CN_CHECK(gives(conn, "MATCH (n:P) RETURN n COMMIT", -1));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }

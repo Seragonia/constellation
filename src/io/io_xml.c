@@ -39,7 +39,7 @@ struct xml_name {
     bool bad_part; /* a name after its colon that does not start an NCName */
 };
 
-/* A declaration or binding in the chains: an entity, an attribute default, a namespace binding. */
+/* A declaration or binding in the chains: an entity, an attribute default or a namespace binding. */
 struct xml_rec {
     uint64_t key_pos, key_len; /* in the store */
     uint64_t sub_pos, sub_len; /* XR_ATT: the attribute's name */
@@ -49,24 +49,24 @@ struct xml_rec {
     uint8_t kind, flags;
 };
 
-/* An entity being read: its replacement text in the store, read a chunk at a time into the frame buffer. */
+/* An entity being read: its replacement text is in the store, and is read a chunk at a time into the frame buffer. */
 struct xml_frame {
     uint64_t off, len, at, ref_off;
     uint32_t rec, depth;
     uint16_t buf_pos, buf_len;
-    bool pe, pad_before, pad_after;
+    bool pad_before, pad_after;
 };
 
 /* An open element: its qualified name in the stash, its namespace IRI, the records of its bindings, and the stash and
- * entity frame it was opened in. */
+ * entity frame in which it was opened. */
 struct xml_scope {
     uint64_t name_pos, ns_pos, ns_len, stash_mark, frame_depth;
     uint32_t name_len, local_off, rec_mark;
     uint8_t ns_where;
 };
 
-/* An attribute of the start tag being read: its event spans, its name as written, its offset, and its link in the
- * duplicate check's table (next is an index plus one, 0 at the chain's end). */
+/* An attribute of the start tag being read: its event spans, its name as written, its offset, and its link in the table
+ * of the duplicate check (next is an index plus one, 0 at the end of the chain). */
 struct xml_attr {
     struct io_xml_attr a;
     struct io_xml_span raw;
@@ -81,9 +81,9 @@ struct xml_buf {
     bool spilled;
 };
 
-/* The large parts, kept in a slab of their own so the state itself stays under its handle's size: the line an event
- * hands out, the declared names and values, the event's spill stream, the stash of open elements' names and bindings
- * (a page per STASH_PAGE bytes, LIFO), and the duplicate check's table. */
+/* The large parts, kept in a slab of their own so that the state itself stays under its handle's size: the line that an
+ * event hands out, the declared names and values, the event's spill stream, the stash of the names and bindings of open
+ * elements (a page per STASH_PAGE bytes, LIFO), and the table of the duplicate check. */
 struct xml_aux {
     struct io_nt_line text;
     struct tmp_stream store;
@@ -156,28 +156,18 @@ static bool is_space(uint32_t c)
 
 static bool is_name_start(uint32_t c)
 {
-    return c == ':' || (c >= 'A' && c <= 'Z') || c == '_' || (c >= 'a' && c <= 'z') || (c >= 0xC0 && c <= 0xD6) ||
-           (c >= 0xD8 && c <= 0xF6) || (c >= 0xF8 && c <= 0x2FF) || (c >= 0x370 && c <= 0x37D) ||
-           (c >= 0x37F && c <= 0x1FFF) || (c >= 0x200C && c <= 0x200D) || (c >= 0x2070 && c <= 0x218F) ||
-           (c >= 0x2C00 && c <= 0x2FEF) || (c >= 0x3001 && c <= 0xD7FF) || (c >= 0xF900 && c <= 0xFDCF) ||
-           (c >= 0xFDF0 && c <= 0xFFFD) || (c >= 0x10000 && c <= 0xEFFFF);
+    return c == ':' || io_pn_u(c);
 }
 
 static bool is_name_char(uint32_t c)
 {
-    return is_name_start(c) || c == '-' || c == '.' || (c >= '0' && c <= '9') || c == 0xB7 ||
-           (c >= 0x300 && c <= 0x36F) || (c >= 0x203F && c <= 0x2040);
+    return c == ':' || c == '.' || io_pn_chars(c);
 }
 
 static bool is_xml_char(uint32_t c)
 {
     return c == 0x9 || c == 0xA || c == 0xD || (c >= 0x20 && c <= 0xD7FF) || (c >= 0xE000 && c <= 0xFFFD) ||
            (c >= 0x10000 && c <= 0x10FFFF);
-}
-
-static uint32_t utf8_len(uint32_t c)
-{
-    return c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
 }
 
 static uint32_t chunk_of(uint64_t remaining)
@@ -200,11 +190,13 @@ static cn_status win_fill(struct xml_state *st, uint32_t want)
     }
     while (!st->win_eof && st->win_len - st->win_pos < want) {
         uint32_t got = 0;
-        cn_status status = st->in.read(st->in.ctx, (uint8_t *)st->win.ptr + st->win_len, MEM_SLAB_BYTES - st->win_len,
-                                       &got);
+        cn_status status =
+            st->in.read(st->in.ctx, (uint8_t *)st->win.ptr + st->win_len, MEM_SLAB_BYTES - st->win_len, &got);
         if (status != CN_OK && status != CN_EOF) return status;
-        if (got == 0) st->win_eof = true;
-        else st->win_len += got;
+        if (got == 0)
+            st->win_eof = true;
+        else
+            st->win_len += got;
     }
     return CN_OK;
 }
@@ -304,26 +296,13 @@ static cn_status doc_cp(struct xml_state *st, uint32_t *cp, uint64_t *off)
 
 /* Store and event buffer */
 
-static cn_status stream_read(struct tmp_stream *stream, uint64_t pos, uint8_t *dst, uint32_t n)
-{
-    while (n > 0) {
-        uint32_t got = 0;
-        CN_TRY(tmp_stream_read_at(stream, pos, dst, n, &got));
-        if (got == 0) return CN_ERR_CORRUPT_TEMP;
-        pos += got;
-        dst += got;
-        n -= got;
-    }
-    return CN_OK;
-}
-
 static cn_status xml_store_put(struct xml_state *st, const uint8_t *p, uint32_t n)
 {
     return tmp_stream_append(&st->aux->store, (cn_slice){p, n});
 }
 
 /* The stash holds the names and bindings of the open elements (and a spilled entity name while it is read). It is a
- * stack: a push writes at stash_top, and popping sets stash_top back, so its size follows the open nesting. */
+ * stack: a push writes at stash_top, and a pop sets stash_top back, so its size follows the open nesting. */
 static cn_status stash_put(struct xml_state *st, const uint8_t *p, uint32_t n)
 {
     while (n > 0) {
@@ -356,7 +335,8 @@ static cn_status stash_read(struct xml_state *st, uint64_t pos, uint8_t *dst, ui
     return CN_OK;
 }
 
-/* The where of a record's key and value: a binding's spans are in the stash, the others' in the store. */
+/* Where a record's key and value are: the spans of a binding are in the stash, and those of the others are in the
+ * store. */
 static uint8_t rec_where(uint8_t kind)
 {
     return kind == XR_BIND ? WH_STASH : WH_STORE;
@@ -388,7 +368,7 @@ static void ev_reset(struct xml_state *st)
     st->ev.total = 0;
 }
 
-/* The bytes of a span, from off, into dst. */
+/* Copies the bytes of a span, from off, into dst. */
 static cn_status span_read(struct xml_state *st, struct xml_span s, uint64_t off, uint8_t *dst, uint32_t n)
 {
     if (n == 0) return CN_OK;
@@ -398,8 +378,8 @@ static cn_status span_read(struct xml_state *st, struct xml_span s, uint64_t off
             memcpy(dst, (uint8_t *)st->ev.slab.ptr + s.pos + off, n);
             return CN_OK;
         }
-        return stream_read(&st->aux->ev_stream, s.pos + off, dst, n);
-    case WH_STORE: return stream_read(&st->aux->store, s.pos + off, dst, n);
+        return tmp_stream_read_exact(&st->aux->ev_stream, s.pos + off, dst, n);
+    case WH_STORE: return tmp_stream_read_exact(&st->aux->store, s.pos + off, dst, n);
     case WH_STASH: return stash_read(st, s.pos + off, dst, n);
     default: memcpy(dst, st->nm + s.pos + off, n); return CN_OK;
     }
@@ -487,18 +467,18 @@ static cn_status copy_to_stash(struct xml_state *st, struct xml_span src, uint64
 static cn_status put_cp(struct xml_state *st, uint32_t cp)
 {
     uint8_t b[4];
-    uint32_t n = io_utf8_put(cp, b);
+    uint32_t n = base_utf8_put(cp, b);
     return ev_put(st, b, n);
 }
 
 static cn_status store_cp(struct xml_state *st, uint32_t cp)
 {
     uint8_t b[4];
-    uint32_t n = io_utf8_put(cp, b);
+    uint32_t n = base_utf8_put(cp, b);
     return xml_store_put(st, b, n);
 }
 
-/* The frame stack's top is in the state; the frames under it are in the paged stack. */
+/* The top of the frame stack is in the state; the frames under it are in the paged stack. */
 
 static cn_status rec_get(struct xml_state *st, uint32_t i, struct xml_rec *r)
 {
@@ -510,7 +490,7 @@ static cn_status rec_set(struct xml_state *st, uint32_t i, const struct xml_rec 
     return pc_array_set(&st->recs, i, r);
 }
 
-/* Adds a record at the top of the records, and into its chain. */
+/* Adds a record at the top of the records, and to its chain. */
 static cn_status rec_add(struct xml_state *st, const struct xml_rec *r, uint32_t *idx)
 {
     struct xml_rec rec = *r;
@@ -548,9 +528,9 @@ static cn_status rec_unlink(struct xml_state *st, uint32_t i)
     }
 }
 
-/* The first record of the chain of key with kind (and sub, for attributes), if any. */
-static cn_status find(struct xml_state *st, uint8_t kind, struct xml_span key, const struct xml_span *sub, uint32_t *idx,
-                      bool *found)
+/* The first record with kind (and sub, for attributes) in the chain of key, if there is one. */
+static cn_status find(struct xml_state *st, uint8_t kind, struct xml_span key, const struct xml_span *sub,
+                      uint32_t *idx, bool *found)
 {
     uint32_t h = 0;
     CN_TRY(hash_span(st, key, &h));
@@ -573,7 +553,7 @@ static cn_status find(struct xml_state *st, uint8_t kind, struct xml_span key, c
     return CN_OK;
 }
 
-/* Input: the frame stack's top is in the state; a frame's bytes come from the store a chunk at a time. */
+/* Input: the top of the frame stack is in the state; the bytes of a frame come from the store a chunk at a time. */
 
 static cn_status push_frame(struct xml_state *st, const struct xml_frame *f)
 {
@@ -587,7 +567,8 @@ static cn_status pop_frame(struct xml_state *st, bool check_depth)
 {
     struct xml_frame *f = &st->top;
     if (check_depth && f->depth != st->n_open) return fail(st, f->ref_off, "an entity's markup is not balanced");
-    if (check_depth && st->cdata) return fail(st, f->ref_off, "a CDATA section not ended in the entity where it started");
+    if (check_depth && st->cdata)
+        return fail(st, f->ref_off, "a CDATA section not ended in the entity where it started");
     struct xml_rec r;
     CN_TRY(rec_get(st, f->rec, &r));
     r.flags = (uint8_t)(r.flags & ~XF_ACTIVE);
@@ -616,7 +597,6 @@ static cn_status enter_entity(struct xml_state *st, uint32_t idx, bool pe, uint6
                           .ref_off = ref,
                           .rec = idx,
                           .depth = st->n_open,
-                          .pe = pe,
                           .pad_before = pe,
                           .pad_after = pe};
     CN_TRY(push_frame(st, &f));
@@ -635,7 +615,7 @@ static cn_status frame_byte(struct xml_state *st, uint8_t *b)
     uint8_t *buf = (uint8_t *)st->fbuf.ptr + (size_t)(st->n_frames - 1) * XML_CHUNK;
     if (f->buf_pos == f->buf_len) {
         uint32_t want = f->len - f->at < XML_CHUNK ? (uint32_t)(f->len - f->at) : XML_CHUNK;
-        CN_TRY(stream_read(&st->aux->store, f->off + f->at, buf, want));
+        CN_TRY(tmp_stream_read_exact(&st->aux->store, f->off + f->at, buf, want));
         f->at += want;
         f->buf_pos = 0;
         f->buf_len = (uint16_t)want;
@@ -644,7 +624,7 @@ static cn_status frame_byte(struct xml_state *st, uint8_t *b)
     return CN_OK;
 }
 
-/* The next character of the top frame: a pad space for a parameter entity, then its UTF-8 text, then a pad. */
+/* The next character of the top frame: for a parameter entity a pad space, then its UTF-8 text, then another pad. */
 static cn_status frame_cp(struct xml_state *st, uint32_t *cp, uint64_t *off)
 {
     struct xml_frame *f = &st->top;
@@ -683,10 +663,10 @@ static void unget(struct xml_state *st, uint32_t cp, uint64_t off)
     st->peek_off = off;
 }
 
-/* The next character from the source the caller is in. GET_CONTENT takes the document or any frame and pops a
- * frame at its end; GET_LIT pops frames pushed past floor (the frames open when the literal began) and fails at
- * the end of a frame below them; GET_MARKUP fails at the end of any frame, markup never crosses one. CN_EOF at the
- * document's end. */
+/* The next character from the source that the caller is in. GET_CONTENT takes the document or any frame, and pops a
+ * frame at its end. GET_LIT pops the frames pushed past floor (the number of frames open when the literal began), and
+ * fails at the end of a frame below them. GET_MARKUP fails at the end of any frame, because markup never crosses one.
+ * CN_EOF at the document's end. */
 static cn_status get(struct xml_state *st, uint8_t mode, uint32_t floor, uint32_t *cp, uint64_t *off)
 {
     if (st->peek_valid) {
@@ -753,7 +733,7 @@ static cn_status skip_space_req(struct xml_state *st, uint32_t fl, const char *w
     return CN_OK;
 }
 
-/* The ASCII letters of a word, into buf up to cap; len counts all of them. */
+/* Reads the ASCII letters of a word into buf, up to cap; len counts all of them. */
 static cn_status read_word(struct xml_state *st, uint32_t fl, char *buf, uint32_t cap, uint32_t *len)
 {
     *len = 0;
@@ -772,7 +752,7 @@ static cn_status read_word(struct xml_state *st, uint32_t fl, char *buf, uint32_
     }
 }
 
-/* Names: sink says where the name's bytes go. */
+/* Names: sink says where the bytes of a name go. */
 
 static uint64_t sink_len(const struct xml_state *st, uint8_t sink)
 {
@@ -782,7 +762,7 @@ static uint64_t sink_len(const struct xml_state *st, uint8_t sink)
 static cn_status sink_cp(struct xml_state *st, uint8_t sink, uint32_t cp)
 {
     uint8_t b[4];
-    uint32_t n = io_utf8_put(cp, b);
+    uint32_t n = base_utf8_put(cp, b);
     switch (sink) {
     case SK_EV: return ev_put(st, b, n);
     case SK_STORE: return xml_store_put(st, b, n);
@@ -803,7 +783,7 @@ static cn_status sink_cp(struct xml_state *st, uint8_t sink, uint32_t cp)
     }
 }
 
-/* A Name (colons allowed) from the next characters. The name's first character must start one. */
+/* A Name (colons allowed) from the next characters, the first of which must be one that can start a name. */
 static cn_status read_name(struct xml_state *st, uint8_t sink, uint32_t fl, struct xml_name *out)
 {
     *out = (struct xml_name){0};
@@ -837,7 +817,7 @@ static cn_status read_name(struct xml_state *st, uint8_t sink, uint32_t fl, stru
             after_colon = false;
         }
         CN_TRY(sink_cp(st, sink, cp));
-        len += utf8_len(cp);
+        len += io_utf8_len(cp);
     }
     if (after_colon) out->bad_part = true;
     if (sink == SK_NAME)
@@ -861,7 +841,7 @@ static cn_status qname_split(struct xml_state *st, const struct xml_name *n, uin
     return CN_OK;
 }
 
-/* Namespace prefixes: "" is the default namespace, xml is bound to its own IRI (at the store's start). */
+/* Namespace prefixes: "" is the default namespace, and xml is bound to its own IRI (at the store's start). */
 static cn_status resolve(struct xml_state *st, struct xml_span prefix, bool *found, struct xml_span *uri)
 {
     *found = false;
@@ -911,9 +891,12 @@ static cn_status charref(struct xml_state *st, uint64_t amp, uint32_t *value)
     bool big = false;
     while (cp != ';') {
         uint32_t d = 99;
-        if (cp >= '0' && cp <= '9') d = cp - '0';
-        else if (base == 16 && cp >= 'a' && cp <= 'f') d = cp - 'a' + 10;
-        else if (base == 16 && cp >= 'A' && cp <= 'F') d = cp - 'A' + 10;
+        if (cp >= '0' && cp <= '9')
+            d = cp - '0';
+        else if (base == 16 && cp >= 'a' && cp <= 'f')
+            d = cp - 'a' + 10;
+        else if (base == 16 && cp >= 'A' && cp <= 'F')
+            d = cp - 'A' + 10;
         if (d >= base) return fail(st, amp, "a bad character reference");
         if (!big) {
             v = v * base + d;
@@ -923,15 +906,16 @@ static cn_status charref(struct xml_state *st, uint64_t amp, uint32_t *value)
         CN_TRY(get_req(st, fl, &cp, &off, "a character reference without its ';'"));
     }
     if (digits == 0) return fail(st, amp, "a bad character reference");
-    if (big || !is_xml_char((uint32_t)v)) return fail(st, amp, "a character reference to a character not allowed in XML");
+    if (big || !is_xml_char((uint32_t)v))
+        return fail(st, amp, "a character reference to a character not allowed in XML");
     *value = (uint32_t)v;
     return CN_OK;
 }
 
 static cn_status ref_name(struct xml_state *st, uint64_t amp, uint32_t *ch);
 
-/* A reference after '&': its character, or UINT32_MAX when an entity's frame was pushed instead. A long entity name
- * is spilled to the stash only while the reference is read. */
+/* A reference after '&': gives its character, or UINT32_MAX when an entity's frame was pushed instead. A long entity
+ * name is spilled to the stash only while the reference is read. */
 static cn_status ref_resolve(struct xml_state *st, uint64_t amp, uint32_t *ch)
 {
     uint64_t mark = st->stash_top;
@@ -995,8 +979,9 @@ static cn_status put_out(struct xml_state *st, uint32_t cp, bool collapse, bool 
     return put_cp(st, cp);
 }
 
-/* An attribute value or a default after its opening quote, into the event buffer: references expanded, white space
- * read as a space, and for a non-CDATA type (collapse) runs of spaces read as one, none at the ends. */
+/* Reads an attribute value or a default, after its opening quote, into the event buffer: references are expanded,
+ * white space is read as a space, and for a non-CDATA type (collapse) runs of spaces are read as one, with none at
+ * the ends. */
 static cn_status read_value(struct xml_state *st, uint32_t quote, bool collapse, struct xml_span *out)
 {
     uint32_t fl = st->n_frames;
@@ -1024,7 +1009,7 @@ static cn_status read_value(struct xml_state *st, uint32_t quote, bool collapse,
     return CN_OK;
 }
 
-/* A quoted literal of ASCII into buf, up to cap; len counts all of it. */
+/* A quoted ASCII literal into buf, up to cap; len counts all of it. */
 static cn_status quoted(struct xml_state *st, uint32_t fl, char *buf, uint32_t cap, uint32_t *len, const char *why)
 {
     uint32_t q = 0;
@@ -1078,12 +1063,14 @@ static cn_status skip_decl(struct xml_state *st, uint32_t fl)
             if (cp == q) q = 0;
             continue;
         }
-        if (cp == '"' || cp == '\'') q = cp;
-        else if (cp == '>') return CN_OK;
+        if (cp == '"' || cp == '\'')
+            q = cp;
+        else if (cp == '>')
+            return CN_OK;
     }
 }
 
-/* The body of a comment after "<!--": "--" may not occur in it. */
+/* The body of a comment after "<!--"; "--" may not occur in it. */
 static cn_status comment_body(struct xml_state *st, uint32_t fl)
 {
     uint8_t dash = 0;
@@ -1117,7 +1104,8 @@ static cn_status comment_tail(struct xml_state *st, uint32_t fl)
     return comment_body(st, fl);
 }
 
-/* Character data: "]]>" may not occur in it; a pending ']' waits until the next character shows it is not "]]>". */
+/* Character data: "]]>" may not occur in it; a pending ']' waits until the next character shows that it is not part of
+ * "]]>". */
 static cn_status text_put(struct xml_state *st, uint32_t cp, uint64_t off)
 {
     if (st->ev.total == 0) st->text_off = off;
@@ -1141,8 +1129,10 @@ static cn_status bracket(struct xml_state *st, uint64_t off)
         st->pend_off2 = off;
         return CN_OK;
     }
-    if (st->pend == 0) st->pend_off1 = off;
-    else st->pend_off2 = off;
+    if (st->pend == 0)
+        st->pend_off1 = off;
+    else
+        st->pend_off2 = off;
     st->pend++;
     return CN_OK;
 }
@@ -1322,12 +1312,13 @@ static cn_status attribute(struct xml_state *st, uint32_t fl, const struct xml_s
     return CN_OK;
 }
 
-/* A namespace declaration the ATTLIST of the element gives, bound for it unless its own tag declares the prefix. */
+/* A namespace declaration that comes from the ATTLIST of the element; it is bound for the element unless its own tag
+ * declares the prefix. */
 static cn_status bind_default(struct xml_state *st, const struct xml_rec *r, uint64_t lt)
 {
     struct xml_span sub = {r->sub_pos, r->sub_len, WH_STORE};
-    struct xml_span key = sub.len > 6 ? (struct xml_span){sub.pos + 6, sub.len - 6, WH_STORE}
-                                      : (struct xml_span){0, 0, WH_STORE};
+    struct xml_span key =
+        sub.len > 6 ? (struct xml_span){sub.pos + 6, sub.len - 6, WH_STORE} : (struct xml_span){0, 0, WH_STORE};
     for (uint32_t i = st->cur.rec_mark; i < st->rec_top; i++) {
         struct xml_rec b;
         CN_TRY(rec_get(st, i, &b));
@@ -1386,8 +1377,8 @@ static cn_status same_expanded(struct xml_state *st, const struct xml_attr *a, c
     return CN_OK;
 }
 
-/* Two attributes of a tag with the same expanded name. The attributes are chained by a hash of their names in a table
- * that is cleared again before the tag's event, so a tag costs time in its attributes alone. */
+/* Refuses two attributes of a tag with the same expanded name. The attributes are chained by a hash of their names in a
+ * table that is cleared again before the tag's event, so a tag costs only time proportional to its attributes. */
 static cn_status check_duplicates(struct xml_state *st)
 {
     while (st->heads_size < 2 * st->n_attrs) st->heads_size = st->heads_size == 0 ? 16 : st->heads_size * 2;
@@ -1524,7 +1515,7 @@ static cn_status start_tag(struct xml_state *st, struct io_xml_event *ev, uint64
 
 static cn_status pi(struct xml_state *st, uint64_t lt, uint32_t fl);
 
-/* A markup after '<' inside an element; comments and PIs give no event, so they return CN_PENDING. */
+/* Markup after "<!" inside an element; comments and PIs give no event, so they return CN_PENDING. */
 static cn_status bang_content(struct xml_state *st, uint64_t lt, uint32_t fl)
 {
     uint32_t cp = 0;
@@ -1636,14 +1627,16 @@ static cn_status declared_encoding(struct xml_state *st, const char *name, uint3
         if (!same) continue;
         bool is16 = known[i].enc == ENC_UTF16LE;
         if (st->detected16 != is16)
-            return fail(st, off, is16 ? "UTF-16 declared in an 8-bit document" : "an 8-bit encoding declared in a UTF-16 document");
+            return fail(st, off,
+                        is16 ? "UTF-16 declared in an 8-bit document"
+                             : "an 8-bit encoding declared in a UTF-16 document");
         if (!is16) st->enc = known[i].enc;
         return CN_OK;
     }
     return refuse(st, CN_ERR_UNSUPPORTED, off, "an XML encoding other than UTF-8, UTF-16, US-ASCII or ISO-8859-1");
 }
 
-/* The XML declaration after "<?xml", at the document's start. */
+/* The XML declaration after "<?xml", at the start of the document. */
 static cn_status xmldecl(struct xml_state *st, uint32_t fl)
 {
     CN_TRY(skip_space_req(st, fl, "a space expected in the XML declaration"));
@@ -1655,8 +1648,9 @@ static cn_status xmldecl(struct xml_state *st, uint32_t fl)
     char v[8];
     uint32_t vl = 0;
     CN_TRY(quoted(st, fl, v, sizeof v, &vl, "a bad XML version"));
-    if (vl != 3 || memcmp(v, "1.0", 3) != 0) return refuse(st, CN_ERR_UNSUPPORTED, doc_off(st), "an XML version other than 1.0");
-    /* The pseudo-attributes follow version in the order encoding, standalone, each at most once. */
+    if (vl != 3 || memcmp(v, "1.0", 3) != 0)
+        return refuse(st, CN_ERR_UNSUPPORTED, doc_off(st), "an XML version other than 1.0");
+    /* The pseudo-attributes that follow version come in the order encoding, standalone, each at most once. */
     uint32_t stage = 0;
     for (;;) {
         CN_TRY(skip_space(st, fl, &n));
@@ -1735,7 +1729,7 @@ static cn_status pi_body(struct xml_state *st, uint64_t lt, uint32_t fl)
     }
 }
 
-/* The DOCTYPE after "<!DOCTYPE"; its internal subset is read here, the external one is never opened. */
+/* The DOCTYPE after "<!DOCTYPE"; its internal subset is read here, and an external one is never opened. */
 static cn_status subset(struct xml_state *st);
 
 static cn_status doctype(struct xml_state *st, uint64_t lt, uint32_t fl)
@@ -1797,7 +1791,7 @@ static cn_status pe_reference(struct xml_state *st, uint64_t pct)
     return enter_entity(st, idx, true, pct);
 }
 
-/* An entity value: its character references expanded, everything else kept as written. */
+/* An entity value: its character references are expanded, and everything else is kept as written. */
 static cn_status entity_value(struct xml_state *st, uint32_t quote)
 {
     uint32_t fl = st->n_frames;
@@ -1817,7 +1811,7 @@ static cn_status entity_value(struct xml_state *st, uint32_t quote)
                 cp = v;
             } else {
                 if (!is_name_start(c2)) return fail(st, off, "'&' in an entity value not starting a reference");
-                /* A general entity reference is kept as written; it expands where the entity is used. */
+                /* A general entity reference is kept as written; it is expanded where the entity is used. */
                 CN_TRY(store_cp(st, '&'));
                 unget(st, c2, o2);
                 struct xml_name ref;
@@ -1915,6 +1909,8 @@ static cn_status attlist_decl(struct xml_state *st, uint32_t fl)
         unget(st, cp, off);
         struct xml_name an;
         CN_TRY(read_name(st, SK_STORE, fl, &an));
+        uint32_t prefix = 0, local = 0;
+        CN_TRY(qname_split(st, &an, off, &prefix, &local));
         CN_TRY(skip_space_req(st, fl, "a space expected before the attribute type"));
         bool cdata = false;
         CN_TRY(get_req(st, fl, &cp, &off, "an ATTLIST declaration cut short"));
@@ -1989,7 +1985,7 @@ static cn_status attlist_decl(struct xml_state *st, uint32_t fl)
         r.val_pos = vpos;
         r.val_len = vlen;
         r.flags = (uint8_t)((cdata ? XF_CDATA : 0) | (has_default ? XF_DEFAULT : 0));
-        r.prefix = an.colons > 0 ? (uint32_t)an.colon_at : 0;
+        r.prefix = prefix;
         CN_TRY(rec_add(st, &r, &idx));
     }
 }
@@ -2174,8 +2170,10 @@ cn_status io_xml_open(struct io_xml *x, struct run_ctx *ctx, const struct io_opt
     *st = (struct xml_state){0};
     st->ctx = ctx;
     st->in = *in;
-    st->entities_max = options != nullptr && options->xml_entities_max != 0 ? options->xml_entities_max : IO_XML_ENTITIES_MAX;
-    st->expansion_max = options != nullptr && options->xml_expansion_max != 0 ? options->xml_expansion_max : IO_XML_EXPANSION_MAX;
+    st->entities_max =
+        options != nullptr && options->xml_entities_max != 0 ? options->xml_entities_max : IO_XML_ENTITIES_MAX;
+    st->expansion_max =
+        options != nullptr && options->xml_expansion_max != 0 ? options->xml_expansion_max : IO_XML_EXPANSION_MAX;
     st->depth_max = options != nullptr && options->xml_depth_max != 0 ? options->xml_depth_max : IO_XML_DEPTH_MAX;
     st->rec_top = XML_BUCKETS;
     st->phase = PH_START;

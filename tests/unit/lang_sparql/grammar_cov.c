@@ -1,5 +1,5 @@
-/* c_sparql_grammar_cov: every production's accepted statement parses and reaches the production; its rejected one
- * fails with a syntax error. */
+/* c_sparql_grammar_cov: the accepted statement of every production parses and reaches the production, and its rejected
+ * one fails with a syntax error. */
 #include "sparql_test.h"
 
 static void grammar_cov_body(void *arg, uint32_t, int *failed)

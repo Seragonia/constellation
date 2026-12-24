@@ -8,7 +8,7 @@ import struct
 from decimal import Decimal
 from pathlib import Path
 
-rng = random.Random(20261202)  # noqa: S311 - a fixed seed keeps the vectors reproducible; nothing here is secret
+rng = random.Random(20261202)
 TRAILING_ZERO_SHARE = 0.2
 texts = ["-inf", "inf", "nan", "0", "-0", "0.000", "-0E+5", "1", "1.0", "1.00", "-1", "-1.000", "100", "1E+2", "0.01"]
 
@@ -26,7 +26,8 @@ for _ in range(2400):
     limit = rng.choice([3, 60, 70000, 2**40, 9 * 10**17])
     texts.append(decimal_text(rng.choice("+-"), digits, rng.randint(-limit, limit)))
 
-# Integers next to 2^53 and the int64 ends; doubles as their exact decimal expansions, 2^53 and its neighbours first.
+# Integers next to 2^53 and to the int64 ends, and doubles as their exact decimal expansions, with 2^53 and its
+# neighbours first.
 for base in (2**53, -(2**53), 2**63 - 1, -(2**63)):
     texts.extend(str(base + step) for step in range(-3, 4) if -(2**63) <= base + step < 2**63)
 doubles = [2.0**53, 2.0**53 + 2, 2.0**53 - 1, 0.1, -0.1, 1.0, 1 / 3, 5e-324 * 2**60, 1.7976931348623157e308 / 2**900]

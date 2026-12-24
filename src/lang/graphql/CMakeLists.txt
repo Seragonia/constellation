@@ -9,4 +9,5 @@ if(TARGET unit_lang_graphql)
                                                       ${CMAKE_SOURCE_DIR}/src/plan ${CMAKE_SOURCE_DIR}/src/tmp
                                                       ${CMAKE_SOURCE_DIR}/src/buf ${CMAKE_SOURCE_DIR}/tests/unit/val)
   target_sources(unit_lang_graphql PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit/val/val_lit.c)
+  cn_timed_test(b_graphql_lower_large COMMAND unit_lang_graphql u_graphql_lower_large)
 endif()

@@ -1,6 +1,6 @@
-/* Gremlin check phase: every method call against the grammar's alternatives for its place (source, spawn, step,
- * predicate, terminal), argument by argument, and TinkerPop's construction-time errors. A work stack in the arena
- * replaces recursion into nested traversals, collections and predicates. */
+/* Gremlin check phase: every method call is checked, argument by argument, against the grammar's alternatives for its
+ * place (source, spawn, step, predicate, terminal), together with TinkerPop's construction-time errors. A work stack in
+ * the arena replaces recursion into nested traversals, collections and predicates. */
 #include "gremlin_internal.h"
 
 #include <stdio.h>
@@ -49,7 +49,7 @@ static const uint64_t enum_masks[] = {
     [GREMLIN_ENUM_IO_VALUE] = BIT(WITH_VALUE),
 };
 
-/* What a value needs checked below its own node. */
+/* What needs checking in a value below its own node. */
 enum deep_kind : uint8_t {
     DEEP_NONE = 0,
     DEEP_CHAIN,
@@ -61,7 +61,7 @@ enum deep_kind : uint8_t {
     DEEP_VALUE,
 };
 
-/* A value's shape: the slot kinds it satisfies and its deep check. */
+/* A value's shape: the slot kinds that it satisfies, and its deep check. */
 struct value_class {
     uint64_t mask;
     uint8_t deep;
@@ -123,7 +123,7 @@ static cn_status error_at(struct lang_parser *parser, cn_status code, uint32_t d
     return gremlin_error(parser, code, detail, diag, pos, message);
 }
 
-/* An error naming the call: "<format with %s the call's name>". */
+/* An error that names the call: "<format with %s the call's name>". */
 static cn_status call_error(struct lang_parser *parser, cn_status code, uint32_t detail, const struct lang_ast *call,
                             const char *format)
 {
@@ -133,7 +133,7 @@ static cn_status call_error(struct lang_parser *parser, cn_status code, uint32_t
     return error_at(parser, code, detail, call->offset, message);
 }
 
-/* The calls of a chain ending at last, root first, as an arena list; *count its length. */
+/* The calls of the chain that ends at last, root first, as an arena list; *count is its length. */
 static cn_status chain_list(struct plan_arena *arena, plan_ref last, plan_ref *list, uint64_t *count)
 {
     plan_ref reversed = 0;
@@ -188,7 +188,7 @@ static bool is_text_predicate(uint16_t keyword)
     }
 }
 
-/* Whether the chain at last is a predicate: P.x(...), TextP.x(...), or a predicate word; not(...) is a predicate when
+/* Whether the chain at last is a predicate: P.x(...), TextP.x(...) or a predicate word; not(...) is a predicate when
  * its own argument is one. */
 static cn_status is_predicate(struct plan_arena *arena, plan_ref last, bool *out)
 {
@@ -217,7 +217,7 @@ static cn_status is_predicate(struct plan_arena *arena, plan_ref last, bool *out
     return CN_OK;
 }
 
-/* The enum rows a bare word or Class.member spells; a member that takes a value has one argument. */
+/* The enum rows that a bare word or Class.member spells; a member that takes a value has one argument. */
 static void enum_mask(const struct lang_ast *member, uint16_t class_keyword, uint64_t args, struct value_class *out)
 {
     for (uint32_t i = 0; i < sizeof gremlin_enums / sizeof gremlin_enums[0]; i++) {
@@ -375,7 +375,7 @@ static cn_status classify(struct plan_arena *arena, plan_ref ref, struct value_c
     return CN_OK;
 }
 
-/* Queues the checks below one argument's own node. */
+/* Queues the checks below the node of one argument. */
 static cn_status push_deep(struct plan_arena *arena, struct gremlin_state *state, plan_ref ref, uint8_t deep)
 {
     struct lang_ast ast;
@@ -409,8 +409,8 @@ static cn_status push_deep(struct plan_arena *arena, struct gremlin_state *state
     }
 }
 
-/* Whether the arguments fit the alternative: fixed slots one each, a last multi slot any number, a last optional
- * slot at most one. */
+/* Whether the arguments fit the alternative: one for each fixed slot, any number for a last multi slot, and at most one
+ * for a last optional slot. */
 static cn_status alt_fits(struct plan_arena *arena, const struct lang_ast *call, uint64_t args, uint32_t alt, bool *out)
 {
     const struct gremlin_alt *form = &gremlin_alts[alt];
@@ -450,7 +450,7 @@ static const char *family_noun(uint8_t family)
     }
 }
 
-/* Matches one method call against its family's alternatives and queues its arguments' deep checks. */
+/* Matches one method call against its family's alternatives and queues the deep checks of its arguments. */
 static cn_status match_call(struct lang_parser *parser, struct gremlin_state *state, plan_ref ref, uint8_t family)
 {
     struct plan_arena *arena = parser->arena;
@@ -643,7 +643,8 @@ static cn_status chain_rule(struct lang_parser *parser, struct gremlin_state *st
     return CN_OK;
 }
 
-/* Steps L[from, to) of a chain, each a STEP alternative, or a TERMINAL one for the last when terminal is set. */
+/* Steps L[from, end) of a chain: each must match a STEP alternative, or a TERMINAL one for the last step when terminal
+ * is set. */
 static cn_status check_steps(struct lang_parser *parser, struct gremlin_state *state, plan_ref list, uint64_t from,
                              uint64_t end, bool terminal, bool repeat_body)
 {
@@ -671,7 +672,7 @@ static cn_status list_call(struct plan_arena *arena, plan_ref list, uint64_t ind
     return gremlin_ast_get(arena, *ref, call);
 }
 
-/* The source's strategies that change what a query may do. */
+/* Notes the source's strategies that change what a query may do. */
 static cn_status note_strategies(struct lang_parser *parser, struct gremlin_state *state, const struct lang_ast *call)
 {
     if (call->op != GREMLIN_KW_WITHSTRATEGIES) return CN_OK;
@@ -711,7 +712,7 @@ static cn_status note_strategies(struct lang_parser *parser, struct gremlin_stat
     return CN_OK;
 }
 
-/* A query, or with terminated set a terminated traversal used as a value. */
+/* A query or, with terminated set, a terminated traversal used as a value. */
 static cn_status check_query(struct lang_parser *parser, struct gremlin_state *state, plan_ref ref, bool terminated)
 {
     struct plan_arena *arena = parser->arena;
@@ -849,7 +850,7 @@ static cn_status check_predicate(struct lang_parser *parser, struct gremlin_stat
     return CN_OK;
 }
 
-/* A value in a slot: a generic literal or argument of a collection, a map value, an enum's value. */
+/* A value in a slot: a generic literal or argument of a collection, a map value, or the value of an enum. */
 static cn_status check_value(struct lang_parser *parser, struct gremlin_state *state, plan_ref ref, uint8_t want)
 {
     struct value_class value;
@@ -862,8 +863,8 @@ static cn_status check_value(struct lang_parser *parser, struct gremlin_state *s
     return push_deep(parser->arena, state, ref, value.deep);
 }
 
-/* A map key: (T), T.x, (Direction), Direction.X, a set, list or map with or without parentheses, a string, a number,
- * or a keyword or name. */
+/* A map key: (T), T.x, (Direction), Direction.X, a set, list or map with or without parentheses, a string, a number, or
+ * a keyword or name. */
 static cn_status check_map_key(struct lang_parser *parser, struct gremlin_state *state, plan_ref entry_ref)
 {
     struct plan_arena *arena = parser->arena;

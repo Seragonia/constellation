@@ -1,5 +1,5 @@
-/* The fts.query expression parser: a streaming lexer and an operator-precedence parser whose only nesting state is
- * three bits per open group, kept in one word and spilled to the caller's stack beyond it. */
+/* The parser of fts.query expressions: a streaming lexer and an operator-precedence parser. Its only nesting state is
+ * three bits per open group, kept in one word and spilled to the caller's stack when the word is full. */
 #include "fts_internal.h"
 
 enum : uint8_t {
@@ -13,7 +13,7 @@ enum : uint8_t {
     ST_NEAR_CLOSE,
 };
 
-/* Precedence, lowest first; bit (prec - 1) of pending marks an operator of that precedence waiting. */
+/* Precedence, lowest first; bit (prec - 1) of pending marks a waiting operator of that precedence. */
 enum : uint8_t { PREC_OR = 1, PREC_AND = 2, PREC_NOT = 3 };
 enum : uint32_t { FRAME_BITS = 3, FRAMES_PER_WORD = 21, END = 256 };
 
@@ -52,7 +52,7 @@ static cn_status emit_bytes(struct fts_expr *parser, const uint8_t *bytes, uint6
     return parser->emit(parser->emit_ctx, &event);
 }
 
-/* Emits every waiting operator of at least prec, highest first, then waits with op unless it is 0. */
+/* Emits every waiting operator of at least prec, highest first, and then puts op on wait unless it is 0. */
 static cn_status reduce(struct fts_expr *parser, uint8_t prec, uint8_t oper, uint64_t position)
 {
     for (uint8_t level = PREC_NOT; level >= prec && level > 0; level--) {
@@ -67,7 +67,7 @@ static cn_status reduce(struct fts_expr *parser, uint8_t prec, uint8_t oper, uin
     return CN_OK;
 }
 
-/* An operand where an operator was due joins the left side with AND, as FTS5 reads "a b". */
+/* An operand where an operator was due is joined to the left side with AND, as FTS5 reads "a b". */
 static cn_status operand_begin(struct fts_expr *parser, uint64_t position)
 {
     if (parser->in_near) {
@@ -127,7 +127,7 @@ static cn_status short_word(struct fts_expr *parser, struct base_error *err, boo
     if (oper != 0) {
         parser->state = ST_SPACE;
         if (oper == PREC_NOT && parser->expect_operand) {
-            // One waiting operator per precedence: a NOT that would wait behind another NOT is refused.
+            // There is one waiting operator per precedence, so a NOT that would wait behind another NOT is refused.
             if (parser->pending & 1u << (PREC_NOT - 1))
                 return refuse(parser, err, parser->start, "fts.query: expected a term");
             CN_TRY(emit(parser, FTS_EXPR_ALL, 0, parser->start));
@@ -146,7 +146,7 @@ static cn_status short_word(struct fts_expr *parser, struct base_error *err, boo
     return emit_bytes(parser, parser->head, parser->word_len, parser->start);
 }
 
-/* The character after a term: a star makes it a prefix and is taken; anything else is read again. */
+/* The character after a term: a star makes the term a prefix and is consumed; anything else is read again. */
 static cn_status term_end(struct fts_expr *parser, uint32_t next, bool *taken)
 {
     *taken = next == '*';
@@ -256,7 +256,7 @@ static cn_status near_char(struct fts_expr *parser, uint32_t next, uint64_t posi
 cn_status fts_expr_feed(struct fts_expr *parser, cn_slice chunk, bool last, struct base_error *err)
 {
     CN_ASSERT(!parser->done);
-    // A run of term bytes inside the chunk, emitted at once: [run, i).
+    // A run of term bytes inside the chunk, [run, i), emitted at once.
     uint64_t run = 0;
     bool in_run = parser->state == ST_QUOTED || (parser->state == ST_BARE && parser->word_len > 4);
     for (uint64_t i = 0; i <= chunk.len; i++) {

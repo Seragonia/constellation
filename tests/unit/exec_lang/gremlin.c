@@ -1,5 +1,5 @@
 /* u_exec_lang_gremlin_<class>: Gremlin text traversals compiled by lang, planned by opt and run by exec over the store
- * double; the graph is the openCypher people statement, loaded through an openCypher query() before each list. */
+ * double. The graph is the openCypher people statement, loaded through an openCypher query() before each list. */
 #include "cn_test.h"
 #include "exec_test.h"
 #include "lang.h"
@@ -37,7 +37,8 @@ static cn_status id_sink_write(struct val_sink *sink, const uint8_t *bytes, uint
     return CN_OK;
 }
 
-/* The list of the ids 100 and 103 in out (64 bytes): its count, its byte length, then the items as val_encode writes them. */
+/* The list of the ids 100 and 103 in out (64 bytes): its count, its byte length, then the items as val_encode writes
+ * them. */
 static val_ref ids_list(uint8_t *out)
 {
     static const int64_t ids[] = {100, 103};
@@ -53,7 +54,8 @@ static val_ref ids_list(uint8_t *out)
     return (val_ref){.tag = FMT_TAG_LIST, .u.s = {out, (uint64_t)(cur.p - out) + sink.len}};
 }
 
-/* Parameters by order of first appearance: 'P', 'K', null, 5; list_first makes the first one the list of ids 100, 103. */
+/* Parameters in order of first appearance: 'P', 'K', null, 5. list_first makes the first one the list of ids 100 and
+ * 103. */
 static bool list_first;
 static uint8_t list_bytes[64];
 
@@ -80,7 +82,7 @@ static cn_status plan_row(void *, const struct plan_explain_row *row)
     return CN_OK;
 }
 
-/* Compiles text in lang, plans it and runs it; the rows as text in out. */
+/* Compiles text in lang, plans it and runs it, with the rows as text in out. */
 static cn_status query(const char *text, uint32_t lang, char *out, size_t cap)
 {
     static struct lang_compile compile; // larger than a test frame may be
@@ -88,7 +90,7 @@ static cn_status query(const char *text, uint32_t lang, char *out, size_t cap)
     struct base_src src = base_src_slice(&bytes);
     bool done = false;
     out[0] = 0;
-    cn_status status = lang_compile_open(&compile, &fixture.ctx, lang, &src, nullptr, 0);
+    cn_status status = lang_compile_open(&compile, &fixture.ctx, lang, &src, nullptr);
     while (status == CN_OK && !done) {
         status = lang_compile_step(&compile, &done);
         plan_arena_unpin_all(&fixture.arena);
@@ -117,7 +119,8 @@ static int row_cmp(const void *lhs, const void *rhs)
     return strcmp(*(const char *const *)lhs, *(const char *const *)rhs);
 }
 
-/* Sorts the rows of text, each ending in ';', so a case does not depend on the order the plan gives them. */
+/* Sorts the rows of text (each ending with ';'), so that a case does not depend on the order in which the plan gives
+ * them. */
 static void rows_sort(char *text)
 {
     static char sorted[1u << 12];
@@ -136,8 +139,8 @@ static void rows_sort(char *text)
     memcpy(text, sorted, len + 1);
 }
 
-/* Ann 30 and Bob 25, both P; Cid 35, P and Q; Dan, Q, without an age. Ann knows Bob (w 1), Bob knows Cid (w 2), Ann
- * likes Cid. Nodes get ids from 100, relationships from 500. */
+/* Ann 30 and Bob 25 are both P, Cid 35 is P and Q, and Dan is Q and has no age. Ann knows Bob (w 1), Bob knows Cid (w
+ * 2), and Ann likes Cid. Nodes get ids from 100 and relationships from 500. */
 static const char people[] = "CREATE (a:P {name: 'Ann', age: 30}), (b:P {name: 'Bob', age: 25}), "
                              "(c:P:Q {name: 'Cid', age: 35}), (d:Q {name: 'Dan'}), "
                              "(a)-[:K {w: 1}]->(b), (b)-[:K {w: 2}]->(c), (a)-[:L]->(c)";
@@ -175,7 +178,7 @@ static bool statements_run(const struct statement *list, uint32_t n)
     return ok;
 }
 
-/* A statement and its rows in any order, in the order given, or the error it ends with. */
+/* A statement with its rows in any order, its rows in the order given, or the error it ends with. */
 #define S(text, rows)   {text, rows, false, CN_OK}
 #define O(text, rows)   {text, rows, true, CN_OK}
 #define E(text, status) {text, "", false, status}
@@ -203,7 +206,7 @@ CN_TEST(u_exec_lang_gremlin_source)
     RUN(list);
 }
 
-/* A list parameter holds ids: g.V(list) takes the vertices of its items, as TinkerPop flattens a list of ids. */
+/* A list parameter holds ids. g.V(list) takes the vertices of its items, as TinkerPop flattens a list of ids. */
 CN_TEST(u_exec_lang_gremlin_list_param)
 {
     static const struct statement list[] = {
@@ -276,14 +279,12 @@ CN_TEST(u_exec_lang_gremlin_has)
     RUN(list);
 }
 
-/* A label or edge label given as a parameter takes its value at the compile; null matches nothing. */
+/* A label or an edge label given as a parameter takes its value at compile time, and null matches nothing. */
 CN_TEST(u_exec_lang_gremlin_params)
 {
     static const struct statement list[] = {
-        S("g.V().hasLabel(a)", "n100;n101;n102;"),
-        S("g.V(100).out(a, b)", "n101;"),
-        S("g.V().hasLabel(a, b, c)", "n100;n101;n102;"),
-        S("g.V(100).out(a, b, c)", "n101;"),
+        S("g.V().hasLabel(a)", "n100;n101;n102;"),       S("g.V(100).out(a, b)", "n101;"),
+        S("g.V().hasLabel(a, b, c)", "n100;n101;n102;"), S("g.V(100).out(a, b, c)", "n101;"),
         E("g.V().hasLabel(a, b, c, d)", CN_ERR_TYPE),
     };
     RUN(list);
@@ -301,10 +302,10 @@ CN_TEST(u_exec_lang_gremlin_values)
         S("g.V(100).properties('age').value()", "30;"),
         S("g.V(100).properties().key()", "age;name;"),
         S("g.V(100).properties('age').element()", "n100;"),
-        /* a host service yields the element where TinkerPop yields its property */
+        /* a host service returns the element where TinkerPop returns its property */
         S("g.V(100).element()", "n100;"),
         S("g.E(500).element()", "r500;"),
-        /* Token keys carry a leading ~ (~id, ~label, ~in, ~out), so they never clash with a property named id. */
+        /* Token keys have a leading ~ (~id, ~label, ~in, ~out), so they never clash with a property named id. */
         S("g.V(101).elementMap('name')", "{name:Bob,~id:101,~label:P};"),
         S("g.V(101).elementMap('name', null)", "{name:Bob,~id:101,~label:P};"),
         S("g.V(101).valueMap(true)", "{age:[25],name:[Bob],~id:101,~label:P};"),
@@ -335,7 +336,8 @@ CN_TEST(u_exec_lang_gremlin_aggregate)
         S("g.inject(1); g.inject(2, 3)", "2;3;"),
         S("g.V(100).values('a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p','name')", "Ann;"),
         S("g.V(100).valueMap('a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p','name')"
-          ".select('name').unfold()", "Ann;"),
+          ".select('name').unfold()",
+          "Ann;"),
         S("g.E().values('w').sum()", "3;"),
         S("g.V().out().dedup()", "n101;n102;"),
         /* Dan has no age: a by() with no key drops him from the dedup */
@@ -382,6 +384,10 @@ CN_TEST(u_exec_lang_gremlin_order)
         O("g.V().order().by('age').values('name')", "Bob;Ann;Cid;"),
         O("g.V().hasLabel('P').order().by('age', Order.desc).values('name')", "Cid;Ann;Bob;"),
         O("g.V().values('name').order().limit(2)", "Ann;Bob;"),
+        /* dedup() keeps the order of its traversers */
+        O("g.V().values('name').order().by(desc).dedup()", "Dan;Cid;Bob;Ann;"),
+        O("g.V().order().by('name', desc).dedup().by(T.label).values('name')", "Dan;Cid;Bob;"),
+        O("g.V().order().by('name', desc).values('name').dedup().limit(2)", "Dan;Cid;"),
         O("g.V().values('name').order().range(1, 3)", "Bob;Cid;"),
         O("g.V().values('name').order().skip(2)", "Cid;Dan;"),
         O("g.V().values('age').order().by(Order.desc).limit(1)", "35;"),
@@ -392,22 +398,71 @@ CN_TEST(u_exec_lang_gremlin_order)
         /* Dan has no age, so order(local) by('age') leaves him out */
         O("g.V().fold().order(Scope.local).by('age').unfold().values('name')", "Bob;Ann;Cid;"),
         O("g.V().fold().order(Scope.local).by('age', desc).unfold().values('name')", "Cid;Ann;Bob;"),
-        O("g.V(100).elementMap().order(Scope.local).by(Column.keys, Order.asc).unfold().select(Column.keys)", "[age];[~id];[~label];[name];"),
-        O("g.V(100).elementMap().order(Scope.local).by(Column.keys, Order.desc).unfold().select(Column.keys)", "[name];[~label];[~id];[age];"),
+        O("g.V(100).elementMap().order(Scope.local).by(Column.keys, Order.asc).unfold().select(Column.keys)",
+          "age;~id;~label;name;"),
+        O("g.V(100).elementMap().order(Scope.local).by(Column.keys, Order.desc).unfold().select(Column.keys)",
+          "name;~label;~id;age;"),
         O("g.V(100).elementMap().order(Scope.local).by(Column.values).count(local)", "4;"),
         O("g.V().fold().order(local).by(T.label).by('name', desc).unfold().values('name')", "Bob;Ann;Cid;Dan;"),
         O("g.V(100).values('age').order(local)", "30;"),
         O("g.V().values('age').fold().order(local).by(shuffle).count(local)", "3;"),
         O("g.V(100).valueMap().order(local).by(keys).select(keys)", "[age,name];"),
+        O("g.V(100).valueMap().unfold().order().by(keys, desc)", "{name:[Ann]};{age:[30]};"),
+        O("g.V(100).valueMap('name').unfold().project('k','v').by(keys).by(values)", "{k:name,v:[Ann]};"),
         O("g.V(100).valueMap().order(local).by(values).count(local)", "2;"),
         O("g.V(100).repeat(out()).times(1).path().by('name').by('age')", "p[Ann,25];p[Ann,35];"),
         O("g.V(100).repeat(out()).times(1).path().by(T.id).by('name')", "p[100,Bob];p[100,Cid];"),
         O("g.V(100).repeat(out()).times(1).path().by('name').by('nope')", ""),
-        /* two K-like edges share the weight 1: properties are equal by key and value, and order by key then value */
+        /* two K-like edges share the weight 1: properties are equal when key and value are, and order by key, then
+         * value */
         S("g.V(100).addE('M').to(V(103)).property('w', 1).iterate()", ""),
         S("g.E().properties('w').dedup().count()", "2;"),
         O("g.E().properties('w').order().value()", "1;1;2;"),
         O("g.E().properties('w').order().by(desc).value()", "2;1;1;"),
+    };
+    RUN(list);
+}
+
+/* A by() that gives null has a value; one that gives nothing (a property the element lacks, a traversal with no
+ * result) has none. */
+CN_TEST(u_exec_lang_gremlin_null_by)
+{
+    static const struct statement list[] = {
+        S("g.V().project('a').by(constant(null))", "{a:-};{a:-};{a:-};{a:-};"),
+        S("g.V(103).project('a').by('age')", "{};"),
+        S("g.V(103).project('a').by(values('age'))", "{};"),
+        S("g.V().project('a').by(constant(null)).select('a')", "-;-;-;-;"),
+        S("g.V().groupCount().by(constant(null)).select(values).unfold()", "4;"),
+        S("g.V().groupCount().by(values('age')).count(local)", "3;"),
+        S("g.inject(null).groupCount().by().select(values).unfold()", "1;"),
+        S("g.inject(null, 1).group().by(constant('k'))", "{k:[-,1]};"),
+        S("g.V().group().by(constant('k')).by('age').select('k').unfold()", "25;30;35;"),
+        S("g.V().as('v').select('v').by(constant(null))", "-;-;-;-;"),
+        S("g.V().as('v').select('v').by(values('age'))", "25;30;35;"),
+        S("g.V().as('v').out('K').as('w').select('v', 'w').by(constant(null))", "{v:-,w:-};{v:-,w:-};"),
+        S("g.V().as('v').out('K').as('w').select('v', 'w').by(values('age'))", "{v:25,w:35};{v:30,w:25};"),
+        S("g.V().dedup().by(constant(null)).count()", "1;"),
+        S("g.V().dedup().by(values('age')).count()", "3;"),
+        S("g.V().order().by(constant(null)).count()", "4;"),
+        S("g.V().order().by(values('age')).count()", "3;"),
+        S("g.V().as('v').out().where(eq('v')).by(constant(null)).count()", "3;"),
+        S("g.V().sack(assign).by(constant(null)).sack()", "-;-;-;-;"),
+        S("g.V().sack(assign).by(values('age')).sack()", "25;30;35;"),
+        S("g.V().aggregate('x').by(constant(null)).cap('x').count(local)", "4;"),
+        S("g.V().aggregate('x').by(values('age')).cap('x').count(local)", "3;"),
+        S("g.inject(null, 1).aggregate('x').cap('x').count(local)", "2;"),
+        S("g.V().math('_ + 1').by(values('age'))", "26.0;31.0;36.0;"),
+        S("g.V().hasLabel('Q').path().by(constant(null)).count()", "2;"),
+        S("g.V().hasLabel('Q').path().by(values('age')).unfold()", "35;"),
+        /* group('x') lets a traverser pass whose key by() gives nothing, and such a value adds nothing to its key */
+        S("g.V().group('x').by('age').count()", "4;"),
+        S("g.V().group('x').by('age').cap('x').count(local)", "3;"),
+        S("g.V().group('x').by(constant('k')).by('age').cap('x').select('k').unfold()", "25;30;35;"),
+        /* a map gives null for a key it lacks */
+        O("g.V().project('n', 'a').by('name').by('age').order().by('a').select('n')", "Dan;Bob;Ann;Cid;"),
+        O("g.V().project('n', 'a').by('name').by('age').fold().order(local).by('a').unfold().select('n')",
+          "Dan;Bob;Ann;Cid;"),
+        S("g.V(103).project('n', 'a').by('name').by('age').project('x').by('a')", "{x:-};"),
     };
     RUN(list);
 }
@@ -439,21 +494,24 @@ CN_TEST(u_exec_lang_gremlin_select)
         S("g.V().as('a').out('K').as('b').select('a', 'b').by('name').range(local, 1, 2)", "{b:Bob};{b:Cid};"),
         S("g.V().as('a').out('K').as('b').select('a', 'b').by('name').tail(local, 1)", "{b:Bob};{b:Cid};"),
         S("g.V(100).as('a').out('K').as('a').select(Pop.all, 'a').by(__.unfold().values('name').fold())", "[Ann,Bob];"),
-        S("g.V(100).as('a').out('K').as('a').select(Pop.mixed, 'a').by(__.unfold().values('name').fold())", "[Ann,Bob];"),
-        /* where() names a map entry, or a side effect a later step of the repeat() body adds to */
+        S("g.V(100).as('a').out('K').as('a').select(Pop.mixed, 'a').by(__.unfold().values('name').fold())",
+          "[Ann,Bob];"),
+        /* where() names a map entry, or a side effect that a later step of the repeat() body adds to */
         S("g.V().hasLabel('P').project('a', 'b').by('name').by(constant('Bob')).where('a', P.eq('b')).select('a')",
           "Bob;"),
         S("g.V(100).repeat(out().where(P.without('s')).aggregate('s')).emit().values('name')", "Bob;Cid;"),
-        /* a label a repeat() body binds outlives its round */
+        /* a label bound by a repeat() body outlives its round */
         S("g.V(100).as('a').repeat(out('K').as('a')).times(2).select(last, 'a').values('name')", "Cid;"),
         S("g.V(100).repeat(out('K').as('x')).times(1).select('x').values('name')", "Bob;"),
-        /* from() and to() test the part of the path between two labels */
+        /* from() and to() test the part of a path between two labels */
         S("g.V(100).as('a').out('K').as('b').in('K').as('c').cyclicPath().from('a').to('b').count()", "0;"),
         S("g.V(100).as('a').out('K').as('b').in('K').as('c').simplePath().from('b').to('c').count()", "1;"),
-        /* a key computed per traverser names a step label, read by the pop */
+        /* a key computed per traverser names a step label, which the pop reads */
         S("g.V(100).as('a').out('K').as('a').select(Pop.all, __.constant('a'))", "[n100,n101];"),
         S("g.V(100).as('a').out('K').as('a').select(__.constant('a'))", "n101;"),
-        S("g.V(100).as('a').out('K').as('a').select(Pop.mixed, 'a').by(__.unfold().values('name').fold()).tail(local, 1).unfold()", "Bob;"),
+        S("g.V(100).as('a').out('K').as('a').select(Pop.mixed, 'a').by(__.unfold().values('name').fold()).tail(local, "
+          "1).unfold()",
+          "Bob;"),
         S("g.V(100).as('a').out('K').as('a').select(Pop.mixed, 'a').by(__.limit(local, 0)).tail(local, 1)", "[];"),
         S("g.V().as('a').out('K').as('b').select('a').values('name')", "Ann;Bob;"),
         S("g.V().as('a').out().as('b').where('a', P.neq('b')).select('a').values('name')", "Ann;Ann;Bob;"),
@@ -477,7 +535,7 @@ CN_TEST(u_exec_lang_gremlin_select)
         S("g.V().as('a').select('a').by('age')", "25;30;35;"),
         S("g.V().as('a').select(all, 'a').count(local)", "1;1;1;1;"),
         S("g.V().as('a').select(all, 'a')", "[n100];[n101];[n102];[n103];"),
-        /* A path has no text form in the test helper: it shows its tag, 11. */
+        /* A path has no text form in the test helper, which shows its tag, 11. */
         S("g.V(100).path()", "p[n100];"),
         S("g.V(100).out().out().path()", "p[n100,n101,n102];"),
         S("g.V(100).optional(out().out()).path()", "p[n100,n101,n102];"),
@@ -519,13 +577,12 @@ CN_TEST(u_exec_lang_gremlin_select)
 
 CN_TEST(u_exec_lang_gremlin_loops)
 {
-    /* times() before repeat() runs no pass at 0; after it, the one pass runs, and the bound is the exit too */
+    /* times(0) before repeat() runs no pass. After repeat(), one pass runs, and the bound is also the exit */
     static const struct statement list[] = {
         S("g.V(100).times(0).repeat(out('K'))", "n100;"),
         S("g.V(100).repeat(out('K')).times(0)", "n101;"),
         S("g.V(100).repeat(out('K')).times(2)", "n102;"),
-        S("g.V(100).repeat(out('K').as('a')).times(2).where(neq('a')).by(values('name')).select(last,'a')",
-          "n102;"),
+        S("g.V(100).repeat(out('K').as('a')).times(2).where(neq('a')).by(values('name')).select(last,'a')", "n102;"),
         S("g.V(100).repeat(out()).times(2)", "n102;"),
         S("g.V(100).repeat(out('K')).emit()", "n101;n102;"),
         S("g.V(100).emit().repeat(out('K')).times(2)", "n100;n101;n102;"),
@@ -546,7 +603,7 @@ CN_TEST(u_exec_lang_gremlin_loops)
 
 CN_TEST(u_exec_lang_gremlin_bulk)
 {
-    /* Ann, Bob and Cid are a triangle under both(): 2^n walks of n steps leave a node, which only finish when each
+    /* Ann, Bob and Cid are a triangle under both(), so 2^n walks of n steps leave a node. They only finish when each
      * round runs once per node with a count. From Ann, (2^n + 2) / 3 of them end at Ann for an even n. */
     static const struct statement list[] = {
         S("g.V(100).repeat(both()).times(40).count()", "1099511627776;"),
@@ -570,10 +627,9 @@ CN_TEST(u_exec_lang_gremlin_bulk)
         S("g.V(100).repeat(outE().inV()).emit().count()", "3;"),
         S("g.V(100).repeat(both()).emit().times(3).count()", "14;"),
         S("g.V(100).emit().repeat(both()).times(3).count()", "15;"),
-        S("g.V(100).repeat(both()).until(loops().is(40)).emit(has('age', 25)).dedup().values('name')",
-          "Ann;Bob;Cid;"),
+        S("g.V(100).repeat(both()).until(loops().is(40)).emit(has('age', 25)).dedup().values('name')", "Ann;Bob;Cid;"),
         S("g.V(100).repeat(both()).until(loops().is(40)).emit(has('age', 25)).count()", "1466015503701;"),
-        /* a nested traversal runs for one traverser, whatever its bulk */
+        /* a nested traversal runs for one traverser, whatever the bulk */
         S("g.V(100).repeat(both()).times(40).dedup().by(out().count()).count()", "3;"),
         S("g.V().repeat(both()).times(40).group().by(values('name')).by(count())",
           "{Ann:1099511627776,Bob:1099511627776,Cid:1099511627776};"),
@@ -585,7 +641,7 @@ CN_TEST(u_exec_lang_gremlin_bulk)
         S("g.V(100).repeat(both()).times(2).as('a').out('K').as('b').select('a', 'b').count()", "3;"),
         S("g.V(100).repeat(both()).times(40).hasId(999)", ""),
         S("g.V(100).repeat(both()).times(40).iterate()", ""),
-        /* rows that go on to a step that takes them one by one are not merged */
+        /* rows that go on to a step which takes them one by one are not merged */
         S("g.V(100).repeat(both()).times(2).limit(4).count()", "4;"),
         S("g.V(100).repeat(both()).times(2).values('name').fold().count(local)", "4;"),
         S("g.withBulk(false).V(100).repeat(both()).times(4).count()", "16;"),
@@ -608,6 +664,11 @@ CN_TEST(u_exec_lang_gremlin_branch)
         S("g.V().coalesce(out('K'), out('L'))", "n101;n102;"),
         S("g.V(100).optional(out('K'))", "n101;"),
         S("g.V(103).optional(out())", "n103;"),
+        /* A label on a null is set; one of another branch is not. */
+        S("g.inject(null).union(identity().as('a'), constant(1)).select('a').count()", "1;"),
+        S("g.inject(1).optional(constant(null))", "-;"),
+        S("g.inject(1, 2).group().by(constant('k')).by(constant(null).fold())", "{k:[-,-]};"),
+        S("g.V().hasLabel('P').group().by(constant('k')).by(out('K').values('name').fold())", "{k:[Bob,Cid]};"),
         S("g.V().optional(out('L')).count()", "4;"),
         S("g.V(101).choose(values('age')).option(25, out('K')).option(Pick.none, in('K'))", "n102;"),
         S("g.V().choose(values('age')).option(between(20, 30), constant('x')).option(between(20, 40), constant('y'))"
@@ -618,13 +679,19 @@ CN_TEST(u_exec_lang_gremlin_branch)
           "old;unknown;young;young;"),
         S("g.V().choose(values('age')).option(gt(31), constant('old')).option(Pick.none, constant('young'))",
           "n103;old;young;young;"),
+        /* A value of null is a value: it can be an option's key, and is Pick.none's when it is not. */
+        S("g.inject(1).choose(constant(null)).option(null, constant('null')).option(Pick.unproductive, constant('u'))",
+          "null;"),
+        S("g.inject(1).choose(constant(null)).option(1, constant('one')).option(Pick.none, constant('none'))"
+          ".option(Pick.unproductive, constant('u'))",
+          "none;"),
         S("g.V().hasLabel('P').branch(values('age')).option(P.lt(30), constant('young'))"
           ".option(Pick.none, constant('other'))",
           "other;other;young;"),
         S("g.V().hasLabel('P').branch(identity()).option(has('age', 25), constant('b'))"
           ".option(out('L'), constant('l')).option(Pick.none, constant('n'))",
           "b;l;n;"),
-        /* optional() runs its write once; the vertex it adds stays in this group's graph, so it comes last */
+        /* optional() runs its write once. The vertex that it adds stays in this group's graph, so it comes last */
         S("g.V(100).optional(addV('Z')).V().hasLabel('Z').count()", "1;"),
     };
     RUN(list);
@@ -632,7 +699,8 @@ CN_TEST(u_exec_lang_gremlin_branch)
 
 CN_TEST(u_exec_lang_gremlin_group)
 {
-    /* Map keys print sorted by key, and rows sort by their text, so the expected rows are written that way. */
+    /* Map keys are printed in sorted order and rows are sorted by their text, so the expected rows are written that
+     * way. */
     static const struct statement list[] = {
         S("g.V().hasLabel('P').project('n', 'a').by('name').by('age')", "{a:25,n:Bob};{a:30,n:Ann};{a:35,n:Cid};"),
         S("g.V().project('n', 'd').by('name').by(out().count())", "{d:0,n:Cid};{d:0,n:Dan};{d:1,n:Bob};{d:2,n:Ann};"),
@@ -665,7 +733,8 @@ CN_TEST(u_exec_lang_gremlin_group)
         S("g.V().outE().subgraph('sg').cap('sg').is(typeOf(GType.GRAPH)).count()", "1;"),
         S("g.V().outE().subgraph('sg').cap('sg').is(typeOf(GType.LIST)).count()", "0;"),
         S("g.V().values('age').aggregate('x').cap('x').is(typeOf(GType.SET)).count(local)", "3;"),
-        S("g.withSideEffect('x', []).V().values('age').aggregate('x').cap('x').is(typeOf(GType.SET))", ""),        S("g.V(100).out().aggregate('x').in().aggregate('x').cap('x').count(local)", "5;"),
+        S("g.withSideEffect('x', []).V().values('age').aggregate('x').cap('x').is(typeOf(GType.SET))", ""),
+        S("g.V(100).out().aggregate('x').in().aggregate('x').cap('x').count(local)", "5;"),
         S("g.V().group().by(label()).by(values('name').fold().unfold())", "{P:Ann,P::Q:Cid,Q:Dan};"),
         S("g.V().group().by(label()).by(out().fold().count(local).is(P.gt(0)))", "{P:3};"),
         S("g.V().group().by(label()).by(constant(1))", "{P:1,P::Q:1,Q:1};"),
@@ -684,7 +753,7 @@ CN_TEST(u_exec_lang_gremlin_group)
         S("g.V().match(__.as('a').out().as('b'), __.not(__.as('a').out('L').as('b'))).select('a', 'b').by('name')",
           "{a:Ann,b:Bob};{a:Bob,b:Cid};"),
         S("g.V().group().by(label()).count(local)", "3;"),
-        /* a group() in a group() value traversal sees every traverser of the key, labels included */
+        /* a group() in the group() value traversal sees all traversers of the key including labels */
         S("g.V().hasLabel('P').values('name').as('n').constant('k').group().by().by(__.group().by(__.select('n'))"
           ".by(count()))",
           "{k:{Ann:1,Bob:1,Cid:1}};"),
@@ -704,9 +773,12 @@ CN_TEST(u_exec_lang_gremlin_math)
 {
     static char long_math[2048];
     static const struct statement list[] = {
-        S("g.V(100).values('name').toUpper()", "ANN;"),         S("g.V(100).values('name').toLower()", "ann;"),
-        S("g.V(100).values('name').substring(1, 3)", "nn;"),    S("g.V(100).values('name').length()", "3;"),
-        S("g.V(100).values('name').replace('A', 'Z')", "Znn;"), S("g.V(100).values('name').reverse()", "nnA;"),
+        S("g.V(100).values('name').toUpper()", "ANN;"),
+        S("g.V(100).values('name').toLower()", "ann;"),
+        S("g.V(100).values('name').substring(1, 3)", "nn;"),
+        S("g.V(100).values('name').length()", "3;"),
+        S("g.V(100).values('name').replace('A', 'Z')", "Znn;"),
+        S("g.V(100).values('name').reverse()", "nnA;"),
         S("g.V(100).values('age').reverse()", "30;"),
         S("g.V(101).values('name').concat('x')", "Bobx;"),
         S("g.V(101).values('name').concat(null, 'x')", "Bobx;"),
@@ -727,14 +799,15 @@ CN_TEST(u_exec_lang_gremlin_math)
         S("g.V().math('_ + _').by('age')", "50.0;60.0;70.0;"),
         S(long_math, "360.0;"),
     };
-    /* the expression is 1,321 bytes: _ and 330 terms of " + 1" */
+    /* expression size: 1,321 bytes (_ and 330 terms of " + 1") */
     size_t n = (size_t)snprintf(long_math, sizeof long_math, "g.V(100).values('age').math('_");
     for (uint32_t i = 0; i < 330; i++, n += 4) memcpy(long_math + n, " + 1", 4);
     memcpy(long_math + n, "')", 3);
     RUN(list);
 }
 
-/* GType tokens: an integer is an Int and a Long, a Byte or a Short only as asNumber made it, BigInteger and BigDecimal are decimals. */
+/* GType tokens: an integer is an Int and a Long, and is a Byte or a Short only when asNumber made it one. BigInteger
+ * and BigDecimal are decimals. */
 CN_TEST(u_exec_lang_gremlin_types)
 {
     static const struct statement list[] = {
@@ -770,14 +843,16 @@ CN_TEST(u_exec_lang_gremlin_types)
         O("g.V(100).values('age').index().unfold().unfold()", "30;0;"),
         O("g.inject([9,7]).index().with(WithOptions.indexer, WithOptions.map).select(values)", "[9,7];"),
         S("g.V(100).project('a','b').by(values('age')).by(constant(5)).math('a / b')", "6.0;"),
-        S("g.inject(1).constant(datetime('2023-08-08T00:00:30Z')).is(typeOf(GType.DATETIME)).asString()", "2023-08-08T00:00:30Z;"),
-        S("g.inject(1).constant(UUID('f47af10b-58cc-4372-a567-0f02b2f3d479')).asString()", "f47af10b-58cc-4372-a567-0f02b2f3d479;"),
+        S("g.inject(1).constant(datetime('2023-08-08T00:00:30Z')).is(typeOf(GType.DATETIME)).asString()",
+          "2023-08-08T00:00:30Z;"),
+        S("g.inject(1).constant(UUID('f47af10b-58cc-4372-a567-0f02b2f3d479')).asString()",
+          "f47af10b-58cc-4372-a567-0f02b2f3d479;"),
         S("g.inject(1, 2).constant(UUID()).dedup().is(typeOf(GType.UUID)).count()", "2;"),
         E("g.V().fail('msg')", CN_ERR_ARGUMENT),
         S("g.V().hasLabel('Z').fail()", ""),
         S("g.V().sample(2).count()", "2;"),
-        // SeedStrategy draws as java.util.Random(999999): nextDouble 0.378, 0.794, 0.887, 0.617; nextInt(4) 1, then
-        // nextInt(3) 2; nextInt(3) 2, then nextInt(2) 0.
+        // SeedStrategy draws as java.util.Random(999999) does: nextDouble 0.378, 0.794, 0.887, 0.617; nextInt(4) 1,
+        // then nextInt(3) 2; nextInt(3) 2, then nextInt(2) 0.
         O("g.withStrategies(new SeedStrategy(seed: 999999)).V().order().by('name').coin(0.5).values('name')", "Ann;"),
         O("g.withStrategies(SeedStrategy(seed:99999)).inject(1,2,3,4).order().by(shuffle)", "4;1;2;3;"),
         O("g.withStrategies(SeedStrategy(seed:99999)).inject(3,1,3,2).dedup().fold()", "[3,1,2];"),
@@ -785,10 +860,11 @@ CN_TEST(u_exec_lang_gremlin_types)
           "[Bob,Dan];"),
         O("g.withStrategies(new SeedStrategy(seed: 999999)).V().values('age').order().fold().sample(local, 2)",
           "[35,25];"),
-        // SampleGlobalStep's passes: nextDouble 0.378 > 1/3, 0.794 > 1/2, 0.887 <= 1 takes 35; then 0.617 > 1/3 and
-        // nextDouble <= 1/2 takes 30.
+        // SampleGlobalStep's passes: nextDouble 0.378 > 1/3 and 0.794 > 1/2 and 0.887 <= 1 takes 35; then nextDouble
+        // 0.617 > 1/3 and nextDouble <= 1/2 takes 30.
         O("g.withStrategies(new SeedStrategy(seed: 999999)).V().values('age').order().sample(2)", "35;30;"),
-        // the stream goes on from key to key in java.util.HashMap order: p (bucket 0), then a (bucket 1)
+        // the stream continues from key to key in the order that java.util.HashMap orders its buckets: p (bucket 0),
+        // then a (bucket 1)
         S("g.withStrategies(new SeedStrategy(seed: 999999)).inject('pb','ab','pa','aa').group().by(substring(0, 1))"
           ".by(order().sample(1).fold())",
           "{a:[ab],p:[pa]};"),
@@ -797,13 +873,20 @@ CN_TEST(u_exec_lang_gremlin_types)
         S("g.V().values('name').sample(3).dedup().count()", "3;"),
         S("g.E().sample(1).by('w').label()", "K;"),
         S("g.V().sample(1).by('nope').count()", "0;"),
+        /* No more traversers than asked for all pass whatever their weight; a weight of 0 comes last. */
+        S("g.V().sample(10).by(constant(0)).count()", "4;"),
+        S("g.V().sample(10).by(constant(null)).count()", "4;"),
+        S("g.V().sample(2).by(constant(0)).count()", "2;"),
+        S("g.withStrategies(new SeedStrategy(seed: 999999)).V().sample(2).by(constant(0)).count()", "2;"),
+        E("g.V().sample(1).by(constant(null))", CN_ERR_TYPE),
         S("g.V().values('age').fold(0, Operator.sum)", "90;"),
         S("g.V().values('age').fold(1, mult)", "26250;"),
         S("g.inject(['a':1],['b':2],['b':4]).fold([:], Operator.addAll)", "{a:1,b:4};"),
         S("g.inject([1,2],[3]).fold([0], addAll)", "[0,1,2,3];"),
         S("g.V().has('age').format('%{name} is %{age}')", "Ann is 30;Bob is 25;Cid is 35;"),
         S("g.V().format('%{_} is %{_}').by(values('name')).by(values('age'))", "Ann is 30;Bob is 25;Cid is 35;"),
-        S("g.V().project('a','b').by(values('name')).by(bothE().count()).format('%{a}:%{b}')", "Ann:2;Bob:2;Cid:2;Dan:0;"),
+        S("g.V().project('a','b').by(values('name')).by(bothE().count()).format('%{a}:%{b}')",
+          "Ann:2;Bob:2;Cid:2;Dan:0;"),
         S("g.V().values('name').as('n').format('hi %{n}')", "hi Ann;hi Bob;hi Cid;hi Dan;"),
         O("g.V().order().by(bothE().count(),desc).by(values('name'),desc).values('name')", "Cid;Bob;Ann;Dan;"),
         S("g.inject(DateTime('2023-08-02T00:00:00Z')).dateAdd(DT.hour, -1).asString()", "2023-08-01T23:00:00Z;"),
@@ -836,6 +919,7 @@ CN_TEST(u_exec_lang_gremlin_types)
         E("g.inject('hello').asBool()", CN_ERR_ARGUMENT),
         S("g.E(500).asString()", "e[500][100-K->101];"),
         S("g.V(100).valueMap('name').asString()", "{name=[Ann]};"),
+        S("g.inject([1, [2, ['a':[3, 4], 'b':[]]], []]).asString()", "[1, [2, {a=[3, 4], b=[]}], []];"),
         S("g.inject(['a':1,'b':2]).merge(['b':3,'c':4])", "{a:1,b:3,c:4};"),
         S("g.inject([1,2]).merge([2,3]).unfold().fold().order(local)", "[1,2,3];"),
         S("g.call().count()", "0;"),
@@ -850,7 +934,8 @@ CN_TEST(u_exec_lang_gremlin_types)
     RUN(list);
 }
 
-/* union(), choose() and branch() children run over all traversers together when one keeps state across them. */
+/* The children of union(), choose() and branch() run over all traversers together when one of them keeps state across
+ * traversers. */
 CN_TEST(u_exec_lang_gremlin_strategy)
 {
     static const struct statement list[] = {
@@ -886,12 +971,15 @@ CN_TEST(u_exec_lang_gremlin_together)
         S("g.V().union(out(), in()).values('name')", "Ann;Ann;Bob;Bob;Cid;Cid;"),
         S("g.V().union(count(), constant(0))", "0;0;0;0;4;"),
         S("g.V().hasLabel('Z').union(count())", ""),
+        S("g.inject(1, 2).union(union(union(fold()), identity()), identity())", "1;1;2;2;[1,2];"),
+        S("g.inject(1, 2).union(aggregate('a').aggregate('b').aggregate('c'), identity()).cap('b').count(local)", "2;"),
         S("g.V().choose(has('age'), values('age').sum(), constant(0))", "0;90;"),
-        S("g.V().branch(identity()).option(hasLabel('Q'), values('name').order().fold()).option(P.neq(1), bothE().count())",
+        S("g.V().branch(identity()).option(hasLabel('Q'), values('name').order().fold()).option(P.neq(1), "
+          "bothE().count())",
           "6;[Cid,Dan];"),
         S("g.V().branch(label()).option('P', values('age').sum()).option(none, values('name'))", "55;Cid;Dan;"),
         S("g.V().as('a').union(out().limit(2)).select('a').values('name')", "Ann;Ann;"),
-        /* an option no traverser reaches emits no row, even a reducing one */
+        /* an option that no traverser reaches emits no row, even a reducing one */
         S("g.inject(1).choose(__.is(1), __.constant(10).fold(), __.constant(5).fold())", "[10];"),
         S("g.inject(1, 2).choose(__.is(1), __.constant(10).fold(), __.constant(5).fold())", "[10];[5];"),
         S("g.V().hasLabel('P').map(choose(values('age')).option(between(26, 30), values('name').fold())"
@@ -915,7 +1003,7 @@ CN_TEST(u_exec_lang_gremlin_write)
         S("g.V(100).property('nick', 'A').values('nick')", "A;"),
         S("g.V(100).properties('nick').drop().iterate()", ""),
         S("g.V(100).values('nick')", ""),
-        /* the second mergeV finds the Gus that the first one created; Ann matches, so onMatch sets her age */
+        /* the second mergeV finds the Gus that the first one created. Ann matches, so onMatch sets her age */
         S("g.mergeV([name: 'Gus']).values('name')", "Gus;"),
         S("g.mergeV([name: 'Gus']).values('name')", "Gus;"),
         S("g.V().has('name', 'Gus').count()", "1;"),
@@ -930,14 +1018,14 @@ CN_TEST(u_exec_lang_gremlin_write)
         S("g.E().count()", "3;"),
         S("g.mergeE([(T.label): 'L'])", "r502;r504;"), /* a match needs no endpoints */
         E("g.mergeE([(T.label): 'X'])", CN_ERR_ARGUMENT),
-        /* a string key in the hidden namespace is refused; T.id is not one */
+        /* a string key in the hidden namespace is refused, and T.id is not such a key */
         E("g.mergeV(['~id': '1'])", CN_ERR_ARGUMENT),
         E("g.mergeV([name: 'Ann']).option(Merge.onCreate, ['~label': 'Q'])", CN_ERR_ARGUMENT),
-        /* a label in the hidden namespace is refused */
+        /* label in hidden namespace: refused */
         E("g.mergeV([(T.label): '~vertex'])", CN_ERR_ARGUMENT),
         /* a constant onMatch with a token key is refused even when the Merge creates */
         E("g.mergeV([name: 'Nobody']).option(Merge.onMatch, [(T.label): 'Q'])", CN_ERR_ARGUMENT),
-        /* a constant onCreate that overrides the search is refused even when the Merge matches Zed */
+        /* a constant onCreate overriding the search is refused, even if the Merge matches Zed */
         E("g.mergeV([(T.label): 'Q', name: 'Zed']).option(Merge.onCreate, [(T.label): 'R'])", CN_ERR_ARGUMENT),
     };
     RUN(list);
@@ -946,19 +1034,31 @@ CN_TEST(u_exec_lang_gremlin_write)
 CN_TEST(u_exec_lang_gremlin_add)
 {
     static const struct statement list[] = {
-        /* property(T.label, v) after addV() names the new vertex's label; a label from a traversal is written per row */
+        /* property(T.label, v) after addV() names the label of the new vertex, and a label that comes from a traversal
+         * is written per row */
         S("g.addV().property(T.label, 'Q').label()", "Q;"),
         S("g.addV(V(100).values('name')).label()", "Ann;"),
-        /* a property key from a traversal, and a value read from the traverser addV was given */
+        /* a property key from a traversal, and a value read from the traverser that addV was given */
         S("g.withSideEffect('a', 'nick').addV('Z').property(select('a'), 'v').values('nick')", "v;"),
         S("g.inject(5).addV('Z').property('p', identity()).values('p')", "5;"),
         S("g.addV('Y').property('k',null).has('k',null).count()", "1;"),
-        S("g.with('gremlin.tinkergraph.allowNullPropertyValues',false).addV('Y').property('k',null).hasNot('k').count()",
+        /* A property stored as null is a value of by(), one that is not there is nothing. */
+        S("g.V().hasLabel('Y').order().by('k').count()", "1;"),
+        S("g.V().hasLabel('Y').order().by('nope').count()", "0;"),
+        S("g.V().hasLabel('Y').project('a', 'b').by('k').by('nope')", "{a:-};"),
+        S("g.V().hasLabel('Y').groupCount().by('k').select(values).unfold()", "1;"),
+        S("g.V().hasLabel('Y').group().by(T.label).by('k')", "{Y:[-]};"),
+        S("g.V().hasLabel('Y').group().by(T.label).by(values('k').fold())", "{Y:[-]};"),
+        S("g.V().hasLabel('Y').group().by(T.label).by(values('nope').fold())", "{Y:[]};"),
+        S("g.V().hasLabel('Y').fold().order(local).by('k').count(local)", "1;"),
+        S("g.V().hasLabel('Y').path().by('k').count()", "1;"),
+        S("g.with('gremlin.tinkergraph.allowNullPropertyValues',false).addV('Y').property('k',null).hasNot('k').count("
+          ")",
           "1;"),
         /* Set cardinality keeps a value once. */
         S("g.addV('Y').property(set, null).count()", "1;"),
         S("g.addV('Y').property(set, 'k', 'v').property(set, 'k', 'v').values('k')", "v;"),
-        /* to(direction, labels) walks out or in; the addE() modulator to(vertex) is not this step */
+        /* to(direction, labels) walks out or in. The addE() modulator to(vertex) is a different step */
         S("g.V(100).to(Direction.OUT, 'K').values('name')", "Bob;"),
         S("g.V(100).to(Direction.IN).count()", "0;"),
         /* a self-loop is found from both of its ends, as bothE() counts it */
@@ -968,7 +1068,7 @@ CN_TEST(u_exec_lang_gremlin_add)
         S("g.V(100).addE(V(101).label()).to(V(103)).label()", "P;"),
         S("g.withSideEffect('b', 101).V(100).addE('K').to('b').count()", "1;"),
         E("g.V(100).addE('M').to(V(101).outE())", CN_ERR_ARGUMENT),
-        /* an infix or() joins the steps around it; without ConnectiveStrategy it is a filter over no traversal */
+        /* an infix or() joins the steps around it. Without ConnectiveStrategy it is a filter over no traversal */
         S("g.V(100).has('name', 'Zed').or().has('name', 'Ann')", "n100;"),
         S("g.withoutStrategies(ConnectiveStrategy).V(100).has('name', 'Ann').or().has('name', 'Ann').count()", "0;"),
         /* from() and to() after property() still modulate addE */
@@ -980,7 +1080,7 @@ CN_TEST(u_exec_lang_gremlin_add)
 CN_TEST(u_exec_lang_gremlin_user_ids)
 {
     static const struct statement list[] = {
-        /* a user-supplied id is the element's id; "7" names the long 7, as in TinkerGraph */
+        /* a user-provided id is the id of the element; "7" names the long 7, like TinkerGraph */
         S("g.addV('U').property(T.id, 7).property('name', 'Uma').id()", "7;"),
         S("g.V(7).values('name')", "Uma;"),
         S("g.V('7').values('name')", "Uma;"),
@@ -989,7 +1089,7 @@ CN_TEST(u_exec_lang_gremlin_user_ids)
         S("g.V(7).valueMap()", "{name:[Uma]};"),
         S("g.V(7).asString()", "v[7];"),
         E("g.addV('U').property(T.id, 7)", CN_ERR_CONSTRAINT),
-        /* a mergeE end and a mergeV match by the user id; the created vertex keeps the given id */
+        /* a mergeE end and a mergeV match on the user id, and the new vertex keeps the id that it was given */
         S("g.mergeE([(T.label): 'W', (Direction.OUT): 7, (Direction.IN): 100]).outV().values('name')", "Uma;"),
         S("g.mergeV([(T.id): 9, name: 'Ida']).id()", "9;"),
         S("g.mergeV([(T.id): 9]).values('name')", "Ida;"),
@@ -999,17 +1099,17 @@ CN_TEST(u_exec_lang_gremlin_user_ids)
         S("g.mergeV([name: 'New']).option(Merge.onMatch, sideEffect(property('seen', 1)).constant([:])).values('seen')",
           ""),
         S("g.mergeV([name: 'Uma']).option(Merge.onMatch, values('seen').project('seen2')).values('seen2')", "1;"),
-        /* the second traverser matches what the first created */
+        /* the second traverser matches what the first one created */
         S("g.inject([name: 'Two'], [name: 'Two']).mergeV().option(Merge.onMatch, sideEffect(property('hit', 1))"
           ".constant([:])).iterate()",
           ""),
         S("g.V().has('name', 'Two').values('hit')", "1;"),
-        /* each traverser's onMatch reads what the earlier traverser's onMatch wrote */
+        /* each traverser's onMatch reads the result written by the earlier traverser's onMatch */
         S("g.inject([name: 'Two'], [name: 'Two'], [name: 'Two']).mergeV().option(Merge.onMatch, "
           "project('hit').by(V().has('name', 'Two').values('hit').math('_ + 1'))).iterate()",
           ""),
         S("g.V().has('name', 'Two').values('hit')", "4.0;"),
-        /* an element without one keeps the id the store gave it */
+        /* an element without a user id keeps the id that the store gave it */
         S("g.V(100).id()", "100;"),
     };
     RUN(list);

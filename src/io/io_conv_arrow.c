@@ -1,10 +1,12 @@
-/* The Arrow IPC converter: a stream or file read by position from a seekable source and written as the arrow_c byte
- * form of io_arrow.h. A row's cells are measured before its first byte goes out, so a value the engine cannot hold is a
- * reject record, as api_arrow_in.c makes it. Every length and offset read from the file is checked against the message
- * body and the source before use; compressed bodies are decoded into temp, one per batch or dictionary. */
+/* The Arrow IPC converter: a stream or file is read by position from a seekable source and written in the arrow_c byte
+ * form of io_arrow.h. The cells of a row are measured before its first byte is written, so a value that the engine
+ * cannot hold becomes a reject record, as in api_arrow_in.c. Every length and offset read from the file is checked
+ * against the message body and the source before use; compressed bodies are decoded into temp, one for each batch or
+ * dictionary. */
 #include "io_conv.h"
 
 #include "io_arrow.h"
+#include "io_internal.h"
 #include "pc.h"
 #include "val.h"
 
@@ -22,10 +24,10 @@ enum : uint32_t {
     CV_NONE = UINT32_MAX,
 };
 enum : uint64_t { CV_CONTINUATION = 0xFFFFFFFFu, CV_FILE_HEAD = 8, CV_FILE_TAIL = 10 };
-/* The IPC RDF term kinds, as the engine's CN_RDF_IRI and CN_RDF_BLANK. */
+/* The IPC RDF term kinds (the engine's CN_RDF_IRI and CN_RDF_BLANK). */
 enum : uint64_t { RDF_IRI = 1, RDF_BLANK = 2 };
 
-/* The value kinds of the walk, in the order api_arrow_in.c gives them: the ones after CV_STRUCT are structs. */
+/* The value kinds of the walk, in the order of api_arrow_in.c: the ones after CV_STRUCT are structs. */
 enum cv_kind : uint8_t {
     CV_NULL,
     CV_BOOL,
@@ -63,10 +65,22 @@ enum cv_kind : uint8_t {
     CV_DICT,
 };
 
-/* The cn:type metadata of a field, the ones the engine reads. */
-enum cv_ct : uint8_t { CT_NONE, CT_DATE, CT_DECIMAL, CT_UUID, CT_SET, CT_TIME, CT_LDT, CT_DT, CT_DURATION, CT_RDF, CT_OTHER };
+/* The cn:type values in a field's metadata that the engine reads. */
+enum cv_ct : uint8_t {
+    CT_NONE,
+    CT_DATE,
+    CT_DECIMAL,
+    CT_UUID,
+    CT_SET,
+    CT_TIME,
+    CT_LDT,
+    CT_DT,
+    CT_DURATION,
+    CT_RDF,
+    CT_OTHER
+};
 
-/* The format of a struct field as the struct checks read it. */
+/* The format of a struct field, as the struct checks read it. */
 enum cv_code : uint8_t { CODE_NONE, CODE_I32, CODE_I64, CODE_U8, CODE_TTN, CODE_UTF8, CODE_UTF8_LARGE };
 
 /* Flatbuffer Type union ids (Schema.fbs). */
@@ -101,7 +115,7 @@ enum cv_type_id : uint8_t {
 };
 
 struct cv_node {
-    uint64_t name;     /* the field name's bytes in the source */
+    uint64_t name; /* the field name's bytes in the source */
     uint64_t name_len;
     int64_t scale;
     int64_t per_second;
@@ -110,8 +124,8 @@ struct cv_node {
     uint32_t values; /* CV_DICT: the dictionary's values */
     uint32_t order;  /* CV_STRUCT: its fields in name order, from here in orders */
     uint32_t union_ix;
-    uint32_t slot;   /* CV_DICT: its dictionary */
-    int32_t offset;  /* CV_TIMESTAMP: a fixed offset */
+    uint32_t slot;  /* CV_DICT: its dictionary */
+    int32_t offset; /* CV_TIMESTAMP: a fixed offset */
     uint16_t zone;
     uint8_t kind, tag, elem, code, ct;
     bool is_signed, zoned, dense, nullable;
@@ -128,7 +142,7 @@ struct cv_view {
     uint32_t buf, n_bufs;
 };
 
-/* A buffer: bytes at abs of body (0: the source, else a temp body) of len bytes. */
+/* A buffer: the len bytes at abs of body (0 is the source, anything else a temp body). */
 struct cv_buf {
     uint64_t abs;
     uint64_t len;
@@ -137,7 +151,7 @@ struct cv_buf {
 
 struct cv_seg {
     uint64_t start, len, vbase;
-    uint32_t next, slot;
+    uint32_t next, values;
 };
 
 struct cv_slot {
@@ -222,7 +236,6 @@ struct cv_state {
     uint64_t ord_top;
     uint32_t n_nodes, n_cols, n_slots, n_segs, n_bodies, top_body;
     bool bad, bad_fatal, has_schema;
-    cn_status bad_code;
     const char *bad_static;
     char reason[CV_REASON_BYTES];
     struct cv_cache body, meta;
@@ -244,7 +257,7 @@ static cn_status corrupt(conv *c, uint64_t at, const char *why)
     return CN_ERR_IMPORT_CORRUPT;
 }
 
-/* A value the engine cannot hold: a reject record of its row. */
+/* A value that the engine cannot hold: writes a reject record for its row. */
 static cn_status reject(conv *c, cn_status code, const char *fmt, ...)
 {
     va_list args;
@@ -253,11 +266,10 @@ static cn_status reject(conv *c, cn_status code, const char *fmt, ...)
     va_end(args);
     c->bad = true;
     c->bad_fatal = false;
-    c->bad_code = code;
     return code;
 }
 
-/* A layout the row cannot be read from: the conversion ends. */
+/* A layout from which the row cannot be read: the conversion ends. */
 static cn_status fatal_row(conv *c, const char *why)
 {
     c->bad = true;
@@ -277,13 +289,6 @@ static cn_status unsupported(conv *c, const char *fmt, ...)
     return base_error_set(c->ctx->error, CN_ERR_UNSUPPORTED, 0, message);
 }
 
-static uint64_t rd_le(const uint8_t *p, uint32_t n)
-{
-    uint64_t v = 0;
-    for (uint32_t i = 0; i < n; i++) v |= (uint64_t)p[i] << (8 * i);
-    return v;
-}
-
 static int64_t sign_extend(uint64_t v, uint32_t n)
 {
     if (n >= 8) return (int64_t)v;
@@ -293,11 +298,11 @@ static int64_t sign_extend(uint64_t v, uint32_t n)
 
 static int64_t int_of(const uint8_t *p, uint32_t width, bool is_signed)
 {
-    const uint64_t v = rd_le(p, width);
+    const uint64_t v = base_le_n(p, width);
     return is_signed ? sign_extend(v, width) : (int64_t)v;
 }
 
-/* The source and the temp bodies: body 0 is the source, body k the temp stream at index k - 1 of c->bodies. */
+/* The source and the temp bodies: body 0 is the source, and body k is the temp stream at index k - 1 of c->bodies. */
 
 static cn_status body_get(conv *c, uint32_t body, struct tmp_stream *s)
 {
@@ -316,7 +321,7 @@ static cn_status body_size(conv *c, uint32_t body, uint64_t *size)
     return CN_OK;
 }
 
-/* n bytes at pos of body, into dst; the source's end is corrupt. */
+/* Reads n bytes at pos of body into dst; reaching the source's end means that the file is corrupt. */
 static cn_status source_read(conv *c, uint32_t body, uint64_t pos, uint8_t *dst, uint32_t n)
 {
     uint32_t done = 0;
@@ -351,7 +356,7 @@ static void cache_close(conv *c, struct cv_cache *k)
     k->slab = (mem_slab){0};
 }
 
-/* n bytes at abs of body, in a lane of the cache: the pointer holds until the next read that takes that lane. */
+/* The n bytes at abs of body, in a lane of the cache; the pointer is valid until the next read that takes that lane. */
 static cn_status fetch(conv *c, struct cv_cache *k, uint32_t body, uint64_t abs, uint32_t n, const uint8_t **p)
 {
     if (n > CV_LANE_BYTES) return CN_ERR_INTERNAL;
@@ -385,7 +390,7 @@ static cn_status fetch(conv *c, struct cv_cache *k, uint32_t body, uint64_t abs,
     return CN_OK;
 }
 
-/* Reads from the source's metadata: flatbuffer offsets are checked against the message bounds first. */
+/* Reads from the source's metadata; flatbuffer offsets are checked against the message bounds first. */
 static cn_status fb_bytes(conv *c, uint64_t at, uint32_t n, const uint8_t **p)
 {
     if (at < c->lo || at > c->hi || n > c->hi - at) return corrupt(c, at, "a flatbuffer offset past its message");
@@ -396,30 +401,31 @@ static cn_status fb_u32(conv *c, uint64_t at, uint32_t *v)
 {
     const uint8_t *p = nullptr;
     CN_TRY(fb_bytes(c, at, 4, &p));
-    *v = (uint32_t)rd_le(p, 4);
+    *v = (uint32_t)base_le_n(p, 4);
     return CN_OK;
 }
 
-/* A table's field idx: its absolute position, 0 when the table leaves it out. */
+/* Field idx of a table: its absolute position, or 0 when the table leaves it out. */
 static cn_status fb_field(conv *c, uint64_t table, uint32_t idx, uint64_t *at)
 {
     *at = 0;
     const uint8_t *p = nullptr;
     CN_TRY(fb_bytes(c, table, 4, &p));
-    const int64_t vt = (int64_t)table - (int32_t)rd_le(p, 4);
+    const int64_t vt = (int64_t)table - (int32_t)base_le_n(p, 4);
     if (vt < (int64_t)c->lo || vt >= (int64_t)c->hi) return corrupt(c, table, "a flatbuffer table with a bad vtable");
     const uint64_t vtable = (uint64_t)vt;
     CN_TRY(fb_bytes(c, vtable, 2, &p));
-    const uint32_t vsize = (uint32_t)rd_le(p, 2);
-    if (vsize < 4 || vsize > c->hi - vtable || (vsize & 1) != 0) return corrupt(c, vtable, "a flatbuffer vtable of a bad size");
+    const uint32_t vsize = (uint32_t)base_le_n(p, 2);
+    if (vsize < 4 || vsize > c->hi - vtable || (vsize & 1) != 0)
+        return corrupt(c, vtable, "a flatbuffer vtable of a bad size");
     if (4 + 2 * (uint64_t)idx + 2 > vsize) return CN_OK;
     CN_TRY(fb_bytes(c, vtable + 4 + 2 * (uint64_t)idx, 2, &p));
-    const uint32_t off = (uint32_t)rd_le(p, 2);
+    const uint32_t off = (uint32_t)base_le_n(p, 2);
     if (off != 0) *at = table + off;
     return CN_OK;
 }
 
-/* The scalar of field idx, zero when absent. */
+/* Scalar of field idx: zero if absent. */
 static cn_status fb_scalar(conv *c, uint64_t table, uint32_t idx, uint32_t n, int64_t *v, int64_t dflt)
 {
     uint64_t at = 0;
@@ -432,7 +438,7 @@ static cn_status fb_scalar(conv *c, uint64_t table, uint32_t idx, uint32_t n, in
     return CN_OK;
 }
 
-/* The table a field refers to, absolute; 0 when absent. */
+/* The absolute position of the table that a field refers to; 0 when it is absent. */
 static cn_status fb_ref(conv *c, uint64_t table, uint32_t idx, uint64_t *target)
 {
     *target = 0;
@@ -446,7 +452,7 @@ static cn_status fb_ref(conv *c, uint64_t table, uint32_t idx, uint64_t *target)
     return CN_OK;
 }
 
-/* A vector of count elements of esize bytes at elems. */
+/* A vector of count elements of esize bytes each, at elems. */
 static cn_status fb_vector(conv *c, uint64_t table, uint32_t idx, uint32_t esize, uint64_t *elems, uint64_t *count)
 {
     uint64_t target = 0;
@@ -462,7 +468,7 @@ static cn_status fb_vector(conv *c, uint64_t table, uint32_t idx, uint32_t esize
     return CN_OK;
 }
 
-/* A string field: its bytes' position and length; absent is empty. */
+/* A string field: the position and length of its bytes; an absent field is empty. */
 static cn_status fb_string(conv *c, uint64_t table, uint32_t idx, uint64_t *pos, uint64_t *len)
 {
     uint64_t target = 0;
@@ -478,7 +484,7 @@ static cn_status fb_string(conv *c, uint64_t table, uint32_t idx, uint64_t *pos,
     return CN_OK;
 }
 
-/* A table element of a vector of tables, absolute. */
+/* Element i of a vector of tables, as an absolute position. */
 static cn_status fb_elem(conv *c, uint64_t elems, uint64_t i, uint64_t *table)
 {
     uint32_t off = 0;
@@ -499,7 +505,8 @@ static cn_status bytes_are(conv *c, uint64_t pos, uint64_t len, const char *s, b
     return CN_OK;
 }
 
-/* The message at pos: its encapsulation, then its flatbuffer, bounds set to it. *eos at the end marker. */
+/* The message at pos: its encapsulation, then its flatbuffer, with the bounds set to it. *eos is set at the end
+ * marker. */
 static cn_status message_read(conv *c, uint64_t pos, struct cv_msg *m, bool *eos)
 {
     *eos = false;
@@ -507,11 +514,11 @@ static cn_status message_read(conv *c, uint64_t pos, struct cv_msg *m, bool *eos
     if (pos > c->size || c->size - pos < 4) return corrupt(c, pos, "a message cut short");
     CN_TRY(fetch(c, &c->meta, 0, pos, 4, &p));
     uint64_t at = pos + 4;
-    uint32_t len = (uint32_t)rd_le(p, 4);
+    uint32_t len = (uint32_t)base_le_n(p, 4);
     if (len == CV_CONTINUATION) {
         if (c->size - pos < 8) return corrupt(c, pos, "a message cut short");
         CN_TRY(fetch(c, &c->meta, 0, pos + 4, 4, &p));
-        len = (uint32_t)rd_le(p, 4);
+        len = (uint32_t)base_le_n(p, 4);
         at = pos + 8;
     }
     if (len == 0) {
@@ -534,7 +541,8 @@ static cn_status message_read(conv *c, uint64_t pos, struct cv_msg *m, bool *eos
     (void)version;
     m->type = (uint8_t)type;
     m->body = at + len;
-    if (body_len < 0 || (uint64_t)body_len > c->size - m->body) return corrupt(c, pos, "a message body past the end of the source");
+    if (body_len < 0 || (uint64_t)body_len > c->size - m->body)
+        return corrupt(c, pos, "a message body past the end of the source");
     m->body_len = (uint64_t)body_len;
     m->next = m->body + m->body_len;
     c->body_at = m->body;
@@ -586,10 +594,10 @@ static cn_status ct_of(conv *c, const struct cv_field *fd, uint8_t *ct)
             return CN_OK;
         }
         CN_TRY(fb_string(c, kv, 1, &value, &value_len));
-        static const char *const names[] = {"date", "decimal", "uuid", "set", "time", "local datetime", "datetime",
-                                            "duration", "rdf"};
-        static const uint8_t codes[] = {CT_DATE, CT_DECIMAL, CT_UUID, CT_SET, CT_TIME, CT_LDT, CT_DT, CT_DURATION,
-                                        CT_RDF};
+        static const char *const names[] = {"date",           "decimal",  "uuid",     "set", "time",
+                                            "local datetime", "datetime", "duration", "rdf"};
+        static const uint8_t codes[] = {CT_DATE, CT_DECIMAL, CT_UUID,     CT_SET, CT_TIME,
+                                        CT_LDT,  CT_DT,      CT_DURATION, CT_RDF};
         *ct = CT_OTHER;
         for (uint32_t k = 0; k < sizeof codes; k++) {
             CN_TRY(bytes_are(c, value, value_len, names[k], &is));
@@ -613,8 +621,11 @@ static cn_status node_put(conv *c, uint32_t idx, const struct cv_node *n)
     return pc_array_set(&c->nodes, idx, n);
 }
 
+/* A field takes at least 8 bytes of the schema and makes at most two nodes. More come from children lists that name one
+ * field many times, which a few levels multiply without end. */
 static cn_status node_new(conv *c, uint32_t *idx)
 {
+    if (c->n_nodes > c->hi - c->lo) return corrupt(c, c->lo, "an Arrow schema that repeats its fields");
     *idx = c->n_nodes++;
     return node_put(c, *idx, &(struct cv_node){0});
 }
@@ -631,11 +642,12 @@ static cn_status slot_of(conv *c, int64_t id, uint32_t *slot)
         }
     }
     *slot = c->n_slots++;
-    return pc_array_set(&c->slots, *slot,
-                        &(struct cv_slot){.id = id, .values = CV_NONE, .first = CV_NONE, .last = CV_NONE, .cur = CV_NONE});
+    return pc_array_set(
+        &c->slots, *slot,
+        &(struct cv_slot){.id = id, .values = CV_NONE, .first = CV_NONE, .last = CV_NONE, .cur = CV_NONE});
 }
 
-/* The slot's values node: the first dictionary column with its id names it, the dictionary messages walk it. */
+/* The slot's values node: the first dictionary column with its id names it, and the dictionary messages walk it. */
 static cn_status slot_values(conv *c, uint32_t slot, uint32_t values)
 {
     struct cv_slot sl;
@@ -645,7 +657,7 @@ static cn_status slot_values(conv *c, uint32_t slot, uint32_t values)
     return pc_array_set(&c->slots, slot, &sl);
 }
 
-/* The Int table of an index or a run end: width and sign. */
+/* The Int table of an index or a run end: its width and sign. */
 static cn_status int_type(conv *c, uint64_t table, uint32_t *width, bool *is_signed, bool *ok)
 {
     *ok = false;
@@ -658,7 +670,7 @@ static cn_status int_type(conv *c, uint64_t table, uint32_t *width, bool *is_sig
     return CN_OK;
 }
 
-/* The format code of a field for the struct checks. */
+/* Format code of field for struct checks. */
 static cn_status code_of(conv *c, uint64_t f, uint8_t *code)
 {
     struct cv_field fd;
@@ -689,7 +701,8 @@ static uint8_t code_matches(uint8_t want, uint8_t got)
     return want == got || (want == CODE_UTF8 && got == CODE_UTF8_LARGE);
 }
 
-/* The struct kinds a struct of this cn:type is read as, when its fields have the names and formats they give. */
+/* The struct kind as which a struct of this cn:type is read, when its fields have the names and formats of that
+ * kind. */
 static cn_status struct_kind(conv *c, const struct cv_field *fd, uint8_t *kind)
 {
     static const char *const time_names[] = {"time", "offset_seconds", "zone"};
@@ -733,7 +746,7 @@ static cn_status struct_kind(conv *c, const struct cv_field *fd, uint8_t *kind)
     return CN_OK;
 }
 
-/* Compares two field names as byte strings: -1, 0 or 1. */
+/* Compares two field names as byte strings; gives -1, 0 or 1. */
 static cn_status names_order(conv *c, uint64_t a, uint64_t a_len, uint64_t b, uint64_t b_len, int *order)
 {
     uint64_t done = 0;
@@ -755,15 +768,28 @@ static cn_status names_order(conv *c, uint64_t a, uint64_t a_len, uint64_t b, ui
     return CN_OK;
 }
 
+/* The number of bytes of a text before a cut that does not split a UTF-8 sequence. */
+static uint32_t utf8_cut(const uint8_t *p, uint32_t n)
+{
+    for (uint32_t k = 1; k <= 3 && k <= n; k++) {
+        const uint8_t b = p[n - k];
+        if ((b & 0xC0) == 0x80) continue;
+        const uint32_t need = b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1;
+        return need > k && n - k > 0 ? n - k : n;
+    }
+    return n;
+}
+
 /* A name's bytes as UTF-8 in pieces. */
 static cn_status name_utf8(conv *c, uint64_t pos, uint64_t len, bool *ok)
 {
     uint64_t done = 0;
     *ok = true;
     while (done < len) {
-        const uint32_t n = len - done < CV_PIECE_BYTES ? (uint32_t)(len - done) : CV_PIECE_BYTES;
+        uint32_t n = len - done < CV_PIECE_BYTES ? (uint32_t)(len - done) : CV_PIECE_BYTES;
         const uint8_t *p = nullptr;
         CN_TRY(fetch(c, &c->meta, 0, pos + done, n, &p));
+        n = utf8_cut(p, n);
         if (base_utf8_check(p, n) != n) {
             *ok = false;
             return CN_OK;
@@ -773,7 +799,7 @@ static cn_status name_utf8(conv *c, uint64_t pos, uint64_t len, bool *ok)
     return CN_OK;
 }
 
-/* A timestamp's zone: empty is unzoned, +HH:MM a fixed offset, else a zone name. */
+/* A timestamp's zone: empty means unzoned, +HH:MM is a fixed offset, and anything else is a zone name. */
 static cn_status zone_parse(conv *c, struct cv_node *n, uint64_t pos, uint64_t len)
 {
     n->zoned = len != 0;
@@ -798,8 +824,8 @@ unknown:
 
 enum cv_work_kind { WK_BUILD, WK_VALUES, WK_WALK };
 
-/* A pending step of a schema build or a batch walk. The stack pops them in the order a recursive build or walk reaches
- * them, so the nesting depth costs heap, not C stack. */
+/* A pending step of a schema build or a batch walk. The stack pops the steps in the order in which a recursive build or
+ * walk would reach them, so nesting depth costs heap, not C stack. */
 struct cv_work {
     uint32_t idx;
     uint8_t kind;
@@ -825,8 +851,10 @@ static cn_status work_drain(conv *c, uint64_t floor)
         c->n_work--;
         struct cv_work w;
         CN_TRY(pc_array_get(&c->work, c->n_work, &w));
-        if (w.kind == WK_WALK) CN_TRY(walk_one(c, w.b, w.idx));
-        else CN_TRY(node_build(c, w.idx, w.f, w.kind == WK_VALUES));
+        if (w.kind == WK_WALK)
+            CN_TRY(walk_one(c, w.b, w.idx));
+        else
+            CN_TRY(node_build(c, w.idx, w.f, w.kind == WK_VALUES));
     }
     return CN_OK;
 }
@@ -865,7 +893,8 @@ static cn_status struct_order(conv *c, struct cv_node *n, const struct cv_field 
     return CN_OK;
 }
 
-/* Builds the node of the field at f into idx. values: the dictionary's values of a dictionary-encoded field. */
+/* Builds the node of the field at f into idx. values: the field stands for the dictionary's values of a
+ * dictionary-encoded field. */
 static cn_status node_build(conv *c, uint32_t idx, uint64_t f, bool values)
 {
     struct cv_field fd;
@@ -888,8 +917,6 @@ static cn_status node_build(conv *c, uint32_t idx, uint64_t f, bool values)
         CN_TRY(node_put(c, idx, &n));
         return work_push(c, WK_VALUES, n.values, f, NULL);
     }
-    const uint8_t ct = n.ct;
-    (void)ct;
     switch (fd.type_id) {
     case TY_NULL: n.kind = CV_NULL; break;
     case TY_INT: {
@@ -927,7 +954,8 @@ static cn_status node_build(conv *c, uint32_t idx, uint64_t f, bool values)
         int64_t scale = 0, bits = 0;
         CN_TRY(fb_scalar(c, fd.type_tbl, 1, 4, &scale, 0));
         CN_TRY(fb_scalar(c, fd.type_tbl, 2, 4, &bits, 128));
-        if (bits != 32 && bits != 64 && bits != 128 && bits != 256) return unsupported(c, "a decimal of %lld bits", (long long)bits);
+        if (bits != 32 && bits != 64 && bits != 128 && bits != 256)
+            return unsupported(c, "a decimal of %lld bits", (long long)bits);
         n.kind = CV_DECIMAL;
         n.scale = scale;
         n.width = (uint32_t)bits / 8;
@@ -1117,9 +1145,12 @@ static uint8_t column_tag(conv *c, uint32_t idx)
     struct cv_node n;
     for (;;) {
         if (node_get(c, idx, &n) != CN_OK) return FMT_TAG_NULL;
-        if (n.kind == CV_RUN_END) idx = n.first + 1;
-        else if (n.kind == CV_DICT) idx = n.values;
-        else break;
+        if (n.kind == CV_RUN_END)
+            idx = n.first + 1;
+        else if (n.kind == CV_DICT)
+            idx = n.values;
+        else
+            break;
     }
     switch ((enum cv_kind)n.kind) {
     case CV_BOOL: return FMT_TAG_TRUE;
@@ -1160,7 +1191,7 @@ static cn_status header_write(conv *c)
 {
     CN_TRY(out_put(c, (const uint8_t *)IO_ARROW_MAGIC, IO_ARROW_MAGIC_BYTES));
     uint8_t word[4];
-    for (int k = 0; k < 4; k++) word[k] = (uint8_t)(c->n_cols >> (8 * k));
+    base_put_le32(word, c->n_cols);
     CN_TRY(out_put(c, word, 4));
     for (uint32_t col = 0; col < c->n_cols; col++) {
         struct cv_node n;
@@ -1170,7 +1201,7 @@ static cn_status header_write(conv *c)
         if (n.name_len > 0) CN_TRY(fetch(c, &c->meta, 0, n.name, (uint32_t)n.name_len, &name));
         if (n.name_len > 0 && base_utf8_check(name, (size_t)n.name_len) != n.name_len)
             return corrupt(c, n.name, "an Arrow column name that is not UTF-8");
-        for (int k = 0; k < 4; k++) word[k] = (uint8_t)(n.name_len >> (8 * k));
+        base_put_le32(word, (uint32_t)n.name_len);
         CN_TRY(out_put(c, word, 4));
         CN_TRY(out_put(c, name, n.name_len));
         const uint8_t tail[2] = {column_tag(c, 1 + col), n.nullable ? 0 : IO_COL_NOT_NULL};
@@ -1210,11 +1241,8 @@ static cn_status schema_build(conv *c, const struct cv_msg *m)
     return header_write(c);
 }
 
-/* Record batches and dictionaries: their buffers, decompressed into temp per body when compressed. */
-
-struct cv_rb_read {
-    struct cv_rb rb;
-};
+/* Record batches and dictionaries: their buffers, which are decompressed into one temp stream per body when
+ * compressed. */
 
 static cn_status body_new(conv *c, uint32_t *id)
 {
@@ -1270,9 +1298,12 @@ static cn_status rb_read(conv *c, uint64_t table, struct cv_rb *rb)
         CN_TRY(fb_scalar(c, comp, 0, 1, &codec, 0));
         CN_TRY(fb_scalar(c, comp, 1, 1, &method, 0));
         if (method != 0) return unsupported(c, "an Arrow body compression method other than per buffer");
-        if (codec == 0) rb->codec = IO_CODEC_LZ4_FRAME;
-        else if (codec == 1) rb->codec = IO_CODEC_ZSTD;
-        else return unsupported(c, "an Arrow body compression no codec reads");
+        if (codec == 0)
+            rb->codec = IO_CODEC_LZ4_FRAME;
+        else if (codec == 1)
+            rb->codec = IO_CODEC_ZSTD;
+        else
+            return unsupported(c, "an Arrow body compression no codec reads");
         if (!io_codec_available((uint8_t)rb->codec, true))
             return unsupported(c, "an Arrow body compression the codecs lack");
     }
@@ -1280,7 +1311,7 @@ static cn_status rb_read(conv *c, uint64_t table, struct cv_rb *rb)
     return CN_OK;
 }
 
-/* One buffer of a compressed body: its uncompressed bytes appended to body; the length they make. */
+/* Appends the uncompressed bytes of one buffer of a compressed body to body, and gives their length. */
 static cn_status buffer_decode(conv *c, uint64_t abs, uint64_t len, uint32_t body, uint8_t codec, uint64_t *out_len)
 {
     *out_len = 0;
@@ -1288,7 +1319,7 @@ static cn_status buffer_decode(conv *c, uint64_t abs, uint64_t len, uint32_t bod
     if (len < 8) return corrupt(c, abs, "a compressed buffer shorter than its length");
     const uint8_t *p = nullptr;
     CN_TRY(fetch(c, &c->body, 0, abs, 8, &p));
-    const int64_t prefix = sign_extend(rd_le(p, 8), 8);
+    const int64_t prefix = sign_extend(base_le_n(p, 8), 8);
     const uint64_t payload = abs + 8, n = len - 8;
     if (prefix == -1) {
         for (uint64_t done = 0; done < n;) {
@@ -1318,7 +1349,8 @@ static cn_status buffer_decode(conv *c, uint64_t abs, uint64_t len, uint32_t bod
         if (status != CN_OK) break;
         uint32_t used = 0, got = 0;
         bool finished = false;
-        status = io_codec_run(&h, (cn_slice){in, want}, left == want, c->dec_out, CV_PIECE_BYTES, &used, &got, &finished);
+        status =
+            io_codec_run(&h, (cn_slice){in, want}, left == want, c->dec_out, CV_PIECE_BYTES, &used, &got, &finished);
         if (status != CN_OK) break;
         status = body_append(c, body, c->dec_out, got);
         if (status != CN_OK) break;
@@ -1338,15 +1370,17 @@ static cn_status buffer_decode(conv *c, uint64_t abs, uint64_t len, uint32_t bod
     return CN_OK;
 }
 
-/* The batch's buffers into bufs from bbase: positions in the message body, or in a fresh temp body when compressed. */
-static cn_status buffers_prepare(conv *c, const struct cv_msg *m, const struct cv_rb *rb, uint64_t bbase, uint32_t *body)
+/* Reads the batch's buffers into bufs from bbase: positions in the message body, or in a new temp body when it is
+ * compressed. */
+static cn_status buffers_prepare(conv *c, const struct cv_msg *m, const struct cv_rb *rb, uint64_t bbase,
+                                 uint32_t *body)
 {
     *body = 0;
     if (rb->codec >= 0) CN_TRY(body_new(c, body));
     for (uint64_t q = 0; q < rb->n_bufs; q++) {
         const uint8_t *p = nullptr;
         CN_TRY(fb_bytes(c, rb->bufs_at + 16 * q, 16, &p));
-        const int64_t off = sign_extend(rd_le(p, 8), 8), len = sign_extend(rd_le(p + 8, 8), 8);
+        const int64_t off = sign_extend(base_le_n(p, 8), 8), len = sign_extend(base_le_n(p + 8, 8), 8);
         if (off < 0 || len < 0 || (uint64_t)off > m->body_len || (uint64_t)len > m->body_len - (uint64_t)off)
             return corrupt(c, m->body, "a buffer past the end of its message body");
         struct cv_buf b = {.abs = m->body + (uint64_t)off, .len = (uint64_t)len, .body = 0};
@@ -1395,19 +1429,23 @@ static cn_status walk_one(conv *c, struct cv_batch *b, uint32_t idx)
     if (b->next_node >= b->n_nodes) return corrupt(c, c->body_at, "a record batch with fewer nodes than its schema");
     const uint8_t *p = nullptr;
     CN_TRY(fb_bytes(c, b->nodes_at + 16 * b->next_node, 16, &p));
-    struct cv_view v = {.length = sign_extend(rd_le(p, 8), 8), .nulls = sign_extend(rd_le(p + 8, 8), 8)};
+    struct cv_view v = {.length = sign_extend(base_le_n(p, 8), 8), .nulls = sign_extend(base_le_n(p + 8, 8), 8)};
     b->next_node++;
-    if (v.length < 0 || v.nulls < 0 || v.nulls > v.length) return corrupt(c, c->body_at, "a record batch node of a bad length");
+    if (v.length < 0 || v.nulls < 0 || v.nulls > v.length)
+        return corrupt(c, c->body_at, "a record batch node of a bad length");
     uint32_t nb = buffer_count(&n);
     if (n.kind == CV_TEXT_VIEW) {
-        if (b->next_var >= b->n_vars) return corrupt(c, c->body_at, "a record batch with fewer variadic counts than views");
+        if (b->next_var >= b->n_vars)
+            return corrupt(c, c->body_at, "a record batch with fewer variadic counts than views");
         CN_TRY(fb_bytes(c, b->vars_at + 8 * b->next_var, 8, &p));
-        const int64_t count = sign_extend(rd_le(p, 8), 8);
-        if (count < 0 || (uint64_t)count > b->n_bufs) return corrupt(c, c->body_at, "a variadic buffer count past the batch");
+        const int64_t count = sign_extend(base_le_n(p, 8), 8);
+        if (count < 0 || (uint64_t)count > b->n_bufs)
+            return corrupt(c, c->body_at, "a variadic buffer count past the batch");
         nb = 2 + (uint32_t)count;
         b->next_var++;
     }
-    if (b->next_buf + nb > b->n_bufs) return corrupt(c, c->body_at, "a record batch with fewer buffers than its schema");
+    if (b->next_buf + nb > b->n_bufs)
+        return corrupt(c, c->body_at, "a record batch with fewer buffers than its schema");
     v.buf = (uint32_t)(b->bbase + b->next_buf);
     v.n_bufs = nb;
     b->next_buf += nb;
@@ -1416,14 +1454,17 @@ static cn_status walk_one(conv *c, struct cv_batch *b, uint32_t idx)
     return CN_OK;
 }
 
-/* A record batch (or a dictionary's values, one column): its views and buffers, and its length. */
+/* A record batch, or a dictionary's values as one column: its views, its buffers and its length. */
 static cn_status batch_views(conv *c, const struct cv_msg *m, uint64_t table, uint32_t first, uint32_t count,
                              uint64_t *vbase, uint32_t *body, int64_t *length)
 {
     struct cv_rb rb;
     CN_TRY(rb_read(c, table, &rb));
     *length = rb.length;
-    struct cv_batch b = {.n_nodes = rb.n_nodes, .n_bufs = rb.n_bufs, .n_vars = rb.n_vars, .nodes_at = rb.nodes_at,
+    struct cv_batch b = {.n_nodes = rb.n_nodes,
+                         .n_bufs = rb.n_bufs,
+                         .n_vars = rb.n_vars,
+                         .nodes_at = rb.nodes_at,
                          .vars_at = rb.vars_at};
     b.vbase = c->views_end;
     c->views_end += c->n_nodes;
@@ -1439,7 +1480,7 @@ static cn_status batch_views(conv *c, const struct cv_msg *m, uint64_t table, ui
     return CN_OK;
 }
 
-/* A dictionary: its values appended as a segment of its slot, a replacement starting it over. */
+/* A dictionary message: its values are appended as a segment of its slot; a replacement starts the slot over. */
 static cn_status dict_message(conv *c, const struct cv_msg *m)
 {
     int64_t id = 0, delta = 0;
@@ -1457,13 +1498,15 @@ static cn_status dict_message(conv *c, const struct cv_msg *m)
     if (slot_ix == CV_NONE) return CN_OK;
     struct cv_slot sl;
     CN_TRY(pc_array_get(&c->slots, slot_ix, &sl));
-    if (delta == 0) sl = (struct cv_slot){.id = id, .values = sl.values, .first = CV_NONE, .last = CV_NONE, .cur = CV_NONE};
+    if (delta == 0)
+        sl = (struct cv_slot){.id = id, .values = sl.values, .first = CV_NONE, .last = CV_NONE, .cur = CV_NONE};
     uint64_t vbase = 0;
     uint32_t body = 0;
     int64_t length = 0;
     CN_TRY(batch_views(c, m, data, sl.values, 1, &vbase, &body, &length));
     const uint32_t seg_ix = c->n_segs++;
-    struct cv_seg seg = {.start = sl.total, .len = (uint64_t)length, .vbase = vbase, .next = CV_NONE, .slot = slot_ix};
+    struct cv_seg seg = {
+        .start = sl.total, .len = (uint64_t)length, .vbase = vbase, .next = CV_NONE, .values = sl.values};
     CN_TRY(pc_array_set(&c->segs, seg_ix, &seg));
     if (sl.first == CV_NONE) {
         sl.first = seg_ix;
@@ -1478,7 +1521,7 @@ static cn_status dict_message(conv *c, const struct cv_msg *m)
     return pc_array_set(&c->slots, slot_ix, &sl);
 }
 
-/* The value at logical index j of a dictionary slot: its segment, found from the last one used. */
+/* The segment that holds the value at logical index j of a dictionary slot, searched from the last one used. */
 static cn_status seg_for(conv *c, uint32_t slot_ix, uint64_t j, struct cv_seg *seg, uint32_t *ix)
 {
     struct cv_slot sl;
@@ -1534,7 +1577,7 @@ static cn_status is_null(conv *c, const struct cv_view *v, int64_t p, bool *null
     return CN_OK;
 }
 
-/* The value at at, through dictionaries, unions and run ends; *null when it is null. */
+/* Finds the value at at, through dictionaries, unions and run ends; *null is set when it is null. */
 static cn_status resolve(conv *c, struct cv_at *at, bool *null)
 {
     *null = false;
@@ -1563,7 +1606,7 @@ static cn_status resolve(conv *c, struct cv_at *at, bool *null)
                 CN_TRY(buf_of(c, &v, 1, &offs));
                 const uint8_t *o = nullptr;
                 CN_TRY(buf_bytes(c, &offs, (uint64_t)at->i * 4, 4, &o));
-                child_i = sign_extend(rd_le(o, 4), 4);
+                child_i = sign_extend(base_le_n(o, 4), 4);
             }
             at->node = n.first + (uint32_t)k;
             at->i = child_i;
@@ -1604,7 +1647,8 @@ static cn_status resolve(conv *c, struct cv_at *at, bool *null)
         struct cv_seg seg;
         uint32_t seg_ix = 0;
         CN_TRY(seg_for(c, n.slot, (uint64_t)j, &seg, &seg_ix));
-        at->node = n.values;
+        // Not n.values: columns of one dictionary id share the arrays, walked under the first one's node.
+        at->node = seg.values;
         at->vbase = seg.vbase;
         at->i = (int64_t)((uint64_t)j - seg.start);
     }
@@ -1629,7 +1673,7 @@ static cn_status text_of(conv *c, const struct cv_node *n, const struct cv_view 
         CN_TRY(buf_of(c, v, 1, &vb));
         const uint8_t *view = nullptr;
         CN_TRY(buf_bytes(c, &vb, (uint64_t)p * 16, 16, &view));
-        const int64_t size = sign_extend(rd_le(view, 4), 4);
+        const int64_t size = sign_extend(base_le_n(view, 4), 4);
         if (size < 0) return fatal_row(c, "an Arrow string view of a negative length");
         if (size <= 12) {
             t->inl = true;
@@ -1637,7 +1681,7 @@ static cn_status text_of(conv *c, const struct cv_node *n, const struct cv_view 
             memcpy(t->tmp, view + 4, (size_t)size);
             return CN_OK;
         }
-        const int64_t index = sign_extend(rd_le(view + 8, 4), 4), offset = sign_extend(rd_le(view + 12, 4), 4);
+        const int64_t index = sign_extend(base_le_n(view + 8, 4), 4), offset = sign_extend(base_le_n(view + 12, 4), 4);
         if (index < 0 || offset < 0 || v->n_bufs < 2 || (uint64_t)index >= v->n_bufs - 2)
             return fatal_row(c, "an Arrow string view past its data buffers");
         struct cv_buf db;
@@ -1671,18 +1715,6 @@ static cn_status text_piece(conv *c, const struct cv_text *t, uint64_t off, uint
         return CN_OK;
     }
     return fetch(c, &c->body, t->body, t->abs + off, n, p);
-}
-
-/* The bytes of a text before a cut that does not split a UTF-8 sequence. */
-static uint32_t utf8_cut(const uint8_t *p, uint32_t n)
-{
-    for (uint32_t k = 1; k <= 3 && k <= n; k++) {
-        const uint8_t b = p[n - k];
-        if ((b & 0xC0) == 0x80) continue;
-        const uint32_t need = b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1;
-        return need > k && n - k > 0 ? n - k : n;
-    }
-    return n;
 }
 
 static cn_status text_utf8(conv *c, const struct cv_text *t, bool *ok)
@@ -1728,8 +1760,7 @@ static uint32_t text_kind(uint8_t kind)
     return kind == CV_TEXT || kind == CV_TEXT_VIEW || kind == CV_FIXED_BYTES;
 }
 
-
-/* An integer or text field of a struct at at: zero or empty when it is null. */
+/* An integer or text field of the struct at at: zero or empty when it is null. */
 static cn_status field_int(conv *c, const struct cv_node *n, const struct cv_at *at, uint32_t k, uint32_t width,
                            int64_t *out)
 {
@@ -1763,7 +1794,7 @@ static cn_status field_text(conv *c, const struct cv_node *n, const struct cv_at
     return text_of(c, &kn, &v, at->i, t);
 }
 
-/* The text of a value at at: an RDF term's lexical form when it is an IRI. */
+/* The text of the value at at; for an RDF term that is an IRI, its lexical form. */
 static cn_status text_value(conv *c, const struct cv_node *n, const struct cv_at *at, const struct cv_view *v,
                             struct cv_text *t)
 {
@@ -1778,7 +1809,7 @@ static cn_status text_value(conv *c, const struct cv_node *n, const struct cv_at
     return CN_OK;
 }
 
-/* Map items: entry k of a map's items, its key and its value. */
+/* Map items: entry k of a map's items, with its key and its value. */
 static cn_status items_of(conv *c, const struct cv_node *n, const struct cv_view *v, uint64_t vbase, int64_t p,
                           struct cv_items *out)
 {
@@ -1883,7 +1914,7 @@ static cn_status sift(conv *c, const struct cv_items *items, uint64_t base, uint
     }
 }
 
-/* A map's entries in key order into ord from base: a heapsort; keys are UTF-8 and distinct. */
+/* Puts a map's entries into ord from base, in key order, with a heapsort; keys are UTF-8 and distinct. */
 static cn_status keys_sort(conv *c, const struct cv_items *items, uint64_t base)
 {
     const uint64_t n = (uint64_t)items->count;
@@ -1912,16 +1943,13 @@ static cn_status keys_sort(conv *c, const struct cv_items *items, uint64_t base)
         int order = 0;
         CN_TRY(key_cmp(c, items, prev, cur, &order));
         if (order == 0) {
-            struct cv_text t;
-            CN_TRY(key_text(c, items, cur, &t));
-            (void)t;
             return reject(c, CN_ERR_IMPORT_CORRUPT, "a map with a key twice");
         }
     }
     return CN_OK;
 }
 
-/* Leaves the items' key order from ord_top: the caller restores ord_top. */
+/* Leaves the key order of the items in ord from ord_top; the caller restores ord_top. */
 static cn_status map_order(conv *c, const struct cv_items *items, uint64_t *base)
 {
     *base = c->ord_top;
@@ -1931,15 +1959,11 @@ static cn_status map_order(conv *c, const struct cv_items *items, uint64_t *base
 
 /* Scalars and their decimal text. */
 
-static int64_t floor_div(int64_t a, int64_t b)
+void io_arrow_duration(uint8_t *dst, uint32_t *len, int64_t months, int64_t days, int64_t seconds, int64_t nanos)
 {
-    return a / b - (a % b != 0 && (a < 0) != (b < 0));
-}
-
-static void duration_put(uint8_t *dst, uint32_t *len, int64_t months, int64_t days, int64_t seconds, int64_t nanos)
-{
-    seconds += floor_div(nanos, 1000000000);
-    const int32_t rest = (int32_t)(nanos - floor_div(nanos, 1000000000) * 1000000000);
+    int32_t rest = (int32_t)base_floor_mod(nanos, 1000000000);
+    // Nanoseconds no duration has: the value is refused where it is decoded.
+    if (ckd_add(&seconds, seconds, base_floor_div(nanos, 1000000000))) rest = -1;
     dst[0] = FMT_TAG_DURATION;
     memcpy(dst + 1, &months, 8);
     memcpy(dst + 9, &days, 8);
@@ -1948,7 +1972,7 @@ static void duration_put(uint8_t *dst, uint32_t *len, int64_t months, int64_t da
     *len = 29;
 }
 
-static double half_value(uint16_t h)
+double io_arrow_half(uint16_t h)
 {
     const int sign = h >> 15, exp = (h >> 10) & 31, frac = h & 1023;
     const double v = exp == 0    ? frac / 1024.0 / 16384.0
@@ -1957,8 +1981,7 @@ static double half_value(uint16_t h)
     return sign ? -v : v;
 }
 
-/* A 32- to 256-bit two's complement integer as decimal digits. */
-static uint32_t dec_digits(const uint8_t *bytes, uint32_t width, char *out, bool *negative)
+uint32_t io_arrow_digits(const uint8_t *bytes, uint32_t width, char *out, bool *negative)
 {
     uint32_t limbs[8] = {0};
     const uint32_t n = width / 4;
@@ -1990,12 +2013,12 @@ static uint32_t dec_digits(const uint8_t *bytes, uint32_t width, char *out, bool
     return len;
 }
 
-/* The decimal text of a stored decimal: [-]digits E -scale, as val_dec_parse reads it. */
+/* The decimal text of a stored decimal, [-]digits E -scale, as val_dec_parse reads it. */
 static uint32_t dec_text(const uint8_t *raw, uint32_t width, int64_t scale, char *text)
 {
     char digits[96];
     bool negative = false;
-    const uint32_t dl = dec_digits(raw, width, digits, &negative);
+    const uint32_t dl = io_arrow_digits(raw, width, digits, &negative);
     uint32_t n = 0;
     if (negative) text[n++] = '-';
     memcpy(text + n, digits, dl);
@@ -2034,14 +2057,15 @@ static cn_status text_read_at(const struct base_src *src, uint64_t off, uint8_t 
     return CN_OK;
 }
 
-/* The value encoding of a decimal text: its size, and its bytes into dst when given. */
+/* The value encoding of a decimal text: its size, and its bytes into dst when dst is given. */
 static cn_status decimal_stream(conv *c, const struct cv_text *t, struct cv_src *src, struct base_src *bs,
                                 struct val_dec_stream *dec, uint64_t *size)
 {
     src->c = c;
     src->t = *t;
     *bs = (struct base_src){.len = t->len, .read_at = text_read_at, .ctx = src};
-    if (val_dec_stream_open(dec, bs, size) != CN_OK) return reject(c, CN_ERR_IMPORT_CORRUPT, "a decimal column that is not a decimal");
+    if (val_dec_stream_open(dec, bs, size) != CN_OK)
+        return reject(c, CN_ERR_IMPORT_CORRUPT, "a decimal column that is not a decimal");
     return CN_OK;
 }
 
@@ -2063,7 +2087,7 @@ static cn_status zoned_put(conv *c, uint16_t zone, int32_t offset, int64_t secon
     return CN_OK;
 }
 
-/* The data bytes of a fixed-width buffer 1 at element p. */
+/* The data bytes of element p in a fixed-width buffer 1. */
 static cn_status data_at(conv *c, const struct cv_view *v, int64_t p, uint32_t width, const uint8_t **q)
 {
     struct cv_buf b;
@@ -2071,7 +2095,7 @@ static cn_status data_at(conv *c, const struct cv_view *v, int64_t p, uint32_t w
     return buf_bytes(c, &b, (uint64_t)p * width, width, q);
 }
 
-/* A struct's zone field text, for the names of zones; longer names are not zones. */
+/* The text of a struct's zone field, looked up in the zone names; a longer name is not a zone. */
 static cn_status zone_id(conv *c, const struct cv_node *n, const struct cv_at *at, uint16_t *id)
 {
     *id = 0;
@@ -2089,7 +2113,7 @@ static cn_status zone_id(conv *c, const struct cv_node *n, const struct cv_at *a
     return CN_OK;
 }
 
-/* A scalar's whole encoding into dst (CV_SMALL_BYTES); a reject when the engine cannot hold it. */
+/* Writes a scalar's whole encoding into dst (CV_SMALL_BYTES), or a reject when the engine cannot hold it. */
 static cn_status small(conv *c, const struct cv_node *n, const struct cv_at *at, const struct cv_view *v, uint8_t *dst,
                        uint32_t *len)
 {
@@ -2116,7 +2140,7 @@ static cn_status small(conv *c, const struct cv_node *n, const struct cv_at *at,
     }
     case CV_HALF: {
         CN_TRY(data_at(c, v, p, 2, &q));
-        const double f = half_value((uint16_t)rd_le(q, 2));
+        const double f = io_arrow_half((uint16_t)base_le_n(q, 2));
         dst[0] = FMT_TAG_FLOAT;
         memcpy(dst + 1, &f, 8);
         *len = 9;
@@ -2164,7 +2188,7 @@ static cn_status small(conv *c, const struct cv_node *n, const struct cv_at *at,
         const uint32_t width = n->kind == CV_DATE32 ? 4 : 8;
         CN_TRY(data_at(c, v, p, width, &q));
         const int64_t raw = int_of(q, width, true);
-        const int64_t days = n->kind == CV_DATE64 ? floor_div(raw, 86400000) : raw;
+        const int64_t days = n->kind == CV_DATE64 ? base_floor_div(raw, 86400000) : raw;
         dst[0] = FMT_TAG_DATE;
         memcpy(dst + 1, &days, 8);
         *len = 9;
@@ -2182,8 +2206,8 @@ static cn_status small(conv *c, const struct cv_node *n, const struct cv_at *at,
     case CV_TIMESTAMP: {
         CN_TRY(data_at(c, v, p, 8, &q));
         const int64_t raw = int_of(q, 8, true);
-        const int64_t seconds = floor_div(raw, n->per_second);
-        const uint32_t nanos = (uint32_t)((raw - seconds * n->per_second) * (1000000000 / n->per_second));
+        const int64_t seconds = base_floor_div(raw, n->per_second);
+        const uint32_t nanos = (uint32_t)(base_floor_mod(raw, n->per_second) * (1000000000 / n->per_second));
         if (n->zoned) return zoned_put(c, n->zone, n->offset, seconds, nanos, dst, len);
         dst[0] = FMT_TAG_LOCAL_DATETIME;
         memcpy(dst + 1, &seconds, 8);
@@ -2194,23 +2218,23 @@ static cn_status small(conv *c, const struct cv_node *n, const struct cv_at *at,
     case CV_DURATION: {
         CN_TRY(data_at(c, v, p, 8, &q));
         const int64_t raw = int_of(q, 8, true);
-        const int64_t seconds = floor_div(raw, n->per_second);
-        duration_put(dst, len, 0, 0, seconds, (raw - seconds * n->per_second) * (1000000000 / n->per_second));
+        io_arrow_duration(dst, len, 0, 0, base_floor_div(raw, n->per_second),
+                          base_floor_mod(raw, n->per_second) * (1000000000 / n->per_second));
         return CN_OK;
     }
     case CV_MONTHS:
         CN_TRY(data_at(c, v, p, 4, &q));
-        duration_put(dst, len, int_of(q, 4, true), 0, 0, 0);
+        io_arrow_duration(dst, len, int_of(q, 4, true), 0, 0, 0);
         return CN_OK;
     case CV_DAY_TIME: {
         CN_TRY(data_at(c, v, p, 8, &q));
         const int64_t days = int_of(q, 4, true), ms = int_of(q + 4, 4, true);
-        duration_put(dst, len, 0, days, floor_div(ms, 1000), (ms - floor_div(ms, 1000) * 1000) * 1000000);
+        io_arrow_duration(dst, len, 0, days, base_floor_div(ms, 1000), base_floor_mod(ms, 1000) * 1000000);
         return CN_OK;
     }
     case CV_MONTH_DAY_NANO: {
         CN_TRY(data_at(c, v, p, 16, &q));
-        duration_put(dst, len, int_of(q, 4, true), int_of(q + 4, 4, true), 0, int_of(q + 8, 8, true));
+        io_arrow_duration(dst, len, int_of(q, 4, true), int_of(q + 4, 4, true), 0, int_of(q + 8, 8, true));
         return CN_OK;
     }
     case CV_S_TIME: {
@@ -2244,7 +2268,9 @@ static cn_status small(conv *c, const struct cv_node *n, const struct cv_at *at,
         CN_TRY(zone_id(c, n, at, &id));
         const uint32_t ns = (uint32_t)nanos;
         const int32_t o = (int32_t)offset;
-        return zoned_put(c, id, o, local - o, ns, dst, len);
+        int64_t seconds = 0;
+        if (ckd_sub(&seconds, local, offset)) seconds = INT64_MAX; // refused as any instant out of range
+        return zoned_put(c, id, o, seconds, ns, dst, len);
     }
     case CV_S_DURATION: {
         int64_t months = 0, days = 0, seconds = 0, nanos = 0;
@@ -2252,14 +2278,14 @@ static cn_status small(conv *c, const struct cv_node *n, const struct cv_at *at,
         CN_TRY(field_int(c, n, at, 1, 8, &days));
         CN_TRY(field_int(c, n, at, 2, 8, &seconds));
         CN_TRY(field_int(c, n, at, 3, 4, &nanos));
-        duration_put(dst, len, months, days, seconds, nanos);
+        io_arrow_duration(dst, len, months, days, seconds, nanos);
         return CN_OK;
     }
     default: return fatal_row(c, "an Arrow array breaks its layout");
     }
 }
 
-/* Measuring and encoding: a value's size is known before its first byte goes out. */
+/* Measuring and encoding: a value's size is known before its first byte is written. */
 
 enum { SHAPE_SMALL, SHAPE_TEXT, SHAPE_VECTOR, SHAPE_DECIMAL, SHAPE_CONTAINER };
 
@@ -2300,7 +2326,7 @@ struct cv_frame {
 
 enum { VE_NULL, VE_LEAF, VE_CONTAINER };
 
-/* A container's header is a tag, a count and the byte length of its children, then the children. */
+/* A container's encoding: a tag, a count and the byte length of its children, then the children. */
 static uint64_t box_len(int64_t count, uint64_t sum)
 {
     return 1 + base_leb128_size((uint64_t)count) + base_leb128_size(sum) + sum;
@@ -2370,7 +2396,7 @@ static cn_status frame_open(conv *c, struct cv_at at, struct cv_node *n, struct 
     return CN_OK;
 }
 
-/* Child k of a container is a field (a struct: its index in c->orders), a map entry (its index in c->ord), or a list
+/* Child k of a container is a field of a struct (its index in c->orders), a map entry (its index in c->ord) or a list
  * element. The index names the child for child_place, key_size and key_out. */
 static cn_status child_index(conv *c, struct cv_frame *f, uint64_t k, uint64_t *idx)
 {
@@ -2416,7 +2442,7 @@ static cn_status key_size(conv *c, struct cv_frame *f, uint64_t idx, uint64_t *s
     return CN_OK;
 }
 
-/* The child's size, and the frame of a container child (VE_CONTAINER) that the caller walks. */
+/* The child's size or, for a child that is a container (VE_CONTAINER), the frame that the caller walks. */
 static cn_status value_enter(conv *c, struct cv_at *at, uint8_t *kind, uint64_t *size, struct cv_frame *f)
 {
     bool null = false;
@@ -2438,13 +2464,15 @@ static cn_status value_enter(conv *c, struct cv_at *at, uint8_t *kind, uint64_t 
     return frame_open(c, *at, &n, &v, f);
 }
 
-/* The children's bytes of root, each container below it entered and left on the frame stack. */
+/* The total bytes of root's children; each container below it is entered and left on the frame stack. */
 static cn_status frame_sum(conv *c, struct cv_frame *root, uint64_t *sum)
 {
     const uint64_t floor = c->n_frames;
     CN_TRY(pc_array_set(&c->frames, floor, root));
     c->n_frames = floor + 1;
     while (c->n_frames > floor) {
+        // A list of nulls has a count and no bytes, so one row can be any number of steps.
+        CN_TRY(io_cancelled(c->ctx));
         const uint64_t top = c->n_frames - 1;
         struct cv_frame cur;
         CN_TRY(pc_array_get(&c->frames, top, &cur));
@@ -2484,7 +2512,7 @@ static cn_status frame_sum(conv *c, struct cv_frame *root, uint64_t *sum)
     return CN_OK;
 }
 
-/* A value's encoded size. Map keys are ordered in c->ord from c->ord_top, which only grows within a cell. */
+/* The encoded size of a value. Map keys are ordered in c->ord from c->ord_top, which only grows within a cell. */
 static cn_status measure(conv *c, struct cv_at at, uint64_t *size)
 {
     uint8_t kind = VE_NULL;
@@ -2497,7 +2525,7 @@ static cn_status measure(conv *c, struct cv_at at, uint64_t *size)
     return CN_OK;
 }
 
-/* Writes: the value's bytes go out as they are encoded; a large one is a LONG cell, its tag first. */
+/* Writes: a value's bytes go out as they are encoded; a large value is a LONG cell, with its tag first. */
 
 static cn_status enc_put(conv *c, struct cv_emit_state *e, const uint8_t *p, uint64_t n)
 {
@@ -2507,7 +2535,7 @@ static cn_status enc_put(conv *c, struct cv_emit_state *e, const uint8_t *p, uin
         uint8_t head[10];
         head[0] = IO_ARROW_LONG;
         head[1] = p[0];
-        for (uint32_t i = 0; i < 8; i++) head[2 + i] = (uint8_t)((e->size - 1) >> (8 * i));
+        base_put_le64(head + 2, e->size - 1);
         CN_TRY(out_put(c, head, 10));
         e->first = false;
         p++;
@@ -2565,7 +2593,7 @@ static cn_status vector_out(conv *c, const struct cv_node *n, const struct cv_at
     CN_TRY(buf_of(c, &child, 1, &b));
     const uint32_t w = elem_width(n->elem);
     const uint32_t dim = (uint32_t)items.count;
-    const uint8_t head[6] = {FMT_TAG_VECTOR, n->elem, (uint8_t)dim, (uint8_t)(dim >> 8), (uint8_t)(dim >> 16),
+    const uint8_t head[6] = {FMT_TAG_VECTOR,      n->elem, (uint8_t)dim, (uint8_t)(dim >> 8), (uint8_t)(dim >> 16),
                              (uint8_t)(dim >> 24)};
     CN_TRY(enc_put(c, e, head, 6));
     const uint64_t total = (uint64_t)dim * w;
@@ -2582,7 +2610,6 @@ static cn_status vector_out(conv *c, const struct cv_node *n, const struct cv_at
 static cn_status decimal_out(conv *c, const struct cv_node *n, const struct cv_at *at, const struct cv_view *v,
                              struct cv_emit_state *e)
 {
-    (void)n;
     struct cv_text t;
     CN_TRY(text_of(c, n, v, at->i, &t));
     struct cv_src src;
@@ -2644,7 +2671,7 @@ static cn_status key_out(conv *c, struct cv_emit_state *e, struct cv_frame *f, u
     return CN_OK;
 }
 
-/* A container's header, then its children in order. */
+/* A container's header, which its children follow in order. */
 static cn_status header_put(conv *c, struct cv_node *n, int64_t count, uint64_t sum, struct cv_emit_state *e)
 {
     const uint8_t tag = (n->kind == CV_MAP || n->kind == CV_STRUCT) ? FMT_TAG_MAP : n->tag;
@@ -2653,8 +2680,8 @@ static cn_status header_put(conv *c, struct cv_node *n, int64_t count, uint64_t 
     return enc_leb(c, e, sum);
 }
 
-/* A value's whole encoding. A container's children are walked on the frame stack, each container's size taken before
- * its header goes out. */
+/* Writes a value's whole encoding. A container's children are walked on the frame stack, and each container's size is
+ * taken before its header is written. */
 static cn_status encode(conv *c, struct cv_at at, struct cv_emit_state *e)
 {
     uint8_t kind = VE_NULL;
@@ -2707,7 +2734,7 @@ static cn_status encode(conv *c, struct cv_at at, struct cv_emit_state *e)
     return CN_OK;
 }
 
-/* The rows: each row's cells measured, then the row written, or a reject record in its place. */
+/* The rows: the cells of each row are measured, then the row is written, or a reject record in its place. */
 
 static cn_status cell_write(conv *c, struct cv_at at, uint64_t size)
 {
@@ -2735,13 +2762,14 @@ static cn_status row_emit(conv *c, uint64_t vbase, int64_t row)
             return corrupt(c, c->body_at, c->bad_static);
         }
         c->bad = false;
-        const uint32_t reason_len = (uint32_t)strlen(c->reason) < IO_ARROW_REASON_MAX ? (uint32_t)strlen(c->reason)
-                                                                                        : IO_ARROW_REASON_MAX;
+        const size_t text_len = strlen(c->reason);
+        const uint32_t reason_len =
+            (uint32_t)base_utf8_keep(c->reason, text_len < IO_ARROW_REASON_MAX ? text_len : IO_ARROW_REASON_MAX);
         const uint32_t code = (uint32_t)status, column = col + 1;
-        const uint8_t head[11] = {IO_ARROW_REJECT, (uint8_t)code, (uint8_t)(code >> 8), (uint8_t)(code >> 16),
-                                  (uint8_t)(code >> 24), (uint8_t)column, (uint8_t)(column >> 8),
-                                  (uint8_t)(column >> 16), (uint8_t)(column >> 24), (uint8_t)reason_len,
-                                  (uint8_t)(reason_len >> 8)};
+        const uint8_t head[11] = {
+            IO_ARROW_REJECT,         (uint8_t)code,       (uint8_t)(code >> 8),      (uint8_t)(code >> 16),
+            (uint8_t)(code >> 24),   (uint8_t)column,     (uint8_t)(column >> 8),    (uint8_t)(column >> 16),
+            (uint8_t)(column >> 24), (uint8_t)reason_len, (uint8_t)(reason_len >> 8)};
         CN_TRY(out_put(c, head, 11));
         return out_put(c, (const uint8_t *)c->reason, reason_len);
     }
@@ -2761,6 +2789,8 @@ static cn_status batch_message(conv *c, const struct cv_msg *m)
     if (!c->has_schema) return corrupt(c, m->body, "a record batch before the schema");
     body_drop(c, c->top_body);
     c->top_body = 0;
+    // Only a dictionary's views and buffers are read after its message.
+    const uint64_t views = c->views_end, bufs = c->bufs_end;
     uint64_t vbase = 0;
     uint32_t body = 0;
     int64_t length = 0;
@@ -2771,7 +2801,12 @@ static cn_status batch_message(conv *c, const struct cv_msg *m)
         CN_TRY(view_at(c, vbase, 1 + col, &v));
         if (v.length != length) return corrupt(c, m->body, "a record batch whose columns differ in length");
     }
-    for (int64_t r = 0; r < length; r++) CN_TRY(row_emit(c, vbase, r));
+    for (int64_t r = 0; r < length; r++) {
+        CN_TRY(io_cancelled(c->ctx));
+        CN_TRY(row_emit(c, vbase, r));
+    }
+    c->views_end = views;
+    c->bufs_end = bufs;
     return CN_OK;
 }
 
@@ -2825,7 +2860,7 @@ static cn_status convert(conv *c, bool file)
         CN_TRY(fetch(c, &c->meta, 0, 0, 6, &t));
         if (memcmp(t, "ARROW1", 6) != 0) return corrupt(c, 0, "an Arrow file without its opening magic");
         CN_TRY(fetch(c, &c->meta, 0, c->size - CV_FILE_TAIL, CV_FILE_TAIL, &t));
-        const int64_t footer_len = sign_extend(rd_le(t, 4), 4);
+        const int64_t footer_len = sign_extend(base_le_n(t, 4), 4);
         if (memcmp(t + 4, "ARROW1", 6) != 0) return corrupt(c, c->size - 6, "an Arrow file without its trailing magic");
         if (footer_len < 0 || (uint64_t)footer_len > c->size - CV_FILE_HEAD - CV_FILE_TAIL)
             return corrupt(c, c->size - CV_FILE_TAIL, "an Arrow file footer past its start");
@@ -2839,8 +2874,7 @@ static cn_status convert(conv *c, bool file)
         if (schema == 0) return corrupt(c, footer, "an Arrow footer without a schema");
         CN_TRY(schema_endian(c, schema));
         CN_TRY(fb_vector(c, schema, 1, 4, &columns, &fields));
-        for (uint32_t i = 0; i < 2; i++)
-            CN_TRY(fb_vector(c, footer + root, 2 + i, 24, &blocks[i], &left[i]));
+        for (uint32_t i = 0; i < 2; i++) CN_TRY(fb_vector(c, footer + root, 2 + i, 24, &blocks[i], &left[i]));
         pos = CV_FILE_HEAD;
     }
     for (;;) {
@@ -2855,13 +2889,14 @@ static cn_status convert(conv *c, bool file)
             break;
         }
         if (m.next > footer) return corrupt(c, pos, "an Arrow message past the footer");
-        // The footer stores dictionary and record blocks in two separate vectors.
+        // The footer stores the dictionary blocks and the record blocks in two separate vectors.
         if (file && (m.type == 2 || m.type == 3)) {
             const uint32_t i = m.type - 2;
             if (left[i] == 0) return corrupt(c, pos, "an Arrow batch missing from the footer");
             const uint8_t *block;
             CN_TRY(fetch(c, &c->meta, 0, blocks[i], 24, &block));
-            if (rd_le(block, 8) != pos || rd_le(block + 8, 4) != m.body - pos || rd_le(block + 16, 8) != m.body_len)
+            if (base_le_n(block, 8) != pos || base_le_n(block + 8, 4) != m.body - pos ||
+                base_le_n(block + 16, 8) != m.body_len)
                 return corrupt(c, blocks[i], "an Arrow footer block differs from its batch");
             blocks[i] += 24;
             left[i]--;
@@ -2910,4 +2945,3 @@ cn_status io_conv_arrow_ipc(struct run_ctx *ctx, struct io_source *src, bool fil
     mem_slab_put(ctx->runtime, ctx->account, slab);
     return status;
 }
-

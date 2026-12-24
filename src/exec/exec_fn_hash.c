@@ -17,21 +17,6 @@ static uint64_t ror64(uint64_t word, uint32_t bits)
     return word >> bits | word << (64 - bits);
 }
 
-static uint32_t be32(const uint8_t *src)
-{
-    return (uint32_t)src[0] << 24 | (uint32_t)src[1] << 16 | (uint32_t)src[2] << 8 | src[3];
-}
-
-static uint64_t be64(const uint8_t *src)
-{
-    return (uint64_t)be32(src) << 32 | be32(src + 4);
-}
-
-static uint32_t le32(const uint8_t *src)
-{
-    return (uint32_t)src[3] << 24 | (uint32_t)src[2] << 16 | (uint32_t)src[1] << 8 | src[0];
-}
-
 static const uint32_t md5_k[64] = {
     0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
     0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
@@ -43,11 +28,11 @@ static const uint32_t md5_k[64] = {
     0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391};
 static const uint8_t md5_r[16] = {7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21};
 
-/* The registers are a, b, c, d (and e for SHA-1) in the specifications' order. */
+/* The registers are a, b, c, d (and e for SHA-1), in the order of the specifications. */
 static void md5_block(uint32_t *state, const uint8_t *block)
 {
     uint32_t msg[16], reg[4];
-    for (size_t i = 0; i < 16; i++) msg[i] = le32(block + 4 * i);
+    for (size_t i = 0; i < 16; i++) msg[i] = base_le32(block + 4 * i);
     memcpy(reg, state, sizeof reg);
     for (uint32_t i = 0; i < 64; i++) {
         uint32_t mix = 0, idx = 0;
@@ -76,7 +61,7 @@ static void md5_block(uint32_t *state, const uint8_t *block)
 static void sha1_block(uint32_t *state, const uint8_t *block)
 {
     uint32_t sched[80], reg[5];
-    for (size_t i = 0; i < 16; i++) sched[i] = be32(block + 4 * i);
+    for (size_t i = 0; i < 16; i++) sched[i] = base_be32(block + 4 * i);
     for (uint32_t i = 16; i < 80; i++) sched[i] = rol32(sched[i - 3] ^ sched[i - 8] ^ sched[i - 14] ^ sched[i - 16], 1);
     memcpy(reg, state, sizeof reg);
     for (uint32_t i = 0; i < 80; i++) {
@@ -105,7 +90,7 @@ static const uint32_t sha256_k[64] = {
 static void sha256_block(uint32_t *state, const uint8_t *block)
 {
     uint32_t sched[64], reg[8];
-    for (size_t i = 0; i < 16; i++) sched[i] = be32(block + 4 * i);
+    for (size_t i = 0; i < 16; i++) sched[i] = base_be32(block + 4 * i);
     for (uint32_t i = 16; i < 64; i++) {
         uint32_t sig0 = ror32(sched[i - 15], 7) ^ ror32(sched[i - 15], 18) ^ sched[i - 15] >> 3;
         uint32_t sig1 = ror32(sched[i - 2], 17) ^ ror32(sched[i - 2], 19) ^ sched[i - 2] >> 10;
@@ -145,7 +130,7 @@ static const uint64_t sha512_k[80] = {
 static void sha512_block(uint64_t *state, const uint8_t *block)
 {
     uint64_t sched[80], reg[8];
-    for (size_t i = 0; i < 16; i++) sched[i] = be64(block + 8 * i);
+    for (size_t i = 0; i < 16; i++) sched[i] = base_be64(block + 8 * i);
     for (uint32_t i = 16; i < 80; i++) {
         uint64_t sig0 = ror64(sched[i - 15], 1) ^ ror64(sched[i - 15], 8) ^ sched[i - 15] >> 7;
         uint64_t sig1 = ror64(sched[i - 2], 19) ^ ror64(sched[i - 2], 61) ^ sched[i - 2] >> 6;

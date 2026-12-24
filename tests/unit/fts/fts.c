@@ -1,5 +1,5 @@
-/* Full-text pieces against their references: tokenizers against SQLite FTS5 in any split of the text, BM25 against
- * Python's steps, the catalog codec, and the query parser's events and refusals. */
+/* Full-text pieces against their references: the tokenizers against SQLite FTS5 for any split of the text, BM25 against
+ * Python's steps, the catalog codec, and the events and refusals of the query parser. */
 #include <string.h>
 
 #include "cn_test.h"
@@ -102,7 +102,7 @@ CN_TEST(u_fts_tokenizer_oracle)
         struct fts_tok_spec spec = spec_of(&configs[text->config]);
         struct fts_tok tok;
         CN_CHECK(fts_tok_open(&tok, &spec, &run.ctx) == CN_OK);
-        // Whole, then in pieces of 1 to 7 bytes that cut UTF-8 sequences.
+        // The whole text, then pieces of 1 to 7 bytes that cut UTF-8 sequences.
         for (uint32_t piece = 0; piece < 8; piece++) {
             struct token_check check = {.text = text};
             uint32_t offset = 0;
@@ -134,7 +134,7 @@ static cn_status count_token(void *ctx, const val_ref *, uint64_t)
 
 CN_TEST(u_fts_tokenizer_refuse)
 {
-    // Ill-formed UTF-8, whole or cut at the end, is refused; the tokenizer then takes the next text.
+    // Ill-formed UTF-8, whole or cut at the end, is refused, and the tokenizer then takes the next text.
     static struct tok_runtime run;
     CN_CHECK(tok_runtime_open(&run));
     struct fts_tok_spec spec = {.kind = FTS_TOK_UNICODE61};
@@ -158,7 +158,7 @@ CN_TEST(u_fts_score_formula)
 {
     for (uint32_t i = 0; i < sizeof scores / sizeof scores[0]; i++) {
         const struct fts_score *one = &scores[i];
-        double got = fts_bm25(one->n, one->total, one->df, one->tf, one->dl);
+        double got = fts_bm25(one->n, one->total, fts_bm25_idf(one->n, one->df), one->tf, one->dl);
         uint64_t bits;
         memcpy(&bits, &got, sizeof bits);
         CN_CHECK(bits == one->want);
@@ -186,8 +186,8 @@ CN_TEST(u_fts_spec_codec)
     }
     static const uint8_t ok[] = {FTS_TOKENIZER_VERSION, FTS_FORMAT_VERSION, FTS_TOK_PORTER, 2, 0, 1, '-', 1, '.'};
     CN_CHECK(fts_spec_decode((cn_slice){ok, sizeof ok}, &back) == CN_OK && back.tokenchars.ptr[0] == '-');
-    // Unknown kinds and options, diacritics or characters on a trigram, case sensitivity on words, a character in
-    // both lists, ill-formed UTF-8 and a zero character.
+    // Unknown kinds and options, diacritics or characters on a trigram, case sensitivity on words, a character in both
+    // lists, ill-formed UTF-8 and a zero character.
     static const struct fts_tok_spec bad[] = {
         {.kind = 0},
         {.kind = 4},
@@ -206,8 +206,8 @@ CN_TEST(u_fts_spec_codec)
     for (uint32_t i = 0; i < 3; i++) CN_CHECK(fts_spec_decode((cn_slice){corrupt[i], 6}, &back) == CN_ERR_CORRUPT_PAGE);
 }
 
-/* Options of another tokenizer or index format version are refused by the search, the build and the decoder alike,
- * before anything is allocated. */
+/* Options of another tokenizer version or index format version are refused by the search, the build and the decoder
+ * alike, before anything is allocated. */
 CN_TEST(u_fts_version_refuse)
 {
     static uint8_t bytes[FTS_SPEC_MAX];
@@ -225,18 +225,18 @@ CN_TEST(u_fts_version_refuse)
         struct fts_tok_spec back;
         struct base_error err = {0};
         CN_CHECK(fts_spec_decode(index.spec, &back) == CN_ERR_INDEX_VERSION);
-        CN_CHECK(fts_query_open(&query, &none, &index, &text, true, &err) == CN_ERR_INDEX_VERSION);
-        CN_CHECK(fts_query_open(&query, &none, &index, &text, false, &err) == CN_ERR_INDEX_VERSION);
+        CN_CHECK(fts_query_open(&query, &none, &index, &text, true, false, 0, &err) == CN_ERR_INDEX_VERSION);
+        CN_CHECK(fts_query_open(&query, &none, &index, &text, false, false, 0, &err) == CN_ERR_INDEX_VERSION);
         CN_CHECK(fts_build_open(&build, &none, &index) == CN_ERR_INDEX_VERSION);
         fts_build_close(&build);
-        // A version cut short is damage, not another version.
+        // A version that is cut short is damage, not another version.
         CN_CHECK(fts_spec_decode((cn_slice){bytes, 1}, &back) == CN_ERR_CORRUPT_PAGE);
         bytes[at]--;
     }
 }
 
-/* The events of a parse as text: T[bytes] with Q for quoted and * for a prefix, N( and N)distance/phrases, ALL, AND,
- * OR, NOT, separated by spaces. */
+/* The events of a parse as text, separated by spaces: T[bytes] with Q for quoted and * for a prefix, N( and
+ * N)distance/phrases, ALL, AND, OR, NOT. */
 struct parse_out {
     char text[512];
     uint32_t len;
@@ -293,7 +293,7 @@ static cn_status pop_word(void *ctx, uint64_t *word)
     return CN_OK;
 }
 
-/* Parses text in pieces of piece bytes (0: whole). */
+/* Parses text in pieces of piece bytes (0 for the whole text at once). */
 static cn_status parse(const char *text, uint32_t piece, struct parse_out *out, struct base_error *err)
 {
     *out = (struct parse_out){0};
@@ -381,7 +381,7 @@ CN_TEST(u_fts_query_parse)
                 printf("  %s -> %s at %llu\n", refusals[i].text, err.message, (unsigned long long)err.position);
             CN_CHECK(strcmp(err.message, refusals[i].message) == 0 && err.position == refusals[i].position);
         }
-    // 21 groups fit the parser's word; deeper ones spill to the stack, which can refuse.
+    // 21 groups fit in the parser's word. Deeper ones spill to the stack, which can refuse.
     char deep[2 * 200 + 2];
     for (uint32_t depth = 20; depth <= 200; depth += 30) {
         memset(deep, '(', depth);

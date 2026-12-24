@@ -239,7 +239,7 @@ static void hashes_body(void *, uint32_t, int *failed)
                  "'ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd4"
                  "54d4423643ce80e2a9ac94fa54ca49f'"));
     CN_CHECK(sp_gives("MD5", &tagged, 1, "error"));
-    /* a million 'a': the FIPS 180 long message, read from a temp large value */
+    /* a million 'a': the long message of FIPS 180, read from a temp large value */
     CN_CHECK(fn_long_string("a", 1000000, &big) == CN_OK);
     CN_CHECK(sp_gives("SHA256", &big, 1, "'cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0'"));
     CN_CHECK(sp_gives("SHA1", &big, 1, "'34aa973cd4c4daa4f61eeb2bdbad27316534016f'"));
@@ -351,7 +351,7 @@ static void typed_aggregates_body(void *, uint32_t, int *failed)
     CN_CHECK(sp_agg("MIN", 1, order, 0, "error") && sp_agg("MAX", 1, lone, 1, "error"));
     val_ref across[] = {fn_s("b"), fn_i(1)};
     CN_CHECK(sp_agg("MIN", 1, across, 2, "1") && sp_agg("MAX", 1, across, 2, "'b'"));
-    /* the minimum is a 3,000-byte string: the state keeps it as a temp large value */
+    /* the minimum is a 3,000-byte string, which the state keeps as a temp large value */
     val_ref big, letters[2];
     CN_CHECK(fn_long_string("a", 3000, &big) == CN_OK);
     letters[0] = big;
@@ -389,10 +389,12 @@ static void casts_body(void *, uint32_t, int *failed)
     CN_CHECK(sp_gives(XSD "decimal", &texts[1], 1, "1.5") && sp_gives(XSD "decimal", &texts[2], 1, "error"));
     CN_CHECK(sp_gives(XSD "decimal", &values[0], 1, "3") && sp_gives(XSD "decimal", &values[1], 1, "2.5"));
     CN_CHECK(sp_gives(XSD "double", &texts[2], 1, "1000.0") && sp_gives(XSD "double", &texts[3], 1, "Infinity"));
+    CN_CHECK(sp_gives(XSD "double", (val_ref[]){fn_s("1e400")}, 1, "Infinity") &&
+             sp_gives(XSD "double", (val_ref[]){fn_s("-1e400")}, 1, "-Infinity"));
     CN_CHECK(sp_gives(XSD "double", &texts[4], 1, "error") && sp_gives(XSD "double", &values[2], 1, "1.5"));
     CN_CHECK(sp_gives(XSD "boolean", &texts[5], 1, "true") && sp_gives(XSD "boolean", &texts[6], 1, "false"));
     CN_CHECK(sp_gives(XSD "boolean", &values[1], 1, "true") && sp_gives(XSD "boolean", &texts[8], 1, "error"));
-    CN_CHECK(sp_gives(XSD "string", &values[5], 1, "'http://a'") && sp_gives(XSD "string", &values[1], 1, "'2.5E0'"));
+    CN_CHECK(sp_gives(XSD "string", &values[5], 1, "'http://a'") && sp_gives(XSD "string", &values[1], 1, "'2.5'"));
     CN_CHECK(sp_gives(XSD "dateTime", &texts[7], 1, "2011-01-10T14:45:13-05:00"));
     CN_CHECK(sp_gives(XSD "dateTime", &texts[8], 1, "error") && sp_gives(XSD "integer", &values[4], 1, "error"));
     val_ref dates[] = {fn_s("2011-01-10"), fn_s("2011-02-30"), fn_s("2011-01-10T14:45:13"), fn_i(3)}, day, big;
@@ -413,7 +415,7 @@ CN_TEST(u_fn_sparql_casts)
     CN_CHECK(fn_run(casts_body));
 }
 
-/* RFC 3986 5.4's normal and abnormal examples against its base. */
+/* The normal and abnormal examples of RFC 3986 5.4, resolved against its base. */
 static void iri_body(void *, uint32_t, int *failed)
 {
     CN_CHECK(exec_test_open(&fixture) == CN_OK);

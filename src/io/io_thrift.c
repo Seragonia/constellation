@@ -1,5 +1,5 @@
-/* Thrift compact protocol reader and writer. Varints are read by their own loop: Parquet writers emit forms that are
- * not the shortest, which base_rd_leb128 refuses. */
+/* The Thrift compact protocol reader and writer. Varints are read by a loop of their own, because Parquet writers emit
+ * forms that are not the shortest, which base_rd_leb128 refuses. */
 #include "io_thrift.h"
 
 #include <string.h>
@@ -30,7 +30,7 @@ uint64_t io_thrift_pos(const struct io_thrift_reader *reader)
     return reader->pos;
 }
 
-/* Makes [pos, pos + n) readable in buf, n at most 16. */
+/* Makes [pos, pos + n) readable in buf; n is at most 16. */
 static cn_status thrift_need(struct io_thrift_reader *reader, uint32_t n)
 {
     if (n > reader->end - reader->pos) return thrift_corrupt(reader, reader->pos, "thrift value past its end");
@@ -59,7 +59,7 @@ static cn_status thrift_byte(struct io_thrift_reader *reader, uint8_t *out)
     return CN_OK;
 }
 
-/* An unsigned varint of at most bits bits. */
+/* An unsigned varint at most bits. */
 static cn_status thrift_varint(struct io_thrift_reader *reader, uint32_t bits, uint64_t *out)
 {
     uint64_t start = reader->pos;
@@ -174,17 +174,6 @@ cn_status io_thrift_i32(struct io_thrift_reader *reader, uint8_t type, int32_t *
     return CN_OK;
 }
 
-cn_status io_thrift_double(struct io_thrift_reader *reader, uint8_t type, double *out)
-{
-    CN_TRY(thrift_expect(reader, type == IO_THRIFT_DOUBLE));
-    CN_TRY(thrift_need(reader, 8));
-    uint64_t bits = 0;
-    bits |= base_le64(reader->buf + reader->pos - reader->buf_start);
-    reader->pos += 8;
-    memcpy(out, &bits, sizeof(bits));
-    return CN_OK;
-}
-
 cn_status io_thrift_binary(struct io_thrift_reader *reader, uint8_t type, uint64_t *off, uint32_t *len)
 {
     CN_TRY(thrift_expect(reader, type == IO_THRIFT_BINARY));
@@ -198,7 +187,7 @@ cn_status io_thrift_binary(struct io_thrift_reader *reader, uint8_t type, uint64
     return CN_OK;
 }
 
-/* A list or set header after its type. */
+/* The header of a list or set, after its type. */
 static cn_status thrift_list_header(struct io_thrift_reader *reader, uint8_t *elem_type, uint32_t *count)
 {
     uint64_t start = reader->pos;
@@ -227,7 +216,7 @@ void io_thrift_list_end(struct io_thrift_reader *reader)
     reader->depth--;
 }
 
-/* A value with no nested values; element: inside a list or map, where a bool takes one byte. */
+/* A value with no nested values. element: the value is inside a list or map, where a bool takes one byte. */
 static cn_status thrift_skip_scalar(struct io_thrift_reader *reader, uint8_t type, bool element)
 {
     uint64_t ignored = 0;
@@ -295,7 +284,7 @@ cn_status io_thrift_skip(struct io_thrift_reader *reader, uint8_t type)
         } else {
             CN_TRY(thrift_skip_scalar(reader, type, element));
         }
-        // The next value to skip, closing every frame that has none left.
+        // The next value to skip; every frame that has none left is closed.
         for (;;) {
             if (n == 0) return CN_OK;
             struct skip_frame *top = &frames[n - 1];
@@ -314,7 +303,7 @@ cn_status io_thrift_skip(struct io_thrift_reader *reader, uint8_t type)
                 continue;
             }
             top->left--;
-            // A map alternates key (odd count left) and value.
+            // A map alternates between a key (odd count left) and a value.
             type = top->kind == IO_THRIFT_MAP && top->left % 2 == 0 ? top->value_type : top->elem_type;
             element = true;
             break;
@@ -411,15 +400,6 @@ cn_status io_thrift_write_i32(struct io_thrift_writer *writer, int32_t value)
 cn_status io_thrift_write_i64(struct io_thrift_writer *writer, int64_t value)
 {
     return write_varint(writer, zigzag_encode(value));
-}
-
-cn_status io_thrift_write_double(struct io_thrift_writer *writer, double value)
-{
-    uint64_t bits = 0;
-    memcpy(&bits, &value, sizeof(bits));
-    uint8_t bytes[8];
-    for (uint32_t i = 0; i < 8; i++) bytes[i] = (uint8_t)(bits >> (8 * i));
-    return write_bytes(writer, bytes, 8);
 }
 
 cn_status io_thrift_write_binary(struct io_thrift_writer *writer, cn_slice bytes)

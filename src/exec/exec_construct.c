@@ -1,9 +1,10 @@
 #include "exec_internal.h"
 
-/* ConstructGraph (SPARQL CONSTRUCT and DESCRIBE): every solution gives one (s, p, o) row per template quad that fits, in
- * solution order. Duplicate triples are left to the Distinct the language puts above it (lang_rewrite.c), so this
- * operator streams: no sorter, no whole input. The template is an UpdateQuads-style list of quads over the input row;
- * exec_quad_eval evaluates one quad and gives its values, which are released after their cells are copied. */
+/* ConstructGraph (SPARQL CONSTRUCT and DESCRIBE): each solution gives one (s, p, o) row per template quad that fits, in
+ * solution order. Duplicate triples are left to the Distinct that the language places above this operator
+ * (lang_rewrite.c), so it streams, with no sorter and without holding the whole input. The template is an
+ * UpdateQuads-style list of quads over the input row; exec_quad_eval evaluates one quad and returns its values, which
+ * are released after their cells are copied. */
 
 struct construct_state {
     uint64_t pos;  /* the live index of the input row */
@@ -23,8 +24,8 @@ static struct construct_state *construct_of(exec_op *oper)
     return ((struct construct_priv *)(void *)oper->priv)->state.ptr;
 }
 
-/* The triple of the current template quad over row, written unless the quad does not fit; CN_PENDING makes it again
- * with the same state. */
+/* The triple of the current template quad over the row, written unless the quad does not fit. After CN_PENDING it is
+ * made again with the same state. */
 static cn_status emit_triple(exec_op *oper, struct construct_state *state, const struct exec_batch *batch, uint32_t row)
 {
     struct exec_ctx *ctx = exec_op_ctx(oper);
@@ -80,5 +81,5 @@ static void construct_close(exec_op *oper)
     priv->state = (mem_slab){0};
 }
 
-const exec_vtab exec_construct_vtab = {construct_open,   construct_push, nullptr,       exec_no_park,
-                                       exec_no_park,     exec_no_shrink, construct_close};
+const exec_vtab exec_construct_vtab = {construct_open, construct_push, nullptr,
+                                       exec_no_park,   exec_no_park,   construct_close};

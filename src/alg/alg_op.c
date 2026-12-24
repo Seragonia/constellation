@@ -1,7 +1,8 @@
-/* The inline Algorithm operator and the algo.* procedures. */
+/* The inline Algorithm operator, and the algo.* procedures. */
 #include "alg_internal.h"
 #include "exec_internal.h"
 
+#include <stdio.h>
 #include <string.h>
 
 enum : uint32_t {
@@ -28,7 +29,8 @@ struct alg_op {
     uint32_t row;  /* that row in the batch */
     uint32_t yields[ALG_COLS_MAX];
     uint32_t argc;
-    bool running;
+    struct alg_pos taken; /* the input row's last output row, once there is one */
+    bool running, some_taken;
 };
 static_assert(sizeof(struct alg_op) <= sizeof(((exec_op *)nullptr)->priv));
 
@@ -64,6 +66,19 @@ static cn_status op_type_error(struct exec_ctx *ctx)
     return exec_error(ctx, CN_ERR_TYPE, EXEC_DETAIL_ARG_TYPE, nullptr, 0);
 }
 
+/* An argument value the call refuses, named in the message: a language's mapping of a bare detail would drop the name.
+ */
+static cn_status op_refuse(struct exec_ctx *ctx, const char *what, const val_ref *value)
+{
+    char message[128];
+    if (value != nullptr && value->tag == FMT_TAG_STRING && value->u.s.ptr != nullptr)
+        snprintf(message, sizeof message, "%s '%.*s'", what, (int)(value->u.s.len < 64 ? value->u.s.len : 64),
+                 (const char *)value->u.s.ptr);
+    else
+        snprintf(message, sizeof message, "%s", what);
+    return base_error_set(ctx->run.error, CN_ERR_ARGUMENT, 0, message);
+}
+
 static cn_status name_read(const struct base_src *src, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
 {
     return val_items_read(src->ctx, false, off, dst, cap, n);
@@ -84,11 +99,14 @@ static cn_status op_name_id(struct exec_ctx *ctx, uint8_t kind, const val_ref *n
     bool found = false;
     CN_TRY(store_name_find(ctx->txn, kind, &src, &found, id));
     if (found) return CN_OK;
-    bool local = name->tag == FMT_TAG_STRING && name->u.s.ptr;
-    return exec_error(ctx, CN_ERR_ARGUMENT, EXEC_DETAIL_ARG_VALUE, local ? &name->u.s : nullptr, local ? 1 : 0);
+    return op_refuse(ctx,
+                     kind == FMT_NAME_LABEL   ? "there is no label"
+                     : kind == FMT_NAME_RTYPE ? "there is no relationship type"
+                                              : "there is no property",
+                     name);
 }
 
-/* A list of names (kind) or of nodes and ids (kind 0) as the integer id list alg_args takes. A list too long to come
+/* A list of names (kind) or of nodes and ids (kind 0), as the integer id list alg_args takes. A list too long to come
  * inline out of a procedure's args map is read through parent. */
 static cn_status op_list(struct exec_ctx *ctx, struct op_args *work, uint32_t slot, uint8_t kind, const val_ref *list,
                          const struct val_items *parent, val_ref *out, struct val_builder *builder)
@@ -167,8 +185,8 @@ static bool op_text_is(const val_ref *value, const char *text)
     return value->u.s.ptr != nullptr && value->u.s.len == len && memcmp(value->u.s.ptr, text, len) == 0;
 }
 
-/* Signature order: labels, types, sources, options, weight, seed, dir. value borrows scratch, so each is copied or
- * converted here; parent as for op_list. */
+/* Signature order: labels, types, sources, options, weight, seed, dir. value borrows scratch, so each one is copied or
+ * converted here. parent is as for op_list. */
 static cn_status op_convert(struct exec_ctx *ctx, struct op_args *work, uint32_t index, const val_ref *value,
                             const struct val_items *parent, struct alg_args *args)
 {
@@ -178,8 +196,8 @@ static cn_status op_convert(struct exec_ctx *ctx, struct op_args *work, uint32_t
         val_ref *lists[3] = {&args->labels, &args->types, &args->sources};
         struct val_builder builder = {0};
         cn_status status = index < 3
-            ? op_list(ctx, work, index, list_kinds[index], value, parent, lists[index], &builder)
-            : op_options(ctx, work, value, parent, &args->options, &builder);
+                               ? op_list(ctx, work, index, list_kinds[index], value, parent, lists[index], &builder)
+                               : op_options(ctx, work, value, parent, &args->options, &builder);
         val_builder_close(&builder);
         return status;
     }
@@ -195,7 +213,7 @@ static cn_status op_convert(struct exec_ctx *ctx, struct op_args *work, uint32_t
                     : op_text_is(value, "IN")   ? ALG_DIR_IN
                     : op_text_is(value, "BOTH") ? ALG_DIR_BOTH
                                                 : 0;
-        return args->dir != 0 ? CN_OK : exec_error(ctx, CN_ERR_ARGUMENT, EXEC_DETAIL_ARG_VALUE, &value->u.s, 1);
+        return args->dir != 0 ? CN_OK : op_refuse(ctx, "dir is 'OUT', 'IN' or 'BOTH', not", value);
     }
 }
 
@@ -214,11 +232,14 @@ static cn_status op_arg(exec_op *oper, struct op_args *work, uint32_t index, str
     return status;
 }
 
-/* Each row goes out with the input row's cells; push left room for it, and emits once no further row fits. */
-static cn_status op_row(void *sink_ctx, struct alg_pos, const val_ref *row, uint32_t n_cols)
+/* Each row goes out with the cells of the input row. push left room for it, and emits once no further row fits. */
+static cn_status op_row(void *sink_ctx, struct alg_pos pos, const val_ref *row, uint32_t n_cols)
 {
     exec_op *oper = sink_ctx;
-    const struct alg_op *self = op_of(oper);
+    struct alg_op *self = op_of(oper);
+    if (self->some_taken &&
+        (pos.major < self->taken.major || (pos.major == self->taken.major && pos.minor <= self->taken.minor)))
+        return CN_OK;
     struct exec_ctx *ctx = exec_op_ctx(oper);
     struct exec_batch *out = exec_out(oper);
     cn_status status = exec_batch_row_begin(out);
@@ -229,6 +250,8 @@ static cn_status op_row(void *sink_ctx, struct alg_pos, const val_ref *row, uint
     if (status != CN_OK) return exec_row_fail(oper, out, status);
     status = exec_batch_row_end(ctx, out);
     if (status != CN_OK) return status == CN_PENDING ? CN_ERR_INTERNAL : status;
+    self->taken = pos;
+    self->some_taken = true;
     return exec_batch_room(out) ? CN_OK : exec_emit(oper);
 }
 
@@ -247,7 +270,7 @@ static cn_status op_start(exec_op *oper)
     for (uint32_t i = 0; i < self->argc && status == CN_OK; i++) status = op_arg(oper, slab.ptr, i, &args);
     if (status == CN_OK) {
         struct alg_run run;
-        const struct alg_input input = {.view = ctx->txn, .ctx = exec_ctx_run(ctx), .budget_slabs = oper->slabs_budget};
+        const struct alg_input input = {.view = ctx->txn, .ctx = exec_ctx_run(ctx)};
         const struct alg_sink sink = {op_row, oper};
         status = alg_run_open(&run, self->desc, &args, &input, &sink);
         if (status == CN_OK) {
@@ -287,8 +310,8 @@ static cn_status op_open(exec_op *oper, struct exec_ctx *ctx)
     return CN_OK;
 }
 
-/* One run per input row, one step per call. The input stays unconsumed while its row's run goes on, since every output
- * row copies its cells; CN_PENDING ends the turn and the driver calls again with the same input. */
+/* One run per input row, one step per call. The input stays unconsumed while the run of its row goes on, because every
+ * output row copies its cells. CN_PENDING ends the turn, and the driver calls again with the same input. */
 static cn_status op_push(exec_op *oper, struct exec_batch *input)
 {
     struct alg_op *self = op_of(oper);
@@ -307,11 +330,15 @@ static cn_status op_push(exec_op *oper, struct exec_batch *input)
     }
     struct alg_run run;
     bool done = false;
-    CN_TRY(alg_run_step(op_run(self, &run), ctx->wait, &done));
-    if (!done) return CN_PENDING;
+    const cn_status status = alg_run_step(op_run(self, &run), ctx->wait, &done);
+    // A run keeps the refusal of a page as its end: the next call starts another, whose rows up to taken are left out.
+    if (status != CN_OK && status != CN_ERR_NO_FRAME) return status;
+    if (status == CN_OK && !done) return CN_PENDING;
     alg_run_close(&run);
     self->handle = (struct alg_handle){nullptr};
     self->running = false;
+    CN_TRY(status);
+    self->some_taken = false;
     self->next++;
     if (self->next < live) return CN_PENDING;
     self->next = 0;
@@ -334,7 +361,7 @@ static cn_status op_unpark(exec_op *oper)
 {
     const struct alg_op *self = op_of(oper);
     struct alg_run run;
-    return self->running ? alg_run_unpark(op_run(self, &run), oper->slabs_budget) : CN_OK;
+    return self->running ? alg_run_unpark(op_run(self, &run)) : CN_OK;
 }
 
 static void op_close(exec_op *oper)
@@ -345,7 +372,7 @@ static void op_close(exec_op *oper)
     self->running = false;
 }
 
-/* The job procedures. Each runs in ctx->txn with ctx->host as the database's alg_env. */
+/* The job procedures. Each runs in ctx->txn, with ctx->host being the database's alg_env. */
 
 enum : uint32_t {
     BOOL_TAGS = 1u << FMT_TAG_FALSE | 1u << FMT_TAG_TRUE,
@@ -356,28 +383,38 @@ enum : uint32_t {
     NULL_TAG = 1u << FMT_TAG_NULL,
 };
 
-/* Kept in sink->state across the calls of one input row. */
+/* Kept in sink->state between calls of a given input row. */
 struct proc_state {
     struct store_wstate wst;
     uint64_t job;
     uint64_t property;
+    struct alg_pos taken; /* algo.output: the last row, from stage 1 */
     uint8_t stage;
 };
 static_assert(sizeof(struct proc_state) <= EXEC_PROC_STATE_BYTES);
 
-static cn_status proc_arg_error(struct exec_ctx *ctx, const val_ref *value)
+static cn_status proc_no_job(struct exec_ctx *ctx, int64_t job)
 {
-    bool named = value != nullptr && value->tag == FMT_TAG_STRING && value->u.s.ptr != nullptr;
-    return exec_error(ctx, CN_ERR_ARGUMENT, EXEC_DETAIL_ARG_VALUE, named ? &value->u.s : nullptr, named ? 1 : 0);
+    char message[48];
+    snprintf(message, sizeof message, "there is no job %lld", (long long)job);
+    return base_error_set(ctx->run.error, CN_ERR_ARGUMENT, 0, message);
 }
 
-/* A job call's status as the statement's error: an unknown job is an argument error. */
-static cn_status proc_result(struct exec_ctx *ctx, cn_status status)
+/* A job call's status as a statement's error: an unknown job, and what refused says for an argument error. */
+static cn_status proc_result(struct exec_ctx *ctx, cn_status status, uint64_t job, const char *refused)
 {
-    if (status == CN_ERR_NOT_FOUND || status == CN_ERR_ARGUMENT) return proc_arg_error(ctx, nullptr);
+    if (status == CN_ERR_NOT_FOUND) return proc_no_job(ctx, (int64_t)job);
+    if (status == CN_ERR_ARGUMENT) return op_refuse(ctx, refused, nullptr);
     if (status == CN_ERR_SEMANTIC || status == CN_ERR_JOB_VERSION || status == CN_ERR_BUSY)
         return exec_error(ctx, status, EXEC_DETAIL_PROCEDURE_FAILED, nullptr, 0);
     return status;
+}
+
+/* CN_OK when the job has a row; else the error that names it. */
+static cn_status proc_known(struct exec_ctx *ctx, const struct alg_env *env, uint64_t job)
+{
+    struct alg_job_status status;
+    return proc_result(ctx, job_status(ctx->txn, &ctx->run, env, job, &status), job, "");
 }
 
 static const struct alg_env *proc_env(const struct exec_ctx *ctx)
@@ -389,14 +426,14 @@ static const struct alg_env *proc_env(const struct exec_ctx *ctx)
 static cn_status proc_job(struct exec_ctx *ctx, const val_ref *value, uint64_t *job)
 {
     if (value->tag != FMT_TAG_INTEGER) return op_type_error(ctx);
-    if (value->u.i <= 0) return proc_arg_error(ctx, nullptr);
+    if (value->u.i <= 0) return proc_no_job(ctx, value->u.i);
     *job = (uint64_t)value->u.i;
     return CN_OK;
 }
 
 static const val_ref null_value = {.tag = FMT_TAG_NULL};
 
-/* Argument index, null when the call left it out. */
+/* Argument index, or null when the call left it out. */
 static const val_ref *proc_arg(const val_ref *argv, uint32_t n, uint32_t index)
 {
     return index < n ? &argv[index] : &null_value;
@@ -407,7 +444,7 @@ static const struct alg_desc *proc_desc(const val_ref *name)
     return name->tag == FMT_TAG_STRING && name->u.s.ptr != nullptr ? alg_find(name->u.s) : nullptr;
 }
 
-/* The args map: the inline signature's arguments by name. */
+/* The args map: the arguments of the inline signature by name. */
 static cn_status proc_args(struct exec_ctx *ctx, struct op_args *work, const val_ref *map, uint64_t graph,
                            struct alg_args *args)
 {
@@ -428,7 +465,7 @@ static cn_status proc_args(struct exec_ctx *ctx, struct op_args *work, const val
         CN_TRY(status);
         uint32_t index = 0;
         while (index < OP_ARGS_MAX && !(key.tag == FMT_TAG_STRING && op_text_is(&key, names[index]))) index++;
-        if (index == OP_ARGS_MAX) return proc_arg_error(ctx, &key);
+        if (index == OP_ARGS_MAX) return op_refuse(ctx, "there is no argument", &key);
         CN_TRY(op_convert(ctx, work, index, &item, &work->map_items, args));
     }
 }
@@ -448,7 +485,7 @@ static cn_status proc_opts(struct exec_ctx *ctx, struct op_args *work, const val
         status = val_items_next(&work->map_items, &key, &item);
         if (status == CN_EOF) break;
         CN_TRY(status);
-        if (key.tag != FMT_TAG_STRING) return proc_arg_error(ctx, nullptr);
+        if (key.tag != FMT_TAG_STRING) return op_refuse(ctx, "an option name is a string", nullptr);
         if (op_text_is(&key, "resumable")) {
             if (item.tag != FMT_TAG_TRUE && item.tag != FMT_TAG_FALSE) return op_type_error(ctx);
             opts->resumable = item.tag == FMT_TAG_TRUE;
@@ -458,16 +495,18 @@ static cn_status proc_opts(struct exec_ctx *ctx, struct op_args *work, const val
                          : op_text_is(&item, "PROPERTY") ? ALG_MODE_PROPERTY
                          : op_text_is(&item, "STREAM")   ? ALG_MODE_STREAM
                                                          : 0;
-            if (opts->mode == 0) return proc_arg_error(ctx, &item);
+            if (opts->mode == 0) return op_refuse(ctx, "output is 'TABLE', 'PROPERTY' or 'STREAM', not", &item);
         } else if (op_text_is(&key, "property")) {
             if (item.tag != FMT_TAG_STRING) return op_type_error(ctx);
             *property = item;
         } else {
-            return proc_arg_error(ctx, &key);
+            return op_refuse(ctx, "algo.submit has no option", &key);
         }
     }
     bool wants = opts->mode == ALG_MODE_PROPERTY;
-    return wants == (property->tag != FMT_TAG_NULL) ? CN_OK : proc_arg_error(ctx, nullptr);
+    return wants == (property->tag != FMT_TAG_NULL)
+               ? CN_OK
+               : op_refuse(ctx, "option property goes with output 'PROPERTY'", nullptr);
 }
 
 static cn_status proc_slab(struct exec_ctx *ctx, mem_slab *slab)
@@ -481,7 +520,7 @@ static void proc_slab_put(struct exec_ctx *ctx, mem_slab slab)
     mem_slab_put(ctx->run.runtime, ctx->run.account, slab);
 }
 
-/* algo.submit(name, args, opts) YIELD job: only as an autocommit statement, whose commit is the submission. */
+/* algo.submit(name, args, opts) YIELD job: allowed only as an autocommit statement, whose commit is the submission. */
 static cn_status proc_submit(struct exec_ctx *ctx, const val_ref *argv, uint32_t n, struct exec_proc_sink *sink)
 {
     struct proc_state *state = (struct proc_state *)(void *)sink->state;
@@ -493,13 +532,14 @@ static cn_status proc_submit(struct exec_ctx *ctx, const val_ref *argv, uint32_t
         return sink->row(sink, &row, 1);
     }
     const struct alg_desc *desc = proc_desc(&argv[0]);
-    if (desc == nullptr) return proc_arg_error(ctx, &argv[0]);
+    if (desc == nullptr) return op_refuse(ctx, "there is no algorithm", &argv[0]);
     mem_slab slab;
     CN_TRY(proc_slab(ctx, &slab));
     struct alg_job_opts opts;
     val_ref property;
     cn_status status = proc_opts(ctx, slab.ptr, proc_arg(argv, n, 2), &opts, &property);
-    // A property job's key is interned first, as SET does: its own CN_WAIT, then a fresh wst for the submission.
+    // The key of a property job is interned first, as SET does. It has its own CN_WAIT, then the submission starts with
+    // a fresh wst.
     if (status == CN_OK && state->stage == 0 && property.tag != FMT_TAG_NULL) {
         status = store_intern_n(ctx->txn, &state->wst, ctx->wait, FMT_KS_NAMES, FMT_NAME_PROPERTY, 0, 0, &property, 1,
                                 &state->property);
@@ -509,9 +549,16 @@ static cn_status proc_submit(struct exec_ctx *ctx, const val_ref *argv, uint32_t
     opts.property = state->property;
     struct alg_args args = {0};
     if (status == CN_OK) status = proc_args(ctx, slab.ptr, proc_arg(argv, n, 1), sink->graph, &args);
+    // The run's plan checks the options now, so a refused job fails its submission rather than in the background.
+    if (status == CN_OK) {
+        struct alg_estimate est;
+        const struct alg_input input = {.view = ctx->txn, .ctx = &ctx->run};
+        status = alg_estimate(desc, &args, &input, &est);
+    }
     if (status == CN_OK)
         status = proc_result(
-            ctx, job_submit(ctx->txn, &ctx->run, env, desc, &args, &opts, &state->wst, ctx->wait, &state->job));
+            ctx, job_submit(ctx->txn, &ctx->run, env, desc, &args, &opts, &state->wst, ctx->wait, &state->job), 0,
+            "this algorithm has no node column to write as a property");
     args_drop(ctx, &args);
     proc_slab_put(ctx, slab);
     if (status != CN_OK) return status;
@@ -540,7 +587,7 @@ static cn_status proc_status(struct exec_ctx *ctx, const val_ref *argv, uint32_t
     uint64_t job = 0;
     CN_TRY(proc_job(ctx, &argv[0], &job));
     struct alg_job_status status;
-    CN_TRY(proc_result(ctx, job_status(ctx->txn, &ctx->run, env, job, &status)));
+    CN_TRY(proc_result(ctx, job_status(ctx->txn, &ctx->run, env, job, &status), job, ""));
     const char *name = proc_state_name(status.state);
     // The rows count is 128 bits; past an integer it goes out as a float.
     val_ref rows = proc_int(status.rows_lo);
@@ -552,7 +599,7 @@ static cn_status proc_status(struct exec_ctx *ctx, const val_ref *argv, uint32_t
     const val_ref major = proc_int(status.acked.major), minor = proc_int(status.acked.minor);
     CN_TRY(val_encode(&major, &body.base));
     CN_TRY(val_encode(&minor, &body.base));
-    // Two one-byte lengths, then the body already in place.
+    // Two one-byte lengths, then the body, which is already in place.
     if (!base_wr_leb128(&cur, 2) || !base_wr_leb128(&cur, body.len) || cur.p != acked + 2) return CN_ERR_INTERNAL;
     const val_ref row[10] = {
         {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)name, strlen(name)}},
@@ -569,6 +616,57 @@ static cn_status proc_status(struct exec_ctx *ctx, const val_ref *argv, uint32_t
     return sink->row(sink, row, 10);
 }
 
+/* algo.output(job) YIELD major minor row: the committed rows of a TABLE or STREAM job, each a list, in order of
+ * position. */
+static cn_status proc_output(struct exec_ctx *ctx, const val_ref *argv, uint32_t, struct exec_proc_sink *sink)
+{
+    enum : uint32_t { HEAD = ALG_JOB_KEY_BYTES, KEY = HEAD + 16 };
+    struct proc_state *state = (struct proc_state *)(void *)sink->state;
+    const struct alg_env *env = proc_env(ctx);
+    if (env == nullptr) return CN_ERR_INTERNAL;
+    uint64_t job = 0;
+    CN_TRY(proc_job(ctx, &argv[0], &job));
+    CN_TRY(proc_known(ctx, env, job));
+    // The keys are those of KS_JOB in the output's keyspace, then the position.
+    uint8_t low[KEY + 1] = {0}, high[HEAD];
+    alg_job_key(low, job);
+    alg_job_key(high, job + 1);
+    low[0] = high[0] = (uint8_t)(FMT_KS_JOBOUT >> 8);
+    low[1] = high[1] = (uint8_t)FMT_KS_JOBOUT;
+    base_put_be64(low + HEAD, state->taken.major);
+    base_put_be64(low + HEAD + 8, state->taken.minor);
+    mem_slab slab;
+    CN_TRY(proc_slab(ctx, &slab));
+    static_assert(sizeof(struct store_iter) <= MEM_SLAB_BYTES);
+    struct store_iter *iter = slab.ptr;
+    cn_status status =
+        store_iter_open(iter, ctx->txn, &ctx->run, FMT_KS_JOBOUT, 0, 0,
+                        (cn_slice){low, state->stage == 0 ? HEAD : KEY + 1}, (cn_slice){high, HEAD}, nullptr);
+    while (status == CN_OK) {
+        const struct store_rows *rows = nullptr;
+        status = store_iter_next_rows(iter, &rows);
+        for (uint32_t i = 0; status == CN_OK && i < rows->n; i++) {
+            const cn_slice key = rows->row[i].key, value = rows->row[i].value;
+            base_cursor cur = {value.ptr, value.ptr + value.len};
+            val_ref row[3];
+            if (key.len != KEY || !val_decode(&cur, &row[2]) || row[2].tag != FMT_TAG_LIST) {
+                status = CN_ERR_CORRUPT_PAGE;
+                break;
+            }
+            const struct alg_pos pos = {base_be64(key.ptr + HEAD), base_be64(key.ptr + HEAD + 8)};
+            row[0] = proc_int(pos.major);
+            row[1] = proc_int(pos.minor);
+            status = sink->row(sink, row, 3);
+            if (status != CN_OK) break;
+            state->taken = pos;
+            state->stage = 1;
+        }
+    }
+    store_iter_close(iter);
+    proc_slab_put(ctx, slab);
+    return status == CN_EOF ? CN_OK : status;
+}
+
 /* algo.ack(job, [major, minor]): the position commits with the statement. */
 static cn_status proc_ack(struct exec_ctx *ctx, const val_ref *argv, uint32_t, struct exec_proc_sink *sink)
 {
@@ -577,15 +675,16 @@ static cn_status proc_ack(struct exec_ctx *ctx, const val_ref *argv, uint32_t, s
     if (env == nullptr) return CN_ERR_INTERNAL;
     uint64_t job = 0;
     CN_TRY(proc_job(ctx, &argv[0], &job));
+    CN_TRY(proc_known(ctx, env, job));
     if (argv[1].tag != FMT_TAG_LIST) return op_type_error(ctx);
     base_cursor cur = {argv[1].u.s.ptr, argv[1].u.s.ptr + argv[1].u.s.len};
     uint64_t count = 0, bytes = 0;
     val_ref major, minor;
     if (!base_rd_leb128(&cur, &count) || !base_rd_leb128(&cur, &bytes) || count != 2 || !val_decode(&cur, &major) ||
         !val_decode(&cur, &minor) || major.tag != FMT_TAG_INTEGER || minor.tag != FMT_TAG_INTEGER)
-        return proc_arg_error(ctx, nullptr);
+        return op_refuse(ctx, "a position is a list of two integers", nullptr);
     const struct alg_pos pos = {(uint64_t)major.u.i, (uint64_t)minor.u.i};
-    return proc_result(ctx, job_ack(ctx->txn, env, job, pos, &state->wst, ctx->wait));
+    return proc_result(ctx, job_ack(ctx->txn, env, job, pos, &state->wst, ctx->wait), job, "");
 }
 
 /* algo.resume(job, {restart}) */
@@ -607,7 +706,7 @@ static cn_status proc_resume(struct exec_ctx *ctx, const val_ref *argv, uint32_t
         status = val_items_next(items, &key, &item);
         if (status != CN_OK) break;
         if (key.tag != FMT_TAG_STRING || !op_text_is(&key, "restart"))
-            status = proc_arg_error(ctx, &key);
+            status = op_refuse(ctx, "algo.resume has no option", &key);
         else if (item.tag != FMT_TAG_TRUE && item.tag != FMT_TAG_FALSE)
             status = op_type_error(ctx);
         else
@@ -615,7 +714,7 @@ static cn_status proc_resume(struct exec_ctx *ctx, const val_ref *argv, uint32_t
     }
     proc_slab_put(ctx, slab);
     if (status != CN_EOF) return status;
-    return proc_result(ctx, job_resume(ctx->txn, &ctx->run, env, job, restart));
+    return proc_result(ctx, job_resume(ctx->txn, &ctx->run, env, job, restart), job, "the job has ended");
 }
 
 static cn_status proc_cancel(struct exec_ctx *ctx, const val_ref *argv, uint32_t, struct exec_proc_sink *)
@@ -624,6 +723,7 @@ static cn_status proc_cancel(struct exec_ctx *ctx, const val_ref *argv, uint32_t
     if (env == nullptr) return CN_ERR_INTERNAL;
     uint64_t job = 0;
     CN_TRY(proc_job(ctx, &argv[0], &job));
+    CN_TRY(proc_known(ctx, env, job));
     return job_cancel(env, job);
 }
 
@@ -636,20 +736,20 @@ static cn_status proc_drop(struct exec_ctx *ctx, const val_ref *argv, uint32_t, 
     CN_TRY(proc_job(ctx, &argv[0], &job));
     cn_status status = job_drop(env, job, ctx->wait);
     if (status == CN_ERR_NO_FRAME) return CN_PENDING; /* the task ended between two checks: called again */
-    return status == CN_WAIT ? CN_WAIT : proc_result(ctx, status);
+    return status == CN_WAIT ? CN_WAIT : proc_result(ctx, status, job, "");
 }
 
 /* algo.estimate(name, args) YIELD fits, state_bytes, temp_bytes, page_reads, passes, rows, seconds, resumable. */
 static cn_status proc_estimate(struct exec_ctx *ctx, const val_ref *argv, uint32_t n, struct exec_proc_sink *sink)
 {
     const struct alg_desc *desc = proc_desc(&argv[0]);
-    if (desc == nullptr) return proc_arg_error(ctx, &argv[0]);
+    if (desc == nullptr) return op_refuse(ctx, "there is no algorithm", &argv[0]);
     mem_slab slab;
     CN_TRY(proc_slab(ctx, &slab));
     struct alg_args args;
     struct alg_estimate est = {0};
     cn_status status = proc_args(ctx, slab.ptr, proc_arg(argv, n, 1), sink->graph, &args);
-    const struct alg_input input = {.view = ctx->txn, .ctx = &ctx->run, .budget_slabs = ALG_SLABS_MIN};
+    const struct alg_input input = {.view = ctx->txn, .ctx = &ctx->run};
     if (status == CN_OK) status = alg_estimate(desc, &args, &input, &est);
     args_drop(ctx, &args);
     proc_slab_put(ctx, slab);
@@ -680,6 +780,8 @@ static const struct func_column status_cols[] = {
     {"pinned_bytes", 12, INT_TAGS},
     {"acked", 5, 1u << FMT_TAG_LIST},
 };
+static const struct func_column output_cols[] = {
+    {"major", 5, INT_TAGS}, {"minor", 5, INT_TAGS}, {"row", 3, 1u << FMT_TAG_LIST}};
 static const struct func_column estimate_cols[] = {
     {"fits", 4, BOOL_TAGS},
     {"state_bytes", 11, INT_TAGS},
@@ -704,6 +806,7 @@ struct proc_def {
 static const struct proc_def proc_defs[] = {
     {"algo.submit", proc_submit, submit_cols, {STR_TAGS, MAP_TAGS, MAP_TAGS}, 1, 3, 1, FUNC_FX_WRITES},
     {"algo.status", proc_status, status_cols, {INT_TAGS}, 1, 1, 10, FUNC_FX_READS},
+    {"algo.output", proc_output, output_cols, {INT_TAGS}, 1, 1, 3, FUNC_FX_READS},
     {"algo.ack", proc_ack, nullptr, {INT_TAGS, 1u << FMT_TAG_LIST}, 2, 2, 0, FUNC_FX_WRITES},
     {"algo.resume", proc_resume, nullptr, {INT_TAGS, MAP_TAGS}, 1, 2, 0, FUNC_FX_WRITES},
     {"algo.cancel", proc_cancel, nullptr, {INT_TAGS}, 1, 1, 0, FUNC_FX_WRITES},
@@ -711,7 +814,7 @@ static const struct proc_def proc_defs[] = {
     {"algo.estimate", proc_estimate, estimate_cols, {STR_TAGS, MAP_TAGS}, 1, 2, 8, FUNC_FX_READS},
 };
 
-/* The procedure names, "algo." and a roster name each; alg_register checks every one against the roster. */
+/* The procedure names, each "algo." and a roster name. alg_register checks every one against the roster. */
 static const char *const proc_names[] = {
     "algo.bfs",
     "algo.khop",
@@ -744,7 +847,7 @@ static const char *const proc_names[] = {
 
 cn_status alg_register(struct exec_funcs *funcs)
 {
-    static const exec_vtab vtab = {op_open, op_push, op_finish, op_park, op_unpark, exec_no_shrink, op_close};
+    static const exec_vtab vtab = {op_open, op_push, op_finish, op_park, op_unpark, op_close};
     const struct exec_op_decl decl = {
         .min_slabs = ALG_SLABS_MIN, .want_slabs = ALG_SLABS_MIN, .flags = EXEC_OP_PARK_INPUT | EXEC_OP_SEQUENCE};
     CN_TRY(exec_op_register(PLAN_OP_ALGORITHM, &vtab, &decl));
@@ -774,7 +877,6 @@ cn_status alg_register(struct exec_funcs *funcs)
         const struct proc_def *def = &proc_defs[i];
         struct func_entry entry = {
             .name = def->name,
-            // NOLINTNEXTLINE(performance-no-int-to-ptr): impl holds the procedure's pointer
             .impl = (const void *)(uintptr_t)def->call,
             .name_len = (uint32_t)strlen(def->name),
             .langs = OP_CALL_LANGS,

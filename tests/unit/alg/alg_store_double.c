@@ -1,4 +1,4 @@
-/* The store calls alg makes, over an in-memory graph. */
+/* The store calls that alg makes, over an in-memory graph. */
 #include "alg_test.h"
 
 #include <stdlib.h>
@@ -120,8 +120,8 @@ static void key_init(struct dg_key *key, uint16_t keyspace, const uint64_t *cols
     *key = (struct dg_key){.len = (uint8_t)(10 + 8 * n)};
     key->bytes[0] = (uint8_t)(keyspace >> 8);
     key->bytes[1] = (uint8_t)keyspace;
-    alg_be64(key->bytes + 2, ALG_TEST_GRAPH);
-    for (uint32_t col = 0; col < n; col++) alg_be64(key->bytes + 10 + 8 * (size_t)col, cols[col]);
+    base_put_be64(key->bytes + 2, ALG_TEST_GRAPH);
+    for (uint32_t col = 0; col < n; col++) base_put_be64(key->bytes + 10 + 8 * (size_t)col, cols[col]);
 }
 
 static int key_cmp(const uint8_t *lhs, uint32_t alen, const uint8_t *rhs, uint32_t blen)
@@ -232,9 +232,30 @@ cn_status store_iter_node_end(struct store_iter *, cn_slice, uint64_t *)
     return CN_ERR_ARGUMENT; /* no packed keyspace here */
 }
 
-cn_status store_iter_next_column(struct store_iter *, struct fmt_block *, struct fmt_numbers *)
+/* Blocks of 1 to FMT_BLOCK_ROWS_MAX rows, by the place they start at. */
+cn_status store_iter_next_column(struct store_iter *iter, struct fmt_block *out, struct fmt_numbers *)
 {
-    return CN_ERR_ARGUMENT; /* no packed keyspace here */
+    struct dg_iter *fake = (struct dg_iter *)iter->opaque;
+    if (fake->at >= fake->end) return CN_EOF;
+    const struct dg_key *key = &fake->space->keys[fake->at];
+    const uint32_t cols = (key->len - 10u) / 8;
+    out->keyspace = (uint16_t)(key->bytes[0] << 8 | key->bytes[1]);
+    out->key_cols = (uint8_t)cols;
+    out->arity = (uint8_t)(cols + key->value_len / 8u);
+    out->has_value = false;
+    out->n_rows = 0;
+    for (uint64_t left = 1 + fake->at % FMT_BLOCK_ROWS_MAX; left > 0 && fake->at < fake->end; left--) {
+        key = &fake->space->keys[fake->at++];
+        for (uint32_t col = 0; col < out->arity; col++) {
+            uint64_t *cell = &out->columns[col][out->n_rows];
+            if (col < cols)
+                *cell = base_be64(key->bytes + 10 + 8 * (size_t)col);
+            else
+                memcpy(cell, key->value + 8 * (size_t)(col - cols), 8);
+        }
+        out->n_rows++;
+    }
+    return CN_OK;
 }
 
 cn_status store_iter_next_rows(struct store_iter *iter, const struct store_rows **out)
@@ -315,7 +336,7 @@ cn_status store_element_prop(struct txn *txn, const struct store_owner *owner, u
     return store_element_props(txn, owner, sd_one_prop_take, &one);
 }
 
-/* The checks have no double: the algorithm tests never call algo.check. */
+/* The checks have no double, because the algorithm tests never call algo.check. */
 cn_status store_check_graph(struct txn *, const struct run_ctx *, uint64_t, uint32_t, struct store_check *,
                             struct store_iter *, store_check_sink_fn *, void *, bool *)
 {

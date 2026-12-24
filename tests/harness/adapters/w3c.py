@@ -66,6 +66,10 @@ TOKEN = re.compile(
 ESCAPES = {"t": "\t", "b": "\b", "n": "\n", "r": "\r", "f": "\f", '"': '"', "'": "'", "\\": "\\"}
 
 
+# What Path.as_uri puts before a path: "file:///C:/x" on Windows, "file:///x" for the absolute "/x" elsewhere.
+FILE_PREFIX = "file:///" if os.name == "nt" else "file://"
+
+
 class TurtleError(Exception):
     """A manifest the reader cannot read: the run stops before any case."""
 
@@ -103,7 +107,7 @@ def unescape(body):
     return "".join(out)
 
 
-def read_turtle(path, base, text=None):  # noqa: PLR0915 - one reader with its token helpers as closures
+def read_turtle(path, base, text=None):
     """The triples of a Turtle file, or of text, as (subject, predicate, object); IRIs as strings, blank nodes as
     '_:n', literals as ('literal', text, datatype, language)."""
     if text is None:
@@ -132,7 +136,7 @@ def read_turtle(path, base, text=None):  # noqa: PLR0915 - one reader with its t
         counter[0] += 1
         return f"_:b{counter[0]}"
 
-    def term(token):  # noqa: PLR0911, PLR0912 - one branch per Turtle term form
+    def term(token):
         kind, value = token
         if kind == "iri":
             return resolve(base, unescape(value[1:-1]))
@@ -235,7 +239,7 @@ def entries(root):
         if manifest in seen:
             continue
         seen.add(manifest)
-        triples = read_turtle(manifest.removeprefix("file:///"), manifest)
+        triples = read_turtle(manifest.removeprefix(FILE_PREFIX), manifest)
         for _, p, o in triples:
             if p == MF + "include":
                 pending += [i for i in collection(triples, o) if i not in seen]
@@ -290,8 +294,8 @@ def rdf_cases(manifest_path, out_path):
                 continue
             result = props.get(MF + "result", "-")
             name = action.rsplit("/", 1)[-1]
-            path = action.removeprefix("file:///")
-            fields = (kind, path, result.removeprefix("file:///"), assumed + name, entry)
+            path = action.removeprefix(FILE_PREFIX)
+            fields = (kind, path, result.removeprefix(FILE_PREFIX), assumed + name, entry)
             lines.append("\t".join(fields) + "\n")
     Path(out_path).write_text("".join(lines), encoding="utf-8")
     print(f"{len(lines)} rdf cases")
@@ -300,9 +304,9 @@ def rdf_cases(manifest_path, out_path):
 RDF_FORMATS = ("Turtle", "Trig", "NTriples", "NQuads", "XML")
 
 
-# Evaluation: each case's data loaded with LOAD into a fresh in-memory database, its query run with the query file as
-# base, and its result compared with the expected one as a multiset (in order under ORDER BY), blank nodes matched by a
-# consistent renaming and numeric literals of one datatype by value.
+# Evaluation: the data of each case is loaded with LOAD into a fresh in-memory database, and its query runs with the
+# query file as base. The result is compared with the expected one as a multiset (in order under ORDER BY). Blank nodes
+# are matched by a consistent renaming, and numeric literals of one datatype by value.
 
 NETWORK_DIRS = ("entailment", "service", "protocol", "graph-store-protocol", "http-rdf-update")
 KNOWN = Path(__file__).with_name("w3c_eval_known.txt")
@@ -312,8 +316,17 @@ CN_LANG_SPARQL, CN_FS_ALL, CN_OK, CN_EOF = 5, 2, 0, 1
 CN_VALUE_LARGE, CN_TEXT_PLAIN = 1, 1
 CN_RDF_IRI, CN_RDF_BLANK = 1, 2
 NATIVE_DATATYPES = {
-    2: "boolean", 3: "integer", 4: "double", 5: "decimal", 6: "string", 8: "date", 9: "time", 10: "time",
-    11: "dateTime", 12: "dateTime", 13: "duration",
+    2: "boolean",
+    3: "integer",
+    4: "double",
+    5: "decimal",
+    6: "string",
+    8: "date",
+    9: "time",
+    10: "time",
+    11: "dateTime",
+    12: "dateTime",
+    13: "duration",
 }
 FORM = re.compile(r"\b(SELECT|ASK|CONSTRUCT|DESCRIBE)\b", re.IGNORECASE)
 DATASET = re.compile(r"\bFROM\s+(NAMED\s+)?<([^>]*)>", re.IGNORECASE)
@@ -342,8 +355,15 @@ def eval_cases(root):
                 graphs.append((values(item, RDFS_LABEL)[0][1], values(item, QT + "graph")[0]))
             else:
                 graphs.append((item, item))
-        out.append({"name": entry, "query": query, "data": values(action, QT + "data"), "graphs": graphs,
-                    "result": values(entry, MF + "result")[0]})
+        out.append(
+            {
+                "name": entry,
+                "query": query,
+                "data": values(action, QT + "data"),
+                "graphs": graphs,
+                "result": values(entry, MF + "result")[0],
+            }
+        )
     return out
 
 
@@ -364,7 +384,9 @@ def srx_term(node):
         return ("iri", node.text or "")
     if name == "bnode":
         return ("bnode", node.text or "")
-    return literal(node.text or "", node.get("datatype", ""), node.get("{http://www.w3.org/XML/1998/namespace}lang", ""))
+    return literal(
+        node.text or "", node.get("datatype", ""), node.get("{http://www.w3.org/XML/1998/namespace}lang", "")
+    )
 
 
 def srj_term(cell):
@@ -417,8 +439,11 @@ def rdfxml_result_set(path):
             return "_:" + element.get(ns_rdf + "nodeID")
         if element.get(ns_rdf + "parseType") == "Resource":
             return properties(f"_:r{next(ids)}", element)
-        return literal(element.text or "", element.get(ns_rdf + "datatype", ""),
-                       element.get("{http://www.w3.org/XML/1998/namespace}lang", ""))
+        return literal(
+            element.text or "",
+            element.get(ns_rdf + "datatype", ""),
+            element.get("{http://www.w3.org/XML/1998/namespace}lang", ""),
+        )
 
     for element in ET.parse(path).getroot():
         properties(f"_:r{next(ids)}", element)
@@ -429,7 +454,7 @@ def expected_result(path, form):
     """(variables, rows, boolean, ordered) of a SELECT or ASK result file, or (None, triples, None, False) of a
     CONSTRUCT or DESCRIBE one; rows map variable names to terms."""
     uri = path
-    path = path.removeprefix("file:///")
+    path = path.removeprefix(FILE_PREFIX)
     suffix = Path(path).suffix
     if form in ("CONSTRUCT", "DESCRIBE"):
         triples = [tuple(rdf_term(t) for t in triple) for triple in read_turtle(path, uri)]
@@ -472,8 +497,11 @@ def term_key(term):
     _, lexical, datatype, lang = term
     if datatype in NUMERIC:
         try:
-            value = Decimal(lexical.strip()) if datatype != XSD + "double" and datatype != XSD + "float" else float(
-                lexical.strip().replace("INF", "inf"))
+            value = (
+                Decimal(lexical.strip())
+                if datatype != XSD + "double" and datatype != XSD + "float"
+                else float(lexical.strip().replace("INF", "inf"))
+            )
             return ("number", datatype, value)
         except (InvalidOperation, ValueError):
             pass
@@ -531,7 +559,7 @@ def judge(case, outcome):
     """Problems of one case's outcome against its expected result."""
     if outcome["status"] != "ok":
         return [f"error: {outcome['message']}"]
-    query = Path(case["query"].removeprefix("file:///")).read_text(encoding="utf-8")
+    query = Path(case["query"].removeprefix(FILE_PREFIX)).read_text(encoding="utf-8")
     form = query_form(query)
     variables, rows, boolean, ordered = expected_result(case["result"], form)
     columns, got = outcome["columns"], outcome["rows"]
@@ -549,7 +577,10 @@ def judge(case, outcome):
     have = [tuple(row) for row in got]
     if not match(want, have):
         return [f"rows differ: got {have[:5]}{'...' if len(have) > 5 else ''}, expected {want[:5]}"]
-    if ordered and re.search(r"\bORDER\s+BY\b", NOISE.sub(" ", query), re.IGNORECASE):
+    outer, nested = NOISE.sub(" ", query), 1
+    while nested:  # a subquery's ORDER BY does not order the result
+        outer, nested = re.subn(r"\{[^{}]*\}", " ", outer)
+    if ordered and re.search(r"\bORDER\s+BY\b", outer, re.IGNORECASE):
         if [tuple(map(term_key, r)) for r in want] != [tuple(map(term_key, r)) for r in have]:
             return ["rows in another order"]
     return []
@@ -560,22 +591,27 @@ class Runner:
 
     def __init__(self, library):
         sys.path.insert(0, str(Path(__file__).resolve().parent))
-        import tck  # noqa: PLC0415 - the driver loads only in the child
+        import tck
 
         tck.child_prepare_process(os.environ.get("CN_SANITIZER_DLL_DIR"))
         self.tck = tck
         self.driver = tck.Driver(ctypes.CDLL(library))
         lib = self.driver.lib
         lib.cn_batch_value.argtypes = (ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(tck.CnValue))
-        lib.cn_lob_open.argtypes = (ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint64),
-                                    ctypes.c_void_p)
+        lib.cn_lob_open.argtypes = (
+            ctypes.c_uint64,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.c_void_p,
+        )
         lib.cn_fs_grant.argtypes = (ctypes.c_uint64, ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_void_p)
         for name in ("cn_batch_value", "cn_lob_open", "cn_fs_grant"):
             getattr(lib, name).restype = ctypes.c_uint32
 
     def run(self, case):
         lib, driver = self.driver.lib, self.driver
-        # cn_open_options: struct_size first, file_access at byte 76 of its 96.
+        # cn_open_options: struct_size first, and file_access at byte 76 of its 96.
         options = (ctypes.c_uint8 * 96)()
         struct.pack_into("<I", options, 0, 96)
         struct.pack_into("<I", options, 76, CN_FS_ALL)
@@ -593,12 +629,12 @@ class Runner:
             lib.cn_close(driver.db)
 
     def query(self, case):
-        text = Path(case["query"].removeprefix("file:///")).read_text(encoding="utf-8")
+        text = Path(case["query"].removeprefix(FILE_PREFIX)).read_text(encoding="utf-8")
         loads = [f"LOAD <{d}>" for d in case["data"]]
-        named = {name: data for name, data in case["graphs"]}
-        for name, iri in DATASET.findall(NOISE.sub(lambda m: m.group(0) if m.group(0).startswith("<") else " ", text)):
+        named = dict(case["graphs"])
+        for _, iri in DATASET.findall(NOISE.sub(lambda m: m.group(0) if m.group(0).startswith("<") else " ", text)):
             iri = resolve(case["query"], iri)
-            if iri.startswith("file:///") and Path(iri.removeprefix("file:///")).is_file():
+            if iri.startswith("file:///") and Path(iri.removeprefix(FILE_PREFIX)).is_file():
                 named.setdefault(iri, iri)
         loads += [f"LOAD <{data}> INTO GRAPH <{name}>" for name, data in named.items()]
         for load in loads:
@@ -658,8 +694,12 @@ class Runner:
             try:
                 lib.cn_lob_size(lob, ctypes.byref(size))
                 buf, got, at = ctypes.create_string_buffer(max(size.value, 1)), ctypes.c_uint32(0), 0
-                while at < size.value and lib.cn_lob_read(lob, at, ctypes.byref(buf, at), size.value - at,
-                                                          ctypes.byref(got), None) == CN_OK and got.value:
+                while (
+                    at < size.value
+                    and lib.cn_lob_read(lob, at, ctypes.byref(buf, at), size.value - at, ctypes.byref(got), None)
+                    == CN_OK
+                    and got.value
+                ):
                     at += got.value
             finally:
                 lib.cn_lob_close(lob)
@@ -695,44 +735,61 @@ def child(library, cases_path, start):
     runner = Runner(library)
     for index in range(start, len(cases)):
         case = cases[index]
+        broken = False
         try:
             problems = judge(case, runner.run(case))
         except (runner.tck.CaseError, ET.ParseError, TurtleError, KeyError, IndexError, StopIteration) as failure:
             problems = [f"harness: {type(failure).__name__} {failure}"]
-        print(json.dumps({"index": index, "problems": problems}), flush=True)
+            broken = True
+        print(json.dumps({"index": index, "problems": problems, "broken": broken}), flush=True)
 
 
 def run(root, library):
-    """Every case, through children that restart after a crash or a timeout; fails on a case outside the known
-    failures, and on a known failure that passes."""
-    cases = eval_cases(root)
+    """Every case, through children that restart after a crash or a timeout; see gate."""
     known = {}
     for line in KNOWN.read_text(encoding="utf-8").splitlines():
         if line and not line.startswith("#"):
             name, _, reason = line.partition("\t")
             known[name] = reason
-    failures = {}
+    return gate(eval_cases(root), known, library)
+
+
+def gate(cases, known, library):
+    """Fails on a case outside the known failures, on a known failure that passes, and on any case that crashed, timed
+    out or broke the harness: a known failure is a wrong answer, and one that turns into a crash is a new failure."""
+    failures, broken = {}, set()
     with tempfile.TemporaryDirectory() as work:
         cases_path = Path(work) / "cases.json"
         cases_path.write_text(json.dumps(cases), encoding="utf-8")
+        command = [sys.executable, "-I", str(Path(__file__).resolve()), "child", library, str(cases_path)]
         start = 0
         while start < len(cases):
-            start = run_children(library, cases_path, start, cases, failures)
+            start = run_children(command, start, cases, failures, broken)
     unexpected = sorted(set(failures) - set(known))
     fixed = sorted(set(known) - set(failures))
+    crashed = sorted(broken & set(known))
     for name in unexpected:
         print(f"FAIL {name}: {failures[name][0][:400]}")
+    for name in crashed:
+        print(f"CRASH {name}: {failures[name][0][:400]}")
     for name in fixed:
         print(f"PASSES, remove from {KNOWN.name}: {name}")
-    print(f"{len(cases)} cases, {len(failures)} failing, {len(known)} known, {len(unexpected)} unexpected, "
-          f"{len(fixed)} fixed")
-    return 1 if unexpected or fixed else 0
+    print(
+        f"{len(cases)} cases, {len(failures)} failing, {len(known)} known, {len(unexpected)} unexpected, "
+        f"{len(broken)} crashed, {len(fixed)} fixed"
+    )
+    return 1 if unexpected or crashed or fixed else 0
 
 
-def run_children(library, cases_path, start, cases, failures):
-    argv = [sys.executable, "-I", str(Path(__file__).resolve()), "child", library, str(cases_path), str(start)]
-    with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
-                          errors="replace") as process:
+def run_children(command, start, cases, failures, broken):
+    with subprocess.Popen(
+        [*command, str(start)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    ) as process:
         lines = queue.Queue()
         threading.Thread(target=lambda: [lines.put(x) for x in process.stdout] + [lines.put(None)], daemon=True).start()
         expected = start
@@ -742,16 +799,20 @@ def run_children(library, cases_path, start, cases, failures):
             except queue.Empty:
                 process.kill()
                 failures[cases[expected]["name"]] = [f"timed out after {CASE_TIMEOUT_S} s"]
+                broken.add(cases[expected]["name"])
                 return expected + 1
             if line is None:
                 process.wait()
                 if expected < len(cases):
                     failures[cases[expected]["name"]] = [f"child ended with code {process.returncode:#x}"]
+                    broken.add(cases[expected]["name"])
                     return expected + 1
                 return expected
             report = json.loads(line)
             if report["problems"]:
                 failures[cases[report["index"]]["name"]] = report["problems"]
+            if report["broken"]:
+                broken.add(cases[report["index"]]["name"])
             expected = report["index"] + 1
 
 
@@ -776,7 +837,7 @@ def main():
         names.add(name)
         if approval == DAWGT + "Withdrawn" or not isinstance(action, str) or action.startswith("_:"):
             continue
-        lines.append(f"{kinds[kind]}\t{action.removeprefix('file:///')}\t{name}\n")
+        lines.append(f"{kinds[kind]}\t{action.removeprefix(FILE_PREFIX)}\t{name}\n")
     Path(out_path).write_text("".join(lines), encoding="utf-8")
     print(f"{len(lines)} {mode} cases")
 

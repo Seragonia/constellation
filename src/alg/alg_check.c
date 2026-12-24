@@ -1,5 +1,5 @@
-/* The check procedure: level 1 walks the pages of the whole database, level 2 then the model of the statement's graph;
- * one row per problem. */
+/* The check procedure. Level 1 walks the pages of the whole database, then level 2 checks the model of the statement's
+ * graph. One row per problem. */
 #include <stdio.h>
 #include <string.h>
 
@@ -19,15 +19,24 @@ struct check_op {
 };
 
 static const char *const check_kinds[] = {
-    [STORE_CHECK_ORDER] = "order",         [STORE_CHECK_CORRUPT] = "corrupt",
-    [STORE_CHECK_STAT] = "stat",           [STORE_CHECK_TWIN] = "twin",
-    [STORE_CHECK_DUPLICATE] = "duplicate", [STORE_CHECK_MISSING] = "missing",
-    [STORE_CHECK_BOUND] = "bound",         [STORE_CHECK_COUNT] = "count",
-    [STORE_CHECK_PAGE_COUNT] = "pages",    [STORE_CHECK_UNALLOCATED] = "unallocated",
-    [STORE_CHECK_UNREACHED] = "unreached", [STORE_CHECK_INEXACT] = "inexact",
-    [STORE_CHECK_ENTRY_MISSING] = "entry_missing", [STORE_CHECK_ENTRY_EXTRA] = "entry_extra",
-    [STORE_CHECK_UNIQUE] = "unique",           [STORE_CHECK_QUAD] = "quad",
-    [STORE_CHECK_TERM] = "term",               [STORE_CHECK_NAME] = "name",
+    [STORE_CHECK_ORDER] = "order",
+    [STORE_CHECK_CORRUPT] = "corrupt",
+    [STORE_CHECK_STAT] = "stat",
+    [STORE_CHECK_TWIN] = "twin",
+    [STORE_CHECK_DUPLICATE] = "duplicate",
+    [STORE_CHECK_MISSING] = "missing",
+    [STORE_CHECK_BOUND] = "bound",
+    [STORE_CHECK_COUNT] = "count",
+    [STORE_CHECK_PAGE_COUNT] = "pages",
+    [STORE_CHECK_UNALLOCATED] = "unallocated",
+    [STORE_CHECK_UNREACHED] = "unreached",
+    [STORE_CHECK_INEXACT] = "inexact",
+    [STORE_CHECK_ENTRY_MISSING] = "entry_missing",
+    [STORE_CHECK_ENTRY_EXTRA] = "entry_extra",
+    [STORE_CHECK_UNIQUE] = "unique",
+    [STORE_CHECK_QUAD] = "quad",
+    [STORE_CHECK_TERM] = "term",
+    [STORE_CHECK_NAME] = "name",
 };
 static const char check_hex[] = "0123456789abcdef";
 static const char check_inexact[] =
@@ -42,8 +51,8 @@ static cn_status check_row(void *ctx, const struct store_check_problem *problem)
             {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)"information", 11}},
             {.tag = FMT_TAG_STRING,
              .u.s = {(const uint8_t *)check_kinds[STORE_CHECK_INEXACT], strlen(check_kinds[STORE_CHECK_INEXACT])}},
-            alg_null_value(),
-            alg_int_value(0),
+            val_null(),
+            val_int(0),
             {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)check_inexact, sizeof check_inexact - 1}},
         };
         return alg_emit(op->run, row, 5);
@@ -62,8 +71,8 @@ static cn_status check_row(void *ctx, const struct store_check_problem *problem)
         {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)"error", 5}},
         {.tag = FMT_TAG_STRING,
          .u.s = {(const uint8_t *)check_kinds[problem->kind], strlen(check_kinds[problem->kind])}},
-        problem->page ? alg_int_value((int64_t)problem->subject) : alg_null_value(),
-        alg_int_value((int64_t)problem->keyspace),
+        problem->page ? val_int((int64_t)problem->subject) : val_null(),
+        val_int((int64_t)problem->keyspace),
         {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)op->detail, len}},
     };
     return alg_emit(op->run, row, 5);
@@ -127,7 +136,7 @@ static cn_status check_step(struct alg_run *run, struct sch_wait_desc *wait, boo
         op->graph_on = true;
         return CN_OK;
     }
-    CN_TRY(store_check_graph(core->view, core->ctx, op->graph, ALG_TURN_WORK, &op->walk, core->homes, check_row, op,
+    CN_TRY(store_check_graph(core->view, core->ctx, op->graph, ALG_TURN_WORK, &op->walk, core->home, check_row, op,
                              &op->done));
     if (op->done) {
         op->done = false;
@@ -142,5 +151,5 @@ static const struct func_column check_cols[] = {
     ALG_COL("detail", FMT_TAG_STRING, false),
 };
 
-const struct alg_desc alg_check = {"check",    1,           ALG_EXACT, check_cols, 5, sizeof(struct check_op),
+const struct alg_desc alg_check = {"check",    1,           0,         check_cols, 5, sizeof(struct check_op),
                                    check_plan, check_start, check_step};

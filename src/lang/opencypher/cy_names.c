@@ -1,4 +1,4 @@
-/* openCypher tables: keywords, punctuation, operators, the runtime error table and name quoting. */
+/* openCypher tables: keywords, punctuation, operators, the runtime error table, and name quoting. */
 #include "exec.h"
 #include "opencypher_internal.h"
 #include "val.h"
@@ -22,7 +22,7 @@ const struct lang_punct cy_puncts[] = {
 const uint32_t cy_punct_count = sizeof cy_puncts / sizeof cy_puncts[0];
 static_assert(sizeof cy_puncts / sizeof cy_puncts[0] == CY_PUNCT_COUNT);
 
-#define CY_OP(tok, arity, prec, chain) {tok, arity, prec, 0, chain, {0}, 0}
+#define CY_OP(tok, arity, prec, chain) {tok, arity, prec, chain, {0}}
 const struct lang_op cy_ops[] = {
     CY_OP(CY_KW_OR, 2, CY_PREC_OR, 0),
     CY_OP(CY_KW_XOR, 2, CY_PREC_XOR, 0),
@@ -51,10 +51,10 @@ const struct lang_op cy_ops[] = {
     CY_OP(CY_P_MINUS, 1, CY_PREC_UNARY, 0),
 };
 #undef CY_OP
-const uint32_t cy_op_count = sizeof cy_ops / sizeof cy_ops[0];
 static_assert(sizeof cy_ops / sizeof cy_ops[0] == CY_OP_COUNT);
 
-/* Runtime details as the TCK names them, sorted by (detail, func). A function-specific row wins over the "" row. */
+/* Runtime details as the TCK names them, sorted by (detail, func). A row for a specific function wins over the ""
+ * row. */
 const struct lang_error_map cy_errors[] = {
     {EXEC_DETAIL_INT_OVERFLOW, CN_ERR_ARGUMENT, "", "ArithmeticError.IntegerOverflow", nullptr},
     {EXEC_DETAIL_DIV_ZERO, CN_ERR_ARGUMENT, "", "ArithmeticError.DivisionByZero", nullptr},
@@ -89,7 +89,7 @@ const struct lang_error_map cy_errors[] = {
 const uint32_t cy_error_count = sizeof cy_errors / sizeof cy_errors[0];
 static_assert(sizeof cy_errors / sizeof cy_errors[0] == CY_ERROR_COUNT);
 
-/* Backticks around the name, each backtick doubled, as the scanner reads a quoted name back. */
+/* Puts backticks around the name and doubles each backtick in it, which is how the scanner reads a quoted name back. */
 cn_status cy_quote_name(const struct base_src *name, struct val_sink *out)
 {
     static const uint8_t tick = '`';

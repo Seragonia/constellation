@@ -5,6 +5,7 @@ import decimal
 import io
 import struct
 import threading
+import time
 import zlib
 from pathlib import Path
 
@@ -26,6 +27,15 @@ TYPES = {
 LONG = 64
 DIAGS = ("", "SYNTAX", "UNKNOWN_NAME", "TYPE", "ARGUMENTS", "UNSUPPORTED", "NOT_ALLOWED", "OTHER")
 EVENTS = ("", "STMT_END", "GRANT_WAIT", "SPILL", "COMMIT", "CHECKPOINT")
+
+
+def cancel_running(conn, seconds):
+    """Cancels the first statement to run on conn after seconds: a cancel reaches only the call that runs, and the
+    prepare is one of its own."""
+    time.sleep(seconds)
+    while conn.progress()["state"] < 2:
+        time.sleep(0)
+    conn.cancel()
 
 
 def scenarios():
@@ -83,7 +93,7 @@ def temporal(value):
     }[value.type]
 
 
-def text(value):  # noqa: PLR0911, PLR0912 - one branch per type
+def text(value):
     if value is None:
         return "null"
     if isinstance(value, bool):
@@ -129,7 +139,7 @@ class Run:
         self.timers = []
         self.error = None
 
-    def step(self, line):  # noqa: PLR0912, PLR0915 - one branch per verb
+    def step(self, line):
         verb, rest = line.split(" ", 1)
         words = rest.split(" ")
         names = self.names
@@ -138,7 +148,7 @@ class Run:
         elif verb in ("begin", "commit", "rollback"):
             getattr(names[words[0]], verb)()
         elif verb == "cancel":
-            timer = threading.Timer(int(words[1]) / 1000, names[words[0]].cancel)
+            timer = threading.Thread(target=cancel_running, args=(names[words[0]], int(words[1]) / 1000))
             self.timers.append(timer)
             timer.start()
         elif verb == "prepare":

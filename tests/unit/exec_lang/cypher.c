@@ -1,5 +1,5 @@
-/* u_exec_lang_match, u_exec_lang_paths: openCypher statements compiled by lang, planned by opt and run by exec over
- * the store double; every operator's batch is laid out from the output columns lang_columns gave its node. */
+/* u_exec_lang_match, u_exec_lang_paths: openCypher statements compiled by lang, planned by opt and run by exec over the
+ * store double. The batch of every operator is laid out from the output columns that lang_columns gave its node. */
 #include "cn_test.h"
 #include "exec_test.h"
 #include "lang.h"
@@ -18,7 +18,8 @@ struct statement {
     cn_status status; /* the error the statement ends with */
 };
 
-/* What the store holds before a list runs: the chain graph below, nothing, or the people the first statement makes. */
+/* What the store holds before a list runs: the chain graph below, nothing, or the people that the first statement
+ * makes. */
 enum graph_kind : uint8_t { GRAPH_CHAIN, GRAPH_EMPTY, GRAPH_PEOPLE };
 
 static struct exec_test fixture;
@@ -31,14 +32,17 @@ static plan_ref last_plan; /* the physical plan of the last statement that reach
 static bool no_scans;      /* every plan of the list reads its nodes by id: a Scan in one fails it */
 static bool keyed_joins;   /* every MATCH of the list pairs its rows with a keyed Join: a plan without one fails it */
 
+static bool (*plan_shape)(plan_ref); /* what every plan of the list is or holds */
+extern _Atomic uint32_t exec_test_fixed_calls, exec_test_regexes;
+
 static cn_status scan_row(void *found, const struct plan_explain_row *row)
 {
     if (row->op == PLAN_OP_SCAN) *(bool *)found = true;
     return CN_OK;
 }
 
-/* Counts inner Joins and HashJoins up and every other Join down, so a plan that pairs rows only by keys counts above
- * zero. */
+/* Counts inner Joins and HashJoins up and every other Join down, so that a plan which pairs rows only by keys counts
+ * above zero. */
 static cn_status join_row(void *score, const struct plan_explain_row *row)
 {
     if (row->op == PLAN_OP_HASH_JOIN) *(int *)score += 1;
@@ -52,7 +56,7 @@ static cn_status plan_row(void *, const struct plan_explain_row *row)
     return CN_OK;
 }
 
-/* Compiles text, plans it and runs it; the rows as text in out. */
+/* Compiles text, plans it and runs it, with the rows as text in out. */
 static cn_status query(const char *text, char *out, size_t cap)
 {
     static struct lang_compile compile; // larger than a test frame may be
@@ -60,7 +64,7 @@ static cn_status query(const char *text, char *out, size_t cap)
     struct base_src src = base_src_slice(&bytes);
     bool done = false;
     out[0] = 0;
-    cn_status status = lang_compile_open(&compile, &fixture.ctx, CN_LANG_OPENCYPHER, &src, nullptr, 0);
+    cn_status status = lang_compile_open(&compile, &fixture.ctx, CN_LANG_OPENCYPHER, &src, nullptr);
     while (status == CN_OK && !done) {
         status = lang_compile_step(&compile, &done);
         plan_arena_unpin_all(&fixture.arena);
@@ -90,7 +94,8 @@ static int row_cmp(const void *lhs, const void *rhs)
     return strcmp(*(const char *const *)lhs, *(const char *const *)rhs);
 }
 
-/* Sorts the rows of text, each ending in ';', so a case does not depend on the order the plan gives them. */
+/* Sorts the rows of text, each of which ends in ';', so that a case does not depend on the order in which the plan
+ * gives them. */
 static void rows_sort(char *text)
 {
     static char sorted[1u << 12];
@@ -109,7 +114,7 @@ static void rows_sort(char *text)
     memcpy(text, sorted, len + 1);
 }
 
-/* Parameters by order of first appearance: 26, then 'Ann'. */
+/* Parameters in order of first appearance: 26, then 'Ann'. */
 static cn_status param_value(void *, uint32_t index, val_ref *out)
 {
     if (index > 1) return CN_ERR_ARGUMENT;
@@ -118,15 +123,15 @@ static cn_status param_value(void *, uint32_t index, val_ref *out)
     return CN_OK;
 }
 
-/* Ann 30 and Bob 25, both P; Cid 35, P and Q; Dan, Q, without an age. Ann knows Bob (w 1), Bob knows Cid (w 2), Ann
- * likes Cid. Nodes get ids from 100, relationships from 500. */
+/* Ann 30 and Bob 25 are both P, Cid 35 is P and Q, and Dan is Q and has no age. Ann knows Bob (w 1), Bob knows Cid (w
+ * 2), and Ann likes Cid. Nodes get ids from 100 and relationships from 500. */
 static const char people[] = "CREATE (a:P {name: 'Ann', age: 30}), (b:P {name: 'Bob', age: 25}), "
                              "(c:P:Q {name: 'Cid', age: 35}), (d:Q {name: 'Dan'}), "
                              "(a)-[:K {w: 1}]->(b), (b)-[:K {w: 2}]->(c), (a)-[:L]->(c)";
 
 static bool read_only_plans; /* the statements hold no write: exec_ctx.read_only */
 
-/* The chain graph: nodes 1 to 6; relationships 1-2, 2-3, 3-6, 1-4, 4-6, 2-5 and 5-4, all of type R, with ids from
+/* The chain graph: nodes 1 to 6, with relationships 1-2, 2-3, 3-6, 1-4, 4-6, 2-5 and 5-4, all of type R, with ids from
  * 500. */
 static void statements_body(void *, uint32_t, int *failed)
 {
@@ -160,7 +165,10 @@ static void statements_body(void *, uint32_t, int *failed)
             joins = 0;
             (void)plan_explain(&fixture.arena, last_plan, 0, join_row, &joins);
         }
-        if (status == statements[i].status && strcmp(got, statements[i].rows) == 0 && !scans && joins > 0) continue;
+        const bool shaped = plan_shape == nullptr || (last_plan != 0 && plan_shape(last_plan));
+        if (status == statements[i].status && strcmp(got, statements[i].rows) == 0 && !scans && joins > 0 && shaped)
+            continue;
+        if (!shaped) printf("  the plan has not the shape of its list\n");
         printf("  %s\n  status %u %s\n  rows %s\n  want %s\n", statements[i].text, status, fixture.base.error.message,
                got, statements[i].rows);
         if (last_plan != 0) (void)plan_explain(&fixture.arena, last_plan, 0, plan_row, nullptr);
@@ -181,14 +189,14 @@ static bool statements_run(const struct statement *list, uint32_t n, enum graph_
     return ok;
 }
 
-/* A statement and its rows in any order, in the order given, or the error it ends with. */
+/* A statement with its rows in any order, its rows in the order given, or the error it ends with. */
 #define S(text, rows)   {text, rows, false, CN_OK}
 #define O(text, rows)   {text, rows, true, CN_OK}
 #define E(text, status) {text, "", false, status}
 #define RUN(list, kind) CN_CHECK(statements_run(list, sizeof list / sizeof list[0], kind))
 
-/* Scan, Expand, Filter, Project, Distinct, Aggregate, Sort and Limit, Apply (OPTIONAL MATCH, EXISTS), and a sub-plan a
- * Project runs inline; a relationship column that holds null. */
+/* Scan, Expand, Filter, Project, Distinct, Aggregate, Sort and Limit, Apply (OPTIONAL MATCH, EXISTS), a sub-plan that a
+ * Project runs inline, and a relationship column that holds null. */
 CN_TEST(u_exec_lang_match)
 {
     static const struct statement list[] = {
@@ -212,7 +220,7 @@ CN_TEST(u_exec_lang_match)
     RUN(list, GRAPH_CHAIN);
 }
 
-/* A row with no columns: statements that start at an Argument with no caller. */
+/* A row without columns: statements that begin on an Argument without a caller. */
 CN_TEST(u_exec_lang_empty_row)
 {
     static const struct statement list[] = {
@@ -226,8 +234,8 @@ CN_TEST(u_exec_lang_empty_row)
     RUN(list, GRAPH_CHAIN);
 }
 
-/* CREATE of nodes and relationships with labels and properties, read back by MATCH; a statement without RETURN gives
- * no row. */
+/* CREATE of nodes and relationships, including labels and properties; read back by MATCH. A statement without RETURN
+ * returns no rows. */
 CN_TEST(u_exec_lang_create)
 {
     static const struct statement list[] = {
@@ -253,7 +261,7 @@ CN_TEST(u_exec_lang_create)
     RUN(list, GRAPH_EMPTY);
 }
 
-/* WHERE on properties, labels, IN and the string tests; label expressions and property maps in the pattern. */
+/* WHERE on properties, labels, IN and the string tests, with label expressions and property maps in the pattern. */
 CN_TEST(u_exec_lang_where)
 {
     static const struct statement list[] = {
@@ -286,7 +294,7 @@ CN_TEST(u_exec_lang_where)
     RUN(list, GRAPH_PEOPLE);
 }
 
-/* RETURN expressions, aliases, DISTINCT, ORDER BY, SKIP and LIMIT, CASE. */
+/* RETURN expressions, aliases, DISTINCT, ORDER BY, SKIP and LIMIT, and CASE. */
 CN_TEST(u_exec_lang_return)
 {
     static const struct statement list[] = {
@@ -320,14 +328,16 @@ CN_TEST(u_exec_lang_return)
     RUN(list, GRAPH_PEOPLE);
 }
 
-/* Aggregates with and without grouping, DISTINCT inside, over no row. */
+/* Aggregates with and without grouping, with DISTINCT inside, and over no row. */
 CN_TEST(u_exec_lang_aggregate)
 {
     static const struct statement list[] = {
         S("UNWIND range(1, 3000) AS i WITH toString(i % 3) AS s, i ORDER BY s, i DESC "
-          "WITH collect(i) AS l RETURN l[0], l[999], l[1000]", "3000,3,2998;"),
+          "WITH collect(i) AS l RETURN l[0], l[999], l[1000]",
+          "3000,3,2998;"),
         S("UNWIND range(1, 3000) AS i WITH toString(i % 3) AS s, i ORDER BY s, i DESC LIMIT 2 "
-          "RETURN collect(i)", "[3000,2997];"),
+          "RETURN collect(i)",
+          "[3000,2997];"),
         S("MATCH (n:P) RETURN count(n), sum(n.age), avg(n.age), min(n.age), max(n.age)", "3,90,30.0,25,35;"),
         S("MATCH (n) RETURN count(n.age), count(*)", "3,4;"),
         S("MATCH (n:P) WITH n ORDER BY n.name RETURN collect(n.name)", "[Ann,Bob,Cid];"),
@@ -403,7 +413,7 @@ CN_TEST(u_exec_lang_count_rows)
     RUN(list, GRAPH_PEOPLE);
 }
 
-/* Counted Scan: a count of a node Scan gives the same number as a sum over the scan's rows. */
+/* Counted Scan: counting a node Scan gives the same number as a sum over its rows. */
 CN_TEST(u_exec_lang_count_scan)
 {
     static const struct statement list[] = {
@@ -420,8 +430,8 @@ CN_TEST(u_exec_lang_count_scan)
     RUN(list, GRAPH_PEOPLE);
 }
 
-/* Counted HashJoin: a keyed join's pairs counted by sum(1) or count(*) give the number of its rows, in the people graph
- * (ages 30, 25, 35 and none; names all distinct). */
+/* Counted HashJoin: counting the pairs of a keyed join with sum(1) or count(*) gives the number of its rows, in the
+ * people graph (ages 30, 25, 35 and none, names all distinct). */
 CN_TEST(u_exec_lang_count_join)
 {
     static const struct statement list[] = {
@@ -451,7 +461,8 @@ CN_TEST(u_exec_lang_with)
     static const struct statement list[] = {
         O("MATCH (n:P) WITH n.age AS age WHERE age > 26 RETURN age ORDER BY age", "30;35;"),
         S("MATCH (n:P) WITH DISTINCT n.age AS a WITH DISTINCT CASE WHEN a > 26 THEN a ELSE 0 END AS v "
-          "RETURN v", "0;30;35;"),
+          "RETURN v",
+          "0;30;35;"),
         S("MATCH (n:P) WITH n ORDER BY n.age DESC LIMIT 2 RETURN collect(n.name), sum(n.age)", "[Cid,Ann],65;"),
         S("MATCH (n:P) WITH count(n) AS c, max(n.age) AS m RETURN c + m", "38;"),
         S("MATCH (n:P) WITH n ORDER BY n.age LIMIT 2 MATCH (n)-[:K]->(m) RETURN n.name, m.name", "Ann,Bob;Bob,Cid;"),
@@ -486,7 +497,7 @@ CN_TEST(u_exec_lang_with)
     RUN(list, GRAPH_PEOPLE);
 }
 
-/* List and map literals, indexing and slices, comprehensions, quantifiers and reduce. */
+/* List literals, map literals, indexing, slices, comprehensions, quantifiers, reduce. */
 CN_TEST(u_exec_lang_lists)
 {
     static const struct statement list[] = {
@@ -513,7 +524,7 @@ CN_TEST(u_exec_lang_lists)
           "34)",
           "90,t;"),
         S("WITH {k: [1, 2]} AS m UNWIND m.k AS x RETURN x, m", "1,{k:[1,2]};2,{k:[1,2]};"),
-        // Comprehensions without a filter or a mapping, and a slice without a bound, over a scan's own columns.
+        // Comprehensions without a filter or a mapping, and a slice without a bound, over the columns of a scan.
         S("MATCH (n:P) RETURN [l IN labels(n) | l], [x IN [1, 2] WHERE n.age > 26], "
           "reduce(s = 0, x IN [1, 2] | s + n.age), [0, n.age][1..]",
           "[P,Q],[1,2],70,[35];[P],[1,2],60,[30];[P],[],50,[25];"),
@@ -521,7 +532,7 @@ CN_TEST(u_exec_lang_lists)
     RUN(list, GRAPH_PEOPLE);
 }
 
-/* EXISTS, COUNT and COLLECT subqueries, pattern predicates, CALL subqueries with and without imports. */
+/* EXISTS, COUNT and COLLECT subqueries; pattern predicates; CALL subqueries, with and without imports. */
 CN_TEST(u_exec_lang_subquery)
 {
     static const struct statement list[] = {
@@ -551,7 +562,7 @@ CN_TEST(u_exec_lang_subquery)
     RUN(list, GRAPH_PEOPLE);
 }
 
-/* SET and REMOVE of properties and labels, whole maps, on nodes and relationships. */
+/* SET and REMOVE of properties, labels and whole maps, on nodes and relationships. */
 CN_TEST(u_exec_lang_set)
 {
     static const struct statement list[] = {
@@ -578,7 +589,7 @@ CN_TEST(u_exec_lang_set)
     RUN(list, GRAPH_PEOPLE);
 }
 
-/* DELETE and DETACH DELETE; a node deleted with its relationships left fails the statement. */
+/* DELETE and DETACH DELETE. Deleting a node while its relationships remain fails the statement. */
 CN_TEST(u_exec_lang_delete)
 {
     static const struct statement list[] = {
@@ -609,7 +620,7 @@ CN_TEST(u_exec_lang_delete)
     RUN(list, GRAPH_PEOPLE);
 }
 
-/* MERGE of nodes and relationships, with ON CREATE and ON MATCH, per input row. */
+/* MERGE of nodes and relationships (with ON CREATE and ON MATCH), per input row. */
 CN_TEST(u_exec_lang_merge)
 {
     static const struct statement list[] = {
@@ -635,8 +646,8 @@ CN_TEST(u_exec_lang_merge)
         S("MERGE (a:M {k: 7})-[:R]->(b:M {k: 8}) RETURN a.k, b.k", "7,8;"),
         S("MATCH (n:M) RETURN count(n)", "5;"),
         S("MERGE (n:M) RETURN count(n)", "5;"),
-        /* ON actions that run after the Merge: a subquery or a computed subject, on the rows their action names;
-         * RETURN reads what the whole clause left. */
+        /* ON actions that run after the Merge, with a subquery or a computed subject, on the rows that their action
+         * names. RETURN reads what the whole clause left. */
         S("UNWIND [20, 20] AS x MERGE (n:M {k: x}) ON CREATE SET n.c = COUNT { (n)-->() } + x "
           "ON MATCH SET n.d = COUNT { (:M) } + x RETURN x, n.c, n.d",
           "20,20,26;20,20,26;"),
@@ -656,18 +667,20 @@ CN_TEST(u_exec_lang_merge)
     RUN(list, GRAPH_EMPTY);
 }
 
-/* PathSearch: its end node, its path and its group lists, below and above other pattern parts. */
+/* PathSearch: its end node, its path and its group lists, below and above other parts of the pattern. */
 CN_TEST(u_exec_lang_paths)
 {
     static const struct statement list[] = {
         S("MATCH p=shortestPath((a)-[*..4294967297]->(b)) WHERE id(a)=1 AND id(b)=3 RETURN length(p)", "2;"),
         S("MATCH (a)-[*4294967297]->(b) WHERE id(a)=1 RETURN b", ""),
         S("MATCH (a)-[*2]->(b) WHERE id(a) = 1 RETURN b", "n3;n5;n6;"),
+        S("MATCH (a)-[:R|R*2]->(b) WHERE id(a) = 1 RETURN b", "n3;n5;n6;"),
         S("MATCH p = (a)-[*1..2]->(b) WHERE id(a) = 1 RETURN length(p), b", "1,n2;1,n4;2,n3;2,n5;2,n6;"),
         S("MATCH p = (a)-[*1..2]->(b) WHERE id(a) = 1 WITH p RETURN length(p)", "1;1;2;2;2;"),
         S("MATCH p = (a)-[*0..1]->(b) WHERE id(a) = 6 WITH p AS q RETURN length(q)", "0;"),
         S("MATCH p = allShortestPaths((a)-[*]->(b)) WHERE id(a) = 6 "
-          "MATCH q = allShortestPaths((b)-[*]->(c)) RETURN count(*)", "0;"),
+          "MATCH q = allShortestPaths((b)-[*]->(c)) RETURN count(*)",
+          "0;"),
         S("MATCH p = allShortestPaths((a)-[*]->(b)) WHERE id(a) = 6 RETURN count(*)", "0;"),
         S("MATCH p = shortestPath((a)-[*]->(b)) WHERE id(a) = 1 RETURN b, length(p)", "n2,1;n3,2;n4,1;n5,2;n6,2;"),
         S("MATCH (x)-[q]->(a)-[*]->(b)-[r]->(c) WHERE id(x) = 1 RETURN a, b, c", "n2,n3,n6;n2,n4,n6;n2,n5,n4;"),
@@ -686,13 +699,15 @@ CN_TEST(u_exec_lang_paths)
         S("MATCH (a)-[*]->(b) WHERE id(b) = 4 RETURN DISTINCT a", "n1;n2;n5;"),
         S("MATCH (a)((x)-->(y) WHERE EXISTS { (y)-->() }){1,2}(b) WHERE id(a) = 1 RETURN b", "n2;n3;n4;n5;"),
         S("MATCH (a)-->{1,2}(b WHERE COUNT { (b)-->() } = 0) WHERE id(a) = 1 RETURN b", "n6;"),
-        /* A subquery in a test of a search with a selector holds before the selector picks the paths. */
+        /* A subquery in a test of a search with a selector is applied before the selector picks the paths. */
         S("MATCH (a) WHERE id(a) = 1 RETURN [p = (a)-->+(b WHERE EXISTS { (b)-->(x) WHERE id(x) = 5 }) | id(b)]",
           "[2];"),
         S("MATCH (a) WHERE id(a) = 1 RETURN [p = (a)((x)-->(y) WHERE EXISTS { (y)-->(z) WHERE id(z) = 5 })+(b) "
-          "| id(b)]", "[2];"),
+          "| id(b)]",
+          "[2];"),
         S("MATCH (a) WHERE id(a) = 1 RETURN [m IN [a] | COUNT { MATCH p = ANY SHORTEST "
-          "(m)-->+(b WHERE EXISTS { (b)-->(x) WHERE id(x) = 6 }) RETURN p }]", "[2];"),
+          "(m)-->+(b WHERE EXISTS { (b)-->(x) WHERE id(x) = 6 }) RETURN p }]",
+          "[2];"),
         S("MATCH p = ANY SHORTEST (a)-->+(m)-->(b) WHERE id(a) = 1 AND id(b) = 6 AND "
           "EXISTS { (m)<--(x) WHERE id(x) = 2 } RETURN [n IN nodes(p) | id(n)]",
           "[1,2,3,6];"),
@@ -705,12 +720,12 @@ CN_TEST(u_exec_lang_paths)
         S("MATCH p = SHORTEST 1 GROUPS (a)-->+(m WHERE EXISTS { (m)-->(c) WHERE id(c) = 5 })-->+(b) "
           "WHERE id(a) = 1 AND id(b) = 6 RETURN [n IN nodes(p) | id(n)]",
           "[1,2,3,6];"),
-        /* A group test whose subquery reads a later search, after both. */
+        /* A group test whose subquery reads a later search runs after both. */
         S("MATCH (a)-->((x)-->(y) WHERE EXISTS { (y)-->(f) })+-->(b), (e)-->+(f WHERE id(f) = id(b)) WHERE id(a) = 1 "
           "RETURN id(b), id(e)",
           "4,1;6,1;6,2;6,4;6,5;"),
-        /* Nested groups: a test reads the group around it at its repetition, or the group nested in it as the list of
-         * that repetition; a group of groups that may repeat zero times holds vacuously then. */
+        /* Nested groups: a test reads the group around it at its current repetition, or the group nested in it as the
+         * list of that repetition. When a group of groups may repeat zero times, the test then holds vacuously. */
         S("MATCH p = (a)((x)-->((y)-->(z) WHERE id(z) > id(x) + 2)+)+(b) WHERE id(a) = 1 AND id(b) = 6 "
           "RETURN [n IN nodes(p) | id(n)]",
           "[1,2,5,4,6];[1,4,6];"),
@@ -719,7 +734,7 @@ CN_TEST(u_exec_lang_paths)
           "[1,2,3,6];[1,2,5,4,6];"),
         S("MATCH p = (a)((()-->())+ WHERE id(b) = 6){0,2}(b) WHERE id(a) = 1 RETURN [n IN nodes(p) | id(n)]",
           "[1,2,3,6];[1,2,5,4,6];[1,4,6];[1];"),
-        /* Group lists stay right when hidden columns of the search sit between them. */
+        /* Group lists stay correct when hidden columns of the search lie between them. */
         S("MATCH p = ANY SHORTEST (a)((u)-[r]->(v))+(b) WHERE id(a) = 1 AND id(b) = 6 AND all(x IN nodes(p) WHERE "
           "id(x) > 0) RETURN [x IN u | id(x)], [x IN v | id(x)]",
           "[1,4],[4,6];"),
@@ -727,7 +742,7 @@ CN_TEST(u_exec_lang_paths)
     RUN(list, GRAPH_CHAIN);
 }
 
-/* Nested groups on a line of seven: a group reads a sibling group of the same repetition around both. */
+/* Nested groups on a line of seven: a group reads a sibling group of the same repetition of the group around both. */
 CN_TEST(u_exec_lang_nested_groups)
 {
     static const struct statement list[] = {
@@ -744,7 +759,7 @@ CN_TEST(u_exec_lang_nested_groups)
     RUN(list, GRAPH_EMPTY);
 }
 
-/* all and none test each element on its move; a null test drops the path, as false does. */
+/* all and none test each element on its move. A null test drops the path, as false does. */
 CN_TEST(u_exec_lang_path_quantifiers)
 {
     static const struct statement list[] = {
@@ -801,9 +816,9 @@ CN_TEST(u_exec_lang_path_quantifiers)
     RUN(people_list, GRAPH_PEOPLE);
 }
 
-/* id(n) = value on the chain graph: every plan reads its nodes with a Seek by id and none with a Scan, for a
+/* id(n) = value on the chain graph: every plan reads its nodes with a Seek by id and none with a Scan. The cases are a
  * constant on either side, a float that equals the id, each node of a cross product, the start or the end of an
- * expansion and the start of a path; a value that is no id gives no row. */
+ * expansion, and the start of a path. A value that is not an id gives no row. */
 CN_TEST(u_exec_lang_id_seek)
 {
     static const struct statement list[] = {
@@ -828,8 +843,8 @@ CN_TEST(u_exec_lang_id_seek)
     CN_CHECK(ran);
 }
 
-/* A cycle of four relationships: a variable-length pattern takes at least one relationship and each one once, so the
- * way round ends at its start after four, and only a lower bound of zero gives the empty path. */
+/* A cycle of four relationships: a variable-length pattern takes at least one relationship and each one only once, so
+ * the way round ends at its start after four. Only a lower bound of zero gives the empty path. */
 CN_TEST(u_exec_lang_cycle)
 {
     static const struct statement list[] = {
@@ -846,8 +861,8 @@ CN_TEST(u_exec_lang_cycle)
     RUN(list, GRAPH_EMPTY);
 }
 
-/* An equality between properties of two pattern nodes pairs them with a keyed Join, the rest of the WHERE as its
- * predicate: 30 meets 30.0, and a node without the property meets nothing, not even another one without it. */
+/* An equality between properties of two pattern nodes pairs them with a keyed Join, and the rest of the WHERE is its
+ * predicate. 30 meets 30.0, and a node without the property meets nothing, not even another node without it. */
 CN_TEST(u_exec_lang_equi_join)
 {
     static const struct statement list[] = {
@@ -870,8 +885,8 @@ CN_TEST(u_exec_lang_equi_join)
     CN_CHECK(ran);
 }
 
-/* Two directed triangles of K (1 2 3 and 3 4 5), each found from its three starts, plus K edges that close none and an
- * L edge that closes none: a typed triangle by name, MultiwayExpand's shape, counts 6. */
+/* Two directed triangles of K (1 2 3 and 3 4 5), each found from its three starts, plus K edges and an L edge that
+ * close none. A typed triangle by name, which is the shape of MultiwayExpand, counts 6. */
 CN_TEST(u_exec_lang_triangles_named)
 {
     static const struct statement list[] = {
@@ -886,7 +901,7 @@ CN_TEST(u_exec_lang_triangles_named)
 }
 
 /* Statements longer than a literal: a map of 1,000 keys with one given twice, a sum of 5,000 terms, an OR of 3,000
- * tests and a list of 20,000 items. */
+ * tests, and a list of 20,000 items. */
 CN_TEST(u_exec_lang_long_expressions)
 {
     enum : uint32_t { KEYS = 1000, TERMS = 5000, TESTS = 3000, ITEMS = 20000, CAP = 1u << 18 };
@@ -906,7 +921,7 @@ CN_TEST(u_exec_lang_long_expressions)
     RUN(list, GRAPH_CHAIN);
 }
 
-/* UNWIND of a call of range counts the integers and builds no list. */
+/* UNWIND of a call to range counts the integers but doesn't build a list. */
 CN_TEST(u_exec_lang_unwind_range)
 {
     static const struct statement list[] = {
@@ -924,7 +939,7 @@ CN_TEST(u_exec_lang_unwind_range)
     RUN(list, GRAPH_CHAIN);
 }
 
-/* A satisfied LIMIT ends its inputs: each of these ranges would otherwise run for hours. */
+/* A satisfied LIMIT ends its inputs. Each of these ranges would otherwise run for hours. */
 CN_TEST(u_exec_lang_limit_stops)
 {
     static const struct statement list[] = {
@@ -942,4 +957,328 @@ CN_TEST(u_exec_lang_limit_stops)
     read_only_plans = true;
     RUN(list, GRAPH_CHAIN);
     read_only_plans = false;
+}
+
+static bool node_of(plan_ref ref, struct plan_node *node)
+{
+    return ref != 0 && plan_arena_read(&fixture.arena, ref, node, sizeof *node) == CN_OK;
+}
+
+/* Whether some node of the plan under ref passes test. */
+static bool plan_any(plan_ref ref, bool (*test)(const struct plan_node *))
+{
+    struct plan_node node;
+    if (!node_of(ref, &node)) return false;
+    if (test(&node)) return true;
+    for (uint32_t i = 0; i < node.child_count; i++) {
+        plan_ref child = 0;
+        if (plan_list_get(&fixture.arena, node.children, i, &child) == CN_OK && plan_any(child, test)) return true;
+    }
+    return false;
+}
+
+static bool node_shortest(const struct plan_node *node)
+{
+    struct plan_path_search params;
+    return node->op == PLAN_OP_PATH_SEARCH &&
+           plan_arena_read(&fixture.arena, node->params, &params, sizeof params) == CN_OK &&
+           params.selector == PLAN_SELECT_ANY_SHORTEST;
+}
+
+static bool node_all_paths(const struct plan_node *node)
+{
+    return node->op == PLAN_OP_PATH_SEARCH && !node_shortest(node);
+}
+
+static bool node_row_counts(const struct plan_node *node)
+{
+    struct plan_expand params;
+    return node->op == PLAN_OP_EXPAND &&
+           plan_arena_read(&fixture.arena, node->params, &params, sizeof params) == CN_OK &&
+           params.count_of == PLAN_COUNT_PER_ROW;
+}
+
+static bool node_distinct(const struct plan_node *node)
+{
+    return node->op == PLAN_OP_DISTINCT || node->op == PLAN_OP_HASH_DISTINCT;
+}
+
+/* A Project that reads a property right above a TopK, a Limit or an Aggregate. */
+static bool node_late(const struct plan_node *node)
+{
+    struct plan_project params;
+    struct plan_node child;
+    plan_ref ref = 0;
+    uint64_t n = 0;
+    if (node->op != PLAN_OP_PROJECT || plan_list_get(&fixture.arena, node->children, 0, &ref) != CN_OK ||
+        !node_of(ref, &child) || plan_arena_read(&fixture.arena, node->params, &params, sizeof params) != CN_OK ||
+        plan_list_count(&fixture.arena, params.items, &n) != CN_OK ||
+        (child.op != PLAN_OP_TOP_K && child.op != PLAN_OP_LIMIT && child.op != PLAN_OP_AGGREGATE))
+        return false;
+    for (uint64_t at = 0; at < n; at++) {
+        struct plan_expr expr;
+        if (plan_list_get(&fixture.arena, params.items, at, &ref) == CN_OK &&
+            plan_arena_read(&fixture.arena, ref, &expr, sizeof expr) == CN_OK && expr.kind == PLAN_EXPR_PROP)
+            return true;
+    }
+    return false;
+}
+
+/* A Join whose right side gives every node of a Scan. */
+static bool node_joins_all(const struct plan_node *node)
+{
+    struct plan_node right;
+    plan_ref ref = 0;
+    return node->op == PLAN_OP_JOIN && plan_list_get(&fixture.arena, node->children, 1, &ref) == CN_OK &&
+           node_of(ref, &right) && right.op == PLAN_OP_SCAN;
+}
+
+static bool joins_all(plan_ref plan)
+{
+    return plan_any(plan, node_joins_all);
+}
+
+static bool joins_some(plan_ref plan)
+{
+    return !plan_any(plan, node_joins_all);
+}
+
+static bool has_shortest(plan_ref plan)
+{
+    return plan_any(plan, node_shortest);
+}
+
+static bool has_all_paths(plan_ref plan)
+{
+    return plan_any(plan, node_all_paths);
+}
+
+static bool has_row_counts(plan_ref plan)
+{
+    return plan_any(plan, node_row_counts);
+}
+
+static bool has_distinct(plan_ref plan)
+{
+    return plan_any(plan, node_distinct);
+}
+
+static bool no_distinct(plan_ref plan)
+{
+    return !plan_any(plan, node_distinct);
+}
+
+static bool has_late(plan_ref plan)
+{
+    return plan_any(plan, node_late);
+}
+
+static bool no_late(plan_ref plan)
+{
+    return !plan_any(plan, node_late);
+}
+
+#define SHAPED(list, kind, shape)                                                                                      \
+    do {                                                                                                               \
+        plan_shape = shape;                                                                                            \
+        const bool ran_ = statements_run(list, sizeof list / sizeof list[0], kind);                                    \
+        plan_shape = nullptr;                                                                                          \
+        CN_CHECK(ran_);                                                                                                \
+    } while (false)
+
+/* The conditions on one node of a cross product are tested before the pairs are made; an error among them is raised
+ * only by a pair. */
+CN_TEST(u_exec_lang_cross_conditions)
+{
+    static const struct statement below[] = {
+        S("MATCH (a:P), (b:P {name: 'Bob'}) WHERE a.age % 2 = 0 RETURN a.name, b.name", "Ann,Bob;"),
+        S("MATCH (a:P {name: 'Bob'}), (b:P) WHERE b.age % 2 = 0 RETURN a.name, b.name", "Bob,Ann;"),
+        S("MATCH (a:P), (b:P) WHERE a.age % 2 = 0 AND b.age % 7 = 0 RETURN a.name, b.name", "Ann,Cid;"),
+        S("MATCH (a:P), (b:P) WHERE a.age < b.age AND a.name IN ['Ann', 'Bob'] AND b.name STARTS WITH 'C' "
+          "RETURN a.name, b.name",
+          "Ann,Cid;Bob,Cid;"),
+        S("MATCH (a:P), (b) WHERE a.age = 30 AND b.age IS NULL RETURN a.name, b.name", "Ann,Dan;"),
+        S("MATCH (a:Zzz), (b:P) WHERE a.age = 1 AND b.age / 0 = 1 RETURN a, b", ""),
+        E("MATCH (a:P), (b:P) WHERE a.age = 30 AND b.age / 0 = 1 RETURN a, b", CN_ERR_ARGUMENT),
+        S("MATCH (a:P {name: 'Ann'}), (b:P {name: 'Bob'}) CREATE (a)-[:X]->(b) RETURN a.name, b.name", "Ann,Bob;"),
+        S("CREATE (a:Z {k: 1})-[r:X {k: reduce(s = 0, x IN [1, 2] | s + x)}]->(b:Z {k: a.k + 1}) RETURN r.k, b.k",
+          "3,2;"),
+        S("CREATE (a:Z)-[r:X {k: reduce(s = 0, x IN [1, 2] | s + x), n: COUNT { MATCH (p:P) }}]->(b:Z) RETURN r.k, r.n",
+          "3,3;"),
+    };
+    static const struct statement all[] = {
+        S("MATCH (a:Q), (b:Q) RETURN count(*)", "4;"),
+    };
+    SHAPED(below, GRAPH_PEOPLE, joins_some);
+    SHAPED(all, GRAPH_PEOPLE, joins_all);
+}
+
+/* Where only the distinct ends of a variable-length pattern count, each is searched once per start; not where the path
+ * is read, or where a way back over the same relationship would count as a path. */
+CN_TEST(u_exec_lang_distinct_ends)
+{
+    static const struct statement once[] = {
+        S("MATCH (a)-[*1..3]->(b) WHERE id(a) = 1 RETURN count(DISTINCT b)", "5;"),
+        S("MATCH (a)-[*1..2]->(b) WHERE id(a) = 1 RETURN DISTINCT b", "n2;n3;n4;n5;n6;"),
+        S("MATCH (a)-[*0..1]->(b) WHERE id(a) = 1 RETURN count(DISTINCT b)", "3;"),
+        S("MATCH (a)-[*0..2]-(b) WHERE id(a) = 1 RETURN DISTINCT b", "n1;n2;n3;n4;n5;n6;"),
+        S("MATCH (a)-[*1..2]->(b) RETURN DISTINCT id(a) * 10 + id(b)", "12;13;14;15;16;23;24;25;26;36;46;54;56;"),
+        S("MATCH (a)-[*1..3]->(b) WHERE id(a) = 1 AND id(b) > 4 RETURN DISTINCT b", "n5;n6;"),
+        S("MATCH (a)-[*]->(b) WHERE id(b) = 4 RETURN DISTINCT a", "n1;n2;n5;"),
+        S("MATCH (x)-[q]->(a)-[*1..2]->(b) WHERE id(x) = 1 RETURN DISTINCT b", "n3;n4;n5;n6;"),
+    };
+    static const struct statement all[] = {
+        S("MATCH (a)-[*1..2]-(b) WHERE id(a) = 6 RETURN DISTINCT b", "n1;n2;n3;n4;n5;"),
+        S("MATCH (a)-[*2..3]->(b) WHERE id(a) = 1 RETURN DISTINCT b", "n3;n4;n5;n6;"),
+        S("MATCH p = (a)-[*1..2]->(b) WHERE id(a) = 1 RETURN DISTINCT length(p)", "1;2;"),
+        S("MATCH (a)-[r*1..2]->(b) WHERE id(a) = 1 RETURN DISTINCT size(r)", "1;2;"),
+        S("MATCH (a)-[*1..2]->(b) WHERE id(a) = 1 RETURN count(DISTINCT b), count(*)", "5,5;"),
+        S("MATCH (a)-[*1..2]->(b) WHERE id(a) = 2 RETURN b", "n3;n4;n5;n6;"),
+    };
+    static const struct statement cycle[] = {
+        S("CREATE (a:C {k: 0})-[:E]->(b:C {k: 1})-[:E]->(a), (a)-[:E]->(a)", ""),
+        S("MATCH (a:C {k: 0})-[:E*1..3]->(b) RETURN DISTINCT b.k", "0;1;"),
+        S("MATCH (a:C {k: 1})-[:E*1..3]->(b) RETURN DISTINCT b.k", "0;1;"),
+        S("MATCH (a:C {k: 1})-[:E*1..3]-(b) RETURN DISTINCT b.k", "0;1;"),
+        S("MATCH (a {name: 'Bob'})-[:K*1..2]-(b) RETURN DISTINCT b.name", "Ann;Cid;"),
+    };
+    SHAPED(once, GRAPH_CHAIN, has_shortest);
+    SHAPED(all, GRAPH_CHAIN, has_all_paths);
+    RUN(cycle, GRAPH_PEOPLE);
+}
+
+/* Counts grouped by the node an expansion starts from take one number per node: none without a relationship, 0 under
+ * OPTIONAL MATCH, a self-loop once in both directions. */
+CN_TEST(u_exec_lang_grouped_counts)
+{
+    static const struct statement counted[] = {
+        S("MATCH (a)-[r]->(b) RETURN a.name, count(*)", "Ann,2;Bob,1;"),
+        S("MATCH (a)<-[r]-(b) RETURN a.name, count(r), count(*)", "Bob,1,1;Cid,2,2;"),
+        S("MATCH (a)-[:K]-(b) RETURN a.name, count(b)", "Ann,1;Bob,2;Cid,1;"),
+        S("MATCH (a:P)-[r]->(b) RETURN a.age > 26, count(*)", "f,1;t,2;"),
+        S("MATCH (a:P)-[r]->(b) RETURN 1 AS one, count(*)", "1,3;"),
+    };
+    static const struct statement rows[] = {
+        S("MATCH (n) OPTIONAL MATCH (n)-[r]->(m) RETURN n.name, count(r), count(*)",
+          "Ann,2,2;Bob,1,1;Cid,0,1;Dan,0,1;"),
+        S("MATCH (a)-[r]->(b) RETURN b.age > 30, a.name, count(*)", "f,Ann,1;t,Ann,1;t,Bob,1;"),
+        S("MATCH (a)-[]->()-[]->(b) RETURN a.name, count(*)", "Ann,1;"),
+        S("MATCH (a)-[r]->(b) RETURN a.name, count(DISTINCT b), min(b.name)", "Ann,2,Bob;Bob,1,Cid;"),
+        S("CREATE (a:X {k: 1})-[:T]->(a), (a)-[:T]->(b:X {k: 2, up: true}), (b)-[:T]->(:Y {k: 3}), (a)-[:V]->(b), "
+          "(a)-[:V]->(b)",
+          ""),
+        S("MATCH (a)-[:V]->(b) RETURN a.k, count(DISTINCT b)", "1,1;"),
+        S("MATCH (a)-[:V]->(b) RETURN count(DISTINCT b), count(b)", "1,2;"),
+        S("MATCH (a:X)-[:T]->(b:X) WHERE b.up = true RETURN a.k, count(*)", "1,1;"),
+        S("MATCH (a:X)-[:T]->(b:X) WHERE a.k = b.k RETURN a.k, count(*)", "1,1;"),
+        S("MATCH (a)-[:T]-(b) RETURN a.k, count(*)", "1,2;2,2;3,1;"),
+        S("MATCH (a)-[:T]->(b) RETURN a.k, count(*)", "1,2;2,1;"),
+    };
+    SHAPED(counted, GRAPH_PEOPLE, has_row_counts);
+    RUN(rows, GRAPH_PEOPLE);
+}
+
+/* A returned property nothing sorts by is read for the rows a LIMIT leaves, one of a grouped element once per group. */
+CN_TEST(u_exec_lang_late_reads)
+{
+    static const struct statement late[] = {
+        O("MATCH (a {name: 'Ann'})-[r]->(b) RETURN b.name, b.age ORDER BY b.age DESC LIMIT 1", "Cid,35;"),
+        O("MATCH (a)-[r]->(b) RETURN b.age, a.name AS x, r.w ORDER BY x DESC, r.w LIMIT 2", "35,Bob,2;25,Ann,1;"),
+        O("MATCH (a)-[r]->(b) RETURN b.age, r.w, r.w IS NULL AS none ORDER BY none, r.w SKIP 1 LIMIT 2",
+          "35,2,f;35,-,t;"),
+        O("MATCH (n) OPTIONAL MATCH (n)-[:K]->(m) RETURN m.age, n.name AS x ORDER BY x DESC LIMIT 3",
+          "-,Dan;-,Cid;35,Bob;"),
+        S("MATCH (a:P)-[r]->(m) RETURN a, a.name, count(m)", "n100,Ann,2;n101,Bob,1;"),
+        S("MATCH (a:P)-[r]->(m) RETURN a.name, count(m), a, a.none", "Ann,2,n100,-;Bob,1,n101,-;"),
+        S("MATCH (a)-[r:K]->(b) RETURN r.w, r, count(*)", "1,r500,1;2,r501,1;"),
+    };
+    static const struct statement early[] = {
+        O("MATCH (a)-[r]->(b) RETURN b.name AS x, a.name AS y ORDER BY x, y LIMIT 2", "Bob,Ann;Cid,Ann;"),
+        S("MATCH (a:P)-[r]->(m) RETURN a.name, a.age, count(m)", "Ann,30,2;Bob,25,1;"),
+        S("MATCH (n:P) SET n.z = n.age + 1 RETURN n, n.z, count(*)", "n100,31,1;n101,26,1;n102,36,1;"),
+        S("MATCH (a:P)-[r]->(m) WITH a, a.name AS x, count(m) AS c SET a.name = 'z' RETURN x, c", "Ann,2;Bob,1;"),
+    };
+    static const struct statement other[] = {
+        S("MATCH (a:P)-[r]->(m) RETURN m, a.name, count(*)", "n101,Ann,1;n102,Ann,1;n102,Bob,1;"),
+    };
+    SHAPED(late, GRAPH_PEOPLE, has_late);
+    SHAPED(early, GRAPH_PEOPLE, no_late);
+    RUN(other, GRAPH_PEOPLE);
+}
+
+/* DISTINCT on rows that hold a scanned node, or every group key, is no operator. */
+CN_TEST(u_exec_lang_distinct_rows)
+{
+    static const struct statement unique[] = {
+        S("MATCH (n:P) RETURN DISTINCT n", "n100;n101;n102;"),
+        S("MATCH (n:P) WHERE n.age > 26 RETURN DISTINCT n.age > 0, n", "t,n100;t,n102;"),
+        S("MATCH (a)-[r]->(b) RETURN DISTINCT b.name, count(*)", "Bob,1;Cid,2;"),
+        S("MATCH (n) RETURN DISTINCT count(*)", "4;"),
+    };
+    static const struct statement repeated[] = {
+        S("MATCH (n) RETURN DISTINCT n.age > 26", "-;f;t;"),
+        S("MATCH (a)-[r]->(b) RETURN DISTINCT b", "n101;n102;"),
+        S("UNWIND [1, 1] AS i MATCH (n:Q) RETURN DISTINCT n", "n102;n103;"),
+        S("MATCH (n:P), (m:P) RETURN DISTINCT n", "n100;n101;n102;"),
+        S("UNWIND [3, 4] AS x WITH x, count(*) AS c RETURN DISTINCT c", "1;"),
+    };
+    SHAPED(unique, GRAPH_PEOPLE, no_distinct);
+    SHAPED(repeated, GRAPH_PEOPLE, has_distinct);
+}
+
+/* A call no row changes is evaluated once, at the first row that needs it: never when there is none, and its error is
+ * raised only then. rand() is another value for each row. */
+CN_TEST(u_exec_lang_fixed_calls)
+{
+    static const struct statement once[] = {
+        S("MATCH (n) WHERE n.name = left('Annabel', 3) RETURN n.age", "30;"),
+    };
+    static const struct statement none[] = {
+        S("MATCH (n:Zzz) WHERE n.born > date('nope') RETURN n", ""),
+        S("MATCH (n:Zzz) WHERE n.name = left('Annabel', -1) RETURN n", ""),
+    };
+    static const struct statement list[] = {
+        S("MATCH (n) WHERE n.age > size(['a', 'b']) + 24 RETURN n.name", "Ann;Cid;"),
+        S("MATCH (n) WHERE n.age > toInteger($p) RETURN n.name", "Ann;Cid;"),
+        S("MATCH (n) WHERE n.age > toInteger('x') RETURN n.name", ""),
+        S("MATCH (n:P) RETURN n.name, reverse([1, 2])", "Ann,[2,1];Bob,[2,1];Cid,[2,1];"),
+        S("MATCH (n:P) WHERE date('2024-01-02') > date({year: 2024, month: 1, day: 1}) RETURN count(*)", "3;"),
+        S("UNWIND range(1, 50) AS i WITH DISTINCT timestamp() AS t RETURN count(*)", "1;"),
+        S("UNWIND range(1, 50) AS i WITH DISTINCT rand() AS r RETURN count(*) > 1", "t;"),
+        S("UNWIND range(1, 50) AS i WITH DISTINCT rand() + 1 AS r RETURN count(*) > 1", "t;"),
+        S("UNWIND [1, 20] AS i RETURN 'n' + toString(i)", "n1;n20;"),
+        S("UNWIND [1, 20] AS i RETURN 1 + head([i, 5])", "2;21;"),
+        S("UNWIND range(1, 3) AS i RETURN size([x IN [1, 2] WHERE x < size('abc') | x + i])", "2;2;2;"),
+    };
+    atomic_store(&exec_test_fixed_calls, 0);
+    RUN(once, GRAPH_PEOPLE);
+    CN_CHECK(atomic_load(&exec_test_fixed_calls) == 1);
+    atomic_store(&exec_test_fixed_calls, 0);
+    RUN(none, GRAPH_PEOPLE);
+    CN_CHECK(atomic_load(&exec_test_fixed_calls) == 0);
+    RUN(list, GRAPH_PEOPLE);
+}
+
+/* A pattern is compiled once for all the rows it is matched with, four of them side by side. */
+CN_TEST(u_exec_lang_regex_kept)
+{
+    static const struct statement one[] = {
+        S("UNWIND range(1, 100) AS i WITH i WHERE toString(i) =~ '1.' RETURN count(*)", "10;"),
+    };
+    static const struct statement four[] = {
+        S("UNWIND range(1, 100) AS i WITH i WHERE toString(i) =~ ['1.', '2.', '3.', '(?i)4.'][i % 4] RETURN count(*)",
+          "10;"),
+    };
+    static const struct statement more[] = {
+        S("UNWIND range(0, 99) AS i WITH i WHERE 'a' + toString(i % 6) =~ 'a' + toString(i % 5) RETURN count(*)",
+          "20;"),
+        S("UNWIND ['a', null, 'A'] AS p WITH p WHERE 'a' =~ p RETURN p", "a;"),
+    };
+    atomic_store(&exec_test_regexes, 0);
+    RUN(one, GRAPH_EMPTY);
+    CN_CHECK(atomic_load(&exec_test_regexes) == 1);
+    atomic_store(&exec_test_regexes, 0);
+    RUN(four, GRAPH_EMPTY);
+    CN_CHECK(atomic_load(&exec_test_regexes) == 4);
+    RUN(more, GRAPH_EMPTY);
 }

@@ -1,4 +1,4 @@
-/* Every roster entry on small graphs, and the same rows when parked at every turn or at a large budget. */
+/* Small graphs: every row of a roster, and the same rows without memory for the state, and parked at every turn. */
 #include "alg_test.h"
 
 /* 1 -> 2, 1 -> 3, 2 -> 4, 3 -> 4, 4 -> 5, 5 -> 4, and 6 alone. */
@@ -104,7 +104,7 @@ static void roster_components(struct alg_test *test, int *failed)
     graph_small(true);
     args.weight_prop = ALG_TEST_WEIGHT;
     CN_CHECK(alg_test_run(test, "msf", &args) == CN_OK);
-    // Weights 1 (10), 1 (12), 1 (13), 1 (15), then 2 (14) closes 4 - 5 again and 5 (11) closes 1 - 3.
+    // Weights 1 (10), 1 (12), 1 (13) and 1 (15) are kept, then 2 (14) closes 4 - 5 again and 5 (11) closes 1 - 3.
     CN_CHECK(test->n_rows == 4 && test->rows[0].i[0] == 10 && test->rows[1].i[0] == 12);
     CN_CHECK(test->rows[2].i[0] == 13 && test->rows[3].i[0] == 15);
 }
@@ -134,7 +134,7 @@ static void roster_simple_view(struct alg_test *test, int *failed)
     const val_ref values[2] = {alg_test_str("jaccard"), alg_test_list(test->list_buf[1], 1024, pair_b, 1)};
     args.options = alg_test_map(test->list_buf[2], 1024, keys, values, 2);
     CN_CHECK(alg_test_run(test, "similarity", &args) == CN_OK);
-    // N(1) = {2, 3, 4}, N(2) = {1, 3, 4}: 2 common of 4.
+    // N(1) = {2, 3, 4}, N(2) = {1, 3, 4}: 2 in common out of 4.
     CN_CHECK(test->n_rows == 1 && test->rows[0].f[2] == 0.5);
     args.options = alg_test_map(test->list_buf[2], 1024, keys, values, 1);
     CN_CHECK(alg_test_run(test, "similarity", &args) == CN_OK);
@@ -156,7 +156,7 @@ static void roster_ranks(struct alg_test *test, int *failed)
     const val_ref values[1] = {alg_test_int(4)};
     args.options = alg_test_map(test->list_buf[2], 1024, keys, values, 1);
     CN_CHECK(alg_test_run(test, "random_walk", &args) == CN_OK);
-    // Node 6 has no edge: its walk is one row. Each step follows a relationship.
+    // Node 6 has no edge, so its walk is a single row. Each step follows a relationship.
     CN_CHECK(test->rows[test->n_rows - 1].i[2] == 6 && test->rows[test->n_rows - 1].i[1] == 0);
     for (uint64_t row = 1; row < test->n_rows; row++) {
         const struct alg_test_row *lhs = &test->rows[row - 1], *rhs = &test->rows[row];
@@ -169,13 +169,14 @@ static void roster_ranks(struct alg_test *test, int *failed)
 
     args.options = alg_test_args().options;
     CN_CHECK(alg_test_run(test, "betweenness", &args) == CN_OK);
-    // Paths through 4: 1-5, 2-5, 3-5; through 2 and 3: half of 1-4 and 1-5 each; through 5: none.
+    // Paths through 4: 1-5, 2-5 and 3-5. Paths through 2 and through 3: half of 1-4 and of 1-5 each. Paths through 5:
+    // none.
     CN_CHECK(col_f(test, 4, 1) == 3.0 && col_f(test, 2, 1) == 1.0 && col_f(test, 5, 1) == 0.0);
 }
 
 static void roster_flows(struct alg_test *test, int *failed)
 {
-    // Capacities 1 -> 2 (3), 1 -> 3 (2), 2 -> 3 (1), 2 -> 4 (2), 3 -> 4 (3), from 1 to 4.
+    // Capacities 1 -> 2 (3), 1 -> 3 (2), 2 -> 3 (1), 2 -> 4 (2) and 3 -> 4 (3), from 1 to 4.
     dg_reset();
     for (uint64_t id = 1; id <= 4; id++) dg_node(id, 1);
     dg_rel_i(1, 1, 2, 1, 3);
@@ -273,7 +274,7 @@ CN_TEST(u_alg_roster_small)
     CN_CHECK(alg_test_body(roster_body));
 }
 
-/* Each entry at the minimum budget, parked and unparked at every turn, and at a large budget: the same rows. */
+/* Each entry in memory, parked and unparked at every turn, and on pages from the start: the same rows. */
 static void park_body(void *arg, uint32_t, int *failed)
 {
     static struct alg_test_row plain[1u << 15];
@@ -305,7 +306,6 @@ static void park_body(void *arg, uint32_t, int *failed)
     struct alg_args args = alg_test_args();
     args.sources = alg_test_list(test->list_buf[0], 1024, sources, 20);
     for (uint32_t i = 0; i < sizeof names / sizeof names[0]; i++) {
-        test->budget = ALG_SLABS_MIN;
         test->park_each_turn = false;
         CN_CHECK(alg_test_run(test, names[i], &args) == CN_OK);
         CN_CHECK(test->steps > 2);
@@ -315,11 +315,15 @@ static void park_body(void *arg, uint32_t, int *failed)
         CN_CHECK(alg_test_run(test, names[i], &args) == CN_OK);
         CN_CHECK(test->n_rows == n && alg_test_rows_equal(plain, test->rows, n));
         test->park_each_turn = false;
-        test->budget = 30;
-        CN_CHECK(alg_test_run(test, names[i], &args) == CN_OK);
-        CN_CHECK(test->n_rows == n && alg_test_rows_equal(plain, test->rows, n));
+        // No memory to grow by, then too little for all: the arrays that do not get it are on pages.
+        for (uint32_t room = 0; room <= 3; room += 3) {
+            CN_CHECK(alg_test_hold(test, room));
+            CN_CHECK(alg_test_run(test, names[i], &args) == CN_OK);
+            CN_CHECK(test->max_slabs <= test->base_slabs + ALG_SLABS_MIN + room);
+            alg_test_release(test);
+            CN_CHECK(test->n_rows == n && alg_test_rows_equal(plain, test->rows, n));
+        }
     }
-    test->budget = ALG_SLABS_MIN;
 }
 
 CN_TEST(u_alg_park_equal)

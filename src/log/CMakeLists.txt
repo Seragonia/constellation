@@ -12,7 +12,7 @@ if(sim_srcs)
   get_target_property(sch_srcs sch SOURCES)
   list(TRANSFORM mem_srcs PREPEND ${CMAKE_SOURCE_DIR}/src/mem/)
   list(TRANSFORM sch_srcs PREPEND ${CMAKE_SOURCE_DIR}/src/sch/)
-  add_executable(unit_log_sim ${sim_srcs} ${CMAKE_SOURCE_DIR}/tests/unit/cn_test.c ${LOG_SOURCES} ${mem_srcs}
+  add_executable(unit_log_sim ${sim_srcs} ${CN_TEST_MAIN} ${LOG_SOURCES} ${mem_srcs}
                               ${sch_srcs})
   target_include_directories(unit_log_sim PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit ${CMAKE_SOURCE_DIR}/tests/unit/log
                                                   ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src/mem

@@ -58,7 +58,8 @@ static plan_ref value_cell(uint32_t v)
     return exec_test_const(&fixture, &(val_ref){.tag = FMT_TAG_NULL});
 }
 
-/* SMALL_ROWS rows of n_cols key cells, the last one a value cell when value_last; the same rows on every call. */
+/* SMALL_ROWS rows of n_cols key cells, where the last one is a value cell when value_last. The rows are the same on
+ * every call. */
 static plan_ref small_input(uint32_t n_cols, bool value_last)
 {
     static plan_ref cells[SMALL_ROWS * 3];
@@ -102,7 +103,8 @@ static plan_ref sort_key_of(plan_ref expr)
     return exec_test_object(&fixture, &key, sizeof key);
 }
 
-/* The grouping's output: an Aggregate over the n_keys group columns and the n_items items' states, then a Result. */
+/* The output of the grouping: an Aggregate over the n_keys group columns and the states of the n_items items, then a
+ * Result. */
 static plan_ref group_top(plan_ref child, uint32_t n_keys, uint32_t n_items, const plan_ref *items)
 {
     plan_ref cols[GROUP_KEYS_MAX];
@@ -114,16 +116,16 @@ static plan_ref group_top(plan_ref child, uint32_t n_keys, uint32_t n_items, con
     return exec_test_result(&fixture, node, n, any_tags());
 }
 
-/* group_top with each item's value shown by its size and the 12 characters from start: the text of a large value
- * does not show its content. */
+/* group_top with each item's value shown by its size and the 12 characters from start, because the text of a large
+ * value does not show its content. */
 static plan_ref group_view(plan_ref child, uint32_t n_keys, uint32_t n_items, const plan_ref *items, int64_t start)
 {
     plan_ref cols[GROUP_COLS_MAX];
     for (uint32_t i = 0; i < n_keys; i++) cols[i] = exec_test_col(&fixture, i);
     struct plan_aggregate params = {.keys = exec_test_list(&fixture, n_keys, cols),
                                     .functions = exec_test_list(&fixture, n_items, items)};
-    plan_ref node = exec_test_node(&fixture, PLAN_OP_AGGREGATE, child, &params, sizeof params, n_keys + n_items,
-                                   any_tags());
+    plan_ref node =
+        exec_test_node(&fixture, PLAN_OP_AGGREGATE, child, &params, sizeof params, n_keys + n_items, any_tags());
     uint32_t n = n_keys;
     for (uint32_t i = 0; i < n_items; i++) {
         const plan_ref col = exec_test_col(&fixture, n_keys + i);
@@ -136,8 +138,8 @@ static plan_ref group_view(plan_ref child, uint32_t n_keys, uint32_t n_items, co
     return exec_test_result(&fixture, node, n, any_tags());
 }
 
-/* Whether the Sort keys VALUE; without, its slot repeats the ordinal, as the optimizer plans items without DISTINCT or
- * ORDER BY. */
+/* Whether the Sort keys VALUE. Without it, the slot of VALUE repeats the ordinal, as the optimizer plans items without
+ * DISTINCT or ORDER BY. */
 static bool value_keyed = true;
 
 /* The sort-based grouping: AggFanout, a Sort that combines equal keys, then group_top. */
@@ -197,8 +199,8 @@ static plan_ref distinct_top(plan_ref child, uint32_t n, bool hashed)
 }
 
 /* Two columns, one row per integer 0 to BIG_ROWS - 1 from range(): the key mod BIG_KEYS, and that key mod 4, so a
- * whole row repeats as often as its key does. With ints, the range column is planned as integers, so its batches
- * are FIXED8. */
+ * whole row repeats as often as its key does. With ints, the range column is planned as integers, so its batches are
+ * FIXED8. */
 static plan_ref big_input(bool ints)
 {
     const plan_ref zero = exec_test_int(&fixture, 0);
@@ -217,7 +219,7 @@ static plan_ref big_input(bool ints)
     return exec_test_node(&fixture, PLAN_OP_PROJECT, root, &project, sizeof project, 2, any_tags());
 }
 
-/* A row's text up to and including its ';'. */
+/* The text of a row, up to and including its ';'. */
 static size_t row_len(const char *row)
 {
     return (size_t)(strchr(row, ';') - row) + 1;
@@ -234,7 +236,7 @@ static int row_order(const void *a, const void *b)
     return nx < ny ? -1 : (nx > ny);
 }
 
-/* The rows of text, each a pointer to its first byte; ROWS_MAX + 1 when they do not fit. */
+/* The rows of text, each a pointer to its first byte. ROWS_MAX + 1 when they do not fit. */
 static size_t rows_split(const char *text, const char **rows)
 {
     size_t n = 0;
@@ -247,7 +249,7 @@ static size_t rows_split(const char *text, const char **rows)
     return n;
 }
 
-/* Whether two texts hold the same rows, in any order, each as many times as the other. */
+/* Whether two texts hold the same rows, in any order, each as many times in one as in the other. */
 static bool bag_equal(const char *want_text, const char *got_text)
 {
     static const char *want_rows[ROWS_MAX];
@@ -306,8 +308,8 @@ static void spill_body(void *, uint32_t, int *failed)
     CN_CHECK(exec_test_close(&fixture));
 }
 
-/* The grant above the stage's minimums reaches the table before the account is asked to grow: with growth switched
- * off the input spills at a small grant and stays in memory at a large one, with the same groups. */
+/* The grant above the stage's minimums reaches the table before the account is asked to grow. With growth switched off,
+ * the input spills at a small grant and stays in memory at a large one, with the same groups. */
 static void grant_body(void *, uint32_t, int *failed)
 {
     uint32_t batches = 0;
@@ -406,8 +408,9 @@ static uint32_t sparql_builtin(const char *name)
     return exec_func_id(fixture.ctx.funcs, found);
 }
 
-/* One row per integer i from 0 to rows - 1: i mod TEXT_KEYS, and a string of TEXT_PAD bytes, i's digits and TEXT_PAD
- * bytes again, which passes the inline bound and so is a temp large value, then doubled the given number of times. */
+/* One row per integer i from 0 to rows - 1: i mod TEXT_KEYS, and a string of TEXT_PAD bytes, the digits of i and
+ * TEXT_PAD bytes again. That string passes the inline bound and so is a temp large value, which is then doubled the
+ * given number of times. */
 static plan_ref text_input(uint32_t rows, uint32_t doublings)
 {
     static char pad[TEXT_PAD + 1];
@@ -419,11 +422,11 @@ static plan_ref text_input(uint32_t rows, uint32_t doublings)
     struct plan_unwind unwind = {.list = list, .out_col = 1};
     root = exec_test_node(&fixture, PLAN_OP_UNWIND, root, &unwind, sizeof unwind, 2, any_tags());
     const plan_ref i = exec_test_col(&fixture, 1);
-    const plan_ref key = exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_MOD, 0, 0, 2, i,
-                                        exec_test_int(&fixture, TEXT_KEYS));
+    const plan_ref key =
+        exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_MOD, 0, 0, 2, i, exec_test_int(&fixture, TEXT_KEYS));
     const plan_ref digits = exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, builtin("toString", 1), 0, 1, i);
-    plan_ref text = exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_ADD, 0, 0, 2, exec_test_str(&fixture, pad),
-                                   digits);
+    plan_ref text =
+        exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_ADD, 0, 0, 2, exec_test_str(&fixture, pad), digits);
     text = exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_ADD, 0, 0, 2, text, exec_test_str(&fixture, pad));
     const plan_ref items[] = {key, text};
     struct plan_project project = {.items = exec_test_list(&fixture, 2, items)};
@@ -438,8 +441,8 @@ static plan_ref text_input(uint32_t rows, uint32_t doublings)
     return root;
 }
 
-/* min and max in the hash plan give the sort plan's rows: over mixed types with equivalent values (1 and 1.0, 0.0 and
- * -0.0, NaN), with DISTINCT, in SPARQL's order, and over temp large values in a table that spills. */
+/* min and max in the hash plan give the rows of the sort plan: over mixed types with equivalent values (1 and 1.0, 0.0
+ * and -0.0, NaN), with DISTINCT, in SPARQL's order, and over temp large values in a table that spills. */
 static void choose_body(void *, uint32_t, int *failed)
 {
     uint32_t batches = 0;
@@ -454,9 +457,9 @@ static void choose_body(void *, uint32_t, int *failed)
              sp_min != UINT32_MAX && sp_max != UINT32_MAX);
     const plan_ref mixed = exec_test_col(&fixture, 1);
     const plan_ref value = exec_test_col(&fixture, 2);
-    const plan_ref items[] = {item(min, 1, &mixed),    item(count_star, 0, nullptr), item(max, 1, &mixed),
-                              item_distinct(min, value), item(sum, 1, &value),        item(max, 1, &value),
-                              item(sp_min, 1, &mixed), item(sp_max, 1, &mixed)};
+    const plan_ref items[] = {item(min, 1, &mixed),      item(count_star, 0, nullptr), item(max, 1, &mixed),
+                              item_distinct(min, value), item(sum, 1, &value),         item(max, 1, &value),
+                              item(sp_min, 1, &mixed),   item(sp_max, 1, &mixed)};
     const plan_ref keys[] = {exec_test_col(&fixture, 0)};
     CN_CHECK(exec_test_rows(&fixture, sort_group(small_input(3, true), 1, keys, 8, items), GRANT, want, sizeof want,
                             &batches) == CN_OK);
@@ -479,15 +482,14 @@ static void choose_body(void *, uint32_t, int *failed)
     CN_CHECK(exec_test_close(&fixture));
 }
 
-/* An aggregate of two arguments through the fanout gives what it gives over its input directly: with a first argument
+/* An aggregate of two arguments through the fanout gives what it gives over its input directly. With a first argument
  * above 1,000 bytes, and above 32,000 bytes, the list of arguments is a temp large value. */
 static void large_args_body(void *, uint32_t, int *failed)
 {
     uint32_t batches = 0;
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
     const struct func_entry *found = nullptr;
-    CN_CHECK(exec_func_find(fixture.ctx.funcs, 5, (cn_slice){(const uint8_t *)"GROUP_CONCAT", 12}, 2, &found) ==
-             CN_OK);
+    CN_CHECK(exec_func_find(fixture.ctx.funcs, 5, (cn_slice){(const uint8_t *)"GROUP_CONCAT", 12}, 2, &found) == CN_OK);
     const uint32_t concat = exec_func_id(fixture.ctx.funcs, found);
     const plan_ref args[] = {exec_test_col(&fixture, 1), exec_test_str(&fixture, ",")};
     const plan_ref items[] = {item(concat, 2, args)};
@@ -504,7 +506,7 @@ static void large_args_body(void *, uint32_t, int *failed)
     CN_CHECK(exec_test_close(&fixture));
 }
 
-/* Groupings over FIXED8 and cell columns: the hash plan gives the sort plan's rows, group for group. */
+/* Groupings over FIXED8 and cell columns: the hash plan gives the rows of the sort plan, group for group. */
 enum : uint32_t {
     VEC_ROWS = 5000,
     VEC_GROUPS = 37,
@@ -541,7 +543,7 @@ static plan_ref vec_null(void)
 }
 
 /* The rows of vec_cell as a Values, under a Filter of the last column > 0 when filtered, so that its batches carry a
- * selection vector; the last column is a number in every case. */
+ * selection vector. The last column is a number in every case. */
 static plan_ref vec_input(const uint32_t *tags, bool filtered)
 {
     plan_ref root = exec_test_values(&fixture, VEC_ROWS, vec_width, vec_cell, tags);
@@ -564,13 +566,7 @@ static cn_status vec_group(const uint32_t *tags, bool filtered, uint32_t n_keys,
     return a == CN_OK && b == CN_OK && want[0] != 0 && bag_equal(want, got) ? CN_OK : CN_ERR_INTERNAL;
 }
 
-static plan_ref filtered_item(uint32_t func, uint32_t n_args, const plan_ref *args, plan_ref filter)
-{
-    struct plan_agg_item spec = {.func = func, .args = exec_test_list(&fixture, n_args, args), .filter = filter};
-    return exec_test_object(&fixture, &spec, sizeof spec);
-}
-
-/* Integer keys with nulls, count(*), count(x), sum(x) and avg(x) over an integer argument with nulls. */
+/* Integer keys with nulls, and count(*), count(x), sum(x) and avg(x) over an integer argument with nulls. */
 static cn_status vec_int_keys(bool filtered)
 {
     vec_width = 2;
@@ -604,7 +600,7 @@ static cn_status vec_float_keys(bool filtered)
     return vec_group(tags, filtered, 1, keys, 2, items);
 }
 
-/* A boolean key, with null, and an integer argument. */
+/* Boolean key with null, and integer argument. */
 static cn_status vec_bool_keys(bool filtered)
 {
     vec_width = 2;
@@ -655,24 +651,6 @@ static cn_status vec_expr_key(bool filtered)
     return vec_group(tags, filtered, 2, keys, 2, items);
 }
 
-/* count(*) with a filter beside sum without one. */
-static cn_status vec_filter_item(bool filtered)
-{
-    vec_width = 3;
-    for (uint32_t i = 0; i < VEC_ROWS; i++) {
-        vec_set(i, 0, vec_int((int64_t)(i % VEC_GROUPS)));
-        vec_set(i, 1, i % 5 == 0 ? vec_null() : vec_int((int64_t)(i % 7) - 3));
-        vec_set(i, 2, vec_int((int64_t)(i % 1000)));
-    }
-    const uint32_t tags[] = {INT_ONLY, INT_ONLY, INT_ONLY};
-    const plan_ref positive = exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_GT, 0, 0, 2,
-                                             exec_test_col(&fixture, 1), exec_test_int(&fixture, 0));
-    const plan_ref x = exec_test_col(&fixture, 2);
-    const plan_ref keys[] = {exec_test_col(&fixture, 0)};
-    const plan_ref items[] = {filtered_item(builtin("count", 0), 0, nullptr, positive), item(builtin("sum", 1), 1, &x)};
-    return vec_group(tags, filtered, 1, keys, 2, items);
-}
-
 /* Sum and avg of floats that are multiples of one half, so that every sum is exact in any order. */
 static cn_status vec_float_sum(bool filtered)
 {
@@ -689,8 +667,8 @@ static cn_status vec_float_sum(bool filtered)
     return vec_group(tags, filtered, 1, keys, 3, items);
 }
 
-/* Integers whose running group sum passes INT64_MAX and comes back into range: each group's rows alternate +X and -X,
- * with X near INT64_MAX, so the sum is X or 0. Unfiltered, since a filter would keep the +X rows alone. */
+/* Integers whose running group sum passes INT64_MAX and comes back into range. Each group's rows alternate +X and -X,
+ * with X near INT64_MAX, so the sum is X or 0. Unfiltered, because a filter would keep only the +X rows. */
 static cn_status vec_big_sum(void)
 {
     vec_width = 2;
@@ -726,8 +704,8 @@ static cn_status vec_overflow(void)
     return a != CN_OK && a == b ? CN_OK : CN_ERR_INTERNAL;
 }
 
-/* Three integer keys where many groups share their first two, and an integer argument: the new record's three key
- * values must all be right. */
+/* Three integer keys, where many groups share their first two, and an integer argument. The three key values of the new
+ * record must all be right. */
 static cn_status vec_three_keys(bool filtered)
 {
     vec_width = 4;
@@ -827,7 +805,7 @@ static void mixed_body(void *, uint32_t, int *failed)
     CN_CHECK(exec_test_close(&fixture));
 }
 
-/* At the small grant the table spills; the input is FIXED8, and the groups are the sort plan's. */
+/* At the small grant the table spills. The input is FIXED8, and the groups are those of the sort plan. */
 static cn_status vec_spill(void)
 {
     const plan_ref key = exec_test_col(&fixture, 0);
@@ -855,7 +833,6 @@ static void vectors_body(void *, uint32_t, int *failed)
         CN_CHECK(vec_bool_keys(filtered) == CN_OK);
         CN_CHECK(vec_text_key(filtered) == CN_OK);
         CN_CHECK(vec_expr_key(filtered) == CN_OK);
-        CN_CHECK(vec_filter_item(filtered) == CN_OK);
         CN_CHECK(vec_float_sum(filtered) == CN_OK);
         CN_CHECK(vec_three_keys(filtered) == CN_OK);
     }
@@ -938,7 +915,7 @@ CN_TEST(u_exec_agg_large_args)
 enum : uint32_t { GROUP_PAIRS = 6000, GROUP_MAP_KEYS = 2000 };
 
 /* Gremlin group() over GROUP_PAIRS pairs (toString(i % GROUP_MAP_KEYS), i), whose list passes the inline bound many
- * times: the map has every key once, with the last value given for it. */
+ * times. The map has every key once, with the last value given for it. */
 static void group_map_body(void *, uint32_t, int *failed)
 {
     uint32_t batches = 0;
@@ -953,8 +930,8 @@ static void group_map_body(void *, uint32_t, int *failed)
     struct plan_unwind unwind = {.list = list, .out_col = 1};
     root = exec_test_node(&fixture, PLAN_OP_UNWIND, root, &unwind, sizeof unwind, 2, any_tags());
     const plan_ref i = exec_test_col(&fixture, 1);
-    const plan_ref mod = exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_MOD, 0, 0, 2, i,
-                                        exec_test_int(&fixture, GROUP_MAP_KEYS));
+    const plan_ref mod =
+        exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_MOD, 0, 0, 2, i, exec_test_int(&fixture, GROUP_MAP_KEYS));
     plan_ref cols[3] = {exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, builtin("toString", 1), 0, 1, mod), i};
     struct plan_project pairs = {.items = exec_test_list(&fixture, 2, cols)};
     root = exec_test_node(&fixture, PLAN_OP_PROJECT, root, &pairs, sizeof pairs, 2, any_tags());

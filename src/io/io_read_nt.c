@@ -3,7 +3,7 @@
 
 #include <string.h>
 
-/* A line's byte at pos, -1 past its end or after a read error, which stays in line->status. */
+/* The byte of a line at pos, or -1 past its end or after a read error, which stays in line->status. */
 int io_nt_at(struct io_nt_line *line, uint64_t pos)
 {
     if (pos >= line->len || line->status != CN_OK) return -1;
@@ -52,14 +52,7 @@ bool io_nt_char(struct io_nt_line *line, uint64_t pos, uint32_t *cp, uint32_t *l
     return true;
 }
 
-static int hex_value(int digit)
-{
-    if (digit >= '0' && digit <= '9') return digit - '0';
-    if ((digit | 0x20) >= 'a' && (digit | 0x20) <= 'f') return (digit | 0x20) - 'a' + 10;
-    return -1;
-}
-
-/* \uXXXX or \UXXXXXXXX at pos, the backslash, giving a Unicode scalar value. */
+/* \uXXXX or \UXXXXXXXX with its backslash at pos, which gives a Unicode scalar value. */
 static bool nt_uchar(struct io_nt_line *line, uint64_t pos, uint32_t *cp, uint32_t *len)
 {
     int kind = io_nt_at(line, pos + 1);
@@ -67,7 +60,7 @@ static bool nt_uchar(struct io_nt_line *line, uint64_t pos, uint32_t *cp, uint32
     if (digits == 0) return false;
     uint32_t value = 0;
     for (uint32_t i = 0; i < digits; i++) {
-        int digit = hex_value(io_nt_at(line, pos + 2 + i));
+        int digit = base_hex_digit(io_nt_at(line, pos + 2 + i));
         if (digit < 0) return false;
         value = value << 4 | (uint32_t)digit;
     }
@@ -77,7 +70,7 @@ static bool nt_uchar(struct io_nt_line *line, uint64_t pos, uint32_t *cp, uint32
     return true;
 }
 
-/* The next character of a term's raw content at pos, an escape decoded: its code point and raw length. */
+/* The next character of a term's raw content at pos, with an escape decoded: its code point and raw length. */
 bool io_nt_unit(struct io_nt_line *line, uint8_t kind, uint64_t pos, uint32_t *cp, uint32_t *len)
 {
     if (io_nt_at(line, pos) != '\\') return io_nt_char(line, pos, cp, len);
@@ -93,11 +86,6 @@ bool io_nt_unit(struct io_nt_line *line, uint8_t kind, uint64_t pos, uint32_t *c
             }
     }
     return kind != IO_NT_BLANK && kind != IO_NT_LANG && nt_uchar(line, pos, cp, len);
-}
-
-static uint32_t utf8_len(uint32_t cp)
-{
-    return cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
 }
 
 static cn_status fail(struct io_nt_cursor *cur, const char *reason)
@@ -140,11 +128,11 @@ cn_status io_nt_iri(struct io_nt_cursor *cur, struct io_nt_term *term, bool *abs
                 has_scheme = true;
                 in_scheme = false;
             } else if (byte == '\\' || !(is_alpha(cp) || (!first && ((cp >= '0' && cp <= '9') || cp == '+' ||
-                                                                       cp == '-' || cp == '.')))) {
+                                                                     cp == '-' || cp == '.')))) {
                 in_scheme = false;
             }
         }
-        term->decoded += utf8_len(cp);
+        term->decoded += io_utf8_len(cp);
         pos += len;
     }
     *absolute = has_scheme;
@@ -158,25 +146,6 @@ static cn_status nt_iri(struct io_nt_cursor *cur, struct io_nt_term *term)
     bool absolute = false;
     CN_TRY(io_nt_iri(cur, term, &absolute));
     return absolute ? CN_OK : fail(cur, "relative IRI");
-}
-
-static bool pn_base(uint32_t c)
-{
-    return is_alpha(c) || (c >= 0xC0 && c <= 0xD6) || (c >= 0xD8 && c <= 0xF6) || (c >= 0xF8 && c <= 0x2FF) ||
-           (c >= 0x370 && c <= 0x37D) || (c >= 0x37F && c <= 0x1FFF) || (c >= 0x200C && c <= 0x200D) ||
-           (c >= 0x2070 && c <= 0x218F) || (c >= 0x2C00 && c <= 0x2FEF) || (c >= 0x3001 && c <= 0xD7FF) ||
-           (c >= 0xF900 && c <= 0xFDCF) || (c >= 0xFDF0 && c <= 0xFFFD) || (c >= 0x10000 && c <= 0xEFFFF);
-}
-
-bool io_pn_u(uint32_t c)
-{
-    return pn_base(c) || c == '_';
-}
-
-bool io_pn_chars(uint32_t c)
-{
-    return io_pn_u(c) || c == '-' || (c >= '0' && c <= '9') || c == 0xB7 || (c >= 0x300 && c <= 0x36F) ||
-           (c >= 0x203F && c <= 0x2040);
 }
 
 cn_status io_nt_blank(struct io_nt_cursor *cur, struct io_nt_term *term)
@@ -215,7 +184,7 @@ static cn_status nt_literal(struct io_nt_cursor *cur, struct io_nt_term *lexical
         uint32_t len = 0;
         if (!io_nt_unit(line, IO_NT_LITERAL, pos, &cp, &len))
             return fail(cur, byte == '\\' ? "bad escape in a literal" : "invalid UTF-8");
-        lexical->decoded += utf8_len(cp);
+        lexical->decoded += io_utf8_len(cp);
         pos += len;
     }
     lexical->end = pos++;
@@ -261,7 +230,7 @@ cn_status io_nt_lang(struct io_nt_cursor *cur, struct io_nt_term *lang)
     return CN_OK;
 }
 
-/* An IRI or a blank node at cur->pos; what names the position when it is neither. */
+/* An IRI or a blank node at cur->pos; what names the position in the error when it is neither. */
 static cn_status nt_node(struct io_nt_cursor *cur, struct io_nt_term *term, const char *what)
 {
     int byte = io_nt_at(cur->line, cur->pos);
@@ -274,7 +243,9 @@ static cn_status nt_node(struct io_nt_cursor *cur, struct io_nt_term *term, cons
 
 static void nt_space(struct io_nt_cursor *cur)
 {
-    for (int byte = io_nt_at(cur->line, cur->pos); byte == ' ' || byte == '\t'; byte = io_nt_at(cur->line, ++cur->pos)) {}
+    for (int byte = io_nt_at(cur->line, cur->pos); byte == ' ' || byte == '\t';
+         byte = io_nt_at(cur->line, ++cur->pos)) {
+    }
 }
 
 static bool line_end(int byte)
@@ -329,21 +300,22 @@ cn_status io_nt_parse(struct io_nt_line *line, bool quads, struct io_nt_statemen
     return status;
 }
 
-/* The term's content unescaped, a language tag lower-cased, in pieces of whole characters through buf. */
+/* The term's content unescaped, with a language tag in lower case, in pieces of whole characters through buf. */
 cn_status io_nt_decode(struct io_nt_line *line, const struct io_nt_term *term, uint8_t *buf, uint32_t cap,
-                           io_piece_fn *piece, void *ctx)
+                       io_piece_fn *piece, void *ctx)
 {
     uint32_t have = 0;
     for (uint64_t pos = term->begin; pos < term->end;) {
         uint32_t cp = 0;
         uint32_t len = 0;
-        if (!io_nt_unit(line, term->kind, pos, &cp, &len)) return line->status != CN_OK ? line->status : CN_ERR_INTERNAL;
+        if (!io_nt_unit(line, term->kind, pos, &cp, &len))
+            return line->status != CN_OK ? line->status : CN_ERR_INTERNAL;
         if (have + 4 > cap) {
             CN_TRY(piece(ctx, (cn_slice){buf, have}));
             have = 0;
         }
         if (term->kind == IO_NT_LANG && cp >= 'A' && cp <= 'Z') cp |= 0x20;
-        have += io_utf8_put(cp, buf + have);
+        have += base_utf8_put(cp, buf + have);
         pos += len;
     }
     return have > 0 ? piece(ctx, (cn_slice){buf, have}) : CN_OK;

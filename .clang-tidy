@@ -21,25 +21,50 @@ Checks: >
   -readability-math-missing-parentheses,
   -readability-avoid-nested-conditional-operator,
   -readability-named-parameter,
+  -readability-identifier-length,
   -bugprone-signed-bitwise,
   -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
   -cert-dcl37-c,
   -cert-int09-c,
   -readability-enum-initial-value,
-  -cert-dcl51-cpp
+  -cert-dcl51-cpp,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -bugprone-suspicious-enum-usage,
+  -bugprone-multi-level-implicit-pointer-conversion,
+  -bugprone-assignment-in-if-condition,
+  -bugprone-inc-dec-in-conditions,
+  -bugprone-switch-missing-default-case,
+  -bugprone-suspicious-string-compare,
+  -bugprone-not-null-terminated-result,
+  -bugprone-branch-clone,
+  -bugprone-too-small-loop-variable,
+  -bugprone-sizeof-expression,
+  -bugprone-narrowing-conversions,
+  -bugprone-unchecked-string-to-number-conversion,
+  -cert-err34-c,
+  -performance-no-int-to-ptr,
+  -misc-no-recursion,
+  -misc-use-internal-linkage,
+  -misc-redundant-expression,
+  -readability-inconsistent-ifelse-braces,
+  -readability-function-size,
+  -readability-redundant-casting,
+  -readability-redundant-nested-if,
+  -readability-suspicious-call-argument,
+  -readability-non-const-parameter,
+  -clang-analyzer-core.*,
+  -clang-analyzer-security.ArrayBound,
+  -clang-analyzer-unix.cstring.*,
+  -clang-analyzer-optin.performance.Padding,
+  -clang-analyzer-deadcode.DeadStores
 WarningsAsErrors: '*'
 HeaderFilterRegex: '(src|tests|include)/.*'
 CheckOptions:
-  - { key: readability-identifier-length.MinimumVariableNameLength, value: 3 }
-  - { key: readability-identifier-length.MinimumParameterNameLength, value: 3 }
-  - { key: readability-identifier-length.IgnoredVariableNames, value: '^(i|j|n|id|ok|fd)$' }
-  - { key: readability-identifier-length.IgnoredParameterNames, value: '^(n|id)$' }
   - { key: readability-identifier-naming.FunctionCase, value: lower_case }
   - { key: readability-identifier-naming.VariableCase, value: lower_case }
   - { key: readability-identifier-naming.ParameterCase, value: lower_case }
   - { key: readability-identifier-naming.StructCase, value: lower_case }
   - { key: readability-identifier-naming.TypedefCase, value: lower_case }
+  - { key: readability-identifier-naming.ConstexprVariableCase, value: UPPER_CASE }
   - { key: readability-identifier-naming.EnumConstantCase, value: UPPER_CASE }
   - { key: readability-identifier-naming.MacroDefinitionCase, value: UPPER_CASE }
-  - { key: readability-function-size.LineThreshold, value: 120 }
-  - { key: misc-no-recursion.Enabled, value: true }

@@ -1,6 +1,6 @@
-/* The full-text index's maintenance inside a statement: on_change turns each text change into token records in a
- * temp stream and writes the document rows; flush_step sorts the records and writes postings and frequencies. Builds
- * over existing data make the same records and postings, and bulk-build the index's trees from them. */
+/* Maintenance of the full-text index inside a statement: on_change turns each text change into token records in a temp
+ * stream and writes the document rows; flush_step sorts the records and writes postings and frequencies. Builds over
+ * existing data make the same records and postings, and bulk-build the trees of the index from them. */
 #include "fts_internal.h"
 
 #include "bt.h"
@@ -11,9 +11,14 @@
 #include "txn.h"
 
 enum : uint32_t {
-    TERM_INLINE_MAX = FMT_KEY_CUT_PREFIX,
-    /* term key form, document, kind and position */
-    RECORD_KEY_MAX = FMT_KEY_CUT_PREFIX + 2 + FMT_KEY_HASH_BYTES + 8 + 8 + 1 + 8,
+    /* A term's sort form: its dictionary key component, and the FNV-1a of the whole term when that is cut */
+    TERM_FORM_MAX = STORE_FT_PART_MAX + 8,
+    RECORD_TAIL = 8 + 1 + 8, /* document, kind and position */
+    RECORD_KEY_MAX = TERM_FORM_MAX + RECORD_TAIL,
+    /* payload kind, the document's token count in LEB128, and the term's bytes or locator */
+    RECORD_PAYLOAD_MAX = 1 + 10 + FMT_INLINE_VALUE_MAX,
+    SORT_KEEP = 8, /* slabs that the streams, iterators and trees beside a sorter take */
+    STEP_ITEMS = 256,
     POSITIONS_BYTES = 32768,
     COPY_BYTES = 4096,
 };
@@ -26,13 +31,28 @@ struct record {
     uint32_t key_len;
     uint32_t term_len; /* the term key form's bytes in key */
     uint64_t doc, pos;
+    uint64_t doc_tokens; /* the document's token count, of an add */
     uint8_t kind;
     uint8_t payload_kind;
     uint8_t payload[FMT_INLINE_VALUE_MAX];
     uint32_t payload_len;
 };
 
-/* In one slab of the statement's account, from the first change to stmt_drop. */
+/* The (term, document) whose records are being gathered. */
+struct group {
+    uint8_t term[TERM_FORM_MAX];
+    uint32_t term_len;
+    uint8_t kind;
+    uint64_t doc, doc_tokens;
+};
+
+/* One indexed value of a build's scan, in the scan's order. */
+struct doc_row {
+    struct store_owner owner;
+    uint64_t doc, prop, tokens;
+};
+
+/* Lives in one slab of the statement's account, from the first change to stmt_drop. */
 struct fts_work {
     struct run_ctx run, flush_run; /* the statement's; the flush stage's grant */
     mem_slab slab;
@@ -47,7 +67,10 @@ struct fts_work {
     uint8_t phase;
     bool streams_open, reader_open, sorter_open, rec_pending, at_end, term_known, group_open, posting_dead, posting_lob,
         spilling;
-    struct record rec, group; /* group: the first record of the current (term, document) group */
+    struct record rec;
+    struct group group;
+    struct tmp_reader *counts;            /* a build's doc_rows, which it has no index rows for yet */
+    uint64_t counted_doc, counted_tokens; /* the document whose token count was read last */
     uint64_t term_id, positions_n, last_pos;
     lob_loc posting;                 /* a large posting, made once across CN_WAIT */
     struct val_builder spill, build; /* the group's positions past a full buffer; a large posting */
@@ -109,7 +132,7 @@ static cn_status streams_open(struct fts_work *work)
     return CN_OK;
 }
 
-/* Drops every temp large value the lob list names, then both streams. */
+/* Drops every temp large value that the lob list names, then both streams. */
 static void streams_drop(struct fts_work *work)
 {
     if (!work->streams_open) return;
@@ -132,11 +155,13 @@ static void streams_drop(struct fts_work *work)
 
 struct emit_ctx {
     struct fts_work *work;
+    struct txn *txn;
     uint64_t doc;
     uint8_t kind;
 };
 
-/* Reads value through the copy buffer into builder (one that is open), the value of every large copy here. */
+/* Reads value through the copy buffer into builder, which must be open; every large copy in this file goes through
+ * here. */
 static cn_status copy_into(struct fts_work *work, struct val_builder *builder, const val_ref *value)
 {
     struct val_reader reader;
@@ -148,7 +173,7 @@ static cn_status copy_into(struct fts_work *work, struct val_builder *builder, c
     return status == CN_EOF ? CN_OK : status;
 }
 
-/* A large value built in builder, listed for the drop at the flush's end. */
+/* Finishes a large value built in builder and lists it to be dropped at the end of the flush. */
 static cn_status large_finish(struct fts_work *work, struct val_builder *builder, val_ref *out)
 {
     cn_status status = val_builder_finish(builder, out);
@@ -160,7 +185,7 @@ static cn_status large_finish(struct fts_work *work, struct val_builder *builder
     return status;
 }
 
-/* A copy of a temp large term the tokenizer is about to drop. */
+/* A copy of a temp large term that the tokenizer is about to drop. */
 static cn_status term_copy(struct fts_work *work, const val_ref *token, val_ref *out)
 {
     struct val_builder *builder = (struct val_builder *)(void *)work->positions;
@@ -181,57 +206,42 @@ static uint64_t fnv_step(uint64_t hash, cn_slice bytes)
     return hash;
 }
 
-/* The term's sort form: the term and 0x00 up to 400 bytes, else its first 400 bytes, 0xFF 0xFF, the key hash and an
- * FNV-1a of the whole term (no token holds 0x00 or 0xFF, so neither form is a prefix of another). The second hash
- * keeps terms apart when the key hash is replaced by a constant; the dictionary compares whole terms anyway. */
-static cn_status term_form(struct fts_work *work, const val_ref *token, base_wcursor *cur)
+/* Term's sort form: the component of its dictionary key, so terms sort as their rows do, then the FNV-1a of the whole
+ * term when that is cut, which keeps terms of one hash apart. No form is a prefix of another. */
+static cn_status term_form(struct fts_work *work, struct txn *txn, const val_ref *token, base_wcursor *cur, bool *cut)
 {
-    struct fmt_hash_state hash = {0};
-    static const uint8_t no_key[FMT_KEY_HASH_BYTES] = {0};
-    uint8_t digest[FMT_KEY_HASH_BYTES] = {0};
+    CN_ASSERT(base_wcursor_remaining(cur) >= TERM_FORM_MAX);
+    uint32_t len = 0;
+    CN_TRY(store_ft_term_part(txn, token, cur->p, &len, cut));
+    cur->p += len;
+    if (!*cut) return CN_OK;
     uint64_t fnv = 0xCBF29CE484222325ull;
-    if (token->tag == FMT_TAG_STRING && token->u.s.len <= TERM_INLINE_MAX) {
-        CN_ASSERT(base_wr_bytes(cur, token->u.s.ptr, token->u.s.len) && base_wr_u8(cur, 0));
-        return CN_OK;
+    struct val_reader reader;
+    CN_TRY(val_reader_open(&reader, token, &work->run));
+    for (cn_status status = CN_OK; status == CN_OK;) {
+        uint32_t got = 0;
+        status = val_reader_read(&reader, work->copy, COPY_BYTES, &got);
+        if (status != CN_OK && status != CN_EOF) return status;
+        fnv = fnv_step(fnv, (cn_slice){work->copy, got});
     }
-    if (token->tag == FMT_TAG_STRING) {
-        fmt_key_hash(no_key, &hash, token->u.s, true, digest);
-        fnv = fnv_step(fnv, token->u.s);
-        CN_ASSERT(base_wr_bytes(cur, token->u.s.ptr, TERM_INLINE_MAX));
-    } else {
-        // A large term is longer than one copy buffer, so its first read holds the cut prefix.
-        struct val_reader reader;
-        CN_TRY(val_reader_open(&reader, token, &work->run));
-        memset(work->copy, 0, sizeof work->copy);
-        for (bool first = true;; first = false) {
-            uint32_t got = 0;
-            cn_status status = val_reader_read(&reader, work->copy, COPY_BYTES, &got);
-            if (status != CN_OK && status != CN_EOF) return status;
-            if (first) CN_ASSERT(base_wr_bytes(cur, work->copy, TERM_INLINE_MAX));
-            fmt_key_hash(no_key, &hash, (cn_slice){work->copy, got}, status == CN_EOF, digest);
-            fnv = fnv_step(fnv, (cn_slice){work->copy, got});
-            if (status == CN_EOF) break;
-        }
-    }
-    CN_ASSERT(base_wr_u8(cur, 0xFF) && base_wr_u8(cur, 0xFF) && base_wr_bytes(cur, digest, sizeof digest) &&
-              base_wr_u64be(cur, fnv));
+    CN_ASSERT(base_wr_u64be(cur, fnv));
     return CN_OK;
 }
 
-/* Record: key length u16, key, payload kind u8, payload length u16, payload. */
+/* A record: key length u16, key, payload kind u8, payload length u16, payload. */
 static cn_status emit_record(void *arg, const val_ref *token, uint64_t pos)
 {
     struct emit_ctx *emit = arg;
     struct fts_work *work = emit->work;
     uint8_t *buf = work->staging;
     base_wcursor cur = {buf + 2, buf + sizeof work->staging};
-    CN_TRY(term_form(work, token, &cur));
+    bool cut = false;
+    CN_TRY(term_form(work, emit->txn, token, &cur, &cut));
     CN_ASSERT(base_wr_u64be(&cur, emit->doc) && base_wr_u8(&cur, emit->kind) && base_wr_u64be(&cur, pos));
     uint32_t key_len = (uint32_t)(cur.p - buf - 2);
     buf[0] = (uint8_t)(key_len >> 8);
     buf[1] = (uint8_t)key_len;
-    // A cut term's whole text rides along: the dictionary finds its id by the whole term.
-    bool cut = token->tag != FMT_TAG_STRING || token->u.s.len > TERM_INLINE_MAX;
+    // The whole text of a cut term rides along: its dictionary row holds it.
     uint8_t kind = !cut ? PAYLOAD_NONE : token->tag == FMT_TAG_STRING ? PAYLOAD_BYTES : PAYLOAD_LOB;
     CN_TRY(tmp_stream_append(&work->records, (cn_slice){buf, (size_t)(cur.p - buf)}));
     uint8_t head[3] = {kind, 0, 0};
@@ -258,6 +268,13 @@ static bool is_text(const val_ref *value)
 
 /* ---- the callbacks ---- */
 
+/* The sorter and the builders fail for good when a page is refused, a record read in part is lost, and one
+ * written would be there twice: the statement ends, where the refusal of a store call only delays it. */
+static cn_status no_retry(cn_status status)
+{
+    return status == CN_ERR_NO_FRAME ? CN_ERR_MEMORY_LIMIT : status;
+}
+
 /* An index of another version takes no write: on_change, which has the statement's error, refuses it by name. */
 static cn_status fts_prepare(struct txn *txn, const struct cat_index *index, const val_ref *new_v,
                              struct store_index_stmt *, struct sch_wait_desc *wait, struct store_index_prep *out)
@@ -270,7 +287,7 @@ static cn_status fts_prepare(struct txn *txn, const struct cat_index *index, con
     return txn_seq_take(txn, FMT_SEQ_DOCUMENT, index->graph, 1, wait, &out->ids[0]);
 }
 
-/* The old document of (owner, prop) and its token count, read before any install of this change. */
+/* The old document of (owner, prop) and its token count, read before anything of this change is installed. */
 static cn_status old_document(struct fts_work *work, struct txn *txn, const struct cat_index *index,
                               const struct store_owner *owner, uint64_t prop)
 {
@@ -292,7 +309,7 @@ static cn_status old_document(struct fts_work *work, struct txn *txn, const stru
     return fts_doc_decode(value, len, &element, &owner_id, &work->old_count);
 }
 
-/* The KS_FT_DOC value: owner value, prop and token count, as a bytes value in staging. */
+/* The KS_FT_DOC value: the owner value, prop and the token count, as a bytes value in staging. */
 static val_ref doc_value(struct fts_work *work, const struct store_owner *owner, uint64_t prop, uint64_t count)
 {
     uint8_t *buf = work->staging;
@@ -324,7 +341,7 @@ static cn_status name_write(struct val_sink *sink, const uint8_t *bytes, uint32_
     return CN_OK;
 }
 
-/* CN_ERR_INDEX_VERSION in the statement's error, naming the index by the first bytes of its name. */
+/* Sets CN_ERR_INDEX_VERSION in the statement's error, naming the index by the first bytes of its name. */
 static cn_status version_refuse(struct txn *txn, const struct cat_index *index, const struct run_ctx *ctx)
 {
     struct name_sink name = {.sink = {name_write}};
@@ -335,7 +352,7 @@ static cn_status version_refuse(struct txn *txn, const struct cat_index *index, 
     return CN_ERR_INDEX_VERSION;
 }
 
-/* Step 0 tokenizes; steps 1 to 5 are the installs, each made once across CN_WAIT. */
+/* Step 0 tokenizes; steps 1 to 5 are the installs, each made only once across CN_WAIT. */
 static cn_status fts_on_change(struct txn *txn, const struct cat_index *index, const struct store_owner *owner,
                                uint64_t prop, const val_ref *old_v, const val_ref *new_v, struct store_index_stmt *stmt,
                                const struct run_ctx *ctx, struct store_wstate *wst, struct sch_wait_desc *wait,
@@ -352,12 +369,12 @@ static cn_status fts_on_change(struct txn *txn, const struct cat_index *index, c
         work->new_count = 0;
         uint64_t count = 0;
         if (work->old_doc != 0 && is_text(old_v)) {
-            struct emit_ctx emit = {work, work->old_doc, KIND_DEL};
-            CN_TRY(fts_tokenize_value(&work->tok, old_v, emit_record, &emit, &count));
+            struct emit_ctx emit = {work, txn, work->old_doc, KIND_DEL};
+            CN_TRY(no_retry(fts_tokenize_value(&work->tok, old_v, emit_record, &emit, &count)));
         }
         if (new_doc != 0) {
-            struct emit_ctx emit = {work, new_doc, KIND_ADD};
-            CN_TRY(fts_tokenize_value(&work->tok, new_v, emit_record, &emit, &work->new_count));
+            struct emit_ctx emit = {work, txn, new_doc, KIND_ADD};
+            CN_TRY(no_retry(fts_tokenize_value(&work->tok, new_v, emit_record, &emit, &work->new_count)));
         }
         prep->done = 1;
     }
@@ -386,11 +403,12 @@ static cn_status fts_on_change(struct txn *txn, const struct cat_index *index, c
             }
             break;
         case 4:
-            if (had != has) CN_TRY(store_add(txn, wst, wait, fts_key_stat(key, index, FTS_STAT_DOCS, 0), has ? 1 : -1));
+            if (had != has)
+                CN_TRY(store_add(txn, wst, wait, fts_key_stat(key, index, FMT_FT_STAT_DOCS, 0), has ? 1 : -1));
             break;
         default:
             if (work->new_count != work->old_count)
-                CN_TRY(store_add(txn, wst, wait, fts_key_stat(key, index, FTS_STAT_TOKENS, 0),
+                CN_TRY(store_add(txn, wst, wait, fts_key_stat(key, index, FMT_FT_STAT_TOKENS, 0),
                                  (int64_t)(work->new_count - work->old_count)));
             break;
         }
@@ -418,7 +436,48 @@ static cn_status read_exact(struct tmp_reader *reader, uint8_t *dst, uint32_t le
     return CN_OK;
 }
 
-/* The next record of the stream into rec, as its sorter key and payload. */
+/* The parts of the record's key: the term form, the document, the kind, and the position. */
+static cn_status record_split(struct record *rec)
+{
+    if (rec->key_len < RECORD_TAIL) return CN_ERR_CORRUPT_TEMP;
+    rec->term_len = rec->key_len - RECORD_TAIL;
+    base_cursor cur = {rec->key + rec->term_len, rec->key + rec->key_len};
+    CN_ASSERT(base_rd_u64be(&cur, &rec->doc) && base_rd_u8(&cur, &rec->kind) && base_rd_u64be(&cur, &rec->pos));
+    return CN_OK;
+}
+
+/* The token count of a document whose records are being read; they stand together. A document replaced later in the
+ * statement has no row and needs none. */
+static cn_status doc_count(struct fts_work *work, struct txn *txn, const struct cat_index *index, uint64_t doc,
+                           uint64_t *out)
+{
+    if (work->counted_doc != doc) {
+        work->counted_tokens = 0;
+        if (work->counts != nullptr) {
+            struct doc_row row = {0};
+            while (row.doc != doc) {
+                bool eof = false;
+                CN_TRY(read_exact(work->counts, (uint8_t *)&row, sizeof row, &eof));
+                if (eof) return CN_ERR_CORRUPT_TEMP;
+            }
+            work->counted_tokens = row.tokens;
+        } else {
+            uint8_t key[FTS_KEY_MAX], value[FMT_INLINE_VALUE_MAX];
+            uint32_t len = 0;
+            bool found = false;
+            CN_TRY(fts_point_read(&work->iter, txn, &work->flush_run, FMT_KS_FT_DOC, index,
+                                  fts_key_doc(key, index, doc), value, sizeof value, &len, &found));
+            struct store_owner element;
+            uint64_t owner_id = 0;
+            if (found) CN_TRY(fts_doc_decode(value, len, &element, &owner_id, &work->counted_tokens));
+        }
+        work->counted_doc = doc;
+    }
+    *out = work->counted_tokens;
+    return CN_OK;
+}
+
+/* Reads the next record of the stream into rec, as its sorter key and payload. */
 static cn_status stream_next(struct fts_work *work, bool *eof)
 {
     uint8_t head[2];
@@ -435,7 +494,7 @@ static cn_status stream_next(struct fts_work *work, bool *eof)
     rec->payload_len = (uint32_t)phead[1] << 8 | phead[2];
     if (end || rec->payload_len > sizeof rec->payload) return CN_ERR_CORRUPT_TEMP;
     if (rec->payload_len != 0) CN_TRY(read_exact(&work->reader, rec->payload, rec->payload_len, &end));
-    return end ? CN_ERR_CORRUPT_TEMP : CN_OK;
+    return end ? CN_ERR_CORRUPT_TEMP : record_split(rec);
 }
 
 static cn_status sorter_open(struct fts_work *work, const struct run_ctx *ctx)
@@ -443,16 +502,19 @@ static cn_status sorter_open(struct fts_work *work, const struct run_ctx *ctx)
     work->flush_run = *ctx;
     work->rec_pending = work->at_end = work->term_known = work->group_open = false;
     work->write_step = 0;
-    const struct sort_spec spec = {.slabs = SORT_SLABS_MIN, .prefix_len = RECORD_KEY_MAX, .limit = UINT64_MAX};
     CN_TRY(tmp_stream_seal(&work->records));
     CN_TRY(tmp_reader_open(&work->records, &work->reader));
     work->reader_open = true;
+    const struct sort_spec spec = {.slabs = SORT_SLABS_MIN,
+                                   .prefix_len = RECORD_KEY_MAX,
+                                   .share = sort_share(&work->flush_run, SORT_SLABS_MIN, SORT_KEEP),
+                                   .limit = UINT64_MAX};
     CN_TRY(sort_open(&work->sorter, &work->flush_run, &spec));
     work->sorter_open = true;
     return CN_OK;
 }
 
-/* One sorted record: its key splits into the term form, document, kind and position. */
+/* One sorted record. */
 static cn_status sorted_next(struct fts_work *work, bool *eof)
 {
     cn_slice key, payload;
@@ -461,29 +523,47 @@ static cn_status sorted_next(struct fts_work *work, bool *eof)
     if (*eof) return CN_OK;
     CN_TRY(status);
     struct record *rec = &work->rec;
-    if (key.len < 17 || key.len > RECORD_KEY_MAX || payload.len < 1 || payload.len - 1 > sizeof rec->payload)
+    base_cursor cur = {payload.ptr, payload.ptr + payload.len};
+    if (key.len > RECORD_KEY_MAX || !base_rd_u8(&cur, &rec->payload_kind) || !base_rd_leb128(&cur, &rec->doc_tokens) ||
+        base_cursor_remaining(&cur) > sizeof rec->payload)
         return CN_ERR_CORRUPT_TEMP;
     memcpy(rec->key, key.ptr, key.len);
     rec->key_len = (uint32_t)key.len;
-    rec->term_len = rec->key_len - 17;
-    base_cursor cur = {key.ptr + rec->term_len, key.ptr + key.len};
-    CN_ASSERT(base_rd_u64be(&cur, &rec->doc) && base_rd_u8(&cur, &rec->kind) && base_rd_u64be(&cur, &rec->pos));
-    rec->payload_kind = payload.ptr[0];
-    rec->payload_len = (uint32_t)payload.len - 1;
-    memcpy(rec->payload, payload.ptr + 1, rec->payload_len);
-    return CN_OK;
+    rec->payload_len = (uint32_t)base_cursor_remaining(&cur);
+    memcpy(rec->payload, cur.p, rec->payload_len);
+    return record_split(rec);
 }
 
-static bool same_term(const struct record *left, const struct record *right)
+static bool same_term(const struct fts_work *work)
 {
-    return left->term_len == right->term_len && memcmp(left->key, right->key, left->term_len) == 0;
+    return work->term_known && work->rec.term_len == work->group.term_len &&
+           memcmp(work->rec.key, work->group.term, work->group.term_len) == 0;
 }
 
-/* The group's term as a value: the key form without its 0x00, or the whole term its payload carries. */
-static val_ref group_term(const struct record *rec)
+/* The record's term becomes the known one, before any of its documents is open. */
+static void term_begin(struct fts_work *work)
+{
+    memcpy(work->group.term, work->rec.key, work->rec.term_len);
+    work->group.term_len = work->rec.term_len;
+    work->term_known = true;
+}
+
+static void group_begin(struct fts_work *work)
+{
+    work->group.kind = work->rec.kind;
+    work->group.doc = work->rec.doc;
+    work->group.doc_tokens = work->rec.doc_tokens;
+    work->group_open = true;
+    work->posting_dead = work->posting_lob = false;
+    work->positions_n = work->positions_len = 0;
+}
+
+/* The record's term: the component's bytes between its rank and its 0x00 0x00 (no token has a 0x00); or the whole term
+ * as payload carries. */
+static val_ref record_term(const struct record *rec)
 {
     if (rec->payload_kind == PAYLOAD_NONE)
-        return (val_ref){.tag = FMT_TAG_STRING, .u.s = {rec->key, rec->term_len - 1}};
+        return (val_ref){.tag = FMT_TAG_STRING, .u.s = {rec->key + 1, rec->term_len - 3}};
     if (rec->payload_kind == PAYLOAD_BYTES)
         return (val_ref){.tag = FMT_TAG_STRING, .u.s = {rec->payload, rec->payload_len}};
     val_ref out = {.tag = FMT_TAG_LOB_REF};
@@ -497,7 +577,7 @@ static void spill_abort(struct fts_work *work)
     work->spilling = false;
 }
 
-/* Whether a value of tag with len content bytes is inline. */
+/* Whether a value of tag with len content bytes is stored inline. */
 static bool fits_inline(uint8_t tag, size_t len)
 {
     uint8_t head[16];
@@ -506,7 +586,7 @@ static bool fits_inline(uint8_t tag, size_t len)
     return (size_t)(cur.p - head) + len <= FMT_INLINE_VALUE_MAX;
 }
 
-/* The large posting: head, the spilled positions, then the buffered ones. */
+/* Builds the large posting: head, the spilled positions, then the buffered ones. */
 static cn_status posting_large(struct fts_work *work, cn_slice head, val_ref *out)
 {
     val_ref spilled = {0};
@@ -531,12 +611,12 @@ static cn_status posting_large(struct fts_work *work, cn_slice head, val_ref *ou
     return large_finish(work, &work->build, out);
 }
 
-/* The posting of the closed add-only group: tf and position count, then the delta-coded positions. */
+/* Posting of the closed add-only group: tf, the document's token count, and delta-coded positions. */
 static cn_status posting_value(struct fts_work *work, val_ref *out)
 {
     uint8_t *buf = work->staging;
     base_wcursor cur = {buf, buf + sizeof work->staging};
-    const struct fmt_posting_head head = {.tf = work->positions_n, .position_count = work->positions_n};
+    const struct fmt_posting_head head = {.tf = work->positions_n, .doc_tokens = work->group.doc_tokens};
     CN_ASSERT(fmt_posting_head_encode(&head, &cur));
     if (work->posting_lob) {
         *out = (val_ref){.tag = FMT_TAG_LOB_REF};
@@ -545,7 +625,7 @@ static cn_status posting_value(struct fts_work *work, val_ref *out)
     }
     const size_t head_len = (size_t)(cur.p - buf);
     if (work->spilling || !fits_inline(FMT_TAG_BYTES, head_len + work->positions_len)) {
-        // Large postings need store to accept large values; the bytes are complete for when it does.
+        // Large postings need store to accept large values; the bytes are already complete for when it does.
         CN_TRY(posting_large(work, (cn_slice){buf, head_len}, out));
         memcpy(&work->posting, out->u.raw, sizeof work->posting);
         work->posting_lob = true;
@@ -556,8 +636,8 @@ static cn_status posting_value(struct fts_work *work, val_ref *out)
     return CN_OK;
 }
 
-/* Writes of the closed (term, document) group, made once each across CN_WAIT: the posting or its tombstone, then the
- * document frequency. */
+/* The writes of the closed (term, document) group, each made once across CN_WAIT: the posting or its tombstone, then
+ * the document frequency. */
 static cn_status group_close(struct fts_work *work, struct txn *txn, const struct cat_index *index,
                              struct store_wstate *wst, struct sch_wait_desc *wait)
 {
@@ -570,7 +650,7 @@ static cn_status group_close(struct fts_work *work, struct txn *txn, const struc
     if (work->write_step == 0) {
         if (adds) {
             val_ref value;
-            CN_TRY(posting_value(work, &value));
+            CN_TRY(no_retry(posting_value(work, &value)));
             CN_TRY(store_put(txn, wst, wait, fts_key_post(key, index, work->term_id, work->group.doc), &value));
         } else {
             CN_TRY(store_del(txn, wst, wait, fts_key_post(key, index, work->term_id, work->group.doc)));
@@ -578,7 +658,7 @@ static cn_status group_close(struct fts_work *work, struct txn *txn, const struc
         memset(wst, 0, sizeof *wst);
         work->write_step = 1;
     }
-    CN_TRY(store_add(txn, wst, wait, fts_key_stat(key, index, FTS_STAT_DF, work->term_id), adds ? 1 : -1));
+    CN_TRY(store_add(txn, wst, wait, fts_key_stat(key, index, FMT_FT_STAT_DF, work->term_id), adds ? 1 : -1));
     memset(wst, 0, sizeof *wst);
     work->write_step = 0;
     return CN_OK;
@@ -605,69 +685,83 @@ static cn_status position_add(struct fts_work *work, uint64_t pos)
     return CN_OK;
 }
 
-/* Takes rec into the open group, or closes the group and opens one at rec. */
+/* Takes rec into the open group, or closes that group and opens a new one at rec. */
 static cn_status write_record(struct fts_work *work, struct txn *txn, const struct cat_index *index,
                               struct store_wstate *wst, struct sch_wait_desc *wait)
 {
     const struct record *rec = &work->rec;
-    bool same_group = work->group_open && same_term(rec, &work->group) && rec->doc == work->group.doc;
-    if (work->group_open && !same_group) {
+    if (work->group_open && (rec->doc != work->group.doc || !same_term(work))) {
         CN_TRY(group_close(work, txn, index, wst, wait));
         work->group_open = false;
     }
     if (!work->group_open) {
-        if (!work->term_known || !same_term(rec, &work->group)) {
-            // A new term: its id once per term, interned when new.
-            val_ref term = group_term(rec);
+        if (!same_term(work)) {
+            // A new term: its id is looked up once per term, and interned when new.
+            val_ref term = record_term(rec);
             CN_TRY(store_intern_n(txn, wst, wait, FMT_KS_FT_TERM, 0, index->graph, index->key_index, &term, 1,
                                   &work->term_id));
             memset(wst, 0, sizeof *wst);
-            work->term_known = true;
+            term_begin(work);
         }
-        work->group = *rec;
-        work->group_open = true;
-        work->posting_dead = work->posting_lob = false;
-        work->positions_n = work->positions_len = 0;
+        group_begin(work);
     }
     if (rec->kind == KIND_DEL)
         work->posting_dead = true;
     else
-        CN_TRY(position_add(work, rec->pos));
+        CN_TRY(no_retry(position_add(work, rec->pos)));
     return CN_OK;
 }
 
-/* One turn of sorting the token records with ctx's grant; PHASE_WRITE when sorted_next may be called. */
-static cn_status records_sort_step(struct fts_work *work, const struct run_ctx *ctx)
+/* The record read last into the sorter, or PHASE_SPILL while the full run area must be written first. */
+static cn_status record_sort(struct fts_work *work)
+{
+    const struct record *rec = &work->rec;
+    uint8_t payload[RECORD_PAYLOAD_MAX];
+    base_wcursor cur = {payload, payload + sizeof payload};
+    CN_ASSERT(base_wr_u8(&cur, rec->payload_kind) && base_wr_leb128(&cur, rec->doc_tokens) &&
+              base_wr_bytes(&cur, rec->payload, rec->payload_len));
+    bool stored = false;
+    CN_TRY(sort_add(&work->sorter, rec->key, rec->key_len, 0, payload, (uint32_t)(cur.p - payload), &stored));
+    if (!stored) work->phase = PHASE_SPILL;
+    return CN_OK;
+}
+
+/* One turn of sorting the token records with ctx's grant; the phase becomes PHASE_WRITE when sorted_next may be
+ * called. */
+static cn_status records_sort_step(struct fts_work *work, struct txn *txn, const struct cat_index *index,
+                                   const struct run_ctx *ctx)
 {
     switch (work->phase) {
     case PHASE_IDLE:
         CN_TRY(sorter_open(work, ctx));
         work->phase = PHASE_FEED;
         return CN_OK;
-    case PHASE_FEED:
     case PHASE_SPILL: {
-        if (work->phase == PHASE_SPILL) {
-            bool spilled = false;
-            CN_TRY(sort_spill_step(&work->sorter, &spilled));
-            if (!spilled) return CN_OK;
-            work->phase = PHASE_FEED;
-        } else {
-            bool eof = false;
-            CN_TRY(stream_next(work, &eof));
-            if (eof) {
-                work->phase = PHASE_FINISH;
-                return CN_OK;
-            }
-        }
-        struct record *rec = &work->rec;
-        uint8_t payload[1 + sizeof rec->payload];
-        payload[0] = rec->payload_kind;
-        memcpy(payload + 1, rec->payload, rec->payload_len);
-        bool stored = false;
-        CN_TRY(sort_add(&work->sorter, rec->key, rec->key_len, 0, payload, rec->payload_len + 1, &stored));
-        if (!stored) work->phase = PHASE_SPILL;
-        return CN_OK;
+        bool spilled = false;
+        CN_TRY(sort_spill_step(&work->sorter, &spilled));
+        if (!spilled) return CN_OK;
+        work->phase = PHASE_FEED;
+        return record_sort(work);
     }
+    case PHASE_FEED:
+        for (uint32_t item = 0; item < STEP_ITEMS && work->phase == PHASE_FEED; item++) {
+            if (!work->rec_pending) {
+                bool eof = false;
+                CN_TRY(stream_next(work, &eof));
+                if (eof) {
+                    tmp_reader_close(&work->reader);
+                    work->reader_open = false;
+                    work->phase = PHASE_FINISH;
+                    return CN_OK;
+                }
+                work->rec.doc_tokens = 0;
+                work->rec_pending = true;
+            }
+            if (work->rec.kind == KIND_ADD) CN_TRY(doc_count(work, txn, index, work->rec.doc, &work->rec.doc_tokens));
+            work->rec_pending = false;
+            CN_TRY(record_sort(work));
+        }
+        return CN_OK;
     case PHASE_FINISH: {
         bool ready = false;
         CN_TRY(sort_finish_step(&work->sorter, &ready));
@@ -688,10 +782,13 @@ static cn_status fts_flush_step(struct txn *txn, const struct cat_index *index, 
         *done = true;
         return CN_OK;
     }
-    if (work->phase != PHASE_WRITE) return records_sort_step(work, ctx);
+    if (work->phase != PHASE_WRITE) {
+        const cn_status status = records_sort_step(work, txn, index, ctx);
+        return work->rec_pending ? status : no_retry(status);
+    }
     // PHASE_WRITE: a record read before a CN_WAIT is written again before the next one is read.
     if (!work->rec_pending && !work->at_end) {
-        CN_TRY(sorted_next(work, &work->at_end));
+        CN_TRY(no_retry(sorted_next(work, &work->at_end)));
         work->rec_pending = !work->at_end;
     }
     if (work->rec_pending) {
@@ -734,31 +831,21 @@ enum : uint8_t {
     BUILD_OWNER_FEED,
     BUILD_OWNER_TREE,
     BUILD_TOKENS,
-    BUILD_GROUPS,
-    BUILD_INTERN,
-    BUILD_POST_FEED,
-    BUILD_POST_TREE,
+    BUILD_POSTINGS,
+    BUILD_STATS,
     BUILD_PUBLISH,
     BUILD_DONE,
 };
-enum : uint32_t { TREE_DOC, TREE_OWNER, TREE_POST, TREE_STAT, TREES };
-enum : uint32_t { STREAM_DOCS, STREAM_TERMS, STREAM_GROUPS, STREAM_IDS, STREAMS };
+enum : uint32_t { TREE_DOC, TREE_OWNER, TREE_TERM, TREE_POST, TREE_STAT, TREES };
+enum : uint32_t { STREAM_DOCS, STREAM_DF, STREAMS }; /* doc_rows; each term's id and document frequency */
 enum : uint32_t {
     DOC_BATCH = 256,
-    STEP_ITEMS = 256,
-    /* a sorter record of the build: kind u8 and an inline value encoding or a temp large value's locator */
-    BUILD_PAYLOAD_MAX = 1 + FMT_INLINE_VALUE_MAX,
+    TERM_BATCH = 1024,
+    BUILD_KEY_MAX = FTS_KEY_MAX + STORE_FT_PART_MAX + FMT_KEY_DISAMB_BYTES,
     STAT_VALUE_BYTES = 17,
 };
-enum : uint8_t { VALUE_INLINE = 0, VALUE_LOB = 1 };
 
-/* One indexed value of the scan, in scan order: a temp record of this build only. */
-struct doc_row {
-    struct store_owner owner;
-    uint64_t doc, prop, tokens;
-};
-
-/* In a slab of the build's account; the token work is a second one. */
+/* Lives in a slab of the build's account; the token work takes a second one. */
 struct build_work {
     struct fts_owners owners;
     struct fts_work *work;
@@ -772,17 +859,18 @@ struct build_work {
     struct store_tree_ref refs[TREES];
     uint64_t rows[TREES];
     uint64_t doc_next, doc_left; /* document ids taken and not given yet */
-    uint64_t n_docs, n_tokens, n_terms;
-    uint64_t row_term, term_id, df; /* the KS_FT_POST drain: the pending row's term, the open term and its count */
-    uint64_t id_ordinal, id;        /* the last term id read back, by term ordinal */
-    uint32_t key_len, payload_len;
+    uint64_t id_next, id_left;   /* term ids, as well */
+    uint64_t n_docs, n_tokens;
+    uint64_t df[2];  /* the open term's id and its document frequency so far, or the pair read back */
+    uint32_t disamb; /* the last cut term's */
+    uint32_t key_len, payload_len, row_tree;
     uint8_t phase, stat_head;
-    bool owners_open, owner_pending, pending, spilling, at_end, stat_due;
+    bool owners_open, owner_pending, spilling, at_end;
+    bool pending, row_lob; /* key and payload hold a row not yet taken: of row_tree, its value a temp large one */
+    bool rec_read;         /* the sorted record read last is not used up */
     bool stream_open[STREAMS], reader_open[STREAMS], tree_open[TREES];
-    uint8_t key[FTS_KEY_MAX];
-    uint8_t payload[BUILD_PAYLOAD_MAX];
-    uint8_t term[FMT_INLINE_VALUE_MAX];
-    struct store_wstate wst;
+    uint8_t key[BUILD_KEY_MAX];
+    uint8_t payload[FMT_INLINE_VALUE_MAX];
 };
 static_assert(sizeof(struct build_work) <= MEM_SLAB_BYTES);
 
@@ -849,7 +937,8 @@ static cn_status tree_add(struct build_work *bld, uint32_t tree, struct sch_wait
     return CN_OK;
 }
 
-/* A tree without rows is given back: there is nothing to publish, the first write makes the keyspace's entries. */
+/* A tree without rows is given back: there is nothing to publish, and the first write makes the entries of the
+ * keyspace. */
 static cn_status tree_end(struct build_work *bld, uint32_t tree, struct sch_wait_desc *wait)
 {
     if (bld->rows[tree] == 0)
@@ -869,7 +958,7 @@ static cn_status publish(struct build_work *bld)
     return n == 0 ? CN_OK : store_tree_publish(bld->txn, refs, n);
 }
 
-/* The pending record into the sorter: false while a full run area spills, one turn per call. */
+/* Puts the pending record into the sorter; false while a full run area is spilling, one turn per call. */
 static cn_status feed_pending(struct build_work *bld, bool *added)
 {
     struct fts_work *work = bld->work;
@@ -890,14 +979,17 @@ static cn_status feed_pending(struct build_work *bld, bool *added)
 static cn_status build_sorter_open(struct build_work *bld, uint32_t prefix_len)
 {
     struct fts_work *work = bld->work;
-    const struct sort_spec spec = {.slabs = SORT_SLABS_MIN, .prefix_len = prefix_len, .limit = UINT64_MAX};
+    const struct sort_spec spec = {.slabs = SORT_SLABS_MIN,
+                                   .prefix_len = prefix_len,
+                                   .share = sort_share(&work->run, SORT_SLABS_MIN, SORT_KEEP),
+                                   .limit = UINT64_MAX};
     CN_TRY(sort_open(&work->sorter, &work->run, &spec));
     work->sorter_open = true;
     bld->pending = bld->spilling = bld->at_end = false;
     return CN_OK;
 }
 
-/* One sorted record into key and payload; *eof at the end, where the drained sorter is closed. */
+/* Reads one sorted record into key and payload; *eof is set at the end, where the drained sorter is closed. */
 static cn_status sorted_take(struct build_work *bld, bool *eof)
 {
     cn_slice key, payload;
@@ -925,19 +1017,12 @@ static cn_status scan_prop(void *arg, uint64_t prop, cn_slice value_enc, bool is
     bool covered = false;
     for (uint32_t i = 0; i < bld->index->n_props; i++) covered |= bld->index->props[i] == prop;
     if (!covered) return CN_OK;
-    val_ref value = {.tag = FMT_TAG_LOB_REF};
-    if (is_lob) {
-        lob_loc loc;
-        CN_TRY(store_row_lob(bld->txn, value_enc, &loc));
-        memcpy(value.u.raw, &loc, sizeof loc);
-    } else {
-        base_cursor cur = {value_enc.ptr, value_enc.ptr + value_enc.len};
-        if (!val_decode(&cur, &value) || cur.p != cur.end) return CN_ERR_CORRUPT_PAGE;
-    }
+    val_ref value;
+    CN_TRY(store_row_value(bld->txn, value_enc, is_lob, &value));
     if (!is_text(&value)) return CN_OK;
     struct doc_row row = {.owner = bld->owner, .doc = bld->doc_next++, .prop = prop};
     bld->doc_left--;
-    struct emit_ctx emit = {bld->work, row.doc, KIND_ADD};
+    struct emit_ctx emit = {bld->work, bld->txn, row.doc, KIND_ADD};
     CN_TRY(fts_tokenize_value(&bld->work->tok, &value, emit_record, &emit, &row.tokens));
     return tmp_stream_append(&bld->streams[STREAM_DOCS], (cn_slice){(const uint8_t *)&row, sizeof row});
 }
@@ -950,6 +1035,7 @@ static cn_status scan_step(struct build_work *bld, struct sch_wait_desc *wait)
             if (status == CN_EOF) {
                 fts_owners_close(&bld->owners);
                 bld->owners_open = false;
+                fts_tok_close(&bld->work->tok);
                 CN_TRY(tmp_stream_seal(&bld->streams[STREAM_DOCS]));
                 bld->phase = BUILD_DOCS;
                 return CN_OK;
@@ -973,7 +1059,7 @@ static cn_status doc_read(struct build_work *bld, struct doc_row *row, bool *eof
     return read_exact(&bld->readers[STREAM_DOCS], (uint8_t *)row, sizeof *row, eof);
 }
 
-/* KS_FT_DOC straight from the scan's order, which is document order. */
+/* KS_FT_DOC is built directly from the scan's order, which is document order. */
 static cn_status docs_step(struct build_work *bld, struct sch_wait_desc *wait)
 {
     CN_TRY(tree_open(bld, TREE_DOC, FMT_KS_FT_DOC));
@@ -1007,7 +1093,7 @@ static cn_status docs_step(struct build_work *bld, struct sch_wait_desc *wait)
     return CN_OK;
 }
 
-/* KS_FT_OWNER through the sorter: relationships come by source, not by rel_id. */
+/* KS_FT_OWNER goes through the sorter, because relationships come by source, not by rel_id. */
 static cn_status owner_feed_step(struct build_work *bld)
 {
     const struct fts_work *work = bld->work;
@@ -1021,7 +1107,8 @@ static cn_status owner_feed_step(struct build_work *bld)
             bool eof = false;
             CN_TRY(doc_read(bld, &row, &eof));
             if (eof) {
-                stream_end(bld, STREAM_DOCS);
+                tmp_reader_close(&bld->readers[STREAM_DOCS]);
+                bld->reader_open[STREAM_DOCS] = false;
                 bld->at_end = true;
                 return CN_OK;
             }
@@ -1040,7 +1127,7 @@ static cn_status owner_feed_step(struct build_work *bld)
     return CN_OK;
 }
 
-/* Finishes the sorter after its input ended, one turn per call. */
+/* Finishes the sorter after its input has ended, one turn per call. */
 static cn_status finish_turn(struct build_work *bld, uint8_t next_phase)
 {
     bool ready = false;
@@ -1075,182 +1162,151 @@ static cn_status owner_tree_step(struct build_work *bld, struct sch_wait_desc *w
 
 /* ---- postings ---- */
 
-/* The closed (term, document) group as (term ordinal, document, kind, length u16, value). */
-static cn_status group_emit(struct build_work *bld)
+/* A pending row's value: inline in payload, or a temp large value's locator. */
+static cn_status row_value(struct build_work *bld, const val_ref *value)
+{
+    bld->row_lob = value->tag == FMT_TAG_LOB_REF;
+    if (bld->row_lob) {
+        memcpy(bld->payload, value->u.raw, sizeof(lob_loc));
+        bld->payload_len = sizeof(lob_loc);
+        return CN_OK;
+    }
+    struct val_sink_buf sink = {{sink_buf_write}, bld->payload, 0, sizeof bld->payload};
+    CN_TRY(val_encode(value, &sink.sink));
+    bld->payload_len = sink.len;
+    return CN_OK;
+}
+
+/* A cut term's row value past the inline limit: a large bytes value of its id and its encoding. */
+static cn_status term_large(struct fts_work *work, cn_slice id, const val_ref *term, val_ref *out)
+{
+    struct val_reader reader;
+    CN_TRY(val_reader_open(&reader, term, &work->run));
+    uint8_t head[1 + 10];
+    base_wcursor cur = {head, head + sizeof head};
+    CN_ASSERT(fmt_value_head_encode(
+        &(struct fmt_value_head){.count = reader.len, .byte_len = reader.len, .tag = FMT_TAG_STRING}, &cur));
+    *out = (val_ref){0};
+    cn_status status = val_builder_init(&work->build, &work->run, FMT_TAG_BYTES);
+    if (status == CN_OK) status = val_builder_append(&work->build, id);
+    if (status == CN_OK) status = val_builder_append(&work->build, (cn_slice){head, (size_t)(cur.p - head)});
+    if (status == CN_OK) status = copy_into(work, &work->build, term);
+    if (status != CN_OK) {
+        val_builder_close(&work->build);
+        return status;
+    }
+    return large_finish(work, &work->build, out);
+}
+
+/* The record's term is new: its id, and its dictionary row pending. Terms come in the order of their rows. */
+static cn_status term_row(struct build_work *bld, struct sch_wait_desc *wait)
+{
+    struct fts_work *work = bld->work;
+    const struct record *rec = &work->rec;
+    if (bld->id_left == 0) {
+        CN_TRY(txn_seq_take(bld->txn, FMT_SEQ_FT_TERM, bld->index->graph, TERM_BATCH, wait, &bld->id_next));
+        bld->id_left = TERM_BATCH;
+    }
+    const bool cut = rec->payload_kind != PAYLOAD_NONE;
+    const uint32_t part = rec->term_len - (cut ? 8 : 0);
+    // Only a cut term has this length.
+    const bool twin =
+        work->term_known && work->group.term_len == rec->term_len && memcmp(work->group.term, rec->key, part) == 0;
+    bld->disamb = cut && twin ? bld->disamb + 1 : 0;
+    const uint32_t head = (uint32_t)fts_key_prefix(bld->key, FMT_KS_FT_TERM, bld->index).len;
+    base_wcursor key = {bld->key + head, bld->key + sizeof bld->key};
+    CN_ASSERT(base_wr_bytes(&key, rec->key, part) && (!cut || base_wr_u32be(&key, bld->disamb)));
+    bld->key_len = (uint32_t)(key.p - bld->key);
+
+    const val_ref term = record_term(rec);
+    base_wcursor cur = {bld->payload, bld->payload + sizeof bld->payload};
+    CN_ASSERT(base_wr_u64le(&cur, bld->id_next));
+    bld->payload_len = 8;
+    bld->row_lob = false;
+    const cn_slice id = {bld->payload, 8};
+    if (cut && term.tag == FMT_TAG_STRING && fits_inline(FMT_TAG_STRING, term.u.s.len + id.len)) {
+        struct val_sink_buf sink = {{sink_buf_write}, bld->payload, 8, sizeof bld->payload};
+        CN_TRY(val_encode(&term, &sink.sink));
+        bld->payload_len = sink.len;
+    } else if (cut) {
+        val_ref large;
+        CN_TRY(term_large(work, id, &term, &large));
+        CN_TRY(row_value(bld, &large));
+    }
+    bld->row_tree = TREE_TERM;
+    bld->pending = true;
+    bld->df[0] = bld->id_next++;
+    bld->df[1] = 0;
+    bld->id_left--;
+    term_begin(work);
+    return CN_OK;
+}
+
+/* The closed (term, document) group's posting pending. */
+static cn_status posting_row(struct build_work *bld)
 {
     struct fts_work *work = bld->work;
     val_ref value;
     CN_TRY(posting_value(work, &value));
-    uint8_t head[19];
-    base_wcursor cur = {head, head + sizeof head};
-    cn_slice bytes = {value.u.raw, sizeof(lob_loc)};
-    uint8_t kind = VALUE_LOB;
-    if (value.tag != FMT_TAG_LOB_REF) {
-        struct val_sink_buf sink = {{sink_buf_write}, bld->payload, 0, sizeof bld->payload};
-        CN_TRY(val_encode(&value, &sink.sink));
-        bytes = (cn_slice){bld->payload, sink.len};
-        kind = VALUE_INLINE;
-    }
-    CN_ASSERT(base_wr_u64le(&cur, bld->n_terms - 1) && base_wr_u64le(&cur, work->group.doc) && base_wr_u8(&cur, kind) &&
-              base_wr_u16le(&cur, (uint16_t)bytes.len));
-    CN_TRY(tmp_stream_append(&bld->streams[STREAM_GROUPS], (cn_slice){head, sizeof head}));
-    return tmp_stream_append(&bld->streams[STREAM_GROUPS], bytes);
-}
-
-/* A new term, in sort order: its tag u8, length u16 and the string or the temp large value's locator. */
-static cn_status term_emit(struct build_work *bld, const struct record *rec)
-{
-    const val_ref term = group_term(rec);
-    const cn_slice bytes = term.tag == FMT_TAG_STRING ? term.u.s : (cn_slice){term.u.raw, sizeof(lob_loc)};
-    const uint8_t head[3] = {term.tag, (uint8_t)bytes.len, (uint8_t)(bytes.len >> 8)};
-    CN_TRY(tmp_stream_append(&bld->streams[STREAM_TERMS], (cn_slice){head, sizeof head}));
-    CN_TRY(tmp_stream_append(&bld->streams[STREAM_TERMS], bytes));
-    bld->n_terms++;
+    CN_TRY(row_value(bld, &value));
+    bld->key_len = (uint32_t)fts_key_post(bld->key, bld->index, bld->df[0], work->group.doc).len;
+    bld->row_tree = TREE_POST;
+    bld->pending = true;
+    bld->df[1]++;
+    work->group_open = false;
     return CN_OK;
 }
 
-/* The sorted token records become the term list and the postings by term ordinal; nothing here waits. */
-static cn_status groups_step(struct build_work *bld)
+/* The sorted token records become the dictionary and the postings: term ids are taken in the order of the terms, so
+ * both trees get their rows in key order. The document frequencies wait in a stream for the statistics' tree. */
+static cn_status postings_step(struct build_work *bld, struct sch_wait_desc *wait)
 {
     struct fts_work *work = bld->work;
-    if (!bld->stream_open[STREAM_TERMS]) {
-        CN_TRY(stream_new(bld, STREAM_TERMS, TMP_REWINDABLE));
-        CN_TRY(stream_new(bld, STREAM_GROUPS, TMP_FORWARD));
+    if (!bld->stream_open[STREAM_DF]) {
+        CN_TRY(tree_open(bld, TREE_TERM, FMT_KS_FT_TERM));
+        CN_TRY(tree_open(bld, TREE_POST, FMT_KS_FT_POST));
+        CN_TRY(stream_new(bld, STREAM_DF, TMP_FORWARD));
     }
     for (uint32_t item = 0; item < STEP_ITEMS; item++) {
-        bool eof = false;
-        CN_TRY(sorted_next(work, &eof));
-        const struct record *rec = &work->rec;
-        const bool same_group = !eof && work->group_open && same_term(rec, &work->group) && rec->doc == work->group.doc;
-        if (work->group_open && !same_group) {
-            CN_TRY(group_emit(bld));
-            work->group_open = false;
+        if (bld->pending) {
+            CN_TRY(tree_add(bld, bld->row_tree, wait, (cn_slice){bld->key, bld->key_len},
+                            (cn_slice){bld->payload, bld->payload_len}, bld->row_lob));
+            bld->pending = false;
         }
-        if (eof) {
+        if (!bld->rec_read && !bld->at_end) {
+            CN_TRY(sorted_next(work, &bld->at_end));
+            bld->rec_read = !bld->at_end;
+        }
+        const bool known = !bld->at_end && same_term(work);
+        if (work->group_open && (!known || work->rec.doc != work->group.doc)) {
+            CN_TRY(posting_row(bld));
+            continue;
+        }
+        if (!known && bld->df[1] != 0) {
+            CN_TRY(tmp_stream_append(&bld->streams[STREAM_DF], (cn_slice){(const uint8_t *)bld->df, sizeof bld->df}));
+            bld->df[1] = 0;
+        }
+        if (bld->at_end) {
+            if (bld->tree_open[TREE_TERM]) CN_TRY(tree_end(bld, TREE_TERM, wait));
+            CN_TRY(tree_end(bld, TREE_POST, wait));
+            CN_TRY(tmp_stream_seal(&bld->streams[STREAM_DF]));
             sort_close(&work->sorter);
             work->sorter_open = false;
-            work->phase = PHASE_IDLE;
-            CN_TRY(tmp_stream_seal(&bld->streams[STREAM_TERMS]));
-            CN_TRY(tmp_stream_seal(&bld->streams[STREAM_GROUPS]));
-            bld->phase = BUILD_INTERN;
+            bld->phase = BUILD_STATS;
             return CN_OK;
         }
-        if (!work->group_open) {
-            if (!work->term_known || !same_term(rec, &work->group)) CN_TRY(term_emit(bld, rec));
-            work->term_known = true;
-            work->group = *rec;
-            work->group_open = true;
-            work->posting_lob = false;
-            work->positions_n = work->positions_len = 0;
+        if (!known) {
+            CN_TRY(term_row(bld, wait));
+            continue;
         }
-        CN_TRY(position_add(work, rec->pos));
+        if (!work->group_open) group_begin(work);
+        CN_TRY(position_add(work, work->rec.pos));
+        bld->rec_read = false;
     }
     return CN_OK;
 }
 
-/* store_intern_each reads the terms in order from the start on every pass, so the ids start again with it. */
-static cn_status term_entry(void *arg, uint64_t idx, val_ref *out)
-{
-    struct build_work *bld = arg;
-    if (idx == 0) {
-        stream_end(bld, STREAM_IDS);
-        CN_TRY(stream_new(bld, STREAM_IDS, TMP_FORWARD));
-        if (bld->reader_open[STREAM_TERMS]) CN_TRY(tmp_stream_rewind(&bld->readers[STREAM_TERMS]));
-        CN_TRY(reader_new(bld, STREAM_TERMS));
-    }
-    uint8_t head[3];
-    bool eof = false;
-    CN_TRY(read_exact(&bld->readers[STREAM_TERMS], head, sizeof head, &eof));
-    const uint32_t len = (uint32_t)head[1] | (uint32_t)head[2] << 8;
-    const bool lob = head[0] == FMT_TAG_LOB_REF;
-    if (eof || len > sizeof bld->term || (lob ? len != sizeof(lob_loc) : head[0] != FMT_TAG_STRING))
-        return CN_ERR_CORRUPT_TEMP;
-    CN_TRY(read_exact(&bld->readers[STREAM_TERMS], bld->term, len, &eof));
-    if (eof) return CN_ERR_CORRUPT_TEMP;
-    *out = (val_ref){.tag = head[0], .u.s = {bld->term, len}};
-    if (lob) memcpy(out->u.raw, bld->term, sizeof(lob_loc));
-    return CN_OK;
-}
-
-static cn_status term_id(void *arg, uint64_t, uint64_t id)
-{
-    struct build_work *bld = arg;
-    uint8_t bytes[8];
-    base_wcursor cur = {bytes, bytes + sizeof bytes};
-    CN_ASSERT(base_wr_u64le(&cur, id));
-    return tmp_stream_append(&bld->streams[STREAM_IDS], (cn_slice){bytes, sizeof bytes});
-}
-
-static cn_status intern_step(struct build_work *bld, struct sch_wait_desc *wait)
-{
-    if (bld->n_terms != 0) {
-        CN_TRY(store_intern_each(bld->txn, &bld->wst, wait, FMT_KS_FT_TERM, 0, bld->index->graph, bld->index->key_index,
-                                 bld->n_terms, term_entry, term_id, bld));
-        memset(&bld->wst, 0, sizeof bld->wst);
-        CN_TRY(tmp_stream_seal(&bld->streams[STREAM_IDS]));
-    }
-    stream_end(bld, STREAM_TERMS);
-    bld->id_ordinal = UINT64_MAX;
-    bld->phase = BUILD_POST_FEED;
-    return CN_OK;
-}
-
-/* Each posting under its term's id: the ids stream holds one id per term ordinal, read forward with the groups. */
-static cn_status post_feed_step(struct build_work *bld)
-{
-    const struct fts_work *work = bld->work;
-    if (bld->n_terms == 0) {
-        stream_end(bld, STREAM_GROUPS);
-        bld->phase = BUILD_POST_TREE;
-        bld->at_end = true;
-        return CN_OK;
-    }
-    if (!work->sorter_open) {
-        CN_TRY(build_sorter_open(bld, FTS_KEY_MAX));
-        CN_TRY(reader_new(bld, STREAM_GROUPS));
-        CN_TRY(reader_new(bld, STREAM_IDS));
-    }
-    if (bld->at_end) return finish_turn(bld, BUILD_POST_TREE);
-    for (uint32_t item = 0; item < STEP_ITEMS; item++) {
-        if (!bld->pending) {
-            uint8_t head[19];
-            bool eof = false;
-            CN_TRY(read_exact(&bld->readers[STREAM_GROUPS], head, sizeof head, &eof));
-            if (eof) {
-                stream_end(bld, STREAM_GROUPS);
-                stream_end(bld, STREAM_IDS);
-                bld->at_end = true;
-                return CN_OK;
-            }
-            base_cursor cur = {head, head + sizeof head};
-            uint64_t ordinal = 0, doc = 0;
-            uint16_t len = 0;
-            CN_ASSERT(base_rd_u64le(&cur, &ordinal) && base_rd_u64le(&cur, &doc) &&
-                      base_rd_u8(&cur, &bld->payload[0]) && base_rd_u16le(&cur, &len));
-            if (len > sizeof bld->payload - 1 || ordinal >= bld->n_terms) return CN_ERR_CORRUPT_TEMP;
-            CN_TRY(read_exact(&bld->readers[STREAM_GROUPS], bld->payload + 1, len, &eof));
-            if (eof) return CN_ERR_CORRUPT_TEMP;
-            while (bld->id_ordinal != ordinal) {
-                uint8_t id[8];
-                CN_TRY(read_exact(&bld->readers[STREAM_IDS], id, sizeof id, &eof));
-                if (eof) return CN_ERR_CORRUPT_TEMP;
-                base_cursor id_cur = {id, id + sizeof id};
-                CN_ASSERT(base_rd_u64le(&id_cur, &bld->id));
-                bld->id_ordinal++;
-            }
-            bld->key_len = (uint32_t)fts_key_post(bld->key, bld->index, bld->id, doc).len;
-            bld->payload_len = 1u + len;
-            bld->pending = true;
-        }
-        bool added = false;
-        CN_TRY(feed_pending(bld, &added));
-        if (!added) return CN_OK;
-        bld->pending = false;
-    }
-    return CN_OK;
-}
-
-/* A base MERGE_SUM row: the sum and the commit number it folds, the snapshot it was counted at. */
+/* A base MERGE_SUM row: the sum and the commit number that it folds, which is the snapshot at which it was counted. */
 static cn_status stat_add(struct build_work *bld, struct sch_wait_desc *wait, uint8_t stat, uint64_t term, uint64_t sum)
 {
     uint8_t key[FTS_KEY_MAX], value[STAT_VALUE_BYTES] = {FMT_TAG_MERGE_SUM};
@@ -1260,44 +1316,28 @@ static cn_status stat_add(struct build_work *bld, struct sch_wait_desc *wait, ui
                     false);
 }
 
-/* KS_FT_POST in (term id, document) order and KS_FT_STAT beside it: the counters under term 0, then each term's
- * document frequency as its postings pass. */
-static cn_status post_tree_step(struct build_work *bld, struct sch_wait_desc *wait)
+/* KS_FT_STAT: the counters under term 0, then each term's document frequency. */
+static cn_status stats_step(struct build_work *bld, struct sch_wait_desc *wait)
 {
-    CN_TRY(tree_open(bld, TREE_POST, FMT_KS_FT_POST));
     CN_TRY(tree_open(bld, TREE_STAT, FMT_KS_FT_STAT));
+    CN_TRY(reader_new(bld, STREAM_DF));
     for (; bld->stat_head < 2; bld->stat_head++) {
         const uint64_t sum = bld->stat_head == 0 ? bld->n_docs : bld->n_tokens;
-        if (sum != 0) CN_TRY(stat_add(bld, wait, bld->stat_head == 0 ? FTS_STAT_DOCS : FTS_STAT_TOKENS, 0, sum));
+        if (sum != 0) CN_TRY(stat_add(bld, wait, bld->stat_head == 0 ? FMT_FT_STAT_DOCS : FMT_FT_STAT_TOKENS, 0, sum));
     }
     for (uint32_t item = 0; item < STEP_ITEMS; item++) {
-        if (!bld->pending && !bld->at_end) {
-            CN_TRY(sorted_take(bld, &bld->at_end));
-            if (!bld->at_end) {
-                // The key is tag, graph, index, then the term id.
-                base_cursor cur = {bld->key + 18, bld->key + bld->key_len};
-                if (!base_rd_u64be(&cur, &bld->row_term)) return CN_ERR_CORRUPT_TEMP;
-                bld->pending = true;
+        if (!bld->pending) {
+            bool eof = false;
+            CN_TRY(read_exact(&bld->readers[STREAM_DF], (uint8_t *)bld->df, sizeof bld->df, &eof));
+            if (eof) {
+                CN_TRY(tree_end(bld, TREE_STAT, wait));
+                bld->phase = BUILD_PUBLISH;
+                return CN_OK;
             }
-            bld->stat_due = bld->df != 0 && (bld->at_end || bld->row_term != bld->term_id);
+            bld->pending = true;
         }
-        if (bld->stat_due) {
-            CN_TRY(stat_add(bld, wait, FTS_STAT_DF, bld->term_id, bld->df));
-            bld->stat_due = false;
-            bld->df = 0;
-        }
-        if (bld->at_end) {
-            if (bld->tree_open[TREE_POST]) CN_TRY(tree_end(bld, TREE_POST, wait));
-            CN_TRY(tree_end(bld, TREE_STAT, wait));
-            bld->phase = BUILD_PUBLISH;
-            return CN_OK;
-        }
-        const bool lob = bld->payload[0] == VALUE_LOB;
-        CN_TRY(tree_add(bld, TREE_POST, wait, (cn_slice){bld->key, bld->key_len},
-                        (cn_slice){bld->payload + 1, bld->payload_len - 1}, lob));
+        CN_TRY(stat_add(bld, wait, FMT_FT_STAT_DF, bld->df[0], bld->df[1]));
         bld->pending = false;
-        bld->term_id = bld->row_term;
-        bld->df++;
     }
     return CN_OK;
 }
@@ -1338,13 +1378,16 @@ cn_status fts_build_step(struct fts_build *build, struct sch_wait_desc *wait, bo
     case BUILD_OWNER_FEED: return bld->at_end ? finish_turn(bld, BUILD_OWNER_TREE) : owner_feed_step(bld);
     case BUILD_OWNER_TREE: return owner_tree_step(bld, wait);
     case BUILD_TOKENS:
-        CN_TRY(records_sort_step(bld->work, &bld->work->run));
-        if (bld->work->phase == PHASE_WRITE) bld->phase = BUILD_GROUPS;
+        CN_TRY(reader_new(bld, STREAM_DOCS));
+        bld->work->counts = &bld->readers[STREAM_DOCS];
+        CN_TRY(records_sort_step(bld->work, bld->txn, bld->index, &bld->work->run));
+        if (bld->work->phase == PHASE_WRITE) {
+            stream_end(bld, STREAM_DOCS);
+            bld->phase = BUILD_POSTINGS;
+        }
         return CN_OK;
-    case BUILD_GROUPS: return groups_step(bld);
-    case BUILD_INTERN: return intern_step(bld, wait);
-    case BUILD_POST_FEED: return post_feed_step(bld);
-    case BUILD_POST_TREE: return post_tree_step(bld, wait);
+    case BUILD_POSTINGS: return postings_step(bld, wait);
+    case BUILD_STATS: return stats_step(bld, wait);
     case BUILD_PUBLISH:
         CN_TRY(publish(bld));
         bld->phase = BUILD_DONE;
@@ -1360,7 +1403,8 @@ void fts_build_close(struct fts_build *build)
     if (bld == nullptr) return;
     if (bld->owners_open) fts_owners_close(&bld->owners);
     for (uint32_t i = 0; i < STREAMS; i++) stream_end(bld, i);
-    // An abort that would wait leaves its pages to the rollback, which reclaims the transaction's staging owner.
+    // An abort that would wait leaves its pages to the rollback, which reclaims everything staged under the transaction
+    // as owner.
     struct sch_wait_desc wait = {0};
     for (uint32_t i = 0; i < TREES; i++)
         if (bld->tree_open[i]) (void)store_tree_build_abort(&bld->trees[i], &wait);
@@ -1375,7 +1419,7 @@ static const struct store_index_ops fts_ops = {
 
 cn_status fts_register(struct exec_funcs *funcs)
 {
-    // The maintenance table is the process's, the procedures each database's.
+    // The maintenance table belongs to the process, and the procedures to each database.
     static bool ops_set;
     if (!ops_set) {
         CN_TRY(store_index_ops_set(CAT_INDEX_FTS, &fts_ops));

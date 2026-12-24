@@ -1,15 +1,14 @@
-/* Write-then-check conflicts, index build gates, graph replacement, named graphs, trim and dictionary interning. */
+/* Write-then-check conflict, index build, graph replacement, named graph, trim & dictionary interning. */
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
-/* Rules a broken build breaks one at a time (BROKEN_RULE); the default is the one a user notices first. */
+/* The rules that a broken build breaks one at a time (BROKEN_RULE). The default is the one a user notices first. */
 enum broken_rule {
-    RULE_GATE_HOLDS_NEW_WRITERS = 1,
+    RULE_BUILD_WRITES_CATALOG = 1,
     RULE_BUILD_WAITS_FOR_OLD_WRITERS,
-    RULE_WOKEN_WRITER_SEES_INDEX,
-    RULE_OLD_WRITERS_PASS_GATE,
-    RULE_LOAD_ADMITTED_IN_ONE_HOLD,
+    RULE_BUILD_MARKS_AFTER_WRITE,
+    RULE_OLD_SNAPSHOT_MEETS_BUILD,
     RULE_WRITE_CHECKS_CATALOG,
     RULE_LOAD_CHECKS_OLD_INSTANCE,
     RULE_QUAD_CHECKS_GRAPH,
@@ -22,7 +21,7 @@ enum broken_rule {
     RULE_NODE_DELETE_CHECKS_EDGES,
 };
 #ifndef BROKEN_RULE
-#define BROKEN_RULE RULE_GATE_HOLDS_NEW_WRITERS
+#define BROKEN_RULE RULE_BUILD_WRITES_CATALOG
 #endif
 #define BROKEN(rule) (CN_MODEL_BROKEN && BROKEN_RULE == (rule))
 
@@ -57,7 +56,7 @@ enum : uint8_t { NODE_ALIVE = 1, NODE_REQUIRED_LABEL = 2, NODE_OTHER_LABEL = 4 }
 enum : uint8_t { GRAPH_LIVE = 1, GRAPH_FIRST_LIVE = 3, GRAPH_FIRST_DROPPED = 2 };
 enum : uint8_t { OWNER_FIRST_VALUE = 1, LOADED_VALUE = 4, NEW_INSTANCE = 1 };
 enum { PHASE_IDLE, PHASE_RUN, PHASE_COMMIT, PHASE_ABORT };
-enum { BUILD_IDLE, BUILD_GATE_CLOSED, BUILD_SCANNED, BUILD_READY };
+enum { BUILD_IDLE, BUILD_STARTED, BUILD_MARKED, BUILD_SCANNED, BUILD_READY };
 enum {
     OP_EDGE_INSERT,
     OP_NODE1_DELETE,
@@ -96,14 +95,22 @@ enum {
     STEP_WRITE_OWNER,
     STEP_WRITE_INDEX,
     STEP_WRITE_CATALOG,
-    STEP_INDEX_GATE,
-    STEP_LOAD_GATE,
-    STEP_LOAD_REGISTER,
+    STEP_READ_CATALOG,
     STEP_CHECK,
     STEP_LOOKUP,
     STEP_END
 };
-enum { ACT_BEGIN, ACT_STEP, ACT_COMMIT, ACT_ROLLBACK, ACT_BUILD_START, ACT_BUILD_SCAN, ACT_BUILD_PUBLISH, ACT_TRIM };
+enum {
+    ACT_BEGIN,
+    ACT_STEP,
+    ACT_COMMIT,
+    ACT_ROLLBACK,
+    ACT_BUILD_START,
+    ACT_BUILD_MARK,
+    ACT_BUILD_SCAN,
+    ACT_BUILD_PUBLISH,
+    ACT_TRIM
+};
 enum { CHECK_OK, CHECK_CONFLICT, CHECK_ABORT };
 
 static const uint8_t program[OP_COUNT][5] = {
@@ -122,11 +129,11 @@ static const uint8_t program[OP_COUNT][5] = {
     [OP_GRAPH_DROP] = {STEP_WRITE_GRAPH, STEP_TOMBSTONE_QUAD0, STEP_TOMBSTONE_QUAD1, STEP_CHECK, STEP_END},
     [OP_GRAPH_CLEAR] = {STEP_WRITE_GRAPH, STEP_TOMBSTONE_QUAD0, STEP_TOMBSTONE_QUAD1, STEP_CHECK, STEP_END},
     [OP_GRAPH_CREATE] = {STEP_WRITE_GRAPH, STEP_CHECK, STEP_END},
-    [OP_INDEXED_WRITE] = {STEP_INDEX_GATE, STEP_WRITE_OWNER, STEP_WRITE_INDEX, STEP_CHECK, STEP_END},
-    [OP_BULK_LOAD] = {STEP_LOAD_GATE, STEP_LOAD_REGISTER, STEP_WRITE_CATALOG, STEP_CHECK, STEP_END},
+    [OP_INDEXED_WRITE] = {STEP_READ_CATALOG, STEP_WRITE_OWNER, STEP_WRITE_INDEX, STEP_CHECK, STEP_END},
+    [OP_BULK_LOAD] = {STEP_READ_CATALOG, STEP_WRITE_CATALOG, STEP_CHECK, STEP_END},
 };
 
-/* Operation pairs a cross-key check may stop, in either order; same-key conflicts need no entry. */
+/* Pairs of operations that a cross-key check may stop, in either order. Same-key conflicts need no entry. */
 static const uint8_t cross_key_pairs[][2] = {
     {OP_EDGE_INSERT, OP_NODE1_DELETE},   {OP_EDGE_INSERT, OP_NODE2_DELETE}, {OP_EDGE_INSERT, OP_LABEL_REMOVE},
     {OP_CHILD_INSERT, OP_PARENT_DELETE}, {OP_QUAD_INSERT, OP_GRAPH_DROP},   {OP_QUAD_INSERT, OP_GRAPH_CLEAR},
@@ -210,9 +217,7 @@ static const char *const step_name[STEP_END + 1] = {
     "write the property",
     "write the index entry",
     "write the graph's catalog entry",
-    "pass the index gate",
-    "pass the index gate",
-    "register its snapshot",
+    "read the graph's catalog entry",
     "check",
     "look up the dictionary",
     "end",
@@ -227,7 +232,7 @@ static const char *const key_name[KEY_COUNT] = {
 
 typedef struct {
     uint8_t scenario, clock, registration_counter;
-    uint8_t build_phase, gate_registration, built_instance, built_value, ready_csn;
+    uint8_t build_phase, build_mark, built_instance, built_value, ready_csn;
     uint8_t phase[TXN_COUNT], operation[TXN_COUNT], program_step[TXN_COUNT], snapshot[TXN_COUNT];
     uint8_t commit_seq[TXN_COUNT], registration[TXN_COUNT], interned_id[TXN_COUNT];
     uint8_t graph_instance[TXN_COUNT], maintains_index[TXN_COUNT];
@@ -283,7 +288,7 @@ static uint8_t view(const model_state *state, uint8_t reader, uint8_t key)
     return committed_at(state, key, state->snapshot[reader]);
 }
 
-/* The newest committed value whatever the snapshot: dictionary lookups and the invariants read this. */
+/* The newest committed value, whatever the snapshot. Dictionary lookups and the invariants read this. */
 static uint8_t latest(const model_state *state, uint8_t key)
 {
     return committed_at(state, key, state->clock);
@@ -298,7 +303,7 @@ static uint8_t count_present(const model_state *state, uint8_t key)
     return n;
 }
 
-/* A version another transaction's write or check must respect: still running, or committed after its snapshot. */
+/* A version that another transaction's write or check must respect: still running, or committed after its snapshot. */
 static bool blocks(const model_state *state, uint8_t txn, uint8_t writer)
 {
     return writer != txn && (state->phase[writer] == PHASE_RUN || (state->phase[writer] == PHASE_COMMIT &&
@@ -327,7 +332,7 @@ static bool other_live(const model_state *state, uint8_t txn, uint8_t key, uint8
     return false;
 }
 
-/* A node version that deletes the node or drops the label the relationship type requires. */
+/* A node version that deletes the node, or drops the label that the relationship type requires. */
 static bool endpoint_broken(uint8_t key, uint8_t value)
 {
     uint8_t needed = (uint8_t)(key == KEY_NODE1 ? NODE_ALIVE | NODE_REQUIRED_LABEL : NODE_ALIVE);
@@ -369,9 +374,21 @@ static bool index_visible(const model_state *state, uint8_t txn)
     return state->ready_csn != 0 && state->ready_csn <= state->snapshot[txn];
 }
 
-static bool gate_closed(const model_state *state)
+/* The build's version of the graph's catalog entry, to a transaction that writes or checks that entry. */
+static bool build_blocks(const model_state *state, uint8_t txn)
 {
-    return state->build_phase == BUILD_GATE_CLOSED || state->build_phase == BUILD_SCANNED;
+    if (state->build_phase == BUILD_IDLE || BROKEN(RULE_BUILD_WRITES_CATALOG)) return false;
+    if (state->build_phase != BUILD_READY) return true;
+    return state->ready_csn > state->snapshot[txn] && !BROKEN(RULE_OLD_SNAPSHOT_MEETS_BUILD);
+}
+
+/* The build starts by writing the entry, which an active writer of it refuses. */
+static bool build_starts(const model_state *state)
+{
+    for (uint8_t i = 0; i < state->version_count[KEY_CATALOG]; i++) {
+        if (state->phase[version_writer(state, KEY_CATALOG, i)] == PHASE_RUN) return false;
+    }
+    return state->build_phase == BUILD_IDLE;
 }
 
 static bool pre_ok(const model_state *state, uint8_t txn, uint8_t operation)
@@ -416,7 +433,7 @@ static uint8_t value_for(const model_state *state, uint8_t txn, uint8_t operatio
     }
 }
 
-/* The key a write step installs, or NO_KEY when the step has nothing to write for this transaction. */
+/* The key that a write step installs, or NO_KEY when the step has nothing to write for this transaction. */
 static uint8_t key_of(const model_state *state, uint8_t txn, uint8_t code)
 {
     switch (code) {
@@ -456,14 +473,14 @@ static int check(const model_state *state, uint8_t txn, uint8_t operation, uint8
         return CHECK_OK;
     case OP_LABEL_REMOVE:
     case OP_LABEL_ADD:
-        /* Only a label set that breaks the relationship type's rule needs the adjacency. */
+        /* Only a label set that breaks the rule of the relationship type needs the adjacency. */
         if (!endpoint_broken(KEY_NODE1, view(state, txn, KEY_NODE1)) && !BROKEN(RULE_LABEL_ADD_SKIPS_ADJACENCY))
             return CHECK_OK;
         if (edge_visible(state, txn) && operation == OP_LABEL_REMOVE) return CHECK_ABORT;
         if (other_live(state, txn, KEY_EDGE0, who) || other_live(state, txn, KEY_EDGE1, who)) return CHECK_CONFLICT;
         return CHECK_OK;
     case OP_UNIQUE_INSERT:
-        /* A value held by a committed, undeleted element is a duplicate whatever the snapshot. */
+        /* A value held by a committed, undeleted element is a duplicate, whatever the snapshot. */
         if (latest(state, KEY_UNIQUE) == 1) return CHECK_ABORT;
         if (other_live(state, txn, KEY_UNIQUE, who)) return CHECK_CONFLICT;
         return CHECK_OK;
@@ -483,6 +500,7 @@ static int check(const model_state *state, uint8_t txn, uint8_t operation, uint8
         return CHECK_OK;
     case OP_INDEXED_WRITE:
         if (BROKEN(RULE_WRITE_CHECKS_CATALOG)) return CHECK_OK;
+        if (build_blocks(state, txn)) return CHECK_ABORT;
         return other_live(state, txn, KEY_CATALOG, who) ? CHECK_CONFLICT : CHECK_OK;
     case OP_BULK_LOAD:
         if (BROKEN(RULE_LOAD_CHECKS_OLD_INSTANCE)) return CHECK_OK;
@@ -503,7 +521,7 @@ static bool install(model_state *state, uint8_t txn, uint8_t key, uint8_t value)
     return true;
 }
 
-/* Aborted versions stay until the trim removes them; every walk skips them. */
+/* Aborted versions remain until the trim removes them, and every walk skips them. */
 static void abort_txn(model_state *state, uint8_t txn)
 {
     state->phase[txn] = PHASE_ABORT;
@@ -545,21 +563,9 @@ static void trim_key(model_state *state, uint8_t key)
 static bool old_writers_running(const model_state *state)
 {
     for (uint8_t txn = 0; txn < TXN_COUNT; txn++) {
-        if (state->phase[txn] == PHASE_RUN && state->registration[txn] != 0 &&
-            state->registration[txn] < state->gate_registration)
-            return true;
+        if (state->phase[txn] == PHASE_RUN && state->registration[txn] < state->build_mark) return true;
     }
     return false;
-}
-
-/* A step that waits at the index gate, holding nothing, until the build publishes. */
-static bool waits_at_gate(const model_state *state, uint8_t txn, uint8_t code)
-{
-    if (!gate_closed(state)) return false;
-    if (code == STEP_LOAD_GATE) return true;
-    if (code != STEP_INDEX_GATE) return false;
-    if (state->registration[txn] < state->gate_registration) return BROKEN(RULE_OLD_WRITERS_PASS_GATE);
-    return !BROKEN(RULE_GATE_HOLDS_NEW_WRITERS);
 }
 
 static uint32_t encode(uint8_t kind, uint8_t actor, uint8_t arg)
@@ -580,14 +586,15 @@ static int model_acts(const model_state *state, uint32_t *out)
             uint8_t code = program[state->operation[txn]][state->program_step[txn]];
             if (code == STEP_END)
                 out[n++] = encode(ACT_COMMIT, txn, 0);
-            else if (!waits_at_gate(state, txn, code))
+            else
                 out[n++] = encode(ACT_STEP, txn, code);
             if (txn != setup->steady_writer) out[n++] = encode(ACT_ROLLBACK, txn, 0);
         }
     }
     if (setup->builds_index) {
-        if (state->build_phase == BUILD_IDLE) out[n++] = encode(ACT_BUILD_START, 0, 0);
-        if (state->build_phase == BUILD_GATE_CLOSED &&
+        if (build_starts(state)) out[n++] = encode(ACT_BUILD_START, 0, 0);
+        if (state->build_phase == BUILD_STARTED) out[n++] = encode(ACT_BUILD_MARK, 0, 0);
+        if (state->build_phase == BUILD_MARKED &&
             (!old_writers_running(state) || BROKEN(RULE_BUILD_WAITS_FOR_OLD_WRITERS)))
             out[n++] = encode(ACT_BUILD_SCAN, 0, 0);
         if (state->build_phase == BUILD_SCANNED) out[n++] = encode(ACT_BUILD_PUBLISH, 0, 0);
@@ -606,7 +613,7 @@ static int model_acts(const model_state *state, uint32_t *out)
     return n;
 }
 
-/* A cross-key conflict is legal only between operations a rule relates; anything else is a false conflict. */
+/* a cross-key conflict is allowed only if the rule relates the operations; anything else is a false conflict; */
 static const char *conflict_result(const model_state *state, uint8_t txn, uint8_t who)
 {
     if (cross_key_pair(state->operation[txn], state->operation[who])) return NULL;
@@ -641,26 +648,10 @@ static const char *apply_step(const model_state *before, uint8_t txn, model_stat
             abort_txn(after, txn);
         return NULL;
     }
-    case STEP_INDEX_GATE:
-        /* A woken writer whose snapshot misses the published index fails with a retryable conflict. */
-        if (before->ready_csn > before->snapshot[txn] && !BROKEN(RULE_WOKEN_WRITER_SEES_INDEX)) {
-            abort_txn(after, txn);
-            return NULL;
-        }
+    case STEP_READ_CATALOG:
         after->graph_instance[txn] = view(before, txn, KEY_CATALOG);
         after->maintains_index[txn] = index_visible(before, txn);
         after->program_step[txn]++;
-        return NULL;
-    case STEP_LOAD_GATE:
-    case STEP_LOAD_REGISTER:
-        /* The load checks the gates and registers in one hold of the snapshot-table lock. */
-        if (code == STEP_LOAD_GATE && BROKEN(RULE_LOAD_ADMITTED_IN_ONE_HOLD)) {
-            after->program_step[txn]++;
-            return NULL;
-        }
-        register_snapshot(after, txn);
-        after->maintains_index[txn] = index_visible(after, txn);
-        after->program_step[txn] = (uint8_t)(after->program_step[txn] + (code == STEP_LOAD_GATE ? 2 : 1));
         return NULL;
     default: break;
     }
@@ -670,7 +661,7 @@ static const char *apply_step(const model_state *before, uint8_t txn, model_stat
         after->program_step[txn]++;
         return NULL;
     }
-    if (same_key_block(before, txn, key)) {
+    if (same_key_block(before, txn, key) || (key == KEY_CATALOG && build_blocks(before, txn))) {
         if (operation == OP_INTERN) {
             /* Dictionary interning retries from the lookup with a new snapshot, as a system transaction does. */
             after->program_step[txn] = 0;
@@ -695,8 +686,7 @@ static const char *model_apply(const model_state *before, uint32_t action, model
     case ACT_BEGIN:
         after->phase[actor] = PHASE_RUN;
         after->operation[actor] = arg;
-        /* A bulk load registers its snapshot only when it is admitted. */
-        if (arg != OP_BULK_LOAD) register_snapshot(after, actor);
+        register_snapshot(after, actor);
         return NULL;
     case ACT_COMMIT:
         after->clock++;
@@ -709,8 +699,12 @@ static const char *model_apply(const model_state *before, uint32_t action, model
         return NULL;
     case ACT_ROLLBACK: abort_txn(after, actor); return NULL;
     case ACT_BUILD_START:
-        after->build_phase = BUILD_GATE_CLOSED;
-        after->gate_registration = before->registration_counter;
+        after->build_phase = BUILD_STARTED;
+        if (BROKEN(RULE_BUILD_MARKS_AFTER_WRITE)) after->build_mark = before->registration_counter;
+        return NULL;
+    case ACT_BUILD_MARK:
+        after->build_phase = BUILD_MARKED;
+        if (!BROKEN(RULE_BUILD_MARKS_AFTER_WRITE)) after->build_mark = before->registration_counter;
         return NULL;
     case ACT_BUILD_SCAN:
         after->build_phase = BUILD_SCANNED;
@@ -747,7 +741,7 @@ static const char *overlap_violation(const model_state *state, uint8_t txn_a, ui
     return NULL;
 }
 
-/* The newest committed version's writer, or NO_TXN when the base holds the value. */
+/* The writer of the newest committed version, or NO_TXN when the base holds the value. */
 static uint8_t latest_writer(const model_state *state, uint8_t key)
 {
     for (uint8_t i = state->version_count[key]; i-- > 0;) {
@@ -819,7 +813,7 @@ static const char *invariants(const model_state *state)
             state->interned_id[txn] != latest(state, KEY_DICTIONARY))
             return "a committed transaction uses an id other than its dictionary entry's";
     }
-    /* Checked last, so a trace names the damage a user would see before the overlap that caused it. */
+    /* Checked last, so a trace names the damage that a user would see before the overlap that caused it. */
     for (uint8_t txn_a = 0; txn_a < TXN_COUNT; txn_a++) {
         for (uint8_t txn_b = 0; txn_b < TXN_COUNT; txn_b++) {
             if (txn_a == txn_b || state->phase[txn_a] != PHASE_COMMIT || state->phase[txn_b] != PHASE_COMMIT ||
@@ -861,9 +855,10 @@ static void model_print(const model_state *before, uint32_t action)
         break;
     case ACT_COMMIT: printf("T%u commit", actor); break;
     case ACT_ROLLBACK: printf("T%u rollback", actor); break;
-    case ACT_BUILD_START: printf("index build closes its gate"); break;
+    case ACT_BUILD_START: printf("index build writes the graph's catalog entry"); break;
+    case ACT_BUILD_MARK: printf("index build takes its registration mark"); break;
     case ACT_BUILD_SCAN: printf("index build scans the graph"); break;
-    case ACT_BUILD_PUBLISH: printf("index build publishes the index and opens the gate"); break;
+    case ACT_BUILD_PUBLISH: printf("index build publishes the index"); break;
     default: printf("trim folds old versions of %s at horizon %u", key_name[arg], merge_horizon(before)); break;
     }
 }

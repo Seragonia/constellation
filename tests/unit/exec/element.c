@@ -38,7 +38,6 @@ static bool fails(plan_ref expr_ref, cn_status code, uint32_t detail)
 
 static plan_ref call(const char *name, plan_ref arg)
 {
-    // NOLINTNEXTLINE(performance-no-int-to-ptr): the test reads its own registry
     struct exec_funcs *funcs = (struct exec_funcs *)(uintptr_t)fixture.ctx.funcs;
     const struct func_entry *entry = nullptr;
     if (exec_func_find(funcs, 1, (cn_slice){(const uint8_t *)name, strlen(name)}, 1, &entry) != CN_OK) return 0;

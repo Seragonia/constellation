@@ -1,18 +1,18 @@
-/* os_sim.h — test controls of the simulated os layer, which implements os.h deterministically from one seed. */
+/* os_sim.h: test controls for the simulated os layer, which implements os.h deterministically from one seed. */
 #ifndef CN_OS_SIM_H
 #define CN_OS_SIM_H
 
 #include "os.h"
 
-/* Classes of calls that faults count and target. A call's number in its class starts at 1 after a reset. */
+/* Classes of calls that faults count and target. The number of a call in its class starts at 1 after a reset. */
 enum os_sim_call : uint32_t {
     OS_SIM_CALL_OPEN,  /* os_file_open, os_dir_open and the directory-relative opens and creates */
     OS_SIM_CALL_PROBE, /* os_path_identity, os_dir_entry_identity */
     OS_SIM_CALL_READ,  /* os_file_read_at and each submitted read */
     OS_SIM_CALL_WRITE, /* os_file_write_at and each submitted write */
-    OS_SIM_CALL_SYNC,  /* file sync, log durability check, durable creation, directory flush */
+    OS_SIM_CALL_SYNC,  /* file sync, durable creation, directory flush */
     OS_SIM_CALL_RESIZE,
-    OS_SIM_CALL_NAME, /* the rename of os_dir_publish, os_dir_remove, each removal of os_dir_clear */
+    OS_SIM_CALL_NAME, /* the rename of os_dir_publish, os_dir_remove */
     OS_SIM_CALL_INFO, /* size, identity, canonical path, geometry, overwrite check, listing, memory, streams, thread
                          count (a failure gives 0), process cap (a failure leaves the cap unset) */
     OS_SIM_CALL_RESERVE,
@@ -46,7 +46,8 @@ enum os_sim_crash_policy : uint32_t {
     OS_SIM_CRASH_RANDOM, /* a subset chosen by choice per write and atomic sector, so writes tear */
 };
 
-/* Or-ed into a policy: sectors that writes in flight were writing may read back as CN_ERR_IO, a seed coin each. */
+/* Or-ed into a policy: each sector that a write in flight was writing may read back as CN_ERR_IO, decided by a coin
+ * toss from the seed. */
 enum : uint32_t { OS_SIM_CRASH_UNREADABLE = 1u << 8 };
 
 /* Zero fields give a local volume with 512-byte logical and physical sectors. */
@@ -59,33 +60,34 @@ struct os_sim_volume {
     uint32_t drive_type;
     /* OS_DIRECT opens fall back to buffered I/O. */
     bool direct_refused;
-    /* os_file_overwrite_ok is false and a full disk refuses writes in place too. */
+    /* os_file_overwrite_ok is false, and a full disk refuses writes in place too. */
     bool overwrite_unsafe;
     bool volatile_cache;
 };
 
-/* Starts a run: only volume C:, no faults, clock, trace and files empty, entropy and schedule from seed. The caller
- * becomes the host thread; every thread from os_thread_start must have been joined. The process starts with 1.2 MiB
- * plus a seeded 0 to 1 MiB of private bytes, the runtime and image a real one holds, which count against its cap. */
+/* Starts a run: only volume C:, no faults, with clock, trace and files empty, and with entropy and schedule from seed.
+ * The caller becomes the host thread, and every thread from os_thread_start must have been joined. The process starts
+ * with 1.2 MiB plus a seeded 0 to 1 MiB of private bytes, for the runtime and image that a real process holds. These
+ * count against its cap. */
 void os_sim_reset(uint64_t seed);
 /* What os_machine reports. */
 enum : uint64_t { OS_SIM_MACHINE_BYTES = 16ull << 30, OS_SIM_MACHINE_CORES = 8 };
-/* Another copy of the engine holds the process's runtime mark, so os_runtime_claim refuses. */
+/* Another copy of the engine holds the runtime mark of the process, so os_runtime_claim refuses. */
 void os_sim_runtime_claimed_elsewhere(void);
 /* os_process_id answers as in a child forked from this process (true), or as in the parent again (false). The memory is
  * the parent's, as a fork's copy is. */
 void os_sim_fork_child(bool child);
-/* A console interrupt, as Ctrl+C: adds 1 to the word os_cli_init took. */
+/* A console interrupt, such as Ctrl+C: adds 1 to the word that os_cli_init took. */
 void os_sim_interrupt(void);
 
-/* Arms fault for call number nth of call_class, and for every later one when and_later. At most 16 armed; a fault
- * without and_later frees its slot when it fires. */
+/* Arms fault for call number nth of call_class, and for every later one when and_later is set. At most 16 can be armed.
+ * A fault without and_later frees its slot when it fires. */
 void os_sim_fail_nth(uint32_t call_class, uint64_t nth, enum os_sim_fault fault, cn_status status, bool and_later);
 /* Disarms every armed fault and crash that has not fired. */
 void os_sim_fail_clear(void);
 
-/* Crashes now: the disk keeps what policy and choice select; open files and directories then fail with CN_ERR_IO,
- * and requests in flight complete with CN_ERR_IO. */
+/* Crashes now: the disk keeps what policy and choice select. Open files and directories then fail with CN_ERR_IO, and
+ * requests in flight complete with CN_ERR_IO. */
 void os_sim_crash(uint32_t policy, uint64_t choice);
 
 /* Crashes when call number nth of call_class starts; that call fails with CN_ERR_IO. */
@@ -106,21 +108,20 @@ uint64_t os_sim_trace_hash(void);
 uint64_t os_sim_calls(uint32_t call_class);
 uint64_t os_sim_clock_reads(void); /* os_now_monotonic_ns calls since the reset */
 
-/* CN_ERR_FILE_EXISTS if the letter has a volume, CN_ERR_ARGUMENT for a bad letter or sector size. */
+/* CN_ERR_FILE_EXISTS if the letter already has a volume, CN_ERR_ARGUMENT for a bad letter or sector size. */
 cn_status os_sim_volume_add(char letter, const struct os_sim_volume *config);
 /* Path walks that entered the volume. */
 uint64_t os_sim_volume_walks(char letter);
 
-/* A link at utf8_path to target (absolute, rooted at the link's volume, or relative to the link's directory), durable
- * at once. */
+/* Makes a link at utf8_path to target (absolute, rooted at the link's volume, or relative to the link's directory),
+ * durable at once. */
 cn_status os_sim_link(const char *utf8_path, const char *target);
 
 /* Growth past this total file size fails with CN_ERR_DISK_FULL, and so do creates and renames once it is reached. */
 void os_sim_disk_limit(uint64_t bytes);
-
-/* Borrowed until read. */
-void os_sim_std_input(const uint8_t *bytes, uint32_t len);
-/* The first 65,536 bytes written. */
-uint32_t os_sim_std_output(uint8_t stream, const uint8_t **bytes);
+/* The largest size os_file_resize was asked for on a file not opened OS_TEMP since the reset, refused or not. */
+uint64_t os_sim_resize_peak(void);
+/* Every written sector of the range reads as CN_ERR_IO, as a bad sector does, until a write covers it whole. */
+void os_sim_unreadable(const os_file *file, uint64_t offset, uint32_t len);
 
 #endif

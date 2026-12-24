@@ -14,14 +14,14 @@ enum : uint32_t {
     HDR_N_ENTRIES_AT = 28,
     HDR_FREE_OFF_AT = 30,
     HDR_PAGE_ID_AT = 8,
-    /* Room a new leaf keeps in its range for itself and the index pages that link it. */
+    /* The room that a new leaf keeps in its range for itself and for the index pages that link it. */
     ATTACH_ROOM = 16,
     GROWTH_MIN = 64,
     GROWTH_MAX = 65536,
     MAINT_MIN = 256,
     /* Stale hints a pass corrects at most. */
     STALE_MAX = 4,
-    /* Pages one new database lays out at most: its leaves and one index page. */
+    /* The most pages that one new database lays out: its leaves and one index page. */
     LAYOUT_LEAVES_MAX = 10,
 };
 
@@ -31,16 +31,10 @@ enum sm_mode : uint8_t { MODE_RESERVE, MODE_TARGET, MODE_CLAIM, MODE_LOWER };
 struct sm_path {
     uint8_t height;
     uint8_t levels; /* pinned depths, from the root */
-    uint64_t leaf;
     fmt_pref pref[HEIGHT_MAX];
     buf_frame *frame[HEIGHT_MAX];
     uint16_t entry[HEIGHT_MAX]; /* entry of page d that leads to depth d + 1 */
 };
-
-static uint32_t rd_u32(const uint8_t *ptr)
-{
-    return (uint32_t)ptr[0] | (uint32_t)ptr[1] << 8 | (uint32_t)ptr[2] << 16 | (uint32_t)ptr[3] << 24;
-}
 
 static uint16_t rd_u16(const uint8_t *ptr)
 {
@@ -72,7 +66,7 @@ static void bit_put(uint8_t *leaf, uint32_t idx, bool set)
 
 static uint32_t leaf_free(const uint8_t *leaf)
 {
-    return rd_u32(leaf + LEAF_COUNT_AT);
+    return base_le32(leaf + LEAF_COUNT_AT);
 }
 
 static uint32_t leaf_next_clear(const uint8_t *leaf, uint32_t from)
@@ -88,7 +82,7 @@ static uint32_t leaf_next_clear(const uint8_t *leaf, uint32_t from)
     return LEAF_PAGES;
 }
 
-/* Sets or clears n bits from first and keeps free_count and first_free exact. */
+/* Sets or clears n bits from first, and keeps free_count and first_free exact. */
 static void leaf_mark(uint8_t *leaf, uint32_t first, uint32_t n, bool set)
 {
     uint32_t free_count = leaf_free(leaf);
@@ -134,7 +128,7 @@ static void entry_put(uint8_t *index, uint32_t idx, fmt_pref child, uint32_t hin
     }
 }
 
-/* The largest hint of an index page, which its parent's entry must not undercut. */
+/* The largest hint of an index page, which the entry in its parent must not undercut. */
 static uint32_t index_max_hint(const uint8_t *index)
 {
     uint32_t best = 0, n = rd_u16(index + HDR_N_ENTRIES_AT);
@@ -145,7 +139,7 @@ static uint32_t index_max_hint(const uint8_t *index)
     return best;
 }
 
-/* Untrusted bytes: everything the code below relies on, so a page that passes cannot make it trap. */
+/* Untrusted bytes: this checks everything that the code below relies on, so a page that passes cannot make it trap. */
 static bool index_valid(const uint8_t *index)
 {
     uint32_t n = rd_u16(index + HDR_N_ENTRIES_AT);
@@ -161,7 +155,8 @@ static bool index_valid(const uint8_t *index)
     return true;
 }
 
-/* Set bits in [from, to), 64 at a time: every fix of a leaf checks it, so a bit loop would cost tens of microseconds. */
+/* The number of set bits in [from, to), read 64 at a time. Every fix of a leaf checks it, so a loop over bits would
+ * cost tens of microseconds. */
 static uint32_t bits_set(const uint8_t *leaf, uint32_t from, uint32_t to)
 {
     uint32_t set = 0;
@@ -182,12 +177,12 @@ static bool leaf_valid(const uint8_t *leaf, uint64_t leaf_index, uint64_t first_
     if (rd_u16(leaf + HDR_N_ENTRIES_AT) != 0 || rd_u16(leaf + HDR_FREE_OFF_AT) != FMT_PAGE_SIZE ||
         !fmt_sm_leaf_hdr_decode(&cur, &hdr) || hdr.first_free > LEAF_PAGES)
         return false;
-    // first_free is the first clear bit: every bit below it is set and it is clear.
+    // first_free is the first clear bit: it is clear, and every bit below it is set.
     if (hdr.free_count != LEAF_PAGES - bits_set(leaf, 0, LEAF_PAGES) ||
         bits_set(leaf, 0, hdr.first_free) != hdr.first_free ||
         (hdr.first_free < LEAF_PAGES && bit_get(leaf, hdr.first_free)))
         return false;
-    // The slot and log area is always taken, and no page past the file is.
+    // The slot and log area is always taken, and no page past the end of the file is.
     const uint64_t start = leaf_index * LEAF_PAGES, end = start + LEAF_PAGES;
     const uint32_t taken = first_page <= start ? 0 : first_page >= end ? LEAF_PAGES : (uint32_t)(first_page - start);
     const uint32_t past = file_pages <= start ? 0 : file_pages >= end ? LEAF_PAGES : (uint32_t)(file_pages - start);
@@ -206,7 +201,7 @@ static uint64_t leaves_for(const struct sm *map, uint64_t file_pages)
     return file_pages <= map->first_page ? 0 : (file_pages - 1) / LEAF_PAGES + 1;
 }
 
-/* Clear bits of leaf_no past the file, which no allocation may take. */
+/* The clear bits of leaf_no past the end of the file, which no allocation may take. */
 static uint64_t beyond_file(const struct sm *map, uint64_t leaf_no)
 {
     uint64_t start = leaf_no * LEAF_PAGES, end = start + LEAF_PAGES;
@@ -214,7 +209,7 @@ static uint64_t beyond_file(const struct sm *map, uint64_t leaf_no)
     return end - edge;
 }
 
-/* Pages reservations and claims hold in leaf_no. Caller holds the mutex. */
+/* The number of pages that reservations and claims hold in leaf_no. The caller holds the mutex. */
 static uint64_t held_in(const struct sm *map, uint64_t leaf_no)
 {
     uint64_t held = 0;
@@ -276,6 +271,16 @@ static void reservation_use(struct sm *map, struct sm_edit *edit, uint32_t n)
     map->reserved -= n;
 }
 
+uint64_t sm_max_pages(uint64_t max_file_bytes)
+{
+    uint64_t max_pages = max_file_bytes == 0 || max_file_bytes / FMT_PAGE_SIZE > FMT_SM_PAGES_MAX
+                             ? FMT_SM_PAGES_MAX
+                             : max_file_bytes / FMT_PAGE_SIZE;
+    // A last leaf needs room for itself and the pages that link it.
+    if (max_pages % LEAF_PAGES < ATTACH_ROOM) max_pages -= max_pages % LEAF_PAGES;
+    return max_pages;
+}
+
 cn_status sm_open(mem_runtime *runtime, buf_pool *pool, struct sch *sch, struct sch_gate *gate, uint8_t slot,
                   os_file *file, const struct fmt_root *root, uint64_t max_file_bytes, struct sm **out)
 {
@@ -294,12 +299,7 @@ cn_status sm_open(mem_runtime *runtime, buf_pool *pool, struct sch *sch, struct 
     os_mutex_init(&map->mutex, OS_RANK_SM_STATE);
     map->first_page = (FMT_LOG_RUN_OFFSET + (uint64_t)root->log_blocks * FMT_PAGE_SIZE) / FMT_PAGE_SIZE;
     map->file_pages = root->file_pages;
-    uint64_t max_pages = max_file_bytes == 0 || max_file_bytes / FMT_PAGE_SIZE > FMT_SM_PAGES_MAX
-                             ? FMT_SM_PAGES_MAX
-                             : max_file_bytes / FMT_PAGE_SIZE;
-    // A last leaf needs room for itself and the pages that link it.
-    if (max_pages % LEAF_PAGES < ATTACH_ROOM) max_pages -= max_pages % LEAF_PAGES;
-    map->max_pages = max_pages;
+    map->max_pages = sm_max_pages(max_file_bytes);
     map->maint_reserve = maint_for(map->file_pages);
     if (root->sm_root.page_id != 0) {
         uint64_t leaves = leaves_for(map, map->file_pages);
@@ -410,15 +410,16 @@ static buf_frame *sm_again(struct sm *map, buf_frame *pinned, enum buf_mode mode
     return frame;
 }
 
-/* A space-map page reached from the current map inside an edit: no release can reuse it meanwhile, so a page that
- * fails verification is corruption. */
+/* A space-map page reached from the current map inside an edit. No release can reuse it meanwhile, so a page that fails
+ * verification is corruption. */
 static cn_status sm_fix(struct sm *map, fmt_pref pref, bool is_leaf, uint64_t leaf_index, enum buf_mode mode,
                         buf_frame **out)
 {
     cn_status status =
         buf_fix(map->pool, map->slot, pref, is_leaf ? FMT_PAGE_SM_LEAF : FMT_PAGE_SM_INDEX, 0, mode, out);
     if (status == CN_OK) {
-        // Checked under a shared latch, and against the file size read under it: a writer may be changing the page.
+        // Checked under a shared latch, and against the file size read under it, because a writer may be changing the
+        // page.
         buf_frame *latched = mode == BUF_PIN ? sm_again(map, *out, BUF_SHARED) : *out;
         os_mutex_lock(&map->mutex);
         uint64_t first_page = map->first_page, file_pages = map->file_pages;
@@ -443,10 +444,10 @@ static void path_drop(struct sm *map, struct sm_path *path, enum buf_mode mode)
     }
 }
 
-/* Pins depths 0 to levels - 1 of the current path to leaf, reading as needed, holding no latch. */
+/* Pins depths 0 to levels - 1 of the current path to leaf, reading as needed, with no latch held. */
 static cn_status path_pin(struct sm *map, uint64_t leaf, uint32_t skip_leaf, struct sm_path *path)
 {
-    *path = (struct sm_path){.leaf = leaf};
+    *path = (struct sm_path){0};
     os_mutex_lock(&map->mutex);
     path->height = map->height;
     path->pref[0] = map->root;
@@ -459,7 +460,7 @@ static cn_status path_pin(struct sm *map, uint64_t leaf, uint32_t skip_leaf, str
             path_drop(map, path, BUF_PIN);
             return status;
         }
-        if (is_leaf || depth + 1 >= path->height) break;
+        if (is_leaf) break;
         uint64_t index = leaf / span_of(path->height, depth + 1) % INDEX_ENTRIES;
         buf_frame *latched = sm_again(map, path->frame[depth], BUF_SHARED);
         const uint8_t *data = buf_data(latched);
@@ -476,8 +477,8 @@ static cn_status path_pin(struct sm *map, uint64_t leaf, uint32_t skip_leaf, str
     return CN_OK;
 }
 
-/* Under the shape latch: latches the pinned path exclusive, top-down, and checks it is still the current one. False
- * drops the pins. */
+/* Under the shape latch: latches the pinned path exclusively, from the top down, and checks that it is still the
+ * current one. False drops the pins. */
 static bool path_latch(struct sm *map, struct sm_path *path)
 {
     os_mutex_lock(&map->mutex);
@@ -503,14 +504,7 @@ static void shape_unlock(struct sm *map)
     sch_latch_release_excl(&map->shape_latch, OS_RANK_SPACE_MAP_LATCH);
 }
 
-/* After a refused frame under latches, holding nothing: frees what cleaning can, so the retry finds a frame. */
-static cn_status sm_make_room(struct sm *map)
-{
-    cn_status status = buf_clean_step(map->pool, 16);
-    return status == CN_ERR_IO_HALTED || status == CN_OK ? status : CN_OK;
-}
-
-/* Picks n free unclaimed pages of a leaf image for space-map copies; the caller marks them once its copies exist. */
+/* Picks n free unclaimed pages of a leaf image for space-map copies. The caller marks them once its copies exist. */
 static void source_pick(struct sm *map, const uint8_t *image, uint64_t source_index, uint32_t n, uint64_t *pages)
 {
     uint64_t start = source_index * LEAF_PAGES;
@@ -524,7 +518,7 @@ static void source_pick(struct sm *map, const uint8_t *image, uint64_t source_in
     }
 }
 
-/* Under map->mutex: registers the reservation, claim or target of sm_current's mode in leaf_no; false when leaf_no
+/* Under map->mutex: registers in leaf_no the reservation, claim or target of the mode of sm_current; false when leaf_no
  * cannot hold it. */
 static bool current_register(struct sm *map, struct sm_edit *edit, const uint8_t *leaf, uint64_t leaf_no,
                              enum sm_mode mode, uint32_t n, uint64_t claim_first)
@@ -559,7 +553,7 @@ static bool current_register(struct sm *map, struct sm_edit *edit, const uint8_t
     return fits;
 }
 
-/* Lowers the hints above a leaf with hint free pages, in place on a path already current. */
+/* Lowers the hints above a leaf that has hint free pages, in place, on a path that is already current. */
 static void hints_lower(struct sm *map, const struct sm_path *path, uint32_t hint)
 {
     for (uint32_t depth = path->height - 1; depth-- > 0;) {
@@ -573,12 +567,11 @@ static void hints_lower(struct sm *map, const struct sm_path *path, uint32_t hin
     }
 }
 
-/* Makes the path to leaf_no current in this epoch and pins leaf_no.
- * MODE_RESERVE registers the edit's reservation of n pages in leaf_no first (CN_ERR_NOT_FOUND when leaf_no cannot hold
- * it), and takes the copies' pages from leaf_no. MODE_TARGET and MODE_CLAIM take them from the edit's allocation leaf,
- * register leaf_no as the edit's target (the claim itself, n pages at claim_first, for MODE_CLAIM) and raise the hints
- * above leaf_no to the most. MODE_LOWER only lowers stale hints above leaf_no where its path is already current, and
- * pins nothing. */
+/* Makes the path to leaf_no current in this epoch and pins leaf_no. MODE_RESERVE first registers the edit's reservation
+ * of n pages in leaf_no (CN_ERR_NOT_FOUND when leaf_no cannot hold it), and takes the pages of the copies from leaf_no.
+ * MODE_TARGET and MODE_CLAIM take them from the allocation leaf of the edit, register leaf_no as the target of the edit
+ * (for MODE_CLAIM the claim itself, n pages at claim_first), and raise the hints above leaf_no to the most. MODE_LOWER
+ * only lowers stale hints above leaf_no where its path is already current, and pins nothing. */
 static cn_status sm_current(struct sm *map, struct sm_edit *edit, uint64_t leaf_no, enum sm_mode mode, uint32_t n,
                             uint64_t claim_first, buf_frame **out)
 {
@@ -612,14 +605,15 @@ static cn_status sm_current(struct sm *map, struct sm_edit *edit, uint64_t leaf_
             copies += copy[depth];
         }
         if (mode == MODE_LOWER) {
-            // Only in place: a hint lowered in an old page would need a copy that nobody reserved.
+            // Only in place: a hint lowered in an old page would need a copy that nobody has reserved.
             for (uint32_t depth = 0; depth + 1 < hgt; depth++) lower = lower && !copy[depth];
             if (lower) hints_lower(map, &path, leaf_free(leaf));
             path_drop(map, &path, BUF_EXCLUSIVE);
             shape_unlock(map);
             return CN_OK;
         }
-        // Copies take pages from leaf_no in its own range when reserving, else from the edit's current allocation leaf.
+        // Copies take their pages from leaf_no in its own range when reserving, otherwise from the current allocation
+        // leaf of the edit.
         bool from_self = mode == MODE_RESERVE;
         buf_frame *source = nullptr;
         if (copies > 0 && !from_self) {
@@ -641,18 +635,18 @@ static cn_status sm_current(struct sm *map, struct sm_edit *edit, uint64_t leaf_
             path_drop(map, &path, BUF_EXCLUSIVE);
             shape_unlock(map);
             if (status != CN_ERR_NO_FRAME) return status;
-            CN_TRY(sm_make_room(map));
+            buf_clean_step(map->pool, 16); // so the retry finds a frame
             continue;
         }
         buf_frame *now[HEIGHT_MAX];
         for (uint32_t depth = 0; depth < hgt; depth++) now[depth] = copy[depth] ? fresh[depth] : path.frame[depth];
-        // The bits go into the current image of the giving leaf: a fresh copy, or a page already of this epoch.
+        // The bits go into the current image of the giving leaf: a fresh copy, or a page that is already of this epoch.
         buf_frame *giver = from_self ? now[hgt - 1] : source;
         for (uint32_t k = 0; k < copies; k++)
             leaf_mark(buf_data(giver), (uint32_t)(pages[k] - source_index * LEAF_PAGES), 1, true);
         if (copies > 0 && !(from_self && copy[hgt - 1])) buf_mark_dirty(map->pool, giver);
         if (source != nullptr) buf_unfix(map->pool, source, BUF_EXCLUSIVE);
-        // Bottom-up: each page's reference and hint go into its parent. Outside a raise a hint never drops here.
+        // Bottom-up: the reference and hint of each page go into its parent. Outside a raise, a hint never drops here.
         bool changed = copies > 0;
         uint32_t hint = raise ? LEAF_PAGES : leaf_free(buf_data(now[hgt - 1]));
         for (uint32_t depth = hgt - 1; depth-- > 0;) {
@@ -695,18 +689,48 @@ struct sm_search {
     uint64_t stale[STALE_MAX];
 };
 
-/* The first run of need clear, unclaimed pages below the file in a leaf image, or UINT64_MAX. */
+/* The end of the furthest claim overlapping pages [first, first + n), or 0 when none does. */
+static uint64_t claims_end(struct sm *map, uint64_t first, uint32_t n)
+{
+    uint64_t end = 0;
+    os_mutex_lock(&map->mutex);
+    for (uint32_t i = 0; i < SM_SLOTS_MAX; i++) {
+        const struct sm_slot *slot = &map->slots[i];
+        if (slot->kind == SLOT_CLAIM && slot->first < first + n && first < slot->first + slot->pages &&
+            slot->first + slot->pages > end)
+            end = slot->first + slot->pages;
+    }
+    os_mutex_unlock(&map->mutex);
+    return end;
+}
+
+/* The first run of need clear, unclaimed pages below the end of the file in a leaf image, or UINT64_MAX. Claims are
+ * checked per candidate run, not per free page, so a fragmented leaf costs one bitmap pass. Every run starting before
+ * a claim's end holds a claimed page, so the search resumes there. */
 static uint64_t leaf_run(struct sm *map, const uint8_t *leaf, uint64_t leaf_no, uint32_t need, uint64_t file_pages)
 {
     uint64_t start = leaf_no * LEAF_PAGES;
-    for (uint32_t i = leaf_next_clear(leaf, 0), run = 0; i < LEAF_PAGES && start + i < file_pages; i++) {
-        run = bit_get(leaf, i) || page_claimed(map, start + i) ? 0 : run + 1;
-        if (run == need) return start + i + 1 - need;
+    uint32_t limit = file_pages <= start               ? 0
+                     : file_pages - start < LEAF_PAGES ? (uint32_t)(file_pages - start)
+                                                       : LEAF_PAGES;
+    for (uint32_t i = leaf_next_clear(leaf, 0), run = 0; i < limit;) {
+        if (bit_get(leaf, i)) {
+            run = 0;
+            i = leaf_next_clear(leaf, i + 1);
+            continue;
+        }
+        if (++run < need) {
+            i++;
+            continue;
+        }
+        uint64_t first = start + i + 1 - need, end = claims_end(map, first, need);
+        if (end == 0) return first;
+        run = 0;
+        i = (uint32_t)(end - start);
     }
     return UINT64_MAX;
 }
 
-// NOLINTNEXTLINE(misc-no-recursion): one call per map level
 static cn_status search_page(struct sm *map, struct sm_search *search, fmt_pref pref, uint32_t depth,
                              uint64_t first_leaf, uint64_t low, uint64_t high, uint32_t hint)
 {
@@ -750,7 +774,6 @@ static cn_status search_page(struct sm *map, struct sm_search *search, fmt_pref 
 
 static cn_status sm_search(struct sm *map, struct sm_search *search)
 {
-    search->found = UINT64_MAX;
     os_mutex_lock(&map->mutex);
     fmt_pref root = map->root;
     search->height = map->height;
@@ -762,7 +785,8 @@ static cn_status sm_search(struct sm *map, struct sm_search *search)
     return CN_OK;
 }
 
-/* Lowers the hints a pass found too high, where that needs no copy; a failure leaves them high, which is allowed. */
+/* Lowers the hints that a pass found too high, where that needs no copy. A failure leaves them high, which is
+ * allowed. */
 static void sm_lower_stale(struct sm *map, const struct sm_search *search)
 {
     for (uint32_t i = 0; i < search->n_stale; i++)
@@ -776,7 +800,8 @@ static cn_status grow_refused(struct sm_edit *edit, cn_status status, const char
     return base_error_set(&edit->error, status, 0, message);
 }
 
-/* A new database's first leaves and, past one leaf, the index page above them, all from the first page on. */
+/* The first leaves of a new database and, when there is more than one leaf, the index page above them, all from the
+ * first page on. */
 static cn_status sm_layout(struct sm *map, uint64_t target)
 {
     uint64_t leaves = leaves_for(map, target), first = map->first_page;
@@ -811,8 +836,8 @@ static cn_status sm_layout(struct sm *map, uint64_t target)
     return CN_OK;
 }
 
-/* Links leaf_no, the next one, under the latched rightmost path run of the index levels (depths 0 to height - 2),
- * which it replaces with the path of leaf_no. Its pages, and the copies of old index pages, come from leaf_no's own
+/* Links leaf_no, the next one, under run, the latched rightmost path of the index levels (depths 0 to height - 2), and
+ * replaces that path with the path of leaf_no. Its pages, and the copies of old index pages, come from leaf_no's own
  * range. */
 static cn_status sm_attach(struct sm *map, struct sm_edit *edit, uint64_t leaf_no, uint64_t target, struct sm_path *run)
 {
@@ -820,7 +845,7 @@ static cn_status sm_attach(struct sm *map, struct sm_edit *edit, uint64_t leaf_n
     CN_ASSERT(grown >= 1 && grown <= HEIGHT_MAX);
     uint32_t shift = grown - hgt;
     uint64_t epoch = epoch_of(map);
-    // E, the deepest page that already covers m, gains an entry; pages below it are new, pages above it change.
+    // E, the deepest page that already covers m, gains an entry. Pages below it are new, and pages above it change.
     int32_t deepest = -1;
     for (uint32_t nd = shift; nd + 1 < grown; nd++)
         if (leaf_no / span_of(grown, nd) == (leaf_no - 1) / span_of(grown, nd)) deepest = (int32_t)nd;
@@ -853,14 +878,14 @@ static cn_status sm_attach(struct sm *map, struct sm_edit *edit, uint64_t leaf_n
     uint8_t *leaf = buf_data(leaf_frame);
     leaf_init(leaf);
     leaf_mark(leaf, 0, used, true);
-    // Bottom-up: the new chain, then E's new entry, then E's ancestors' references and hints.
+    // Bottom-up: the new chain, then the new entry of E, then the references and hints of E's ancestors.
     fmt_pref child = frame_pref(leaf_frame);
     uint32_t hint = leaf_free(leaf);
     for (uint32_t nd = grown - 1; nd-- > 0;) {
         uint8_t *page = buf_data(now[nd]);
         uint32_t entry = (uint32_t)(leaf_no / span_of(grown, nd + 1) % INDEX_ENTRIES);
         if (shift == 1 && nd == 0) {
-            // The new root: the old root first, whose hint is its own largest.
+            // The new root: the old root comes first, and its hint is its own largest one.
             const uint8_t *old = buf_data(run->frame[0]);
             entry_put(page, 0, run->pref[0], hgt == 1 ? leaf_free(old) : index_max_hint(old));
         }
@@ -883,8 +908,9 @@ static cn_status sm_attach(struct sm *map, struct sm_edit *edit, uint64_t leaf_n
         if (freed[nd] != 0) sm_free(edit, freed[nd], 1, freed_gen[nd]);
     edit->changed = true;
     buf_unfix(map->pool, leaf_frame, BUF_EXCLUSIVE);
-    // The path of leaf_no replaces the old one; old pages that were copied, and the old root under a new root, go.
-    struct sm_path next_path = {.height = (uint8_t)grown, .levels = (uint8_t)(grown - 1), .leaf = leaf_no};
+    // The path of leaf_no replaces the old one. Old pages that were copied go, and so does the old root under a new
+    // root.
+    struct sm_path next_path = {.height = (uint8_t)grown, .levels = (uint8_t)(grown - 1)};
     for (uint32_t nd = 0; nd + 1 < grown; nd++) {
         next_path.frame[nd] = now[nd];
         next_path.pref[nd] = frame_pref(now[nd]);
@@ -915,8 +941,8 @@ static uint64_t growth_target(const struct sm *map, uint64_t need, uint64_t curr
     return target > map->max_pages ? map->max_pages : target;
 }
 
-/* Rule 6, under the shape latch with the rightmost index path pinned: the file grows by one step and the map covers
- * it. A refusal changes nothing; the file is never made smaller. */
+/* Rule 6, under the shape latch with the rightmost index path pinned: the file grows by one step and the map covers it.
+ * A refusal changes nothing, and the file is never made smaller. */
 static cn_status sm_grow(struct sm *map, struct sm_edit *edit, uint32_t need)
 {
     for (;;) {
@@ -925,7 +951,7 @@ static cn_status sm_grow(struct sm *map, struct sm_edit *edit, uint32_t need)
         uint64_t leaves = map->root.page_id == 0 ? 0 : leaves_for(map, map->file_pages);
         uint32_t skip_leaf = map->height > 1;
         os_mutex_unlock(&map->mutex);
-        // A root that is a leaf is pinned too: a new root takes its hint.
+        // A root that is a leaf is pinned too, because a new root takes its hint.
         if (leaves > 0) CN_TRY(path_pin(map, leaves - 1, skip_leaf, &run));
         shape_lock(map);
         os_mutex_lock(&map->mutex);
@@ -944,9 +970,6 @@ static cn_status sm_grow(struct sm *map, struct sm_edit *edit, uint32_t need)
         cn_status status = os_file_size(map->file, &bytes);
         if (status != CN_OK) status = grow_refused(edit, status, "reading the size of the database file of", 0);
         uint64_t target = 0;
-        if (status == CN_OK && map->file_pages >= map->max_pages)
-            status = grow_refused(edit, CN_ERR_DISK_FULL, "the database file reached its size limit of",
-                                  map->max_pages * FMT_PAGE_SIZE);
         if (status == CN_OK) {
             target = growth_target(map, need, bytes / FMT_PAGE_SIZE);
             if (target <= map->file_pages)
@@ -962,7 +985,7 @@ static cn_status sm_grow(struct sm *map, struct sm_edit *edit, uint32_t need)
         if (status == CN_OK && leaves == 0) {
             status = sm_layout(map, target);
         } else if (status == CN_OK) {
-            // The old last leaf's range first: its pages past the file were clear bits all along.
+            // The range of the old last leaf comes first: its pages past the end of the file were clear bits all along.
             os_mutex_lock(&map->mutex);
             uint64_t end = leaves * LEAF_PAGES < target ? leaves * LEAF_PAGES : target;
             if (end > map->file_pages) {
@@ -974,10 +997,10 @@ static cn_status sm_grow(struct sm *map, struct sm_edit *edit, uint32_t need)
             for (uint64_t leaf_no = leaves; leaf_no < leaves_for(map, target) && status == CN_OK; leaf_no++)
                 status = sm_attach(map, edit, leaf_no, target, &run);
         }
-        path_drop(map, &run, leaves > 0 ? BUF_EXCLUSIVE : BUF_PIN);
+        path_drop(map, &run, BUF_EXCLUSIVE);
         shape_unlock(map);
         if (status != CN_ERR_NO_FRAME) return status;
-        CN_TRY(sm_make_room(map));
+        buf_clean_step(map->pool, 16); // so the retry finds a frame
     }
 }
 
@@ -1108,7 +1131,8 @@ void sm_free(struct sm_edit *edit, uint64_t first_page, uint64_t n_pages, uint64
     }
 }
 
-/* A view that can reach a large value reached it through its entry, installed after its root page was written. */
+/* A view that can reach a large value reached it through its entry, which was installed after its root page was
+ * written. */
 void sm_free_lob(struct sm_edit *edit, const struct fmt_lob *lob)
 {
     pending_add(edit, &(struct fmt_freed_row){.lob = *lob, .write_gen = lob->root.write_gen, .kind = FMT_FREED_LOB});

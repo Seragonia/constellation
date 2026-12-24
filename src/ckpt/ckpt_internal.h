@@ -6,7 +6,7 @@
 #include "store.h"
 #include "tmp.h"
 
-/* One (seq, graph) of the sequence table; moved: next changed since the last checkpoint wrote it. */
+/* One (seq, graph) entry of the sequence table. moved: next changed since the last checkpoint wrote it. */
 struct ckpt_seq {
     _Atomic uint64_t next;
     uint64_t graph;
@@ -17,6 +17,7 @@ struct ckpt_seq {
 };
 static_assert(sizeof(struct ckpt_seq) == CKPT_SEQ_ENTRY_BYTES);
 
+enum : uint64_t { CKPT_TIMER_NS = 60ull * 1000 * 1000 * 1000 };
 enum : uint32_t {
     CKPT_GROUP_MAX = 256,
     CKPT_COMMIT_BYTES = 64,
@@ -25,8 +26,8 @@ enum : uint32_t {
     CKPT_COMMITS = 2 * CKPT_COMMITS_PER_SLAB,
 };
 
-/* One commit from P1 to its result, kept across the committer's waits; free while txn is null. done is set last.
- * ticket: the checkpoint P1 or the leader's re-reservation waits for, 0 for none. */
+/* One commit from P1 to its result, kept across the committer's waits. It is free while txn is null. done is set last.
+ * ticket: the checkpoint that P1 or the leader's re-reservation waits for, 0 for none. */
 struct ckpt_commit {
     struct txn *txn;
     _Atomic uint32_t done;
@@ -43,7 +44,7 @@ struct ckpt_commit {
 };
 static_assert(sizeof(struct ckpt_commit) == CKPT_COMMIT_BYTES);
 
-/* A durable pin the checkpoint commit of txn adds or drops. */
+/* A durable pin that the checkpoint commit of txn adds or drops. */
 struct ckpt_pin_op {
     uint64_t job;
     struct txn *txn;
@@ -69,11 +70,17 @@ struct ckpt {
     struct fmt_root slot_root[2];    /* decoded by R3 */
     uint64_t slot_epoch[2];          /* under queue_mutex once the tasks run */
     _Atomic uint64_t released_epoch; /* the durable epoch the last release pass served */
-    _Atomic uint64_t space_mark;     /* bt_meta_freed_pages at the last CKPT_REASON_SPACE request */
+    uint64_t staging_floor;          /* every staging owner below it belongs to an earlier open (R11) */
+    /* The release pass's alone: no version in the delta is of a transaction below trim_end, and the fold_gen its walk
+     * began at, plus 1. */
+    uint64_t trim_end;
+    uint64_t trim_gen;
+    _Atomic uint64_t space_mark; /* bt_meta_freed_pages at the last CKPT_REASON_SPACE request */
     uint64_t batch_payload_max;
-    /* The sequence table, under seq_mutex for inserts; takes are one atomic add. */
+    /* The sequence table, under seq_mutex. */
     os_mutex seq_mutex;
     mem_slab seq_slab[2];
+    uint64_t seq_takeovers; /* entries taken over by another key, under seq_mutex */
     /* The commit queue, leadership and checkpoint requests, under queue_mutex. queue_word changes on every enqueue,
      * every release of leadership and every checkpoint end; both tasks park on it. */
     os_mutex queue_mutex;
@@ -81,7 +88,7 @@ struct ckpt {
     mem_slab commit_slab[2];
     struct ckpt_commit **ring;
     struct ckpt_pin_op pin_ops[2 * CKPT_PINS_MAX];
-    /* The frozen view of each durable pin of root, by job; the pointers under queue_mutex. */
+    /* The frozen view of each durable pin of root, by job. The pointers are under queue_mutex. */
     struct view *pin_view[CKPT_PINS_MAX];
     uint64_t pin_job[CKPT_PINS_MAX];
     /* Leader state. */
@@ -89,6 +96,8 @@ struct ckpt {
     _Atomic uint64_t published; /* the last csn published, read by outcome lookups */
     _Atomic uint64_t floor_txn;
     uint64_t last_ckpt_ns;
+    /* 60 s after the last checkpoint while the log holds a batch, else 0: the leader sets it, C8 clears it. */
+    _Atomic uint64_t timer_due_ns;
     _Atomic(struct base_events *) events; /* CHECKPOINT events, nullptr for none */
     uint64_t run_start_ns;                /* the running checkpoint's C1 start, and its file's pages written then */
     uint64_t run_start_written;
@@ -115,8 +124,6 @@ struct ckpt {
     _Atomic cn_status ended_status;
     uint32_t n_pin_ops;
     uint32_t ckpt_reasons;
-    bool read_only;
-    bool overwrite_ok;
     _Atomic bool repair_pending;
     bool seq_mutex_ready;
     bool queue_ready;
@@ -127,13 +134,10 @@ struct ckpt {
     bool hold;
 };
 
-/* The slot transfer size of the file: max(4,096, physical sector), CN_ERR_UNSUPPORTED_DEVICE above 65,536. */
+/* The slot transfer size of the file: max(4,096, physical sector). CN_ERR_UNSUPPORTED_DEVICE above 65,536. */
 [[nodiscard]] cn_status ckpt_slot_bytes(os_file *file, uint32_t *out);
-/* One slot transfer of slot_bytes from or to buf (slab-aligned). */
-[[nodiscard]] cn_status ckpt_slot_io(struct sch *sch, os_file *file, uint8_t slot, uint8_t dir, uint8_t *buf,
-                                     uint32_t slot_bytes);
-/* Encodes root into buf, zero-padded to slot_bytes, writes it to slot and syncs. CN_ERR_INTERNAL for a root its decoder
- * would refuse, before any write. */
+/* Encodes root into buf, zero-padded to slot_bytes, writes it to slot and syncs. CN_ERR_INTERNAL, before any write, for
+ * a root its decoder would refuse. */
 [[nodiscard]] cn_status ckpt_root_write(struct sch *sch, os_file *file, uint8_t slot, const struct fmt_root *root,
                                         uint8_t *buf, uint32_t slot_bytes);
 /* R1 to R4: reads and judges both slots into the group buffers. */
@@ -147,63 +151,58 @@ struct ckpt_slots {
 [[nodiscard]] cn_status ckpt_slots_read(struct ckpt *ckp, bool read_write, struct ckpt_slots *out,
                                         struct base_error *err);
 
-/* ckpt_create's open of the root it built in memory, no slot written: R9 to R11 without tasks. */
+/* ckpt_create's open of the root it built in memory, with no slot written: R9 to R11 without tasks. */
 [[nodiscard]] cn_status ckpt_open_new(const struct ckpt_deps *deps, const struct fmt_root *root, struct ckpt **out,
                                       struct base_error *err);
-/* C8 and R11: one frozen view per durable pin of root, and none for a pin root no longer holds. */
+/* C8 and R11: one frozen view per durable pin of root, and none for a pin that root no longer holds. */
 void ckpt_pin_views(struct ckpt *ckp);
 
 /* Sequences. */
 [[nodiscard]] cn_status ckpt_seq_init(struct ckpt *ckp);
 void ckpt_seq_close(struct ckpt *ckp);
-/* R9: a logged value; the table keeps the larger. */
-[[nodiscard]] cn_status ckpt_seq_replay(struct ckpt *ckp, uint16_t seq, uint64_t graph, uint64_t next);
-/* The value a take would get, moving nothing. */
+/* Value a take would take, moving nothing. */
 [[nodiscard]] cn_status ckpt_seq_peek(struct ckpt *ckp, uint16_t seq, uint64_t graph, uint64_t *next);
-/* Upserts KS_SEQ for every entry that moved since it was last written, through put. */
+/* Upserts KS_SEQ through put for every entry that moved since it was last written. */
 typedef cn_status ckpt_put_fn(void *ctx, cn_slice key, cn_slice val);
 [[nodiscard]] cn_status ckpt_seq_flush(struct ckpt *ckp, ckpt_put_fn *put, void *ctx);
 
 /* Meta-tree rows. */
-void ckpt_seq_key(uint8_t out[12], uint16_t seq, uint64_t graph);
 
-/* One put in an edit of its own, frames under account: a failure after the edit's first change halts writes. */
+/* One put in an edit of its own, with frames under account. A failure after the edit's first change halts writes. */
 [[nodiscard]] cn_status ckpt_edit_put(struct ckpt *ckp, struct sm_edit *edit, uint8_t cls, mem_account account,
                                       bt_tree *tree, cn_slice key, cn_slice val, uint32_t flags);
-/* The install of a large value's entry, publishing its staging owner in the same edit (05-tree.md rule 10). */
+/* Installs a large value's entry and publishes its staging owner in the same edit (05-tree.md rule 10). */
 [[nodiscard]] cn_status ckpt_edit_put_lob(struct ckpt *ckp, struct sm_edit *edit, mem_account account, bt_tree *tree,
                                           cn_slice key, cn_slice val, uint64_t owner);
 /* An upsert that publishes owner in the same edit: the last KS_TREEDIR row of a commit's built trees. */
 cn_status ckpt_retire_run(struct ckpt *ckp, mem_account account, const struct txn_old_run *run);
 [[nodiscard]] cn_status ckpt_edit_put_owned(struct ckpt *ckp, struct sm_edit *edit, mem_account account, bt_tree *tree,
                                             cn_slice key, cn_slice val, uint64_t owner);
-/* The KS_STATUS row of txn with csn, in an edit of its own. */
+/* Writes the KS_STATUS row of txn with csn, in an edit of its own. */
 [[nodiscard]] cn_status ckpt_status_put(struct ckpt *ckp, struct sm_edit *edit, mem_account account, uint64_t txn_id,
                                         const struct fmt_status_row *row);
 
-/* Commit queue and tasks (ckpt_commit.c): opened by a read-write open, ended by ckpt_close_clean or ckpt_close. */
+/* The commit queue and tasks (ckpt_commit.c): opened by a read-write open, ended by ckpt_close_clean or ckpt_close. */
 [[nodiscard]] cn_status ckpt_tasks_start(struct ckpt *ckp);
-/* On ckpt_create's open, on its worker: the default graph, name "default" and instance 1, in a system transaction
- * committed on the checkpoint path in the caller's turn. */
+/* On ckpt_create's open, on its worker: creates the default graph, with name "default" and instance 1, in a system
+ * transaction committed on the checkpoint path in the caller's turn. */
 [[nodiscard]] cn_status ckpt_default_graph(struct ckpt *ckp);
 void ckpt_tasks_stop(struct ckpt *ckp);
-/* Holding leadership: P1 to P7 for queued entries, and C2 to C8 for a checkpoint-path entry, until the queue is empty
- * or its head waits for a checkpoint; then releases leadership. */
+/* Holding leadership: runs P1 to P7 for queued entries, and C2 to C8 for a checkpoint-path entry, until the queue is
+ * empty or its head waits for a checkpoint. Then releases leadership. */
 void ckpt_lead(struct ckpt *ckp);
 /* Under queue_mutex: takes leadership if free. */
 bool ckpt_lead_try(struct ckpt *ckp);
-/* Changes queue_word and wakes what parks on it. */
+/* Changes queue_word and wakes whatever is parked on it. */
 void ckpt_queue_kick(struct ckpt *ckp);
 
-/* Holding leadership: P3 for one transaction, the csn taken only once its KS_STATUS row is in. */
+/* Holding leadership: P3 for one transaction, with the csn taken only once its KS_STATUS row is in. */
 [[nodiscard]] cn_status ckpt_entry_prepare(struct ckpt *ckp, struct txn *txn, mem_account account);
-/* Holding leadership: removes the first n entries, then sets each done with the status already in it. */
-void ckpt_queue_pop(struct ckpt *ckp, uint32_t n);
 /* Holding leadership: the KS_SEQ upsert of every moved sequence, frames under MEM_ACC_RES_CKPT. */
 [[nodiscard]] cn_status ckpt_seq_upsert(struct ckpt *ckp);
 /* txn_env.commit. */
 [[nodiscard]] cn_status ckpt_env_commit(struct ckpt *ckp, struct txn *txn, struct sch_wait_desc *wait);
-/* Wakes what waits on word, tasks and host threads. */
+/* Wakes the tasks and host threads that wait on word. */
 void ckpt_word_wake(struct ckpt *ckp, _Atomic uint32_t *word);
 /* Whether counter has reached ticket. */
 static inline bool ckpt_reached(uint32_t counter, uint32_t ticket)
@@ -211,8 +210,8 @@ static inline bool ckpt_reached(uint32_t counter, uint32_t ticket)
     return (int32_t)(counter - ticket) >= 0;
 }
 
-/* Checkpoint (ckpt_run.c). Holding leadership, with no batch in flight: C2 to C8, with rec the checkpoint-path commit
- * or null, which gets its status. Returns the checkpoint's status. */
+/* Checkpoint (ckpt_run.c). Holding leadership, with no batch in flight: runs C2 to C8. rec is the checkpoint-path
+ * commit, which gets its status, or null. Returns the checkpoint's status. */
 [[nodiscard]] cn_status ckpt_cycle(struct ckpt *ckp, struct ckpt_commit *rec);
 /* The checkpoint task's turn. */
 enum sch_turn_result ckpt_task_turn(void *state, struct sch_wait_desc *wait, cn_status *status);

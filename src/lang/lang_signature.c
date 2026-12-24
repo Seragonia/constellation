@@ -46,7 +46,7 @@ static const struct {
     {"TIME", TAG(FMT_TAG_TIME)},
 };
 
-/* A signature is a short contiguous text, so it is tokenized in place rather than through a scanner window. */
+/* A signature is a short contiguous text, so it is tokenized in place instead of through a scanner window. */
 struct sig {
     const uint8_t *bytes;
     uint64_t len;
@@ -70,7 +70,7 @@ static cn_status sig_error(struct sig *sig, const char *message)
     return sig_fail(sig, CN_ERR_SYNTAX, sig->tok.offset, message);
 }
 
-/* The code point at pos, 0 at the end; *n its length. */
+/* The code point at pos, or 0 at the end; *n is its length. */
 static cn_status sig_cp(struct sig *sig, uint64_t pos, uint32_t *code_point, size_t *n)
 {
     *code_point = 0;
@@ -185,7 +185,7 @@ static bool sig_is_name(const struct sig *sig)
     return sig->tok.kind == LANG_TOK_NAME || sig->tok.kind == LANG_TOK_QUOTED_NAME;
 }
 
-/* A default value: an optional minus and one literal token. */
+/* A default value: an optional minus and a single literal token. */
 static cn_status sig_default(struct sig *sig)
 {
     if (sig->tok.kind == SIG_MINUS) CN_TRY(sig_next(sig));

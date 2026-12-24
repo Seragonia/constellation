@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import platform
 import sys
 import sysconfig
 import zipfile
@@ -13,8 +14,11 @@ def digest(data):
 
 
 def build(package, out, version):
-    platform = sysconfig.get_platform().replace("-", "_").replace(".", "_")
-    tag = f"cp311-abi3-{platform}"
+    system = sysconfig.get_platform().replace("-", "_").replace(".", "_")
+    if sys.platform == "darwin":
+        # The extension is built for this machine and its macOS, not for all that this Python was built for.
+        system = f"macosx_{platform.mac_ver()[0].partition('.')[0]}_0_{platform.machine()}"
+    tag = f"cp311-abi3-{system}"
     info = f"constellation-{version}.dist-info"
     files = {
         f"constellation/{p.name}": p.read_bytes()

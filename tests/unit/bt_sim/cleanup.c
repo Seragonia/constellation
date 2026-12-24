@@ -1,5 +1,5 @@
 /* The cleanup paths of sm and bt after one fault at each fallible call before them, on os_sim: reservations, claims,
- * pins, slabs, temp extents and allocated pages return, and the next write works. */
+ * pins, slabs, temp extents and allocated pages come back, and the next write works. */
 #include "bt_test.h"
 #include "os_sim.h"
 
@@ -30,7 +30,7 @@ enum sweep_case : uint8_t {
 
 enum sweep_fault : uint8_t { FAULT_NONE, FAULT_READ, FAULT_WRITE, FAULT_SLAB, FAULT_FRAME };
 
-/* A frame run's two tasks: the runner asks for the fill, operates, then waits for the frames to come back. */
+/* The two tasks of a frame run: the runner asks for the fill, operates, then waits for the frames to come back. */
 enum sweep_phase : uint32_t { PHASE_FILL = 1, PHASE_RUN, PHASE_DONE, PHASE_FREE };
 
 struct sweep_counts {
@@ -174,7 +174,8 @@ static cn_status setup(struct sweep *run)
     return CN_OK;
 }
 
-/* Publishes and flushes, then evicts the database file's pages: true when it wrote and every resident one went. */
+/* Publishes and flushes, then evicts the pages of the database file. Returns true when it wrote and every resident page
+ * went. */
 static bool evict_db(struct bt_test *test)
 {
     buf_pool *pool = bt_test_pool(test);
@@ -193,7 +194,7 @@ static void settle(struct bt_test *test)
     uint8_t temp = tmp_space_slot(test->temp);
     struct tmp_stats tmp;
     (void)evict_db(test);
-    for (uint32_t i = 0; i < 16; i++) (void)buf_clean_step(pool, 64);
+    for (uint32_t i = 0; i < 16; i++) buf_clean_step(pool, 64);
     tmp_space_stats(test->temp, &tmp);
     for (uint64_t page = 0; page < tmp.file_extents * TMP_EXTENT_PAGES; page++) (void)buf_test_evicts(pool, temp, page);
 }
@@ -260,8 +261,8 @@ static cn_status op(struct sweep *run)
             CN_TRY(lob_read(bt_test_pool(test), test->s.sm, &run->loc, off, vbuf, sizeof vbuf, &n));
         return CN_OK;
     case CASE_RELEASE:
-        return bt_meta_release_step(&test->meta, test->s.sm, edit, buf_epoch(bt_test_pool(test), test->s.file.slot) - 2,
-                                    nullptr, 0, 64, &test->wait);
+        return bt_meta_release_from(&test->meta, test->s.sm, edit, buf_epoch(bt_test_pool(test), test->s.file.slot) - 2,
+                                    nullptr, 0, 64, &(struct bt_release_pos){0}, &test->wait);
     case CASE_RECLAIM: return bt_meta_reclaim_step(&test->meta, test->s.sm, edit, run->owner, 64, &test->wait, &done);
     case CASE_RETIRE: return bt_meta_retire_step(&test->meta, test->s.sm, edit, run->owner, 16, &test->wait, &done);
     case CASES: break;
@@ -312,7 +313,7 @@ static void cleanup(struct sweep *run, cn_status status)
     }
 }
 
-/* Steps and a successful edit change pages on purpose; their end state is the fault-free run's. */
+/* Steps and a successful edit change pages on purpose, and their end state is that of the fault-free run. */
 static bool completed(const struct sweep *run)
 {
     return run->kind >= CASE_RELEASE || (run->kind == CASE_UNRESERVE && run->status == CN_OK);
@@ -327,8 +328,8 @@ static bool phase_wait(struct sweep *run, enum sweep_phase phase, uint32_t spins
     return false;
 }
 
-/* The second task of a frame run: every frame the cache can have, but nth - 1, taken out of use while the runner
- * operates. A refusal under latches makes bt and sm clean and restart until a frame comes, so after SWEEP_HOLD
+/* The second task of a frame run: every frame that the cache can have, except nth - 1, is taken out of use while the
+ * runner operates. A refusal under latches makes bt and sm clean and restart until a frame comes, so after SWEEP_HOLD
  * switch points the frames come back anyway. */
 static void frames_hold(struct sweep *run, int *failed)
 {
@@ -425,9 +426,8 @@ static bool sweep_run(enum sweep_case kind, enum sweep_fault fault, uint64_t nth
     return ok;
 }
 
-/* Each fallible call of the window in turn, then fewer and fewer free slabs, then frames, until the operation takes
- * all it needs. */
-// cppcheck-suppress constParameterPointer ; CN_CHECK writes it
+/* Each fallible call of the window in turn, then fewer and fewer free slabs, then frames, until the operation takes all
+ * it needs. */
 static void sweep_calls(enum sweep_case kind, int *failed)
 {
     CN_CHECK(sweep_run(kind, FAULT_NONE, 0));

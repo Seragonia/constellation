@@ -39,7 +39,9 @@ def write_architecture(directory, requirement_rows, owner_rows, owner_sections):
 class TraceTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.directory = Path(self.temp.name)
+        # check reads the tests of the tree two levels up.
+        self.directory = Path(self.temp.name) / "docs" / "architecture"
+        self.directory.mkdir(parents=True)
 
     def tearDown(self):
         trace.owner_test_ids.cache_clear()
@@ -52,7 +54,7 @@ class TraceTest(unittest.TestCase):
     def test_accepts_requirements_with_owned_test_ids_and_records(self):
         problems = self.check(
             "| R1 | Engine | 00-overview.md | `u_a_one` |\n"
-            "| R47 | Priority | 00-overview.md | Record: the review record |\n",
+            "| R47 | Priority | 00-overview.md | Record: the gates |\n",
             "| 01-a.md | `u_a_one` |\n",
             {"01-a.md": ["u_a_one"]},
         )
@@ -66,9 +68,9 @@ class TraceTest(unittest.TestCase):
         )
         self.assertEqual(problems, ["registry.md:7: R2 has no executable test id"])
 
-    def test_record_is_allowed_only_for_rows_47_to_51(self):
+    def test_record_is_allowed_only_for_three_rows(self):
         problems = self.check(
-            "| R3 | Spilling | 01-memory.md | Record: the review |\n" "| R48 | Architecture | 00-overview.md | - |\n",
+            "| R3 | Spilling | 01-memory.md | Record: the gates |\n" "| R47 | Priority | 00-overview.md | - |\n",
             "| 01-a.md | `u_a_one` |\n",
             {"01-a.md": ["u_a_one"]},
         )
@@ -76,7 +78,7 @@ class TraceTest(unittest.TestCase):
             problems,
             [
                 "registry.md:7: R3 has no executable test id",
-                "registry.md:8: R48 must name a record",
+                "registry.md:8: R47 must name a record",
             ],
         )
 
@@ -107,63 +109,61 @@ class TraceTest(unittest.TestCase):
             ["09-other.md:5: u_b_two is not listed in the Tests section of registry.md"],
         )
 
-    def test_listed_id_without_a_test_fails_unless_a_later_layer_runs_it(self):
+    def check_tree(self, sources, listed):
+        """Check a tree of sources whose registry lists the ids under one owner file."""
         architecture = self.directory / "docs" / "architecture"
         architecture.mkdir(parents=True)
-        for name, text in {
-            "src/fmt/fmt.c": "",
-            "tests/unit/fmt/codec.c": "CN_TEST(u_fmt_codec)\n",
-            "tests/unit/fmt/fuzz/z_fmt_page.c": "",
-            "tests/models/commit_queue.c": "",
-        }.items():
+        for name, text in sources.items():
             (self.directory / name).parent.mkdir(parents=True, exist_ok=True)
             (self.directory / name).write_text(text, encoding="utf-8")
-        listed = ["u_fmt_codec", "z_fmt_page", "m_commit_queue", "u_fmt_missing", "m_gone", "u_bt_unbuilt", "x_fmt_run"]
         write_architecture(
             architecture,
-            "| R1 | Engine | 00-overview.md | `u_fmt_codec` |\n",
-            "| 04-format.md | " + ", ".join(f"`{test_id}`" for test_id in [*listed, "u_fmt_owned"]) + " |\n",
+            f"| R1 | Engine | 00-overview.md | `{listed[0]}` |\n",
+            "| 04-format.md | " + ", ".join(f"`{test_id}`" for test_id in listed) + " |\n",
             {"04-format.md": listed},
         )
-        with (architecture / "04-format.md").open("a", encoding="utf-8") as owner:
-            owner.write("`u_fmt_owned` (later layer: needs trees)\n")
+        return [problem.replace(f"{self.directory.as_posix()}/", "") for problem in trace.check(architecture)]
+
+    def test_listed_id_without_a_test_and_test_without_a_listing_fail(self):
+        problems = self.check_tree(
+            {
+                "tests/unit/fmt/codec.c": "CN_TEST(u_fmt_codec)\n\nCN_TEST(u_fmt_unlisted)\n",
+                "tests/unit/fmt/fuzz/z_fmt_page.c": "",
+                "tests/models/commit_queue.c": "",
+            },
+            ["u_fmt_codec", "z_fmt_page", "m_commit_queue", "u_fmt_missing", "m_gone"],
+        )
         self.assertEqual(
-            trace.check(architecture),
+            problems,
             [
-                "04-format.md:8: u_fmt_missing is listed but no test defines it",
-                "04-format.md:9: m_gone is listed but no test defines it",
+                "tests/unit/fmt/codec.c:3: u_fmt_unlisted is not listed in the Tests section of registry.md",
+                "registry.md:13: m_gone is listed but no test defines it",
+                "registry.md:13: u_fmt_missing is listed but no test defines it",
             ],
         )
 
     def test_java_and_python_ids_come_from_comment_markers(self):
-        architecture = self.directory / "docs" / "architecture"
-        architecture.mkdir(parents=True)
-        for name, text in {
-            "src/api/api.c": "",
-            "src/bindings/jni.c": "",
-            "src/cli/cli.c": "",
-            "src/lang/lang.c": "",
-            "tests/bindings/ConnTest.java": "// CN_TEST(u_java_open)\nclass ConnTest {}\n",
-            "tests/bindings/test_conn.py": "# CN_TEST(u_py_open)\nTEXT = 'CN_TEST(u_py_quoted)'\n",
-            "tests/unit/cli/shell.c": "CN_TEST(u_cli_history)\n",
-        }.items():
-            (self.directory / name).parent.mkdir(parents=True, exist_ok=True)
-            (self.directory / name).write_text(text, encoding="utf-8")
-        listed = ["u_java_open", "u_py_open", "u_cli_history", "u_cli_missing", "u_gremlin_missing", "u_py_quoted"]
-        write_architecture(
-            architecture,
-            "| R1 | Engine | 00-overview.md | `u_java_open` |\n",
-            "| 20-c-api.md | " + ", ".join(f"`{test_id}`" for test_id in listed) + " |\n",
-            {"20-c-api.md": listed},
+        problems = self.check_tree(
+            {
+                "tests/bindings/ConnTest.java": "// CN_TEST(u_java_open) CN_TEST(u_java_close)\nclass ConnTest {}\n",
+                "tests/bindings/test_conn.py": "# CN_TEST(u_py_open)\nTEXT = 'CN_TEST(u_py_quoted)'\n",
+            },
+            ["u_java_open", "u_java_close", "u_py_open", "u_py_quoted"],
         )
-        self.assertEqual(
-            trace.check(architecture),
-            [
-                "20-c-api.md:8: u_cli_missing is listed but no test defines it",
-                "20-c-api.md:9: u_gremlin_missing is listed but no test defines it",
-                "20-c-api.md:10: u_py_quoted is listed but no test defines it",
-            ],
+        self.assertEqual(problems, ["registry.md:13: u_py_quoted is listed but no test defines it"])
+
+    def test_cmake_defines_named_tests_and_conformance_families(self):
+        problems = self.check_tree(
+            {
+                "tests/CMakeLists.txt": "",
+                "src/api/CMakeLists.txt": "cn_add_test(u_api_exports COMMAND x)\n"
+                "    cn_timed_test(c_gql_tck_${name} COMMAND x)\n"
+                "cn_add_test(u_cli_${script} COMMAND x)\n"
+                "# CN_TEST(x_fmt_run)\n",
+            },
+            ["u_api_exports", "c_gql_tck", "x_fmt_run"],
         )
+        self.assertEqual(problems, [])
 
     def test_missing_sections_fail_with_one_message(self):
         (self.directory / "registry.md").write_text("# Registry\n", encoding="utf-8")

@@ -1,4 +1,4 @@
-/* The redo list, cleanup of failed statements, serializable ranges, index gates and the system transaction. */
+/* redo list, failed statements cleanup, serializable ranges, a build that settles, and system transaction. */
 #include "txn_test.h"
 
 static struct txn_test redo_test;
@@ -35,7 +35,7 @@ static void list_body(void *arg, uint32_t, int *failed)
     CN_CHECK(txn_redo_append(txn, FMT_REC_PUT, txn_test_key(key1, 1), (cn_slice){val, 3}, false, 0) == CN_OK);
     CN_CHECK(txn_redo_append(txn, FMT_REC_DEL, txn_test_key(key2, 2), (cn_slice){0}, false, 0) == CN_OK);
     CN_CHECK(txn_redo_append(txn, FMT_REC_ADD, txn_test_key(key3, 3), (cn_slice){0}, false, -5) == CN_OK);
-    // The second take of (NODE, 7) logs nothing; another graph does.
+    // The second take of (NODE, 7) logs nothing, but another graph does.
     CN_CHECK(txn_seq_take(txn, FMT_SEQ_NODE, 7, 3, nullptr, &first) == CN_OK && first == 1);
     CN_CHECK(txn_seq_take(txn, FMT_SEQ_NODE, 7, 2, nullptr, &first) == CN_OK && first == 4);
     CN_CHECK(txn_seq_take(txn, FMT_SEQ_NODE, 8, 1, nullptr, &first) == CN_OK && first == 6);
@@ -70,7 +70,8 @@ static void list_body(void *arg, uint32_t, int *failed)
                  fmt_log_record_size(FMT_REC_DEL, TXN_TEST_KEY, 0) + fmt_log_record_size(FMT_REC_ADD, TXN_TEST_KEY, 0) +
                  2 * fmt_log_record_size(FMT_REC_SEQ, 0, 0) + fmt_log_record_size(FMT_REC_PUT, TXN_TEST_KEY, 5001));
     lob_drop_temp(&test->b.ctx, &loc);
-    // A sequence no record can name is refused before any value is taken; a malformed append fails the transaction.
+    // A sequence that no record can name is refused before any value is taken. A malformed append fails the
+    // transaction.
     struct txn *other = begin(test, 0);
     CN_CHECK(other != nullptr && txn_stmt_begin(other, true, &stmt_no) == CN_OK);
     CN_CHECK(txn_seq_take(other, FMT_SEQ_STAGING_OWNER + 1, 7, 1, nullptr, &first) == CN_ERR_ARGUMENT);
@@ -93,7 +94,7 @@ static void list_body(void *arg, uint32_t, int *failed)
         CN_CHECK(txn_redo_append(other, FMT_REC_PUT, bad_keys[i], bad_values[i], false, 0) == CN_ERR_ARGUMENT);
         txn_rollback(other);
     }
-    // A record that ends one byte past the batch limit drops the list; one that ends on it keeps it.
+    // A record that ends one byte past the batch limit drops the list, and one that ends on it keeps it.
     uint64_t limit = test->mgr->batch_payload_max,
              size = FMT_TXN_BEGIN_BYTES + FMT_TXN_COMMIT_BYTES + fmt_log_record_size(FMT_REC_PUT, TXN_TEST_KEY, 3);
     for (uint64_t over = 0; over < 2; over++) {
@@ -168,7 +169,7 @@ static void cleanup_body(void *arg, uint32_t, int *failed)
              txn_stmt_begin(loser, true, &stmt_no) == CN_ERR_TXN_ABORTED);
     txn_rollback(loser);
     txn_rollback(holder);
-    // Past the batch limit the list is dropped and its extents return; the transaction still runs.
+    // Past the batch limit, the list is dropped and its extents return, and the transaction still runs.
     test->mgr->batch_payload_max = 200000;
     struct txn *dropped = begin(test, 0);
     CN_CHECK(dropped != nullptr && txn_stmt_begin(dropped, true, &stmt_no) == CN_OK);
@@ -206,7 +207,7 @@ static cn_status many_row(void *, uint64_t nth, uint16_t *tag, uint64_t *graph, 
 static void publish_many_body(void *arg, uint32_t, int *failed)
 {
     struct txn_test *test = arg;
-    // Past the inline rows and past one slab of them; a second call reuses the slabs; rollback returns them.
+    // Past the inline rows and past one slab of them. A second call reuses the slabs, and a rollback returns them.
     const uint64_t counts[3] = {3000, 2, 3000};
     uint64_t start = extents_used(test);
     struct txn *txn = begin(test, 0);
@@ -239,8 +240,9 @@ CN_TEST(u_txn_publish_many)
     txn_test_stop(test);
 }
 
-/* A serializable reader of nodes 1 to 5 against a writer of node 3, before its prepare and between prepare and its
- * csn; a write outside the range and a snapshot reader pass. */
+/* A serializable reader of nodes 1 to 5 against a writer that commits after its snapshot, before its prepare and
+ * between prepare and its csn: in the range the reader fails, next to it the reader passes, as a snapshot reader does.
+ */
 static void serializable_body(void *arg, uint32_t, int *failed)
 {
     struct txn_test *test = arg;
@@ -254,8 +256,7 @@ static void serializable_body(void *arg, uint32_t, int *failed)
         CN_CHECK(ser != nullptr && writer != nullptr);
         uint32_t stmt_no;
         CN_CHECK(txn_stmt_begin(ser, false, &stmt_no) == CN_OK);
-        CN_CHECK(txn_read_range(ser, FMT_KS_NODE, (cn_slice){lo_key, TXN_TEST_KEY}, (cn_slice){hi_key, TXN_TEST_KEY}) ==
-                 CN_OK);
+        txn_read_range(ser, (cn_slice){lo_key, TXN_TEST_KEY}, (cn_slice){hi_key, TXN_TEST_KEY}, true);
         CN_CHECK(txn_stmt_end(ser, CN_OK) == CN_OK && txn_test_write(test, ser, 100 + round, 1) == CN_OK);
         CN_CHECK(txn_test_write(test, writer, node, 1) == CN_OK);
         if (late) CN_CHECK(txn_commit_prepare(ser) == CN_OK);
@@ -278,12 +279,31 @@ static void serializable_body(void *arg, uint32_t, int *failed)
     struct txn *ser = begin(test, TXN_SERIALIZABLE), *writer = begin(test, 0);
     uint32_t stmt_no;
     CN_CHECK(ser != nullptr && writer != nullptr && txn_stmt_begin(ser, false, &stmt_no) == CN_OK);
-    CN_CHECK(txn_read_range(ser, FMT_KS_NODE, (cn_slice){lo_key, TXN_TEST_KEY}, (cn_slice){hi_key, TXN_TEST_KEY}) ==
-             CN_OK);
+    txn_read_range(ser, (cn_slice){lo_key, TXN_TEST_KEY}, (cn_slice){hi_key, TXN_TEST_KEY}, true);
     CN_CHECK(txn_stmt_end(ser, CN_OK) == CN_OK && txn_test_write(test, ser, 110, 1) == CN_OK);
     CN_CHECK(txn_commit_prepare(ser) == CN_OK && txn_test_write(test, writer, 3, 2) == CN_OK);
     CN_CHECK(txn_commit_prepare(writer) == CN_OK && txn_validate_final(writer, test->next_csn + 1) == CN_OK);
     uint64_t csn = ++test->next_csn;
+    CN_CHECK(txn_test_status_row(test, txn_id(writer), csn, txn_nonce(writer), 0) == CN_OK);
+    txn_committing(writer, csn);
+    CN_CHECK(txn_validate_final(ser, csn + 1) == CN_ERR_SERIALIZATION);
+    txn_rollback(ser);
+    txn_publish(test->mgr, &writer, 1);
+    txn_end(writer);
+    // A read no range tells: a system transaction's commit passes it, an earlier csn of its group fails it.
+    ser = begin(test, TXN_SERIALIZABLE);
+    CN_CHECK(ser != nullptr);
+    txn_read_all(ser);
+    writer = begin(test, 0);
+    struct txn *sys = nullptr;
+    CN_CHECK(ser != nullptr && writer != nullptr && txn_system_begin(test->mgr, &sys) == CN_OK);
+    CN_CHECK(txn_test_write(test, sys, 120, 1) == CN_OK && txn_test_publish(test, sys) == CN_OK);
+    txn_system_end(sys);
+    CN_CHECK(txn_test_write(test, ser, 121, 1) == CN_OK && txn_commit_prepare(ser) == CN_OK);
+    CN_CHECK(txn_validate_final(ser, test->next_csn + 1) == CN_OK);
+    CN_CHECK(txn_test_write(test, writer, 122, 1) == CN_OK && txn_commit_prepare(writer) == CN_OK);
+    CN_CHECK(txn_validate_final(writer, test->next_csn + 1) == CN_OK);
+    csn = ++test->next_csn;
     CN_CHECK(txn_test_status_row(test, txn_id(writer), csn, txn_nonce(writer), 0) == CN_OK);
     txn_committing(writer, csn);
     CN_CHECK(txn_validate_final(ser, csn + 1) == CN_ERR_SERIALIZATION);
@@ -314,43 +334,126 @@ CN_TEST(u_txn_serializable_ranges)
     txn_test_stop(test);
 }
 
-/* Gates against writers registered before and after, bulk loads of the gated graph, the 64-slot limit and the
- * system transaction. */
-static void gates_body(void *arg, uint32_t, int *failed)
+static void read_node(struct txn *txn, uint64_t node)
+{
+    uint8_t key[TXN_TEST_KEY];
+    const cn_slice at = txn_test_key(key, node);
+    txn_read_range(txn, at, at, true);
+}
+
+enum : uint32_t { FOLD_READS = 3000, FOLD_FAR = 1u << 30 };
+
+/* More separate point reads than the slab holds, read twice: every node read still fails the reader, a catalog change
+ * does without any read of it, and a node far from all of them does not. */
+static void ranges_full_body(void *arg, uint32_t, int *failed)
+{
+    struct txn_test *test = arg;
+    static const uint64_t written[] = {2, 2 * (FOLD_READS / 2), 2 * FOLD_READS, 0, FOLD_FAR};
+    for (uint32_t round = 0; round < sizeof written / sizeof *written; round++) {
+        struct txn *ser = begin(test, TXN_SERIALIZABLE), *writer = begin(test, 0);
+        CN_CHECK(ser != nullptr && writer != nullptr);
+        for (uint32_t i = 2 * FOLD_READS; i > 0; i--) read_node(ser, 2 * (uint64_t)(i % FOLD_READS + 1));
+        CN_CHECK(ser->rw->ranges->n > 1 && ser->rw->ranges->n <= TXN_RANGES_MAX && !ser->rw->ranges->all);
+        CN_CHECK(txn_test_write(test, ser, 2 * (uint64_t)FOLD_FAR + round, 1) == CN_OK);
+        if (written[round] != 0) {
+            CN_CHECK(txn_test_write(test, writer, written[round], 1) == CN_OK);
+        } else {
+            uint32_t stmt_no;
+            uint8_t key[TXN_TEST_KEY];
+            CN_CHECK(txn_stmt_begin(writer, true, &stmt_no) == CN_OK);
+            CN_CHECK(txn_test_install(test, writer, txn_test_key_in(key, FMT_KS_CATALOG, 1),
+                                      (cn_slice){(const uint8_t[]){FMT_DELTA_VALUE, 1}, 2}, 0) == CN_OK);
+            CN_CHECK(txn_stmt_end(writer, CN_OK) == CN_OK);
+        }
+        CN_CHECK(txn_test_commit(test, writer) == CN_OK);
+        CN_CHECK(txn_commit_prepare(ser) == (written[round] == FOLD_FAR ? CN_OK : CN_ERR_SERIALIZATION));
+        txn_rollback(ser);
+    }
+}
+
+CN_TEST(u_txn_serializable_ranges_full)
+{
+    struct txn_test *test = &redo_test;
+    CN_CHECK(txn_test_start(test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test->b.s.base, 1, ranges_full_body, test));
+    txn_test_stop(test);
+}
+
+/* The ends a range keeps of long keys: the low end cut, the high end cut and raised past every key it began. Ranges
+ * that touch are one. */
+static void range_ends_body(void *arg, uint32_t, int *failed)
+{
+    struct txn_test *test = arg;
+    struct txn *ser = begin(test, TXN_SERIALIZABLE);
+    CN_CHECK(ser != nullptr);
+    const struct txn_ranges *ranges = ser->rw->ranges;
+    uint8_t low[80], high[80];
+    memset(low, 7, sizeof low);
+    memset(high, 7, sizeof high);
+    memset(high + 40, 0xFF, 40);
+    txn_read_range(ser, (cn_slice){low, sizeof low}, (cn_slice){high, sizeof high}, false);
+    CN_CHECK(ranges->n == 1 && ranges->range[0].low_len == TXN_RANGE_KEY && ranges->range[0].high_len == 40);
+    CN_CHECK(memcmp(ranges->range[0].low, low, TXN_RANGE_KEY) == 0 && ranges->range[0].high[39] == 8 &&
+             memcmp(ranges->range[0].high, high, 39) == 0);
+    // A short high end is kept as it is, and an empty range is no read.
+    txn_read_range(ser, (cn_slice){low, 10}, (cn_slice){low, 10}, false);
+    CN_CHECK(ranges->n == 1);
+    read_node(ser, 5);
+    read_node(ser, 6);
+    read_node(ser, 8);
+    CN_CHECK(ranges->n == 3 && ranges->range[1].low[TXN_TEST_KEY - 1] == 5 &&
+             ranges->range[1].high[TXN_TEST_KEY - 1] == 7);
+    txn_rollback(ser);
+}
+
+CN_TEST(u_txn_serializable_range_ends)
+{
+    struct txn_test *test = &redo_test;
+    CN_CHECK(txn_test_start(test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test->b.s.base, 1, range_ends_body, test));
+    txn_test_stop(test);
+}
+
+/* A build waits for the writers that registered before its mark, not for later ones, then reads what they committed. */
+static void settle_body(void *arg, uint32_t, int *failed)
+{
+    struct txn_test *test = arg;
+    struct txn *committed = begin(test, 0), *aborted = begin(test, 0), *build = begin(test, 0);
+    CN_CHECK(committed != nullptr && aborted != nullptr && build != nullptr);
+    const uint64_t before = txn_snapshot(build);
+    uint64_t mark = 0;
+    struct sch_wait_desc wait = {0};
+    CN_CHECK(txn_build_settle(build, &mark, &wait) == CN_WAIT && mark != 0 && wait.word != nullptr);
+    const uint64_t first_mark = mark;
+    struct txn *late = begin(test, 0);
+    CN_CHECK(late != nullptr);
+    CN_CHECK(txn_test_write(test, committed, 2, 1) == CN_OK && txn_test_commit(test, committed) == CN_OK);
+    CN_CHECK(atomic_load(wait.word) != wait.value);
+    CN_CHECK(txn_build_settle(build, &mark, &wait) == CN_WAIT && txn_snapshot(build) == before);
+    txn_rollback(aborted);
+    CN_CHECK(txn_build_settle(build, &mark, &wait) == CN_OK && mark == first_mark);
+    CN_CHECK(txn_snapshot(build) == test->next_csn && txn_snapshot(build) > before);
+    txn_rollback(late);
+    txn_rollback(build);
+}
+
+CN_TEST(u_txn_build_settle)
+{
+    struct txn_test *test = &redo_test;
+    CN_CHECK(txn_test_start(test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test->b.s.base, 1, settle_body, test));
+    txn_test_stop(test);
+}
+
+/* One system transaction at a time; the publication of a catalog write moves the catalog version. */
+static void system_body(void *arg, uint32_t, int *failed)
 {
     struct txn_test *test = arg;
     struct txn_mgr *mgr = test->mgr;
-    struct sch_wait_desc wait = {0};
-    struct txn *before = begin(test, 0), *after = nullptr, *load = nullptr;
-    uint64_t gate_reg = 0, gate_reg2 = 0;
-    CN_CHECK(before != nullptr && txn_index_gate_add(mgr, 1, 10, &wait, &gate_reg) == CN_OK);
-    CN_CHECK(txn_index_gate_add(mgr, 1, 10, &wait, &gate_reg2) == CN_ERR_BUSY);
-    after = begin(test, 0);
-    CN_CHECK(after != nullptr);
-    CN_CHECK(txn_index_gate_check(before, 10, &wait) == CN_OK && txn_index_gate_check(before, 11, &wait) == CN_OK);
-    CN_CHECK(txn_index_gate_check(after, 10, &wait) == CN_WAIT);
-    CN_CHECK(txn_index_gate_drained(mgr, gate_reg, &wait) == CN_WAIT);
-    txn_rollback(before);
-    CN_CHECK(txn_index_gate_drained(mgr, gate_reg, &wait) == CN_OK);
-    mem_account account = 0;
-    CN_CHECK(mem_account_open(test->b.s.base.runtime, 2, 2, &account) == CN_OK);
-    CN_CHECK(txn_begin_load(mgr, 1, account, nullptr, &wait, &load) == CN_WAIT && load == nullptr);
-    CN_CHECK(txn_begin_load(mgr, 2, account, nullptr, &wait, &load) == CN_OK &&
-             txn_test_write(test, load, 1, 1) == CN_OK);
-    txn_rollback(load);
-    mem_account_close(test->b.s.base.runtime, account);
-    txn_index_gate_remove(mgr, 10);
-    CN_CHECK(txn_index_gate_check(after, 10, &wait) == CN_OK);
-    txn_rollback(after);
-    for (uint64_t i = 0; i < TXN_GATES; i++) CN_CHECK(txn_index_gate_add(mgr, 3, 100 + i, &wait, &gate_reg) == CN_OK);
-    CN_CHECK(txn_index_gate_add(mgr, 3, 200, &wait, &gate_reg) == CN_WAIT);
-    for (uint64_t i = 0; i < TXN_GATES; i++) txn_index_gate_remove(mgr, 100 + i);
-    CN_CHECK(txn_index_gate_add(mgr, 3, 200, &wait, &gate_reg) == CN_OK);
-    txn_index_gate_remove(mgr, 200);
     struct txn *sys = nullptr, *sys2 = nullptr;
     CN_CHECK(txn_system_begin(mgr, &sys) == CN_OK && txn_system_begin(mgr, &sys2) == CN_ERR_BUSY);
     CN_CHECK(txn_test_write(test, sys, 2, 1) == CN_OK);
-    // A catalog write raises the version to the csn at publication; a transaction begun before keeps its own.
+    // A catalog write raises the version to the csn at publication, and a transaction begun before keeps its own.
     struct txn *before_cat = begin(test, TXN_READ_ONLY);
     CN_CHECK(before_cat != nullptr);
     uint64_t cat_before = txn_catalog_version(before_cat);
@@ -373,10 +476,10 @@ static void gates_body(void *arg, uint32_t, int *failed)
     CN_CHECK(mgr->n_heads == 0);
 }
 
-CN_TEST(u_txn_index_gates)
+CN_TEST(u_txn_system)
 {
     struct txn_test *test = &redo_test;
     CN_CHECK(txn_test_start(test, 0) == CN_OK);
-    CN_CHECK(buf_test_run(&test->b.s.base, 1, gates_body, test));
+    CN_CHECK(buf_test_run(&test->b.s.base, 1, system_body, test));
     txn_test_stop(test);
 }

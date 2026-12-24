@@ -6,12 +6,14 @@ import io
 import math
 import os
 import uuid
+import weakref
 
 import constellation as cn
 import pytest
 
 ON_STUB = cn.version().startswith("constellation-stub")
 OUTCOME_COMMITTED, EVENT_STMT_END = 1, 1  # CN_OUTCOME_COMMITTED, CN_EVENT_STMT_END
+
 
 @pytest.fixture
 def conn():
@@ -225,7 +227,7 @@ def test_unbound_parameter(conn):
 
 def test_range_batches_and_credit(conn):
     with conn.execute("UNWIND range(1, 2500) AS i RETURN i") as result:
-        # A declared type is the values' type or ANY (11-values-api.md).
+        # A declared type is either the type of the values or ANY (11-values-api.md).
         assert result.column_types[0] in (cn._values.INT64, 0)
         first, second = next(result), next(result)
         with pytest.raises(cn.Error) as raised:
@@ -249,6 +251,40 @@ def test_fetch_limits(conn):
             result.fetchall(max_rows=100)
     with conn.execute("UNWIND range(1, 3000) AS i RETURN i") as result:
         assert len(result.fetchall()) == 3000
+
+
+def test_fetchmany_then_batches(conn):
+    # CN_TEST(u_py_fetch_then_batch)
+    query = "UNWIND range(1, 10000) AS i RETURN i"
+    with conn.execute(query) as result, result.next_batch() as batch:
+        first = len(batch)
+    assert first < 10000
+    with conn.execute(query) as result:
+        assert result.fetchmany(1) == [(1,)]
+        for call in (result.next_batch, lambda: next(iter(result)), result.__arrow_c_stream__):
+            with pytest.raises(cn.Error) as raised:
+                call()
+            assert raised.value.code == cn.ERR_MISUSE
+        # At the batch's end nothing is left over, and the batches go on from the next row.
+        assert result.fetchmany(first - 1) == [(i,) for i in range(2, first + 1)]
+        with result.next_batch() as batch:
+            assert batch.fetch()[0] == (first + 1,)
+        assert result.fetchall()[-1] == (10000,)
+    with conn.execute("UNWIND range(1, 3) AS i RETURN i") as result:
+        assert result.fetchmany(1) == [(1,)]
+        with pytest.raises(cn.Error):
+            result.next_batch()
+        assert result.fetchall() == [(2,), (3,)]
+        assert result.next_batch() is None
+
+
+@pytest.mark.skipif(ON_STUB, reason="the stub names no column after its alias")
+def test_long_column_names(conn):
+    # CN_TEST(u_py_long_column_name)
+    for name in ("a" * 1024, "a" * 1025, "a" * 1023 + "é" + "a" * 100, "é" * 40_000):
+        with conn.execute(f"RETURN 7 AS {name}") as result:
+            assert result.columns == [name]
+            assert result.fetchall() == [(7,)]
 
 
 def test_batch_outlives_result(conn):
@@ -282,10 +318,17 @@ def test_database_closed_under_live_children():
         lob = batch.open(0, 0)
     db.close()
     conn.close()
-    assert lob.read() == big.encode()
+    if ON_STUB:
+        assert lob.read() == big.encode()
+        assert sum(len(b) for b in result) == 3000
+        assert result.next_batch() is None
+    else:
+        # The engine closes a database's descendants with it.
+        for call in (lob.read, result.next_batch):
+            with pytest.raises(cn.Error) as raised:
+                call()
+            assert raised.value.code == cn.ERR_HANDLE_CLOSED
     lob.close()
-    assert sum(len(b) for b in result) == 3000
-    assert result.next_batch() is None
     result.close()
     with pytest.raises(cn.Error) as raised:
         result.next_batch()
@@ -320,7 +363,7 @@ def test_elements_are_not_parameters(conn, value):
 
 
 def test_literal_parameter(conn):
-    # 20-c-api.md: an RDF literal binds alone and inside a list.
+    # 20-c-api.md: an RDF literal binds both alone and inside a list.
     back = echo(conn, cn.RdfTerm(3, "chat", "", "fr"))
     assert (back.kind, back.lexical, back.language) == (3, "chat", "fr")
     [item] = echo(conn, [cn.RdfTerm(3, "chat", "", "fr")])
@@ -405,7 +448,7 @@ def test_host_streams(conn):
             assert result.fetchall()[0][:2] == (2500, 2500)
 
 
-@pytest.mark.skipif(not ON_STUB, reason="COPY ... TO is not built in the engine yet")
+@pytest.mark.skipif(not ON_STUB, reason="the stub's own statement; test_engine exports a query")
 def test_host_sink(conn):
     sink = io.BytesIO()
     with conn.prepare("COPY (x) TO $out") as stmt:
@@ -413,6 +456,25 @@ def test_host_sink(conn):
         with stmt.execute():
             pass
     assert sink.getvalue() == b"stub export\n" * 3
+
+
+def test_a_stream_bound_again_frees_the_one_before(conn):
+    # CN_TEST(u_py_stream_rebound)
+    streams = [io.BytesIO(b"id\n%d\n" % i) for i in range(3)]
+    alive = [weakref.ref(s) for s in streams]
+    with conn.prepare("COPY P FROM $src {key: 'id', header: true}") as stmt:
+        stmt.bind_source("src", streams.pop(0))
+        stmt.bind_source("src", streams.pop(0))
+        assert alive[0]() is None
+        result = stmt.execute()
+        stmt.bind_source("src", streams.pop(0))
+        assert alive[1]() is not None  # the open result may still read it
+        result.close()
+        del result
+        assert alive[1]() is None
+        stmt.execute().close()
+    with pytest.raises(cn.Error):
+        stmt.bind_source("src", io.BytesIO())
 
 
 def test_host_stream_error_is_the_cause(conn):
@@ -437,6 +499,24 @@ def test_explicit_options(conn):
         assert raised.value.code == cn.ERR_ARGUMENT
         with pytest.raises(cn.Error):
             stmt.set_option(99, 0)
+        with pytest.raises(cn.Error) as raised:
+            stmt.set_option(cn.OPT_GRAPHQL_OPERATION, "A")
+        assert raised.value.code == cn.ERR_ARGUMENT
+
+
+@pytest.mark.skipif(ON_STUB, reason="the stub runs no GraphQL")
+def test_graphql_operation(conn):
+    with conn.prepare('type Person @node(label: "Person") { id: ID! @id name: String }', cn.GRAPHQL) as stmt:
+        stmt.execute().close()
+    document = "query One { __typename } query Two { again: __typename }"
+    with conn.prepare(document, cn.GRAPHQL) as stmt:
+        with pytest.raises(cn.Error) as raised:
+            stmt.execute()
+        assert "name the one to run" in str(raised.value)
+        for name, key in (("One", "__typename"), ("Two", "again")):
+            stmt.set_option(cn.OPT_GRAPHQL_OPERATION, name)
+            with stmt.execute() as result:
+                assert result.fetchall() == [('{"data":{"%s":"Query"}}' % key,)]
 
 
 def test_version():

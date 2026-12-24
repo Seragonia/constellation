@@ -4,15 +4,20 @@
 #include "engine_test.h"
 
 #include <stdatomic.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 
 #include "cn_arrow_abi.h"
 #include "constellation_arrow.h"
 
-/* With repeat, cancels every 5 ms until stop: a cancel reaches only a call that runs. */
+/* Once a call runs on the connection, cancels every 5 ms until stop: a cancel reaches only a call that runs. */
 struct cancel_job {
     cn_conn conn;
-    uint32_t delay_ms;
-    bool repeat;
     _Atomic bool stop;
     cn_status status;
 };
@@ -23,7 +28,7 @@ struct closer {
     cn_status result_status, stmt_status;
 };
 
-/* The statement bytes of the open database and connection alone, which every case returns to. */
+/* The statement bytes of the open database and connection alone, to which every case returns. */
 static uint64_t base_statement_bytes;
 
 /* Every handle except the database and the connection is closed, no result bytes remain, and the statement bytes are
@@ -39,18 +44,21 @@ static bool settled(cn_db database)
     return stats.result_bytes == 0 && stats.statement_bytes == base_statement_bytes;
 }
 
-static DWORD WINAPI cancel_later(LPVOID ctx)
+static int cancel_later(void *ctx)
 {
     struct cancel_job *job = ctx;
-    if (job->delay_ms != 0) Sleep(job->delay_ms);
-    do {
+    struct cn_progress progress = {.struct_size = sizeof progress};
+    while ((job->status = cn_progress(job->conn, &progress)) == CN_OK && progress.state == CN_PROGRESS_IDLE &&
+           !atomic_load(&job->stop))
+        cn_test_yield();
+    while (job->status == CN_OK && !atomic_load(&job->stop)) {
         job->status = cn_cancel(job->conn);
-        if (job->repeat) Sleep(5);
-    } while (job->repeat && !atomic_load(&job->stop) && job->status == CN_OK);
+        cn_test_sleep(5);
+    }
     return 0;
 }
 
-static DWORD WINAPI close_pair(LPVOID ctx)
+static int close_pair(void *ctx)
 {
     struct closer *c = ctx;
     c->result_status = cn_result_close(c->result);
@@ -58,14 +66,12 @@ static DWORD WINAPI close_pair(LPVOID ctx)
     return 0;
 }
 
-
 static bool arrow_first(cn_result result, struct ArrowArrayStream *stream, struct ArrowSchema *schema,
                         struct ArrowArray *array)
 {
     cn_arrow_options options = {.struct_size = sizeof options, .large_values = CN_ARROW_ERROR};
     return cn_result_arrow_stream(result, &options, stream, nullptr) == CN_OK &&
-           stream->get_schema(stream, schema) == 0 && stream->get_next(stream, array) == 0 &&
-           array->release != nullptr;
+           stream->get_schema(stream, schema) == 0 && stream->get_next(stream, array) == 0 && array->release != nullptr;
 }
 
 static void release_array(struct ArrowArray *array)
@@ -83,17 +89,17 @@ static void release_stream(struct ArrowArrayStream *stream)
     if (stream->release != nullptr) stream->release(stream);
 }
 
-/* One database runs the cases in order, each leaving it settled for the next. */
+/* One database runs the cases in order, and each leaves it settled for the next. */
 CN_TEST(x_api_ownership)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     scratch_path(path, sizeof path, "ownership");
     cn_db database;
     cn_conn conn;
     CN_CHECK(db_open_at(path, &database) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     struct cn_memory_stats base = {.struct_size = sizeof base};
-    CN_CHECK(cn_memory_stats(database, &base) == CN_OK);
+    CN_CHECK(maint_ended(database) && cn_memory_stats(database, &base) == CN_OK);
     base_statement_bytes = base.statement_bytes;
 
     static const char wide[] = "UNWIND range(1, 5000) AS i RETURN i";
@@ -103,7 +109,7 @@ CN_TEST(x_api_ownership)
     cn_batch batch;
     cn_batch later;
 
-    // The statement closes under its live result and batch; the later release and close succeed.
+    // The statement closes under its live result and batch, and their later release and close succeed.
     CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, wide, strlen(wide), 0, &stmt, nullptr) == CN_OK);
     CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK);
     CN_CHECK(cn_result_next(result, &batch, nullptr) == CN_OK);
@@ -113,7 +119,7 @@ CN_TEST(x_api_ownership)
     CN_CHECK(released == CN_OK && closed == CN_OK);
     CN_CHECK(settled(database));
 
-    // Closing is idempotent: the second close of each handle succeeds too.
+    // Closing is idempotent: the second close of each handle also succeeds.
     CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, narrow, strlen(narrow), 0, &stmt, nullptr) == CN_OK);
     CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK);
     CN_CHECK(cn_result_next(result, &batch, nullptr) == CN_OK);
@@ -130,29 +136,26 @@ CN_TEST(x_api_ownership)
         CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, narrow, strlen(narrow), 0, &stmt, nullptr) == CN_OK);
         CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK);
         struct closer pair[2] = {{.result = result, .stmt = stmt}, {.result = result, .stmt = stmt}};
-        HANDLE threads[2];
-        threads[0] = CreateThread(nullptr, 0, close_pair, &pair[0], 0, nullptr);
-        threads[1] = CreateThread(nullptr, 0, close_pair, &pair[1], 0, nullptr);
-        for (uint32_t t = 0; t < 2; t++) {
-            if (threads[t] == nullptr) continue;
-            WaitForSingleObject(threads[t], INFINITE);
-            CloseHandle(threads[t]);
-        }
+        cn_test_thread *threads[2];
+        threads[0] = cn_test_thread_start(close_pair, &pair[0]);
+        threads[1] = cn_test_thread_start(close_pair, &pair[1]);
+        for (uint32_t t = 0; t < 2; t++)
+            if (threads[t] != nullptr) cn_test_thread_wait(threads[t], UINT32_MAX, nullptr);
         CN_CHECK(threads[0] != nullptr && threads[1] != nullptr);
         CN_CHECK(pair[0].result_status == CN_OK && pair[1].result_status == CN_OK);
         CN_CHECK(pair[0].stmt_status == CN_OK && pair[1].stmt_status == CN_OK);
         CN_CHECK(settled(database));
     }
 
-    // A cancel from another thread while batches are read, one held: the reading ends with CN_ERR_CANCELLED. 10^10
-    // rows never end on their own, and a cancel reaches only a call that runs, so the next calls keep going until it
-    // lands.
+    // A cancel from another thread while batches are read, with one held: the reading ends with CN_ERR_CANCELLED. 10^10
+    // rows never end on their own, and a cancel reaches only a call that is running, so the next calls continue until
+    // it lands.
     static const char cross[] = "UNWIND range(1, 100000) AS a UNWIND range(1, 100000) AS b RETURN a, b";
     CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, cross, strlen(cross), 0, &stmt, nullptr) == CN_OK);
     CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK);
     CN_CHECK(cn_result_next(result, &batch, nullptr) == CN_OK);
-    struct cancel_job job = {.conn = conn, .delay_ms = 100u, .repeat = true};
-    HANDLE worker = CreateThread(nullptr, 0, cancel_later, &job, 0, nullptr);
+    struct cancel_job job = {.conn = conn};
+    cn_test_thread *worker = cn_test_thread_start(cancel_later, &job);
     CN_CHECK(worker != nullptr);
     cn_status read = CN_OK;
     while (read == CN_OK) {
@@ -160,8 +163,7 @@ CN_TEST(x_api_ownership)
         if (read == CN_OK) CN_CHECK(cn_batch_release(later) == CN_OK);
     }
     atomic_store(&job.stop, true);
-    WaitForSingleObject(worker, INFINITE);
-    CloseHandle(worker);
+    cn_test_thread_wait(worker, UINT32_MAX, nullptr);
     CN_CHECK(job.status == CN_OK);
     CN_CHECK(read == CN_ERR_CANCELLED);
     CN_CHECK(cn_batch_release(batch) == CN_OK);
@@ -169,11 +171,11 @@ CN_TEST(x_api_ownership)
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(settled(database));
 
-    // A cancel about 200 ms in lands on the large sort, which ends with CN_ERR_CANCELLED.
+    // A cancel once the large sort runs ends it with CN_ERR_CANCELLED.
     static const char sort[] = "UNWIND range(1, 3000000) AS i RETURN i ORDER BY -i";
     CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, sort, strlen(sort), 0, &stmt, nullptr) == CN_OK);
-    struct cancel_job late = {.conn = conn, .delay_ms = 200u, .repeat = true};
-    worker = CreateThread(nullptr, 0, cancel_later, &late, 0, nullptr);
+    struct cancel_job late = {.conn = conn};
+    worker = cn_test_thread_start(cancel_later, &late);
     CN_CHECK(worker != nullptr);
     cn_status sorted = cn_execute(stmt, &result, nullptr);
     if (sorted == CN_OK) {
@@ -182,8 +184,7 @@ CN_TEST(x_api_ownership)
         cn_result_close(result);
     }
     atomic_store(&late.stop, true);
-    WaitForSingleObject(worker, INFINITE);
-    CloseHandle(worker);
+    cn_test_thread_wait(worker, UINT32_MAX, nullptr);
     CN_CHECK(late.status == CN_OK);
     CN_CHECK(sorted == CN_ERR_CANCELLED);
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
@@ -204,7 +205,7 @@ CN_TEST(x_api_ownership)
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(settled(database));
 
-    // The stream is released first; the array and schema are released after it.
+    // The stream is released first, and the array and schema after it.
     stream = (struct ArrowArrayStream){0};
     schema = (struct ArrowSchema){0};
     array = (struct ArrowArray){0};
@@ -219,12 +220,12 @@ CN_TEST(x_api_ownership)
     CN_CHECK(settled(database));
 
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    DeleteFileA(path);
+    cn_test_remove(path);
 }
 
 CN_TEST(u_api_close_releases_file)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     scratch_path(path, sizeof path, "release");
     cn_db db;
     cn_conn conn;
@@ -236,9 +237,17 @@ CN_TEST(u_api_close_releases_file)
     CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, "RETURN 1", 8, 0, &stmt, nullptr) == CN_OK);
     CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK && cn_result_next(result, &batch, nullptr) == CN_OK);
     CN_CHECK(cn_close(db) == CN_OK);
+    // Nothing of the engine holds the file: an exclusive open, on POSIX an exclusive lock, succeeds.
+#ifdef _WIN32
     HANDLE file = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
     CN_CHECK(file != INVALID_HANDLE_VALUE && CloseHandle(file));
+#else
+    int file = open(path, O_RDWR | O_CLOEXEC);
+    CN_CHECK(file >= 0);
+    const bool locked = flock(file, LOCK_EX | LOCK_NB) == 0;
+    CN_CHECK(close(file) == 0 && locked);
+#endif
     CN_CHECK(cn_batch_value(batch, 0, 0, &value) == CN_ERR_HANDLE_CLOSED);
     CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(result) == CN_OK);
-    CN_CHECK(cn_stmt_close(stmt) == CN_OK && cn_disconnect(conn) == CN_OK && DeleteFileA(path));
+    CN_CHECK(cn_stmt_close(stmt) == CN_OK && cn_disconnect(conn) == CN_OK && cn_test_remove(path));
 }

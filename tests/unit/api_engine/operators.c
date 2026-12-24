@@ -1,4 +1,4 @@
-/* Operator rules of 10-operators.md through the public API: visibility of a statement's own writes, early stops,
+/* The operator rules of 10-operators.md through the public API: visibility of a statement's own writes, early stops,
  * exact aggregates, error identity, cancellation and streaming, at several worker counts and limits. */
 #include "engine_test.h"
 
@@ -7,7 +7,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 
-enum : uint32_t { TEXT_MAX = 1u << 12 };
+enum : uint32_t { TEXT_MAX = 1u << 13 };
 
 static cn_error error;
 static char got[TEXT_MAX];
@@ -67,8 +67,8 @@ static bool gives_in(cn_conn conn, uint32_t lang, const char *text, const char *
 {
     const cn_status status = run(conn, lang, text);
     if (status == CN_OK && strcmp(got, rows) == 0) return true;
-    printf("  %.300s\n  status %u %s\n  rows %s\n  want %s\n", text, status, status ? cn_error_message(&error) : "", got,
-           rows);
+    printf("  %.300s\n  status %u %s\n  rows %s\n  want %s\n", text, status, status ? cn_error_message(&error) : "",
+           got, rows);
     return false;
 }
 
@@ -77,14 +77,17 @@ static bool gives(cn_conn conn, const char *text, const char *rows)
     return gives_in(conn, CN_LANG_OPENCYPHER, text, rows);
 }
 
-/* A fresh database at N workers and this limit, with one connection. */
+/* A fresh database with N workers and this limit, with one connection. */
 static bool open_at(const char *name, uint32_t threads, uint64_t limit, char *path, cn_db *database, cn_conn *conn)
 {
     char tagged[64];
     snprintf(tagged, sizeof tagged, "%s_%u_%llu", name, threads, (unsigned long long)(limit >> 20));
-    scratch_path(path, MAX_PATH, tagged);
+    scratch_path(path, CN_TEST_PATH, tagged);
     cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
-                               .struct_size = sizeof options, .memory_limit = limit, .threads = threads};
+                               .struct_size = sizeof options,
+                               .busy_timeout_ms = UINT32_MAX,
+                               .memory_limit = limit,
+                               .threads = threads};
     cn_status status = cn_open(path, strlen(path), &options, database, &error);
     if (status != CN_OK) {
         printf("  open %s at N=%u: %u %s\n", tagged, threads, status, cn_error_message(&error));
@@ -95,7 +98,7 @@ static bool open_at(const char *name, uint32_t threads, uint64_t limit, char *pa
 
 static bool close_at(const char *path, cn_db database, cn_conn conn)
 {
-    return cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK && DeleteFileA(path);
+    return cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK && cn_test_remove(path);
 }
 
 static const uint32_t every_n[] = {1, 4, 16};
@@ -104,7 +107,7 @@ static const uint32_t every_n[] = {1, 4, 16};
 CN_TEST(u_op_eager_visibility)
 {
     for (uint32_t i = 0; i < sizeof every_n / sizeof every_n[0]; i++) {
-        char path[MAX_PATH];
+        char path[CN_TEST_PATH];
         cn_db database;
         cn_conn conn;
         CN_CHECK(open_at("eager", every_n[i], 256ull << 20, path, &database, &conn));
@@ -142,7 +145,7 @@ CN_TEST(u_op_eager_visibility)
 CN_TEST(u_exec_early_stop_write)
 {
     for (uint32_t i = 0; i < 2; i++) {
-        char path[MAX_PATH];
+        char path[CN_TEST_PATH];
         cn_db database;
         cn_conn conn;
         CN_CHECK(open_at("early_stop", every_n[i], 256ull << 20, path, &database, &conn));
@@ -158,24 +161,28 @@ CN_TEST(u_exec_early_stop_write)
 /* Percentiles of groups of 1, 2 and 10^6 values in one statement. */
 CN_TEST(u_op_percentile_one_pass)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     CN_CHECK(open_at("percentile", 4, 256ull << 20, path, &database, &conn));
     static const char groups[] = "WITH CASE WHEN i = 1 THEN 'a' WHEN i <= 3 THEN 'b' ELSE 'c' END AS g, "
                                  "CASE WHEN i = 1 THEN 5 WHEN i <= 3 THEN 2 * i - 3 ELSE i - 3 END AS x ";
     char text[512];
-    snprintf(text, sizeof text, "UNWIND range(1, 1000003) AS i %s"
-             "RETURN g, percentileCont(x, 0.5), percentileDisc(x, 0.5) ORDER BY g", groups);
+    snprintf(text, sizeof text,
+             "UNWIND range(1, 1000003) AS i %s"
+             "RETURN g, percentileCont(x, 0.5), percentileDisc(x, 0.5) ORDER BY g",
+             groups);
     CN_CHECK(gives(conn, text, "a,5.0,5;b,2.0,1;c,500000.5,500000;"));
-    snprintf(text, sizeof text, "UNWIND range(1, 13) AS i %s"
+    snprintf(text, sizeof text,
+             "UNWIND range(1, 13) AS i %s"
              "RETURN g, percentileCont(x, 0.25), percentileDisc(x, 0.9), percentileCont(x, 0.0), "
-             "percentileDisc(x, 1.0) ORDER BY g", groups);
+             "percentileDisc(x, 1.0) ORDER BY g",
+             groups);
     CN_CHECK(gives(conn, text, "a,5.0,5,5.0,5;b,1.5,3,1.0,3;c,3.25,9,1.0,10;"));
     CN_CHECK(close_at(path, database, conn));
 }
 
-/* Writes value, rounded to the nearest binary64 and read back exactly, as a Cypher float literal. */
+/* Writes value as a Cypher float literal that is rounded to the nearest binary64 and read back exactly. */
 static void float_literal(char *out, size_t cap, double value)
 {
     if (isnan(value))
@@ -186,7 +193,7 @@ static void float_literal(char *out, size_t cap, double value)
         snprintf(out, cap, "%.17g", value);
 }
 
-/* Each group's floats, a count of zeros spread across the input, and the correctly rounded sum and average. */
+/* The floats of each group, a count of zeros spread across the input, and the correctly rounded sum and average. */
 struct float_group {
     double values[3];
     uint32_t n;
@@ -223,8 +230,8 @@ static bool float_sums_exact(cn_conn conn)
         float_literal(a, sizeof a, sum);
         float_literal(b, sizeof b, avg);
         snprintf(text, sizeof text, "MATCH (n:F {g: %u}) WITH sum(n.x) AS s, avg(n.x) AS a RETURN %s%s, %s%s", g,
-                 isnan(sum) ? "s <> s" : "s = ", isnan(sum) ? "" : a, isnan(avg) ? "a <> a" : "a = ",
-                 isnan(avg) ? "" : b);
+                 isnan(sum) ? "s <> s" : "s = ", isnan(sum) ? "" : a,
+                 isnan(avg) ? "a <> a" : "a = ", isnan(avg) ? "" : b);
         ok &= gives(conn, text, "true,true;");
     }
     return ok;
@@ -235,7 +242,7 @@ CN_TEST(u_op_float_order)
 {
     for (uint32_t l = 0; l < 2; l++)
         for (uint32_t i = 0; i < sizeof every_n / sizeof every_n[0]; i++) {
-            char path[MAX_PATH];
+            char path[CN_TEST_PATH];
             cn_db database;
             cn_conn conn;
             const uint64_t limit = l == 0 ? 1ull << 30 : api_minimum_memory(every_n[i]);
@@ -248,7 +255,7 @@ CN_TEST(u_op_float_order)
 /* Of two failing rows in different morsels, the one with the smaller identity is reported, in every run. */
 CN_TEST(u_exec_smallest_error)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     CN_CHECK(open_at("smallest_error", 16, 256ull << 20, path, &database, &conn));
@@ -275,7 +282,7 @@ CN_TEST(u_exec_call_status)
     len += (size_t)snprintf(text + len, sizeof text - len, "RETURN 1 AS x0 ");
     for (uint32_t i = 1; i <= DEPTH; i++)
         len += (size_t)snprintf(text + len, sizeof text - len, "} RETURN x%u AS x%u ", i - 1, i);
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     CN_CHECK(open_at("call_status", 4, 256ull << 20, path, &database, &conn));
@@ -297,67 +304,54 @@ CN_TEST(u_exec_call_status)
 struct canceller {
     cn_db database;
     cn_conn conn;
-    _Atomic ULONGLONG at; /* the tick count of the cancel */
+    _Atomic uint64_t at; /* the tick count of the cancel */
 };
 
 /* Cancels the connection's call half a second after the statement starts. */
-static DWORD WINAPI cancel_later(void *arg)
+static int cancel_later(void *arg)
 {
     struct canceller *c = arg;
-    Sleep(500);
-    atomic_store(&c->at, GetTickCount64());
+    cn_test_sleep(500);
+    atomic_store(&c->at, cn_test_ms());
     cn_cancel(c->conn);
     return 0;
 }
 
-/* The statement is cancelled within a second of cn_cancel. */
+/* The statement ends cancelled; under b_api_engine within a second of cn_cancel. */
 static bool cancelled_soon(struct canceller *c, const char *text)
 {
     atomic_store(&c->at, 0);
-    HANDLE thread = CreateThread(nullptr, 0, cancel_later, c, 0, nullptr);
+    cn_test_thread *thread = cn_test_thread_start(cancel_later, c);
     if (thread == nullptr) return false;
     const cn_status status = run(c->conn, CN_LANG_OPENCYPHER, text);
-    const ULONGLONG end = GetTickCount64();
-    WaitForSingleObject(thread, INFINITE);
-    CloseHandle(thread);
-    const ULONGLONG at = atomic_load(&c->at);
-    if (status == CN_ERR_CANCELLED && at != 0 && end - at < 1000) return true;
+    const uint64_t end = cn_test_ms();
+    cn_test_thread_wait(thread, UINT32_MAX, nullptr);
+    const uint64_t at = atomic_load(&c->at);
+    if (status == CN_ERR_CANCELLED && at != 0 && (!cn_test_timed() || end - at < 1000)) return true;
     printf("  %.60s: status %u, %lld ms after the cancel\n", text, status, (long long)(end - at));
     fflush(stdout);
     return false;
 }
 
-/* Statements that each keep their result, and so their grant, open, until one waits for admission. */
-struct holders {
-    cn_db database;
-    cn_conn conns[64];
-    cn_stmt stmts[64];
-    cn_result results[64];
-    _Atomic uint32_t held; /* results[0 .. held) are open */
-    uint32_t prepared;     /* stmts[0 .. prepared) are open: the wait may come at prepare or at execute */
-    cn_status last;        /* what the waiting statement ended with */
+struct waiter {
+    cn_conn conn;
+    cn_stmt stmt;
+    cn_status status;
 };
 
-static DWORD WINAPI hold_until_wait(void *arg)
+static int execute_waiter(void *arg)
 {
-    struct holders *h = arg;
-    static const char text[] = "UNWIND range(1, 100000) AS i RETURN i";
-    for (uint32_t i = 0; i < 64; i++) {
-        h->last = cn_connect(h->database, &h->conns[i], nullptr);
-        if (h->last == CN_OK)
-            h->last = cn_prepare(h->conns[i], CN_LANG_OPENCYPHER, text, strlen(text), 0, &h->stmts[i], nullptr);
-        if (h->last == CN_OK) h->prepared = i + 1;
-        if (h->last == CN_OK) h->last = cn_execute(h->stmts[i], &h->results[i], nullptr);
-        if (h->last != CN_OK) break;
-        atomic_store(&h->held, i + 1);
-    }
+    struct waiter *w = arg;
+    cn_result result;
+    w->status = cn_execute(w->stmt, &result, nullptr);
+    if (w->status == CN_OK) (void)cn_result_close(result);
     return 0;
 }
 
 /* Cancels a long expression, a 1 GiB value, a sort's merge and an admission wait. */
 CN_TEST(u_exec_cancel)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     static struct canceller c;
     CN_CHECK(open_at("cancel", 4, 256ull << 20, path, &c.database, &c.conn));
     // Each runs for tens of seconds when nothing stops it.
@@ -366,28 +360,30 @@ CN_TEST(u_exec_cancel)
                                 "RETURN count(*)"));
     CN_CHECK(close_at(path, c.database, c.conn));
 
-    static struct holders h;
-    CN_CHECK(open_at("cancel_wait", 2, 32ull << 20, path, &h.database, &c.conn));
-    HANDLE thread = CreateThread(nullptr, 0, hold_until_wait, &h, 0, nullptr);
+    static struct holder holder;
+    struct waiter waiter = {0};
+    cn_db database;
+    scratch_path(path, sizeof path, "cancel_wait");
+    CN_CHECK(one_grant_open(path, 2, &database) == CN_OK && cn_connect(database, &waiter.conn, nullptr) == CN_OK);
+    CN_CHECK(cn_prepare(waiter.conn, CN_LANG_OPENCYPHER, "RETURN 1", 8, 0, &waiter.stmt, nullptr) == CN_OK);
+    CN_CHECK(holder_start(database, &holder));
+    cn_test_thread *thread = cn_test_thread_start(execute_waiter, &waiter);
     CN_CHECK(thread != nullptr);
     struct cn_memory_stats stats = {.struct_size = sizeof stats};
-    const ULONGLONG until = GetTickCount64() + 60000;
-    while (cn_memory_stats(h.database, &stats) == CN_OK && stats.admissions_waiting == 0 &&
-           WaitForSingleObject(thread, 1) == WAIT_TIMEOUT && GetTickCount64() < until) {
+    bool ended = false;
+    while (cn_memory_stats(database, &stats) == CN_OK && stats.admissions_waiting == 0 &&
+           !(ended = cn_test_thread_wait(thread, 1, nullptr))) {
     }
-    const uint32_t held = atomic_load(&h.held);
-    CN_CHECK(stats.admissions_waiting == 1 && held < 64);
-    if (held == 64 || stats.admissions_waiting != 1) return;
-    const ULONGLONG at = GetTickCount64();
-    CN_CHECK(cn_cancel(h.conns[held]) == CN_OK);
-    CN_CHECK(WaitForSingleObject(thread, 60000) == WAIT_OBJECT_0 && CloseHandle(thread));
-    CN_CHECK(h.last == CN_ERR_CANCELLED && GetTickCount64() - at < 1000);
-    for (uint32_t i = 0; i < held; i++) CN_CHECK(cn_result_close(h.results[i]) == CN_OK);
-    for (uint32_t i = 0; i < h.prepared; i++) CN_CHECK(cn_stmt_close(h.stmts[i]) == CN_OK);
-    for (uint32_t i = 0; i <= held; i++) CN_CHECK(cn_disconnect(h.conns[i]) == CN_OK);
-    CN_CHECK(close_at(path, h.database, c.conn));
+    CN_CHECK(stats.admissions_waiting == 1);
+    const uint64_t at = cn_test_ms();
+    CN_CHECK(cn_cancel(waiter.conn) == CN_OK);
+    CN_CHECK(ended || cn_test_thread_wait(thread, UINT32_MAX, nullptr));
+    CN_CHECK(waiter.status == CN_ERR_CANCELLED && (!cn_test_timed() || cn_test_ms() - at < 1000));
+    CN_CHECK(holder_end(&holder));
+    CN_CHECK(cn_stmt_close(waiter.stmt) == CN_OK);
+    CN_CHECK(close_at(path, database, waiter.conn));
 
-    // Last, as a cancel that does not land leaves this one running for minutes.
+    // This one comes last, because a cancel that does not land leaves it running for minutes.
     CN_CHECK(open_at("cancel", 4, 256ull << 20, path, &c.database, &c.conn));
     CN_CHECK(cancelled_soon(&c, "RETURN size(reduce(s = 'a', x IN range(1, 30) | s + s))"));
     CN_CHECK(close_at(path, c.database, c.conn));
@@ -414,13 +410,14 @@ CN_TEST(u_op_aggregate_grant_independent)
     const uint64_t limits[] = {api_minimum_memory(2), 4ull << 30};
     CN_CHECK(limits[0] != 0);
     for (uint32_t l = 0; l < 2; l++) {
-        char path[MAX_PATH];
+        char path[CN_TEST_PATH];
         cn_db database;
         cn_conn conn;
         CN_CHECK(open_at("grant_independent", 2, limits[l], path, &database, &conn));
         for (uint32_t i = 0; i < STATEMENTS; i++) {
             const cn_status status = run(conn, CN_LANG_OPENCYPHER, grant_statements[i]);
-            if (status != CN_OK) printf("  %s\n  status %u %s\n", grant_statements[i], status, cn_error_message(&error));
+            if (status != CN_OK)
+                printf("  %s\n  status %u %s\n", grant_statements[i], status, cn_error_message(&error));
             CN_CHECK(status == CN_OK);
             if (l == 0) snprintf(first[i], sizeof first[i], "%s", got);
             if (l == 1 && strcmp(first[i], got) != 0)
@@ -433,7 +430,7 @@ CN_TEST(u_op_aggregate_grant_independent)
     }
 }
 
-/* The temp bytes the last statement wrote, from its STMT_END. */
+/* The temp bytes that the last statement wrote, taken from its STMT_END. */
 static bool temp_written(cn_db database, uint64_t *bytes)
 {
     static cn_event events[910];
@@ -450,50 +447,67 @@ static bool temp_written(cn_db database, uint64_t *bytes)
 
 CN_TEST(u_op_hagg_temp_volume)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     uint64_t bytes = 0;
     CN_CHECK(open_at("hagg_volume", 1, api_minimum_memory(1), path, &database, &conn));
     temp_written(database, &bytes);
-    CN_CHECK(gives(conn, "UNWIND range(1, 2000000) AS i RETURN i % 1000000 AS g, count(*), sum(i) "
-                         "ORDER BY g LIMIT 1", "0,2,3000000;"));
+    CN_CHECK(gives(conn,
+                   "UNWIND range(1, 2000000) AS i RETURN i % 1000000 AS g, count(*), sum(i) "
+                   "ORDER BY g LIMIT 1",
+                   "0,2,3000000;"));
     CN_CHECK(temp_written(database, &bytes));
     printf("  hash aggregate wrote %llu temp bytes\n", (unsigned long long)bytes);
     CN_CHECK(bytes > 0 && bytes <= 12ull * 2000000 * 48);
     CN_CHECK(close_at(path, database, conn));
 }
 
-/* Ungrouped aggregates and a count grouped on ordered input stream without temp; an unordered grouping sorts. */
+/* Ungrouped aggregates, and a count grouped on an ordered input, stream without temp; an unordered grouping spills. At
+ * the smallest limit a statement leaves 12 slabs free for parked results, so the ordered one runs in two stages, and
+ * the nested lists in several: their rows, too many for 64 MiB, go through temp a chunk at a time. */
 CN_TEST(u_op_aggregate_stream)
 {
-    char path[MAX_PATH];
-    cn_db database;
-    cn_conn conn;
-    uint64_t bytes = 1;
-    scratch_path(path, sizeof path, "aggregate_stream");
-    cn_open_options options = {
-        .flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
-        .struct_size = sizeof options, .memory_limit = api_minimum_memory(2), .threads = 2, .temp_max_bytes = 64ull << 20};
-    CN_CHECK(options.memory_limit != 0 && cn_open(path, strlen(path), &options, &database, &error) == CN_OK);
-    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
-    temp_written(database, &bytes); // drops the events of the open
-    CN_CHECK(gives(conn, "UNWIND range(1, 4000000) AS x RETURN count(*), sum(x), min(x)", "4000000,8000002000000,1;"));
-    CN_CHECK(temp_written(database, &bytes) && bytes == 0);
-    CN_CHECK(gives(conn, "UNWIND range(1, 2000000) AS g WITH g, count(*) AS c RETURN count(*), sum(c)",
-                   "2000000,2000000;"));
-    CN_CHECK(temp_written(database, &bytes) && bytes == 0);
-    // Unordered groups spill from the hash table; 2,000,000 of them, 80 bytes each, would not fit 64 MiB of temp.
-    CN_CHECK(gives(conn,
-                   "UNWIND range(1, 200000) AS i WITH (i * 7919) % 200003 AS g, count(*) AS c "
-                   "RETURN count(*), sum(c)",
-                   "200000,200000;"));
-    CN_CHECK(temp_written(database, &bytes) && bytes > 0);
-    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    for (uint32_t spare = 0; spare <= 12; spare += 12) {
+        char path[CN_TEST_PATH];
+        cn_db database;
+        cn_conn conn;
+        uint64_t bytes = 1;
+        const uint64_t minimum = api_minimum_memory(2);
+        scratch_path(path, sizeof path, "aggregate_stream");
+        cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                                   .struct_size = sizeof options,
+                                   .busy_timeout_ms = UINT32_MAX,
+                                   .memory_limit = minimum + spare * 65536ull,
+                                   .threads = 2,
+                                   .temp_max_bytes = 64ull << 20};
+        CN_CHECK(minimum != 0 && cn_open(path, strlen(path), &options, &database, &error) == CN_OK);
+        CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+        temp_written(database, &bytes); // drops the events of the open
+        CN_CHECK(
+            gives(conn, "UNWIND range(1, 4000000) AS x RETURN count(*), sum(x), min(x)", "4000000,8000002000000,1;"));
+        CN_CHECK(temp_written(database, &bytes) && bytes == 0);
+        CN_CHECK(gives(conn, "UNWIND range(1, 2000000) AS g WITH g, count(*) AS c RETURN count(*), sum(c)",
+                       "2000000,2000000;"));
+        CN_CHECK(temp_written(database, &bytes) && (spare == 0 || bytes == 0));
+        CN_CHECK(gives(conn,
+                       "UNWIND range(1, 2) AS a UNWIND range(1, 500000) AS b UNWIND range(1, 2) AS c "
+                       "UNWIND range(1, 1) AS d UNWIND range(1, 2) AS e UNWIND range(1, 1) AS f "
+                       "RETURN count(*), sum(a * b * c * d * e * f)",
+                       "4000000,3375006750000;"));
+        temp_written(database, &bytes); // drops what the lists wrote
+        // Unordered groups spill out of the hash table, 2,000,000 of them (80 bytes each) would not fit in 64 MiB.
+        CN_CHECK(gives(conn,
+                       "UNWIND range(1, 200000) AS i WITH (i * 7919) % 200003 AS g, count(*) AS c "
+                       "RETURN count(*), sum(c)",
+                       "200000,200000;"));
+        CN_CHECK(temp_written(database, &bytes) && bytes > 0);
+        CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
+        CN_CHECK(cn_test_remove(path));
+    }
 }
 
-/* Inserts the triples <x:s{i}> <x:p> <x:o{i}> for i in [from, to), as many statements as the text needs. */
+/* Inserts the triples <x:s{i}> <x:p> <x:o{i}> for i in [from, to), in as many statements as the text needs. */
 static bool insert_pairs(cn_conn conn, uint32_t from, uint32_t to)
 {
     static char text[1u << 20];
@@ -507,24 +521,27 @@ static bool insert_pairs(cn_conn conn, uint32_t from, uint32_t to)
     return true;
 }
 
-/* DELETE/INSERT swapping subject and object leaves both triples of a pair that swap into each other. */
+/* A DELETE/INSERT that swaps subject and object leaves both triples of a pair that swap into each other. */
 CN_TEST(u_op_update_quads_swap)
 {
     for (uint32_t l = 0; l < 2; l++)
         for (uint32_t i = 0; i < sizeof every_n / sizeof every_n[0]; i++) {
-            char path[MAX_PATH];
+            char path[CN_TEST_PATH];
             cn_db database;
             cn_conn conn;
-            // Read before the open: api_minimum_memory opens a database of its own.
+            // Read before the open, because api_minimum_memory opens a database of its own.
             const uint64_t limit = l == 0 ? api_minimum_memory(every_n[i]) : 256ull << 20;
             CN_CHECK(open_at("quads_swap", every_n[i], 256ull << 20, path, &database, &conn));
-            CN_CHECK(gives_in(conn, CN_LANG_SPARQL,
-                              "PREFIX x: <http://x/> INSERT DATA { x:a x:p x:b . x:b x:p x:a }", ""));
+            CN_CHECK(
+                gives_in(conn, CN_LANG_SPARQL, "PREFIX x: <http://x/> INSERT DATA { x:a x:p x:b . x:b x:p x:a }", ""));
             // Rows past the smallest grant make the solution spool go to temp.
             CN_CHECK(insert_pairs(conn, 0, 5000));
-            // The update runs at the smallest limit, so its spool goes to temp, and at 256 MiB.
+            // The update runs at the smallest limit, where its spool goes to temp, and at 256 MiB.
             cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
-                                       .struct_size = sizeof options, .memory_limit = limit, .threads = every_n[i]};
+                                       .struct_size = sizeof options,
+                                       .busy_timeout_ms = UINT32_MAX,
+                                       .memory_limit = limit,
+                                       .threads = every_n[i]};
             CN_CHECK(limit != 0 && cn_disconnect(conn) == CN_OK && cn_close(database) == CN_OK);
             CN_CHECK(cn_open(path, strlen(path), &options, &database, &error) == CN_OK &&
                      cn_connect(database, &conn, nullptr) == CN_OK);
@@ -536,19 +553,19 @@ CN_TEST(u_op_update_quads_swap)
             CN_CHECK(gives_in(conn, CN_LANG_SPARQL,
                               "PREFIX x: <http://x/> SELECT (COUNT(*) AS ?n) WHERE { x:a x:p x:b . x:b x:p x:a }",
                               "1;"));
-            CN_CHECK(gives_in(conn, CN_LANG_SPARQL,
-                              "PREFIX x: <http://x/> SELECT (COUNT(*) AS ?n) WHERE { ?s x:p ?o }", "5002;"));
-            CN_CHECK(gives_in(conn, CN_LANG_SPARQL,
-                              "PREFIX x: <http://x/> SELECT (COUNT(*) AS ?n) WHERE { x:o7 x:p x:s7 . x:o4999 x:p x:s4999 }",
-                              "1;"));
+            CN_CHECK(gives_in(conn, CN_LANG_SPARQL, "PREFIX x: <http://x/> SELECT (COUNT(*) AS ?n) WHERE { ?s x:p ?o }",
+                              "5002;"));
+            CN_CHECK(gives_in(
+                conn, CN_LANG_SPARQL,
+                "PREFIX x: <http://x/> SELECT (COUNT(*) AS ?n) WHERE { x:o7 x:p x:s7 . x:o4999 x:p x:s4999 }", "1;"));
             CN_CHECK(close_at(path, database, conn));
         }
 }
 
-/* MINUS of two 10^5-row bound results ends in merge time; unbound cases follow the definition of MINUS. */
+/* MINUS of two bound results of 10^5 rows ends in merge time. Unbound cases follow the definition of MINUS. */
 CN_TEST(u_op_minus_merge)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     CN_CHECK(open_at("minus_merge", 4, 256ull << 20, path, &database, &conn));
@@ -556,14 +573,14 @@ CN_TEST(u_op_minus_merge)
     CN_CHECK(gives_in(conn, CN_LANG_SPARQL,
                       "PREFIX x: <http://x/> INSERT { ?s x:q ?o } WHERE { ?s x:p ?o FILTER(STRLEN(STR(?s)) < 15) }",
                       ""));
-    CN_CHECK(gives_in(conn, CN_LANG_SPARQL, "PREFIX x: <http://x/> SELECT (COUNT(*) AS ?n) WHERE { ?s x:q ?o }",
-                      "10000;"));
-    const ULONGLONG start = GetTickCount64();
+    CN_CHECK(
+        gives_in(conn, CN_LANG_SPARQL, "PREFIX x: <http://x/> SELECT (COUNT(*) AS ?n) WHERE { ?s x:q ?o }", "10000;"));
+    const uint64_t start = cn_test_ms();
     // 10^5 - 10^4 subjects have no x:q twin: s0 to s9999 are 14 characters or fewer.
     CN_CHECK(gives_in(conn, CN_LANG_SPARQL,
                       "PREFIX x: <http://x/> SELECT (COUNT(*) AS ?n) WHERE { ?s x:p ?o MINUS { ?s x:q ?o } }",
                       "90000;"));
-    CN_CHECK(GetTickCount64() - start < 120000);
+    CN_CHECK(!cn_test_timed() || cn_test_ms() - start < 120000);
     CN_CHECK(gives_in(conn, CN_LANG_SPARQL,
                       "SELECT ?x ?y WHERE { VALUES (?x ?y) { (1 UNDEF) (2 2) (3 UNDEF) (UNDEF 4) } "
                       "MINUS { VALUES (?x ?y) { (1 9) (UNDEF 2) (5 UNDEF) } } } ORDER BY ?x ?y",
@@ -575,29 +592,183 @@ CN_TEST(u_op_minus_merge)
 
 CN_TEST(u_op_in_long_list)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     CN_CHECK(open_at("in_long", 2, 256ull << 20, path, &database, &conn));
     CN_CHECK(gives(conn, "UNWIND range(1,100000) AS i CREATE (:N {k:i})", ""));
     static char q[800000];
     size_t len = (size_t)snprintf(q, sizeof q, "MATCH (n:N) WHERE n.k IN [");
-    for (uint32_t i = 0; i < 100000; i++)
-        len += (size_t)snprintf(q + len, sizeof q - len, "%u,", i * 2);
+    for (uint32_t i = 0; i < 100000; i++) len += (size_t)snprintf(q + len, sizeof q - len, "%u,", i * 2);
     snprintf(q + len - 1, sizeof q - len + 1, "] RETURN count(*)");
     for (int indexed = 0; indexed <= 1; indexed++) {
         if (indexed) CN_CHECK(gives(conn, "CREATE INDEX FOR (n:N) ON (n.k)", ""));
-        ULONGLONG start = GetTickCount64();
+        uint64_t start = cn_test_ms();
         CN_CHECK(gives(conn, q, "50000;"));
-        CN_CHECK(GetTickCount64() - start < 10000);
+        CN_CHECK(!cn_test_timed() || cn_test_ms() - start < 10000);
         CN_CHECK(gives(conn, "MATCH (n:N) WHERE n.k = 3 AND NOT n.k IN [1,null] RETURN count(*)", "0;"));
+    }
+    CN_CHECK(close_at(path, database, conn));
+}
+
+/* Properties of one element past the cursors a Scan can hold and past the columns of a batch. The value of property i
+ * of the element n: of the first the number n, of every fifth a text, one of them large, of every seventh nothing where
+ * n is a multiple of 3, of number 60 a text in the odd elements only, else the number n + i. */
+enum : uint32_t { PROPS_MOST = 1000, PROPS_LARGE = 36, PROPS_TEXT = PROPS_MOST * 100 };
+static char props_text[PROPS_TEXT], props_want[PROPS_TEXT];
+
+static uint32_t props_cell(uint32_t n, uint32_t i, char *out, size_t cap)
+{
+    int len = 0;
+    if (i == 0)
+        len = snprintf(out, cap, "%u", n);
+    else if (i % 7 == 3 && n % 3 == 0)
+        len = snprintf(out, cap, "-");
+    else if (i == PROPS_LARGE && n == 5)
+        len = snprintf(out, cap, "?"); // longer than run's buffer
+    else if (i % 5 == 1 || (i == 60 && n % 2 == 1))
+        len = snprintf(out, cap, "s%u", n + i);
+    else
+        len = snprintf(out, cap, "%u", n + i);
+    return (uint32_t)len;
+}
+
+static bool props_make(cn_conn conn, const char *open, const char *end, uint32_t n, uint32_t props)
+{
+    size_t len = (size_t)snprintf(props_text, sizeof props_text, "UNWIND range(1, %u) AS n %s{p0: n", n, open);
+    for (uint32_t i = 1; i < props; i++) {
+        const char *form = i == PROPS_LARGE ? "CASE n WHEN 5 THEN reduce(s = '', x IN range(1, 5000) | s + 'l') "
+                                              "ELSE 's' + toString(n + %u) END"
+                           : i == 60        ? "CASE n %% 2 WHEN 1 THEN 's' + toString(n + %u) ELSE n + 60 END"
+                           : i % 7 == 3 ? i % 5 == 1 ? "CASE n %% 3 WHEN 0 THEN null ELSE 's' + toString(n + %u) END"
+                                                     : "CASE n %% 3 WHEN 0 THEN null ELSE n + %u END"
+                           : i % 5 == 1 ? "'s' + toString(n + %u)"
+                                        : "n + %u";
+        len += (size_t)snprintf(props_text + len, sizeof props_text - len, ", p%u: ", i);
+        len += (size_t)snprintf(props_text + len, sizeof props_text - len, form, i);
+    }
+    snprintf(props_text + len, sizeof props_text - len, "}%s", end);
+    return gives(conn, props_text, "");
+}
+
+static cn_status props_rows(cn_conn conn, uint32_t props, uint32_t n)
+{
+    cn_stmt stmt;
+    cn_result result;
+    cn_batch batch;
+    uint64_t seen[8] = {0};
+    uint32_t total = 0;
+    bool same = true;
+    cn_status status = cn_prepare(conn, CN_LANG_OPENCYPHER, props_text, strlen(props_text), 0, &stmt, &error);
+    if (status != CN_OK) return status;
+    status = cn_execute(stmt, &result, &error);
+    if (status == CN_OK) {
+        while ((status = cn_result_next(result, &batch, &error)) == CN_OK) {
+            uint32_t rows = 0;
+            cn_batch_rows(batch, &rows);
+            for (uint32_t row = 0; row < rows; row++, total++) {
+                cn_value value;
+                cn_batch_value(batch, 0, row, &value);
+                const uint32_t id = value.type == CN_TYPE_INT64 ? (uint32_t)value.u.i64 : 0;
+                same = same && id >= 1 && id <= n && !(seen[id / 64] >> (id % 64) & 1);
+                if (same) seen[id / 64] |= 1ull << (id % 64);
+                for (uint32_t col = 1; col < props && same; col++) {
+                    char want[32], buf[64];
+                    uint32_t len = 0;
+                    uint8_t done = 0;
+                    const uint32_t want_len = props_cell(id, col, want, sizeof want);
+                    same = cn_batch_value(batch, col, row, &value) == CN_OK;
+                    if (value.type == CN_TYPE_NULL)
+                        same = same && want[0] == '-';
+                    else if (cn_value_text(&value, CN_TEXT_PLAIN, 0, buf, sizeof buf, &len, &done) == CN_OK && done)
+                        same = same && len == want_len && memcmp(buf, want, len) == 0;
+                    else
+                        same = same && want[0] == '?';
+                    if (!same) printf("  element %u, property %u: %.*s, want %s\n", id, col, (int)len, buf, want);
+                }
+            }
+            cn_batch_release(batch);
+        }
+        if (status == CN_EOF) status = CN_OK;
+        if (cn_result_close(result) != CN_OK && status == CN_OK) status = CN_ERR_INTERNAL;
+    }
+    if (cn_stmt_close(stmt) != CN_OK && status == CN_OK) status = CN_ERR_INTERNAL;
+    return status == CN_OK && !(same && total == n) ? CN_ERR_INTERNAL : status;
+}
+
+/* The first props properties of the n elements of a pattern, returned, tested and aggregated. */
+static bool props_read(cn_conn conn, const char *match, uint32_t n, uint32_t props)
+{
+    size_t len = (size_t)snprintf(props_text, sizeof props_text, "MATCH %s RETURN e.p0", match);
+    for (uint32_t i = 1; i < props; i++)
+        len += (size_t)snprintf(props_text + len, sizeof props_text - len, ", e.p%u", i);
+    const cn_status status = props_rows(conn, props, n);
+    if (status != CN_OK) printf("  %s, %u properties: status %u\n", match, props, status);
+    len = (size_t)snprintf(props_text, sizeof props_text, "MATCH %s WHERE e.p0 < 5", match);
+    for (uint32_t i = 1; i < props; i++)
+        len += (size_t)snprintf(props_text + len, sizeof props_text - len,
+                                i % 7 == 3 ? " AND (e.p%u IS NULL) = (e.p0 %% 3 = 0)" : " AND e.p%u IS NOT NULL", i);
+    // The last property that is always a number: of the element 4 only.
+    uint32_t last = props - 1;
+    while (last > 0 && (last % 7 == 3 || last % 5 == 1 || last == 60)) last--;
+    snprintf(props_text + len, sizeof props_text - len, " AND e.p%u = %u RETURN e.p0", last, last + 4);
+    bool tested = gives(conn, props_text, "4;");
+    // Each number compared, so that more properties have a bound than have a cursor.
+    len = (size_t)snprintf(props_text, sizeof props_text, "MATCH %s WHERE e.p0 = 4", match);
+    for (uint32_t i = 1; i < props; i++)
+        if (i % 7 != 3 && i % 5 != 1 && i != 60)
+            len += (size_t)snprintf(props_text + len, sizeof props_text - len, " AND e.p%u = %u", i, i + 4);
+    snprintf(props_text + len, sizeof props_text - len, " RETURN e.p0");
+    tested = gives(conn, props_text, "4;") && tested;
+    len = (size_t)snprintf(props_text, sizeof props_text, "MATCH %s RETURN sum(e.p0)", match);
+    size_t at = (size_t)snprintf(props_want, sizeof props_want, "%u", n * (n + 1) / 2);
+    for (uint32_t i = 1; i < props; i++) {
+        const bool number = i % 7 != 3 && i % 5 != 1 && i != 60;
+        len += (size_t)snprintf(props_text + len, sizeof props_text - len, ", %s(e.p%u)", number ? "sum" : "count", i);
+        at += (size_t)snprintf(props_want + at, sizeof props_want - at, ",%u",
+                               number       ? n * (n + 1) / 2 + n * i
+                               : i % 7 == 3 ? n - n / 3
+                                            : n);
+    }
+    snprintf(props_want + at, sizeof props_want - at, ";");
+    return gives(conn, props_text, props_want) && tested && status == CN_OK;
+}
+
+CN_TEST(u_op_wide_properties)
+{
+    char path[CN_TEST_PATH];
+    cn_db database;
+    cn_conn conn;
+    CN_CHECK(open_at("wide_properties", 4, 1ull << 30, path, &database, &conn));
+    CN_CHECK(props_make(conn, "CREATE (:W ", ")", 300, 100));
+    CN_CHECK(props_make(conn, "CREATE (:X ", ")", 5, PROPS_MOST));
+    CN_CHECK(props_make(conn, "CREATE (:E)-[:R ", "]->(:E)", 20, 100));
+    CN_CHECK(props_make(conn, "CREATE (:E)-[:S ", "]->(:E)", 5, PROPS_MOST));
+    for (uint32_t at = 0; at < 3; at++) {
+        cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                                   .struct_size = sizeof options,
+                                   .busy_timeout_ms = UINT32_MAX,
+                                   .memory_limit = at == 0   ? api_minimum_memory(1)
+                                                   : at == 1 ? 64ull << 20
+                                                             : 1ull << 30,
+                                   .threads = at == 0 ? 1 : 4};
+        CN_CHECK(cn_disconnect(conn) == CN_OK && cn_close(database) == CN_OK);
+        CN_CHECK(cn_open(path, strlen(path), &options, &database, &error) == CN_OK);
+        CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+        static const uint32_t widths[] = {1, 3, 4, 25, 26, 50, 100};
+        for (uint32_t i = 0; i < sizeof widths / sizeof widths[0]; i++) {
+            CN_CHECK(props_read(conn, "(e:W)", 300, widths[i]));
+            CN_CHECK(props_read(conn, "()-[e:R]->()", 20, widths[i]));
+        }
+        CN_CHECK(props_read(conn, "(e:X)", 5, PROPS_MOST));
+        CN_CHECK(props_read(conn, "()-[e:S]->()", 5, PROPS_MOST));
     }
     CN_CHECK(close_at(path, database, conn));
 }
 
 CN_TEST(u_op_batch_set)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     CN_CHECK(open_at("batch_set", 2, 256ull << 20, path, &database, &conn));
@@ -612,7 +783,7 @@ CN_TEST(u_op_batch_set)
 
 CN_TEST(u_op_optional_columns)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     CN_CHECK(open_at("optional_columns", 2, 256ull << 20, path, &database, &conn));
@@ -623,8 +794,10 @@ CN_TEST(u_op_optional_columns)
     const char *scan = strstr(got, ",Scan,");
     CN_CHECK(scan != nullptr && strstr(scan, ",5,") != nullptr);
     CN_CHECK(gives(conn, query + 8, "2,1;"));
-    CN_CHECK(gives(conn, "CREATE (a:X {s:'', ok:false}), (b:X {s:'', ok:true}), (c:X {s:'x'}), "
-                         "(d:Y {s:'', ok:true}), (a)-[:R]->(b), (a)-[:R]->(b), (a)-[:R]->(c), (a)-[:R]->(d)", ""));
+    CN_CHECK(gives(conn,
+                   "CREATE (a:X {s:'', ok:false}), (b:X {s:'', ok:true}), (c:X {s:'x'}), "
+                   "(d:Y {s:'', ok:true}), (a)-[:R]->(b), (a)-[:R]->(b), (a)-[:R]->(c), (a)-[:R]->(d)",
+                   ""));
     query = "EXPLAIN MATCH (a:X)-[:R]->(b:X) WHERE a.s = b.s RETURN count(*)";
     CN_CHECK(run(conn, CN_LANG_OPENCYPHER, query) == CN_OK);
     CN_CHECK(strstr(got, ",Expand,") && !strstr(got, ",Filter,"));
@@ -648,14 +821,16 @@ CN_TEST(u_op_optional_columns)
     CN_CHECK(cn_rollback(conn) == CN_OK && gives(conn, pairs, "4;"));
     CN_CHECK(gives(conn, "MATCH (a:J) CREATE (a)-[:P]->(a)", ""));
     CN_CHECK(gives(conn, pairs, "10;") && gives(conn, pairs, "10;"));
-    CN_CHECK(gives(conn, "MATCH (a:X) WHERE a.ok = true OPTIONAL MATCH (a)-[r:R]->(b:X) WHERE b.ok = true "
-                         "RETURN count(b), count(*), count(r)", "0,1,0;"));
+    CN_CHECK(gives(conn,
+                   "MATCH (a:X) WHERE a.ok = true OPTIONAL MATCH (a)-[r:R]->(b:X) WHERE b.ok = true "
+                   "RETURN count(b), count(*), count(r)",
+                   "0,1,0;"));
     CN_CHECK(close_at(path, database, conn));
 }
 
 CN_TEST(u_op_ordered_edges)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     CN_CHECK(open_at("ordered_edges", 2, 32ull << 20, path, &database, &conn));
@@ -678,7 +853,7 @@ CN_TEST(u_op_ordered_edges)
 
 CN_TEST(u_op_date_bounds)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     CN_CHECK(open_at("date_bounds", 2, 256ull << 20, path, &database, &conn));
@@ -699,7 +874,7 @@ CN_TEST(u_op_date_bounds)
 
 CN_TEST(u_op_path_start)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     CN_CHECK(open_at("path_start", 2, 256ull << 20, path, &database, &conn));
@@ -719,19 +894,28 @@ CN_TEST(u_op_path_start)
     CN_CHECK(filter != nullptr && filter > join && strstr(filter + 1, ",Filter,") != nullptr);
     CN_CHECK(strstr(join, ",Project,") != nullptr);
     CN_CHECK(gives(conn, bound + 8, "3;"));
+    // A label or a property of an end not bound before, with and without a test of the path.
+    CN_CHECK(gives(conn, "MATCH p = shortestPath((a:C {i: 0})-[:NEXT*]->(b:C {i: 3})) RETURN length(p), b.i", "3,3;"));
+    CN_CHECK(gives(conn, "MATCH p = shortestPath((a:C {i: 0})-[:NEXT*]->(b:C {i: 9})) RETURN length(p)", ""));
+    CN_CHECK(
+        gives(conn, "MATCH p = shortestPath((a:C {i: 0})-[:NEXT*]->(b:C)) WHERE length(p) > 1 RETURN count(*)", "2;"));
     CN_CHECK(close_at(path, database, conn));
 }
 
 CN_TEST(u_exec_no_pin_return)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     CN_CHECK(open_at("no_pin", 4, 256ull << 20, path, &database, &conn));
-    CN_CHECK(gives(conn, "CREATE (:A {k: 1})-[:R]->()-[:R]->()-[:R]->()-[:R]->()-[:R]->()-[:R]->()"
-                         "-[:R]->()-[:R]->(:B {k: 2})", ""));
-    CN_CHECK(gives(conn, "MATCH (a:A)-[:R]->()-[:R]->()-[:R]->()-[:R]->()-[:R]->()-[:R]->()"
-                         "-[:R]->()-[:R]->(b:B) RETURN b.k ORDER BY b.k", "2;"));
+    CN_CHECK(gives(conn,
+                   "CREATE (:A {k: 1})-[:R]->()-[:R]->()-[:R]->()-[:R]->()-[:R]->()-[:R]->()"
+                   "-[:R]->()-[:R]->(:B {k: 2})",
+                   ""));
+    CN_CHECK(gives(conn,
+                   "MATCH (a:A)-[:R]->()-[:R]->()-[:R]->()-[:R]->()-[:R]->()-[:R]->()"
+                   "-[:R]->()-[:R]->(b:B) RETURN b.k ORDER BY b.k",
+                   "2;"));
     CN_CHECK(close_at(path, database, conn));
 }
 
@@ -740,7 +924,7 @@ CN_TEST(u_exec_emit_stack)
 {
     enum : uint32_t { STAGES = 5000, CHAIN = 64 };
     static char text[STAGES * 64 + 256];
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     CN_CHECK(open_at("emit_stack", 4, 256ull << 20, path, &database, &conn));
@@ -763,13 +947,16 @@ CN_TEST(u_exec_emit_stack)
  * large values passes through a temp limit far below their total size. */
 CN_TEST(u_exec_lob_refcount)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     scratch_path(path, sizeof path, "lob_refcount");
-    cn_open_options options = {
-        .flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
-        .struct_size = sizeof options, .memory_limit = 96ull << 20, .threads = 4, .temp_max_bytes = 64ull << 20};
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options,
+                               .busy_timeout_ms = UINT32_MAX,
+                               .memory_limit = 96ull << 20,
+                               .threads = 4,
+                               .temp_max_bytes = 64ull << 20};
     CN_CHECK(cn_open(path, strlen(path), &options, &database, &error) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     CN_CHECK(gives(conn,
@@ -782,15 +969,16 @@ CN_TEST(u_exec_lob_refcount)
                    "100000,200000000,true;"));
     struct cn_memory_stats stats = {.struct_size = sizeof stats};
     CN_CHECK(cn_memory_stats(database, &stats) == CN_OK && stats.temp_bytes == 0);
-    CN_CHECK(gives(conn,
-                   "UNWIND range(1, 200000) AS i "
-                   "WITH reduce(s = toString(i), x IN range(1, 40) | s + 'abcdefghijklmnopqrstuvwxyz0123456789-_+=') AS v "
-                   "RETURN count(*), sum(size(v))",
-                   "200000,321088895;"));
+    CN_CHECK(
+        gives(conn,
+              "UNWIND range(1, 200000) AS i "
+              "WITH reduce(s = toString(i), x IN range(1, 40) | s + 'abcdefghijklmnopqrstuvwxyz0123456789-_+=') AS v "
+              "RETURN count(*), sum(size(v))",
+              "200000,321088895;"));
     CN_CHECK(cn_memory_stats(database, &stats) == CN_OK && stats.temp_bytes == 0);
-    // A string joined piece by piece: 6,000 values of 180 MB in all, of which only the last two are held.
+    // A string joined piece by piece: 6,000 values, 180 MB in all, of which only the last two are held.
     CN_CHECK(gives(conn, "RETURN size(reduce(s = '', x IN range(1, 6000) | s + 'abcdefghij'))", "60000;"));
     CN_CHECK(cn_memory_stats(database, &stats) == CN_OK && stats.temp_bytes == 0);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }

@@ -134,7 +134,7 @@ static cn_status write_float64_boundaries(const tgen_sink *out)
     for (uint32_t i = 0; i < TGEN_FLOAT64_BOUNDARY_COUNT; i++) {
         double value;
         CN_TRY(tgen_float64_boundary(i, &value));
-        // NaN's sign bit differs between C libraries; the text form must not.
+        // The sign bit of NaN differs between C libraries, but the text form must not.
         int length =
             isnan(value) ? snprintf(line, sizeof line, "nan\n") : snprintf(line, sizeof line, "%.17g\n", value);
         if (length < 0) return CN_ERR_IO;

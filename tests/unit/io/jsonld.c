@@ -1,5 +1,5 @@
-/* io_conv_jsonld: JSON-LD documents and the N-Quads they give, compared as sets with blank nodes matched by
- * isomorphism; remote contexts through a host map; the spec's errors with their offsets; long documents. */
+/* io_conv_jsonld: JSON-LD docs, with their N-Quads as sets; blank nodes are matched by isomorphism; remote contexts,
+ * refused by address; spec's errors, with offsets; long docs. */
 #include <stdlib.h>
 #include <string.h>
 
@@ -15,13 +15,13 @@
         }                                                                                                              \
     } while (0)
 
-#define E "http://e/"
-#define XSD "http://www.w3.org/2001/XMLSchema#"
-#define RDF "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+#define E     "http://e/"
+#define XSD   "http://www.w3.org/2001/XMLSchema#"
+#define RDF   "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
 #define FIRST " <" RDF "first> "
-#define REST " <" RDF "rest> "
-#define NIL "<" RDF "nil>"
-#define TYPE " <" RDF "type> "
+#define REST  " <" RDF "rest> "
+#define NIL   "<" RDF "nil>"
+#define TYPE  " <" RDF "type> "
 
 /* The input in pieces of piece bytes. */
 struct mem_in {
@@ -42,46 +42,6 @@ static cn_status mem_read(void *ctx, uint8_t *dst, uint32_t cap, uint32_t *got)
     return CN_OK;
 }
 
-/* A host map over documents in memory. */
-struct doc {
-    const char *url, *text;
-};
-
-struct docs {
-    const struct doc *list;
-    uint32_t n;
-    uint32_t found, closed;
-    struct mem_in in;
-};
-
-static cn_status src_read(void *ctx, uint8_t *dst, uint32_t cap, uint32_t *n)
-{
-    struct docs *d = ctx;
-    if (d->in.at == d->in.n) {
-        *n = 0;
-        return CN_EOF;
-    }
-    return mem_read(&d->in, dst, cap, n);
-}
-
-static void src_close(void *ctx)
-{
-    ((struct docs *)ctx)->closed++;
-}
-
-static cn_status map_find(void *ctx, cn_slice url, struct io_source *out)
-{
-    struct docs *d = ctx;
-    for (uint32_t i = 0; i < d->n; i++) {
-        if (strlen(d->list[i].url) != url.len || memcmp(d->list[i].url, url.ptr, url.len) != 0) continue;
-        d->in = (struct mem_in){d->list[i].text, strlen(d->list[i].text), 0, 5};
-        d->found++;
-        *out = (struct io_source){.read = src_read, .close = src_close, .ctx = d};
-        return CN_OK;
-    }
-    return CN_ERR_NOT_FOUND;
-}
-
 struct result {
     cn_status status;
     struct io_conv_error err;
@@ -90,11 +50,9 @@ struct result {
     uint32_t peak;
 };
 
-static void convert(struct io_test *test, const char *doc, size_t len, struct docs *docs, const char *base,
-                    struct result *r)
+static void convert(struct io_test *test, const char *doc, size_t len, const char *base, struct result *r)
 {
-    struct io_context_map map = {map_find, docs};
-    struct io_options opt = {.contexts = docs != nullptr ? &map : nullptr};
+    struct io_options opt = {0};
     if (base != nullptr) opt.base_iri = base_src_slice(&(cn_slice){(const uint8_t *)base, strlen(base)});
     struct mem_in mi = {doc, len, 0, 13};
     struct io_conv_in in = {mem_read, &mi};
@@ -114,7 +72,8 @@ static void convert(struct io_test *test, const char *doc, size_t len, struct do
         while (r->status == CN_OK && r->len < out.length) {
             uint32_t n = 0;
             uint64_t left = out.length - r->len;
-            r->status = tmp_stream_read(&reader, (uint8_t *)r->text + r->len, left > (1u << 20) ? 1u << 20 : (uint32_t)left, &n);
+            r->status = tmp_stream_read(&reader, (uint8_t *)r->text + r->len,
+                                        left > (1u << 20) ? 1u << 20 : (uint32_t)left, &n);
             r->len += n;
         }
         if (r->status == CN_OK || r->status == CN_EOF) r->status = CN_OK;
@@ -155,7 +114,7 @@ static const char *term_end(const char *p)
     return p;
 }
 
-/* The quads of text, duplicates dropped; UINT32_MAX when a line does not parse or there are too many. */
+/* The quads of text, with duplicates dropped. UINT32_MAX when a line does not parse or there are too many. */
 static uint32_t parse_quads(const char *text, struct quad *q)
 {
     uint32_t n = 0;
@@ -247,17 +206,17 @@ static bool isomorphic(const char *got, const char *want)
     return solve(&g_iso, 0);
 }
 
-/* A document, its base and the quads it gives. */
+/* A document, its base, and the quads that it gives. */
 struct ok_case {
     const char *doc;
     const char *want;
     const char *base;
 };
 
-static void expect_quads(struct io_test *test, const struct ok_case *c, struct docs *docs, int *failed)
+static void expect_quads(struct io_test *test, const struct ok_case *c, int *failed)
 {
     struct result r;
-    convert(test, c->doc, strlen(c->doc), docs, c->base, &r);
+    convert(test, c->doc, strlen(c->doc), c->base, &r);
     if (r.status != CN_OK || r.text == nullptr || !isomorphic(r.text, c->want)) {
         printf("  case %s\n  status %u reason %s at %llu\n  got:\n%s  want:\n%s", c->doc, (unsigned)r.status,
                r.status == CN_ERR_IMPORT_CORRUPT ? r.err.reason : "-", (unsigned long long)r.err.offset,
@@ -267,17 +226,17 @@ static void expect_quads(struct io_test *test, const struct ok_case *c, struct d
     free(r.text);
 }
 
-/* A refused document: its reason, and the offset of the first occurrence of at in it. */
+/* A refused document, its reason, and the offset of the first occurrence of at in it. */
 struct err_case {
     const char *doc;
     const char *reason;
     const char *at;
 };
 
-static void expect_error(struct io_test *test, const struct err_case *c, struct docs *docs, int *failed)
+static void expect_error(struct io_test *test, const struct err_case *c, const char *base, int *failed)
 {
     struct result r;
-    convert(test, c->doc, strlen(c->doc), docs, nullptr, &r);
+    convert(test, c->doc, strlen(c->doc), base, &r);
     const char *hit = strstr(c->doc, c->at);
     const uint64_t want = hit != nullptr ? (uint64_t)(hit - c->doc) : UINT64_MAX;
     if (r.status != CN_ERR_IMPORT_CORRUPT || r.err.reason == nullptr || strcmp(r.err.reason, c->reason) != 0 ||
@@ -329,20 +288,22 @@ static const struct ok_case expand_cases[] = {
      nullptr},
     {"{\"@context\":{\"l\":{\"@id\":\"" E "l\",\"@container\":\"@list\"}},\"@id\":\"" E "a\",\"l\":\"x\"}",
      "<" E "a> <" E "l> _:l1 .\n_:l1" FIRST "\"x\" .\n_:l1" REST NIL " .\n", nullptr},
-    {"{\"@context\":{\"l\":{\"@id\":\"" E "l\",\"@container\":\"@list\"}},\"@id\":\"" E "a\",\"l\":{\"@id\":\"" E "b\"}}",
+    {"{\"@context\":{\"l\":{\"@id\":\"" E "l\",\"@container\":\"@list\"}},\"@id\":\"" E "a\",\"l\":{\"@id\":\"" E
+     "b\"}}",
      "<" E "a> <" E "l> _:l1 .\n_:l1" FIRST "<" E "b> .\n_:l1" REST NIL " .\n", nullptr},
     {"{\"@context\":{\"s\":{\"@id\":\"" E "s\",\"@container\":\"@set\"}},\"@id\":\"" E "a\",\"s\":[\"x\",[\"y\"]]}",
      "<" E "a> <" E "s> \"x\" .\n<" E "a> <" E "s> \"y\" .\n", nullptr},
     {"{\"@context\":{\"lm\":{\"@id\":\"" E "lm\",\"@container\":\"@language\"}},\"@id\":\"" E
      "a\",\"lm\":{\"en\":\"hi\",\"fr\":[\"salut\",\"allo\",null],\"@none\":\"raw\"}}",
-     "<" E "a> <" E "lm> \"hi\"@en .\n<" E "a> <" E "lm> \"salut\"@fr .\n<" E "a> <" E "lm> \"allo\"@fr .\n<" E
-     "a> <" E "lm> \"raw\" .\n",
+     "<" E "a> <" E "lm> \"hi\"@en .\n<" E "a> <" E "lm> \"salut\"@fr .\n<" E "a> <" E "lm> \"allo\"@fr .\n<" E "a> <" E
+     "lm> \"raw\" .\n",
      nullptr},
-    {"{\"@context\":{\"im\":{\"@id\":\"" E "im\",\"@container\":\"@index\"}},\"@id\":\"" E "a\",\"im\":{\"k1\":{\"@id\":\"" E
-     "b\"},\"k2\":[\"v\"]}}",
+    {"{\"@context\":{\"im\":{\"@id\":\"" E "im\",\"@container\":\"@index\"}},\"@id\":\"" E
+     "a\",\"im\":{\"k1\":{\"@id\":\"" E "b\"},\"k2\":[\"v\"]}}",
      "<" E "a> <" E "im> <" E "b> .\n<" E "a> <" E "im> \"v\" .\n", nullptr},
-    {"{\"@context\":{\"@vocab\":\"" E "\",\"im\":{\"@id\":\"" E "im\",\"@container\":\"@index\",\"@index\":\"tag\"}},\"@id\":\"" E
-     "a\",\"im\":{\"t1\":{\"@id\":\"" E "b\"},\"@none\":{\"@id\":\"" E "c\"}}}",
+    {"{\"@context\":{\"@vocab\":\"" E "\",\"im\":{\"@id\":\"" E
+     "im\",\"@container\":\"@index\",\"@index\":\"tag\"}},\"@id\":\"" E "a\",\"im\":{\"t1\":{\"@id\":\"" E
+     "b\"},\"@none\":{\"@id\":\"" E "c\"}}}",
      "<" E "a> <" E "im> <" E "b> .\n<" E "b> <" E "tag> \"t1\" .\n<" E "a> <" E "im> <" E "c> .\n", nullptr},
     {"{\"@context\":{\"idm\":{\"@id\":\"" E "idm\",\"@container\":\"@id\"}},\"@id\":\"" E "a\",\"idm\":{\"" E
      "b\":{\"" E "p\":\"v\"}}}",
@@ -359,19 +320,21 @@ static const struct ok_case expand_cases[] = {
      "G1\":{\"@id\":\"" E "b\",\"" E "p\":\"v\"}}}",
      "<" E "a> <" E "g> <" E "G1> .\n<" E "b> <" E "p> \"v\" <" E "G1> .\n", nullptr},
     /* @nest and @included */
-    {"{\"@context\":{\"@vocab\":\"" E "\",\"n\":\"@nest\"},\"@id\":\"" E "a\",\"n\":{\"p\":\"v\",\"n\":[{\"q\":\"w\"}]}}",
+    {"{\"@context\":{\"@vocab\":\"" E "\",\"n\":\"@nest\"},\"@id\":\"" E
+     "a\",\"n\":{\"p\":\"v\",\"n\":[{\"q\":\"w\"}]}}",
      "<" E "a> <" E "p> \"v\" .\n<" E "a> <" E "q> \"w\" .\n", nullptr},
     {"{\"@context\":{\"@vocab\":\"" E "\",\"n\":\"@nest\"},\"n\":{\"@id\":\"" E "a\"},\"p\":\"v\"}",
      "<" E "a> <" E "p> \"v\" .\n", nullptr},
-    {"{\"@context\":{\"@vocab\":\"" E "\"},\"@id\":\"" E "a\",\"p\":\"v\",\"@included\":[{\"@id\":\"" E "b\",\"q\":\"w\"}]}",
+    {"{\"@context\":{\"@vocab\":\"" E "\"},\"@id\":\"" E "a\",\"p\":\"v\",\"@included\":[{\"@id\":\"" E
+     "b\",\"q\":\"w\"}]}",
      "<" E "a> <" E "p> \"v\" .\n<" E "b> <" E "q> \"w\" .\n", nullptr},
     /* @reverse */
     {"{\"@context\":{\"parent\":{\"@reverse\":\"" E "child\"}},\"@id\":\"" E "a\",\"parent\":{\"@id\":\"" E "b\"}}",
      "<" E "b> <" E "child> <" E "a> .\n", nullptr},
     {"{\"@id\":\"" E "a\",\"@reverse\":{\"" E "child\":[{\"@id\":\"" E "b\"},{\"@id\":\"" E "c\",\"" E "p\":\"v\"}]}}",
      "<" E "b> <" E "child> <" E "a> .\n<" E "c> <" E "child> <" E "a> .\n<" E "c> <" E "p> \"v\" .\n", nullptr},
-    {"{\"@context\":{\"parent\":{\"@reverse\":\"" E "child\"}},\"@id\":\"" E "a\",\"@reverse\":{\"parent\":{\"@id\":\"" E
-     "b\"}}}",
+    {"{\"@context\":{\"parent\":{\"@reverse\":\"" E "child\"}},\"@id\":\"" E
+     "a\",\"@reverse\":{\"parent\":{\"@id\":\"" E "b\"}}}",
      "<" E "a> <" E "child> <" E "b> .\n", nullptr},
     /* scoped contexts */
     {"{\"@context\":{\"@vocab\":\"" E "\",\"p\":{\"@context\":{\"@vocab\":\"http://f/\"}}},\"@id\":\"" E
@@ -390,11 +353,12 @@ static const struct ok_case expand_cases[] = {
     /* @protected, a late context, null contexts, term nulling, aliases */
     {"{\"@context\":[{\"@protected\":true,\"p\":\"" E "p\"},{\"p\":\"" E "p\"}],\"@id\":\"" E "a\",\"p\":\"v\"}",
      "<" E "a> <" E "p> \"v\" .\n", nullptr},
-    {"{\"@context\":{\"@protected\":true,\"p\":\"" E "p\",\"s\":{\"@id\":\"" E "s\",\"@context\":{\"p\":\"http://f/p\"}}},\"@id\":\"" E
-     "a\",\"s\":{\"@id\":\"" E "b\",\"p\":\"v\"}}",
+    {"{\"@context\":{\"@protected\":true,\"p\":\"" E "p\",\"s\":{\"@id\":\"" E
+     "s\",\"@context\":{\"p\":\"http://f/p\"}}},\"@id\":\"" E "a\",\"s\":{\"@id\":\"" E "b\",\"p\":\"v\"}}",
      "<" E "a> <" E "s> <" E "b> .\n<" E "b> <http://f/p> \"v\" .\n", nullptr},
     {"{\"@id\":\"" E "a\",\"p\":\"v\",\"@context\":{\"p\":\"" E "p\"}}", "<" E "a> <" E "p> \"v\" .\n", nullptr},
-    {"{\"@context\":{\"p\":\"" E "p\"},\"@id\":\"" E "a\",\"" E "q\":{\"@context\":null,\"@id\":\"" E "b\",\"p\":\"x\"}}",
+    {"{\"@context\":{\"p\":\"" E "p\"},\"@id\":\"" E "a\",\"" E "q\":{\"@context\":null,\"@id\":\"" E
+     "b\",\"p\":\"x\"}}",
      "<" E "a> <" E "q> <" E "b> .\n", nullptr},
     {"{\"@context\":[{\"p\":\"" E "p\"},{\"p\":null}],\"@id\":\"" E "a\",\"p\":\"v\"}", "", nullptr},
     {"{\"@context\":{\"id\":\"@id\",\"type\":\"@type\",\"val\":\"@value\"},\"id\":\"" E "a\",\"type\":\"" E "T\",\"" E
@@ -402,7 +366,8 @@ static const struct ok_case expand_cases[] = {
      "<" E "a>" TYPE "<" E "T> .\n<" E "a> <" E "p> \"x\" .\n", nullptr},
     {"{\"@id\":\"_:x\",\"" E "p\":{\"@id\":\"_:x\"},\"" E "q\":{\"@id\":\"_:y\"}}",
      "_:a <" E "p> _:a .\n_:a <" E "q> _:b .\n", nullptr},
-    {"{\"@context\":{\"@vocab\":\"" E "\",\"@foo\":\"" E "ignored\"},\"@id\":\"" E "a\",\"@bar\":\"dropped\",\"p\":\"v\"}",
+    {"{\"@context\":{\"@vocab\":\"" E "\",\"@foo\":\"" E "ignored\"},\"@id\":\"" E
+     "a\",\"@bar\":\"dropped\",\"p\":\"v\"}",
      "<" E "a> <" E "p> \"v\" .\n", nullptr},
 };
 
@@ -415,7 +380,7 @@ static void expand_body(void *arg, uint32_t, int *failed)
     EXPECT(!isomorphic("_:x <p> _:x .\n", "_:a <p> _:b .\n"));
     EXPECT(!isomorphic("<a> <p> \"v\" .\n", "<a> <p> \"w\" .\n"));
     for (uint32_t i = 0; i < sizeof expand_cases / sizeof expand_cases[0]; i++)
-        expect_quads(test, &expand_cases[i], nullptr, failed);
+        expect_quads(test, &expand_cases[i], failed);
     EXPECT(tmp_test_balanced(&test->base, 0));
 }
 
@@ -448,8 +413,10 @@ static const struct ok_case rdf_cases[] = {
      "<" E "a> <" E "t> \"true\"^^<" XSD "boolean> .\n<" E "a> <" E "f> \"false\"^^<" XSD "boolean> .\n", nullptr},
     /* @json */
     {"{\"@context\":{\"j\":{\"@id\":\"" E "j\",\"@type\":\"@json\"}},\"@id\":\"" E
-     "a\",\"j\":{\"b\":[1,2.5,true,null,1.0,1e2,1e-7],\"a\":\"x\\\"y\\u0001\",\"\\u00e9\":{},\"\xf0\x9f\x98\x80\":0,\"\xef\xbd\xa1\":0}}",
-     "<" E "a> <" E "j> \"{\\\"a\\\":\\\"x\\\\\\\"y\\\\u0001\\\",\\\"b\\\":[1,2.5,true,null,1,100,1e-7],\\\"\xc3\xa9\\\":{},"
+     "a\",\"j\":{\"b\":[1,2.5,true,null,1.0,1e2,1e-7],\"a\":\"x\\\"y\\u0001\",\"\\u00e9\":{},\"\xf0\x9f\x98\x80\":0,"
+     "\"\xef\xbd\xa1\":0}}",
+     "<" E "a> <" E
+     "j> \"{\\\"a\\\":\\\"x\\\\\\\"y\\\\u0001\\\",\\\"b\\\":[1,2.5,true,null,1,100,1e-7],\\\"\xc3\xa9\\\":{},"
      "\\\"\xf0\x9f\x98\x80\\\":0,\\\"\xef\xbd\xa1\\\":0}\"^^<" RDF "JSON> .\n",
      nullptr},
     {"{\"@id\":\"" E "a\",\"" E "p\":{\"@value\":[3,1E30,-0.5,\"s\"],\"@type\":\"@json\"}}",
@@ -477,8 +444,8 @@ static const struct ok_case rdf_cases[] = {
      "<" E "a> <" E "p> \"1\" .\n<" E "b> <" E "p> \"2\" .\n", nullptr},
     {"{\"@context\":{\"@vocab\":\"" E "\"},\"@graph\":[{\"@id\":\"" E "a\",\"p\":\"v\"},{\"@id\":\"" E "b\"}]}",
      "<" E "a> <" E "p> \"v\" .\n", nullptr},
-    {"[{\"@value\":\"x\"},\"str\",5,{\"@list\":[{\"@id\":\"" E "b\",\"" E "p\":\"v\"}]},{\"@id\":\"" E "a\"},{\"@set\":[{\"@id\":\"" E
-     "c\",\"" E "p\":\"w\"}]}]",
+    {"[{\"@value\":\"x\"},\"str\",5,{\"@list\":[{\"@id\":\"" E "b\",\"" E "p\":\"v\"}]},{\"@id\":\"" E
+     "a\"},{\"@set\":[{\"@id\":\"" E "c\",\"" E "p\":\"w\"}]}]",
      "<" E "c> <" E "p> \"w\" .\n", nullptr},
     /* literals */
     {"{\"@id\":\"" E "a\",\"" E "p\":\"q\\\"b\\\\s\\nn\\rr\\tt\\u00e9\"}",
@@ -494,12 +461,13 @@ static const struct ok_case rdf_cases[] = {
 static void rdf_body(void *arg, uint32_t, int *failed)
 {
     struct io_test *test = arg;
-    for (uint32_t i = 0; i < sizeof rdf_cases / sizeof rdf_cases[0]; i++) expect_quads(test, &rdf_cases[i], nullptr, failed);
-    // A document's own labels are renamed to generated _:b<n> ones.
+    for (uint32_t i = 0; i < sizeof rdf_cases / sizeof rdf_cases[0]; i++) expect_quads(test, &rdf_cases[i], failed);
+    // Document's own labels renamed to generated _:b<n>.
     struct result r;
     const char *doc = "{\"@id\":\"_:x\",\"" E "p\":{\"@id\":\"_:x\"}}";
-    convert(test, doc, strlen(doc), nullptr, nullptr, &r);
-    EXPECT(r.status == CN_OK && r.text != nullptr && strncmp(r.text, "_:b", 3) == 0 && strstr(r.text, "_:x") == nullptr);
+    convert(test, doc, strlen(doc), nullptr, &r);
+    EXPECT(r.status == CN_OK && r.text != nullptr && strncmp(r.text, "_:b", 3) == 0 &&
+           strstr(r.text, "_:x") == nullptr);
     free(r.text);
     EXPECT(tmp_test_balanced(&test->base, 0));
 }
@@ -512,67 +480,61 @@ CN_TEST(u_io_jsonld_rdf)
     io_test_stop(&test);
 }
 
-/* Remote contexts */
+/* Inline contexts, and the refusal of the others */
 
-static const struct doc remote_docs[] = {
-    {"http://ctx/a", "{\"@context\":{\"p\":\"" E "p\"}}"},
-    {"http://ctx/i", "{\"@context\":{\"p\":\"" E "p\",\"q\":\"" E "q\"}}"},
-    {"http://ctx/c1", "{\"@context\":\"http://ctx/c2\"}"},
-    {"http://ctx/c2", "{\"@context\":[{\"r\":\"" E "r\"},\"http://ctx/c1\"]}"},
-    {"http://ctx/nest", "{\"@context\":[\"a\",{\"s\":\"" E "s\"}]}"},
-    {"http://ctx/bad", "{\"context\":{}}"},
-    {"http://ctx/notjson", "{\"@context\":"},
-};
+#define REFUSED(address) "only inline contexts load, not the remote context <" address ">"
+#define A50              "aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeee"
 
-static const struct ok_case remote_cases[] = {
-    {"{\"@context\":\"http://ctx/a\",\"@id\":\"" E "a\",\"p\":\"v\"}", "<" E "a> <" E "p> \"v\" .\n", nullptr},
-    {"{\"@context\":\"a\",\"@id\":\"" E "a\",\"p\":\"v\"}", "<" E "a> <" E "p> \"v\" .\n", "http://ctx/doc"},
-    {"[{\"@context\":\"http://ctx/a\",\"@id\":\"" E "a\",\"p\":\"1\"},{\"@context\":[\"http://ctx/a\"],\"@id\":\"" E
-     "b\",\"p\":\"2\"}]",
-     "<" E "a> <" E "p> \"1\" .\n<" E "b> <" E "p> \"2\" .\n", nullptr},
-    {"{\"@context\":\"http://ctx/nest\",\"@id\":\"" E "a\",\"p\":\"1\",\"s\":\"2\"}",
-     "<" E "a> <" E "p> \"1\" .\n<" E "a> <" E "s> \"2\" .\n", nullptr},
-    {"{\"@context\":{\"@import\":\"http://ctx/i\",\"q\":\"" E "q2\"},\"@id\":\"" E "a\",\"p\":\"1\",\"q\":\"2\"}",
-     "<" E "a> <" E "p> \"1\" .\n<" E "a> <" E "q2> \"2\" .\n", nullptr},
-    /* A relative @vocab resolves against @base; aliases of @id and @type act as the keywords. */
-    {"{\"@context\":{\"@base\":\"http://e/doc\",\"@vocab\":\"#\",\"id\":\"@id\",\"type\":\"@type\"},\"id\":\"x\","
-     "\"type\":\"T\",\"name\":\"Ann\"}",
-     "<http://e/x> <" RDF "type> <http://e/doc#T> .\n<http://e/x> <http://e/doc#name> \"Ann\" .\n", nullptr},
-};
+/* 5,000 nodes of a type that has a context of 200 terms: processed once, else a gigabyte of terms. */
+static void shared_context(struct io_test *test, int *failed)
+{
+    enum : uint32_t { NODES = 5000, TERMS = 200 };
+    char *doc = malloc(TERMS * 40 + NODES * 100 + 200), *want = malloc(NODES * 160 + 8);
+    EXPECT(doc != nullptr && want != nullptr);
+    if (doc != nullptr && want != nullptr) {
+        size_t n = (size_t)sprintf(doc, "{\"@context\":{\"T\":{\"@id\":\"" E "T\",\"@context\":{\"p\":\"" E "p\"");
+        for (uint32_t i = 0; i < TERMS; i++) n += (size_t)sprintf(doc + n, ",\"t%u\":\"" E "t%u\"", i, i);
+        n += (size_t)sprintf(doc + n, "}}},\"@graph\":");
+        size_t w = 0;
+        for (uint32_t i = 0; i < NODES; i++) {
+            n +=
+                (size_t)sprintf(doc + n, "%c{\"@id\":\"" E "n%u\",\"@type\":\"T\",\"p\":\"v\"}", i == 0 ? '[' : ',', i);
+            w += (size_t)sprintf(want + w, "<" E "n%u>" TYPE "<" E "T> .\n<" E "n%u> <" E "p> \"v\" .\n", i, i);
+        }
+        n += (size_t)sprintf(doc + n, "]}");
+        struct result r;
+        convert(test, doc, n, nullptr, &r);
+        EXPECT(r.status == CN_OK && r.text != nullptr && r.len == w && memcmp(r.text, want, w) == 0);
+        free(r.text);
+    }
+    free(doc);
+    free(want);
+}
 
 static void contexts_body(void *arg, uint32_t, int *failed)
 {
     struct io_test *test = arg;
-    struct docs docs = {.list = remote_docs, .n = sizeof remote_docs / sizeof remote_docs[0]};
-    for (uint32_t i = 0; i < sizeof remote_cases / sizeof remote_cases[0]; i++)
-        expect_quads(test, &remote_cases[i], &docs, failed);
-    EXPECT(docs.found == docs.closed);
-    // The same context twice in one document is loaded once.
-    docs.found = 0;
-    expect_quads(test, &remote_cases[2], &docs, failed);
-    EXPECT(docs.found == 1);
+    /* A relative @vocab resolves against @base, and aliases of @id and @type act as the keywords. */
+    static const struct ok_case inline_case = {
+        "{\"@context\":{\"@base\":\"http://e/doc\",\"@vocab\":\"#\",\"id\":\"@id\",\"type\":\"@type\"},\"id\":\"x\","
+        "\"type\":\"T\",\"name\":\"Ann\"}",
+        "<http://e/x> <" RDF "type> <http://e/doc#T> .\n<http://e/x> <http://e/doc#name> \"Ann\" .\n", nullptr};
+    expect_quads(test, &inline_case, failed);
     static const struct err_case errors[] = {
-        {"{\"@context\":\"http://ctx/missing\"}", "loading remote context failed", "\"http://ctx/missing\""},
-        {"{\"@context\":\"http://ctx/bad\"}", "a remote context without an @context object (invalid remote context)",
-         "\"http://ctx/bad\""},
-        {"{\"@context\":\"http://ctx/notjson\"}", "a remote context without an @context object (invalid remote context)",
-         "\"http://ctx/notjson\""},
+        {"{\"@context\":\"http://ctx/a\",\"@id\":\"" E "a\",\"p\":\"v\"}", REFUSED("http://ctx/a"), "\"http://ctx/a\""},
+        {"{\"@context\":[{\"p\":\"" E "p\"},[\"http://ctx/b\"]]}", REFUSED("http://ctx/b"), "\"http://ctx/b\""},
+        {"{\"@context\":{\"@import\":\"http://ctx/i\",\"p\":\"" E "p\"}}", REFUSED("http://ctx/i"), "\"http://ctx/i\""},
+        {"{\"@context\":{\"p\":{\"@id\":\"" E "p\",\"@context\":\"http://ctx/s\"}},\"@id\":\"" E "a\",\"p\":{\"q\":1}}",
+         REFUSED("http://ctx/s"), "\"http://ctx/s\""},
+        {"{\"@context\":\"http://ctx/\\n\\u001b\"}", REFUSED("http://ctx/\\x0A\\x1B"), "\"http://ctx/"},
+        {"{\"@context\":\"" A50 A50 A50 A50 "f\"}", REFUSED(A50 A50 A50 A50 "..."), "\"aaaa"},
         {"{\"@context\":{\"@import\":5}}", "an @import value that is not a string (invalid @import value)", "5"},
     };
-    for (uint32_t i = 0; i < sizeof errors / sizeof errors[0]; i++) expect_error(test, &errors[i], &docs, failed);
-    // No host map: every remote context fails.
-    expect_error(test, &errors[0], nullptr, failed);
-    struct err_case none = {"{\"@context\":\"http://ctx/a\"}", "loading remote context failed", "\"http://ctx/a\""};
-    expect_error(test, &none, nullptr, failed);
-    // A cycle: c1 loads c2, which loads c1 again; the offset is in the context documents, as loaded in order.
-    struct result r;
-    const char *cyc = "{\"@context\":\"http://ctx/c1\",\"@id\":\"" E "a\"}";
-    convert(test, cyc, strlen(cyc), &docs, nullptr, &r);
-    const uint64_t want = strlen(remote_docs[2].text) + (uint64_t)(strstr(remote_docs[3].text, "\"http://ctx/c1\"") - remote_docs[3].text);
-    EXPECT(r.status == CN_ERR_IMPORT_CORRUPT);
-    EXPECT(r.err.reason != nullptr && strcmp(r.err.reason, "a remote context that includes itself (recursive context inclusion)") == 0);
-    EXPECT(r.err.offset == want);
-    free(r.text);
+    for (uint32_t i = 0; i < sizeof errors / sizeof errors[0]; i++) expect_error(test, &errors[i], nullptr, failed);
+    // A relative reference is named by the address it resolves to.
+    static const struct err_case relative = {"{\"@context\":\"a\"}", REFUSED("http://ctx/a"), "\"a\""};
+    expect_error(test, &relative, "http://ctx/doc", failed);
+    shared_context(test, failed);
     EXPECT(tmp_test_balanced(&test->base, 0));
 }
 
@@ -588,20 +550,21 @@ CN_TEST(u_io_jsonld_contexts)
 
 static const struct err_case error_cases[] = {
     {"{\"@id\":5}", "an @id value that is not a string (invalid @id value)", "5"},
-    {"{\"@id\":\"" E "a\",\"@type\":5}", "an @type value that is not a string or an array of strings (invalid type value)",
-     "5}"},
+    {"{\"@id\":\"" E "a\",\"@type\":5}",
+     "an @type value that is not a string or an array of strings (invalid type value)", "5}"},
     {"{\"@id\":\"" E "a\",\"@type\":[\"" E "T\",{}]}",
      "an @type value that is not a string or an array of strings (invalid type value)", "{}"},
     {"{\"@context\":{\"id\":\"@id\"},\"@id\":\"" E "a\",\"id\":\"" E "b\"}",
      "two keys of one object that expand to the same keyword (colliding keywords)", "\"" E "b\""},
-    {"{\"@context\":{\"t\":{\"@id\":5}}}", "a term that does not map to an IRI, a blank node or a keyword (invalid IRI mapping)",
-     "5"},
+    {"{\"@context\":{\"t\":{\"@id\":5}}}",
+     "a term that does not map to an IRI, a blank node or a keyword (invalid IRI mapping)", "5"},
     {"{\"@context\":{\"t\":{\"@id\":\"relative\"}}}",
      "a term that does not map to an IRI, a blank node or a keyword (invalid IRI mapping)", "\"relative\""},
-    {"{\"@context\":{\"a\":\"b:x\",\"b\":\"a:y\"}}", "terms whose IRIs depend on each other (cyclic IRI mapping)", "\"b:x\""},
+    {"{\"@context\":{\"a\":\"b:x\",\"b\":\"a:y\"}}", "terms whose IRIs depend on each other (cyclic IRI mapping)",
+     "\"b:x\""},
     {"{\"@context\":{\"t\":5}}", "a term definition that is not valid (invalid term definition)", "5"},
-    {"{\"@context\":{\"t\":{\"@id\":\"" E "t\",\"@foo\":1}}}", "a term definition that is not valid (invalid term definition)",
-     "\"@foo\""},
+    {"{\"@context\":{\"t\":{\"@id\":\"" E "t\",\"@foo\":1}}}",
+     "a term definition that is not valid (invalid term definition)", "\"@foo\""},
     {"{\"@context\":[{\"@protected\":true,\"p\":\"" E "p\"},{\"p\":\"" E "q\"}]}",
      "a protected term defined again differently (protected term redefinition)", "\"" E "q\""},
     {"{\"@id\":\"" E "a\",\"@reverse\":5}", "an @reverse value that is not an object (invalid @reverse value)", "5"},
@@ -617,8 +580,8 @@ static const struct err_case error_cases[] = {
      "a value object with keys it cannot hold (invalid value object)", "{\"@value\""},
     {"{\"@id\":\"" E "a\",\"" E "p\":{\"@value\":[1]}}",
      "an @value that is an object or an array (invalid value object value)", "[1]"},
-    {"{\"@id\":\"" E "a\",\"" E "p\":{\"@value\":\"x\",\"@type\":\"_:b\"}}", "a value whose @type is not an IRI (invalid typed value)",
-     "\"_:b\""},
+    {"{\"@id\":\"" E "a\",\"" E "p\":{\"@value\":\"x\",\"@type\":\"_:b\"}}",
+     "a value whose @type is not an IRI (invalid typed value)", "\"_:b\""},
     {"{\"@context\":{\"@id\":\"" E "x\"}}", "a keyword defined as a term (keyword redefinition)", "\"" E "x\""},
     {"{\"@context\":{\"t\":{\"@id\":\"" E "t\",\"@container\":\"@foo\"}}}",
      "an @container value that is not a valid container (invalid container mapping)", "\"@foo\""},
@@ -628,22 +591,25 @@ static const struct err_case error_cases[] = {
      "an @nest value that is not an object or that holds @value (invalid @nest value)", "5}"},
     {"{\"@context\":{\"n\":\"@nest\"},\"@id\":\"" E "a\",\"n\":{\"@value\":\"x\"}}",
      "an @nest value that is not an object or that holds @value (invalid @nest value)", "\"x\""},
-    {"{\"@id\":\"" E "a\",\"@included\":5}", "an @included value that is not a node object (invalid @included value)", "5}"},
+    {"{\"@id\":\"" E "a\",\"@included\":5}", "an @included value that is not a node object (invalid @included value)",
+     "5}"},
     {"{\"@id\":\"" E "a\",\"" E "p\":{\"@included\":[{\"@value\":\"x\"}]}}",
      "an @included value that is not a node object (invalid @included value)", "\"x\""},
     {"{\"@context\":{\"t\":{\"@id\":\"" E "t\",\"@type\":\"relative\"}}}",
      "an @type mapping that is not an IRI, @id, @vocab, @json or @none (invalid type mapping)", "\"relative\""},
     {"{\"@context\":{\"r\":{\"@reverse\":\"" E "r\"}},\"@id\":\"" E "a\",\"r\":\"lit\"}",
      "a value of a reverse property that is not a node object (invalid reverse property value)", "\"lit\""},
-    {"{\"@id\":\"" E "a\",\"@reverse\":{\"@id\":\"" E "b\"}}", "a keyword inside an @reverse object (invalid reverse property map)",
-     "\"@id\":\"" E "b\""},
+    {"{\"@id\":\"" E "a\",\"@reverse\":{\"@id\":\"" E "b\"}}",
+     "a keyword inside an @reverse object (invalid reverse property map)", "\"@id\":\"" E "b\""},
     {"{\"@context\":{\"r\":{\"@reverse\":\"" E "r\",\"@id\":\"" E "x\"}}}",
-     "a reverse term with @id, @nest or a container other than @set or @index (invalid reverse property)", "{\"@reverse\""},
+     "a reverse term with @id, @nest or a container other than @set or @index (invalid reverse property)",
+     "{\"@reverse\""},
     {"{\"@context\":{\"c\":\"@context\"}}", "a term that aliases @context (invalid keyword alias)", "\"@context\"}"},
     {"{\"@context\":5}", "a context that is not an object, a string, an array or null (invalid local context)", "5"},
     {"{\"@context\":[{\"@protected\":true,\"p\":\"" E "p\"},null]}",
      "a null context over protected terms (invalid context nullification)", "null"},
-    {"{\"@context\":{\"@vocab\":5}}", "an @vocab value that is not an IRI or a blank node (invalid vocab mapping)", "5"},
+    {"{\"@context\":{\"@vocab\":5}}", "an @vocab value that is not an IRI or a blank node (invalid vocab mapping)",
+     "5"},
     {"{\"@context\":{\"@base\":5}}", "an @base value that is not an IRI (invalid base IRI)", "5"},
     {"{\"@context\":{\"@base\":\"rel\"}}", "an @base value that is not an IRI (invalid base IRI)", "\"rel\""},
     {"{\"@context\":{\"@language\":5}}", "an @language default that is not a string (invalid default language)", "5"},
@@ -654,16 +620,16 @@ static const struct err_case error_cases[] = {
     {"{\"@context\":{\"@propagate\":\"yes\"}}", "an @propagate value that is not a boolean (invalid @propagate value)",
      "\"yes\""},
     {"{\"@context\":{\"@protected\":1}}", "an @protected value that is not a boolean (invalid @protected value)", "1"},
-    {"{\"@context\":{\"t\":{\"@id\":\"" E "t\",\"@prefix\":1}}}", "an @prefix value that is not a boolean (invalid @prefix value)",
-     "1}"},
+    {"{\"@context\":{\"t\":{\"@id\":\"" E "t\",\"@prefix\":1}}}",
+     "an @prefix value that is not a boolean (invalid @prefix value)", "1}"},
     {"{\"@context\":{\"t\":{\"@id\":\"" E "t\",\"@language\":5}}}",
      "an @language mapping that is not a string or null (invalid language mapping)", "5"},
     {"{\"@context\":{\"lm\":{\"@id\":\"" E "lm\",\"@container\":\"@language\"}},\"@id\":\"" E "a\",\"lm\":{\"en\":5}}",
      "a language map value that is not a string (invalid language map value)", "5}"},
-    {"{\"@context\":{\"t\":{\"@id\":\"" E "t\",\"@context\":5}}}", "a scoped @context that is not a context (invalid scoped context)",
-     "5"},
-    {"{\"@context\":{\"t\":{\"@id\":\"" E "t\",\"@index\":\"p\"}}}", "a term definition that is not valid (invalid term definition)",
-     "\"p\""},
+    {"{\"@context\":{\"t\":{\"@id\":\"" E "t\",\"@context\":5}}}",
+     "a scoped @context that is not a context (invalid scoped context)", "5"},
+    {"{\"@context\":{\"t\":{\"@id\":\"" E "t\",\"@index\":\"p\"}}}",
+     "a term definition that is not valid (invalid term definition)", "\"p\""},
     {"{\"@id\":\"" E "a\"} x", "text after the JSON value", " x"},
 };
 
@@ -672,11 +638,11 @@ static void errors_body(void *arg, uint32_t, int *failed)
     struct io_test *test = arg;
     for (uint32_t i = 0; i < sizeof error_cases / sizeof error_cases[0]; i++)
         expect_error(test, &error_cases[i], nullptr, failed);
-    // Text that is not JSON keeps the JSON check's offset and reason.
+    // Text that is not JSON keeps the offset and reason of the JSON check.
     static const char *const bad[] = {"{\"a\":}", "[1,2", "", "{\"a\":1,\"a\":2}"};
     for (uint32_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
         struct result r;
-        convert(test, bad[i], strlen(bad[i]), nullptr, nullptr, &r);
+        convert(test, bad[i], strlen(bad[i]), nullptr, &r);
         struct io_nt_line line = {.mem = (const uint8_t *)bad[i], .len = strlen(bad[i])};
         struct io_json_work w = {0};
         uint64_t end = 0, pos = 0;
@@ -688,6 +654,12 @@ static void errors_body(void *arg, uint32_t, int *failed)
         EXPECT(r.status == CN_ERR_IMPORT_CORRUPT && r.err.offset == pos && r.err.reason == reason);
         free(r.text);
     }
+    struct result r;
+    atomic_store(&test->cancel, 1);
+    convert(test, "[1]", 3, nullptr, &r);
+    EXPECT(r.status == CN_ERR_CANCELLED);
+    atomic_store(&test->cancel, 0);
+    free(r.text);
     EXPECT(tmp_test_balanced(&test->base, 0));
 }
 
@@ -707,7 +679,7 @@ static void long_body(void *arg, uint32_t, int *failed)
     enum : uint32_t { DEEP = 100000, LONG = 3u << 20, NODES = 200000 };
     static const char head[] = "{\"@id\":\"" E "s\",\"" E "p\":";
     struct result r;
-    // An array nested 100,000 deep inside a value.
+    // An array deep 100,000 inside a value.
     char *doc = malloc(sizeof head + 2 * DEEP + 8);
     EXPECT(doc != nullptr);
     if (doc != nullptr) {
@@ -720,10 +692,29 @@ static void long_body(void *arg, uint32_t, int *failed)
         memset(doc + n, ']', DEEP);
         n += DEEP;
         doc[n++] = '}';
-        convert(test, doc, n, nullptr, nullptr, &r);
+        convert(test, doc, n, nullptr, &r);
         EXPECT(r.status == CN_OK && r.text != nullptr && strcmp(r.text, "<" E "s> <" E "p> \"x\" .\n") == 0);
         EXPECT(r.peak <= 10);
         printf("  deep: %u slabs at most\n", r.peak);
+        free(r.text);
+        free(doc);
+    }
+    // An object as the value of an object, OBJECTS deep.
+    enum : uint32_t { OBJECTS = 20000 };
+    static const char inner[] = "<" E "s> <" E "p> <" E "s> .\n", leaf[] = "<" E "s> <" E "p> \"x\" .\n";
+    doc = malloc(sizeof head * OBJECTS + OBJECTS + 8);
+    EXPECT(doc != nullptr);
+    if (doc != nullptr) {
+        size_t n = 0;
+        for (uint32_t i = 0; i < OBJECTS; i++, n += strlen(head)) memcpy(doc + n, head, strlen(head));
+        memcpy(doc + n, "\"x\"", 3);
+        n += 3;
+        memset(doc + n, '}', OBJECTS);
+        n += OBJECTS;
+        convert(test, doc, n, nullptr, &r);
+        EXPECT(r.status == CN_OK && r.text != nullptr && strstr(r.text, leaf) != nullptr &&
+               r.len == (OBJECTS - 1) * strlen(inner) + strlen(leaf));
+        EXPECT(r.peak <= 10);
         free(r.text);
         free(doc);
     }
@@ -737,10 +728,11 @@ static void long_body(void *arg, uint32_t, int *failed)
         for (uint32_t i = 0; i < LONG; i++) doc[n++] = (char)('a' + i % 26);
         doc[n++] = '"';
         doc[n++] = '}';
-        convert(test, doc, n, nullptr, nullptr, &r);
+        convert(test, doc, n, nullptr, &r);
         const size_t want = strlen("<" E "s> <" E "p> \"") + LONG + strlen("\" .\n");
         bool same = r.status == CN_OK && r.text != nullptr && r.len == want;
-        for (uint32_t i = 0; same && i < LONG; i++) same = r.text[strlen("<" E "s> <" E "p> \"") + i] == (char)('a' + i % 26);
+        for (uint32_t i = 0; same && i < LONG; i++)
+            same = r.text[strlen("<" E "s> <" E "p> \"") + i] == (char)('a' + i % 26);
         EXPECT(same);
         EXPECT(r.peak <= 10);
         printf("  long string: %u slabs at most\n", r.peak);
@@ -759,7 +751,7 @@ static void long_body(void *arg, uint32_t, int *failed)
             w += (size_t)sprintf(want + w, "<" E "n%u> <" E "p> \"%u\"^^<" XSD "integer> .\n", i, i);
         }
         doc[n++] = ']';
-        convert(test, doc, n, nullptr, nullptr, &r);
+        convert(test, doc, n, nullptr, &r);
         EXPECT(r.status == CN_OK && r.text != nullptr && r.len == w && memcmp(r.text, want, w) == 0);
         EXPECT(r.peak <= 10);
         printf("  200,000 nodes: %u slabs at most\n", r.peak);

@@ -1,4 +1,4 @@
-/* Standard streams and the console, for the CLI. Console text crosses as UTF-16, everything else as bytes. */
+/* Standard streams and the console, for the CLI. Console text is transferred as UTF-16 and everything else as bytes. */
 #include "os_internal.h"
 
 #include <stdlib.h>
@@ -19,7 +19,7 @@ static bool os_is_console(HANDLE handle)
     return GetConsoleMode(handle, &mode) != 0;
 }
 
-/* Writes UTF-8 to the console in pieces that never split a character. */
+/* Writes UTF-8 to the console in chunks that never split a character. */
 static cn_status os_console_write(HANDLE handle, const uint8_t *text, uint32_t len)
 {
     wchar_t wide[OS_CONSOLE_CHARS];
@@ -65,8 +65,8 @@ cn_status os_std_read(void *buf, uint32_t cap, uint32_t *n)
     HANDLE handle = os_std_handle(0);
     if (handle == nullptr || handle == INVALID_HANDLE_VALUE) return CN_ERR_IO;
     if (os_is_console(handle)) {
-        // At most 3 UTF-8 bytes per UTF-16 unit, so the converted text always fits cap. One unit is kept back for the
-        // low half of a surrogate pair, so a chunk never ends inside a character.
+        // There are at most 3 UTF-8 bytes per UTF-16 unit, so the converted text always fits in cap. One unit is kept
+        // back for the low half of a surrogate pair, so a chunk never ends inside a character.
         wchar_t wide[OS_CONSOLE_CHARS];
         DWORD want = cap / 3 < OS_CONSOLE_CHARS ? cap / 3 : OS_CONSOLE_CHARS;
         DWORD got = 0, low = 0;
@@ -137,6 +137,14 @@ cn_status os_term_raw(bool enabled)
     os_count(OS_CALL_OTHER);
     if (!SetConsoleMode(os_std_handle(0), input) || !SetConsoleMode(os_std_handle(1), output)) return CN_ERR_IO;
     return CN_OK;
+}
+
+uint32_t os_term_columns(void)
+{
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    os_count(OS_CALL_OTHER);
+    if (!GetConsoleScreenBufferInfo(os_std_handle(1), &info)) return 0;
+    return (uint32_t)(info.srWindow.Right - info.srWindow.Left + 1);
 }
 
 static _Atomic uint32_t *os_cli_interrupts;

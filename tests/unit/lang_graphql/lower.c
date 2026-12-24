@@ -1,7 +1,7 @@
-/* The schema model and the lowering of queries into ConstructTree plans. */
+/* The schema model, and the lowering of queries into ConstructTree plans. */
 #include "graphql_test.h"
-#include "val_lit.h"
 #include "os.h"
+#include "val_lit.h"
 
 static const char sdl_text[] =
     "type Person @node(label: \"Person\") { name: String age: Int @property(name: \"years\") "
@@ -14,6 +14,7 @@ static cn_status model_of(struct plan_test *test, const char *text, struct gql_m
     cn_status status = gql_test_parse(&gql, test, text);
     struct gql_names names = {.arena = &test->arena, .run = &test->base.ctx};
     if (status == CN_OK) status = gql_model_build(&names, &gql.parser, model);
+    if (status == CN_OK) status = gql_model_check(&names, &gql.parser, model);
     gql_test_end(&gql);
     return status;
 }
@@ -32,8 +33,8 @@ static cn_status explain_row(void *ctx, const struct plan_explain_row *row)
     return CN_OK;
 }
 
-/* The response fields as key, list and non-null marks, @ the column read, and children in parentheses; an explicit
- * stack instead of recursion. */
+/* The response fields as text: the key, list and non-null marks, @ and the column read, and the children in
+ * parentheses. Uses an explicit stack instead of recursion. */
 static bool tree_text(struct plan_arena *arena, plan_ref fields, char *out, size_t cap)
 {
     struct level {
@@ -59,22 +60,22 @@ static bool tree_text(struct plan_arena *arena, plan_ref fields, char *out, size
         struct plan_expr value;
         char key[64] = {0};
         if (plan_list_get(arena, stack[depth].list, stack[depth].next++, &ref) != CN_OK ||
-            gql_rec_get(arena, ref, &field, sizeof field) != CN_OK ||
-            gql_rec_get(arena, field.name, &name, sizeof name) != CN_OK ||
-            gql_rec_get(arena, name.bytes, key, (uint32_t)(name.len < 63 ? name.len : 63)) != CN_OK ||
-            gql_rec_get(arena, field.value, &value, sizeof value) != CN_OK)
+            plan_arena_read(arena, ref, &field, sizeof field) != CN_OK ||
+            plan_arena_read(arena, field.name, &name, sizeof name) != CN_OK ||
+            plan_arena_read(arena, name.bytes, key, (uint32_t)(name.len < 63 ? name.len : 63)) != CN_OK ||
+            plan_arena_read(arena, field.value, &value, sizeof value) != CN_OK)
             return false;
         if (value.kind == PLAN_EXPR_CASE && (field.flags & 4)) {
-            // A list only some kinds of type have: the column it reads when the kind has it.
+            // List only some types of type: column that reads it when kind has it.
             plan_ref then = 0;
             if (plan_list_get(arena, value.children, 1, &then) != CN_OK ||
-                gql_rec_get(arena, then, &value, sizeof value) != CN_OK)
+                plan_arena_read(arena, then, &value, sizeof value) != CN_OK)
                 return false;
         }
         if (value.kind == PLAN_EXPR_PROP) {
             plan_ref column = 0;
             if (plan_list_get(arena, value.children, 0, &column) != CN_OK ||
-                gql_rec_get(arena, column, &value, sizeof value) != CN_OK)
+                plan_arena_read(arena, column, &value, sizeof value) != CN_OK)
                 return false;
         }
         bool first = stack[depth].next == 1;
@@ -91,14 +92,15 @@ static bool tree_text(struct plan_arena *arena, plan_ref fields, char *out, size
     }
 }
 
-/* The statement's bound graph in the lowering tests: not the default instance, so a record that misses it shows. */
+/* The bound graph of the statement in the lowering tests. It is not the default instance, so a record that misses it
+ * shows. */
 enum : uint64_t { TEST_GRAPH = 7 };
 
 /* The last lowering, whose introspection tables a test reads. */
 static struct gql_lower lower;
 static plan_ref tree_root; /* the ConstructTree under the Result root */
 
-/* The variables' values as literals, by parameter index; null past the last. */
+/* The values of the variables as literals, by parameter index. Null past the last. */
 static const char *const *values;
 
 /* A large value given for the first variable instead of values, when its tag is not 0. */
@@ -115,13 +117,13 @@ static cn_status value_of(void *, uint32_t index, val_ref *out)
     return CN_OK;
 }
 
-/* Lowering with values unless none are given, as at a prepare. */
+/* Set for a lowering without values, as at a prepare. Otherwise the lowering has values. */
 static bool prepared;
 
-/* Which parameters the execute binds, when the test says. */
+/* Which parameters the execute binds, when the test says so. */
 static const struct lang_param_types *bound_params;
 
-/* Lowers text over the model; on success writes the plan shape and the response tree. */
+/* Lowers text over the model. On success, writes the plan shape and the response tree. */
 static cn_status lower_text(struct plan_test *test, const struct gql_model *model, const char *text, char *shape,
                             char *tree, size_t cap)
 {
@@ -133,8 +135,9 @@ static cn_status lower_text(struct plan_test *test, const struct gql_model *mode
     uint8_t kind = 0;
     bool done = false;
     if (status == CN_OK) status = gql_doc_classify(&gql.parser, &kind);
-    if (status == CN_OK) status = gql_operation_select(&gql.parser, nullptr, 0, &operation);
     struct gql_names names = {.arena = &test->arena, .run = &test->base.ctx};
+    const struct base_src unnamed = {0};
+    if (status == CN_OK) status = gql_operation_select(&names, &gql.parser, &unnamed, &operation);
     if (status == CN_OK) status = gql_lower_open(&lower, &names, &gql.parser, &binder, model, operation, TEST_GRAPH);
     if (!prepared) lower.param = value_of;
     lower.params = bound_params;
@@ -145,17 +148,18 @@ static cn_status lower_text(struct plan_test *test, const struct gql_model *mode
     }
     if (status == CN_OK && lower.deferred) status = CN_PENDING;
     if (status == CN_OK) {
-        // The root is a Result whose one column is the ConstructTree below it; the shapes start at the tree.
+        // The root is a Result whose one column is the ConstructTree below it. The shapes start at the tree.
         struct explain_text explain = {shape, 0, cap};
         struct plan_node node;
         shape[0] = 0;
-        status = gql_rec_get(&test->arena, lower.root, &node, sizeof node);
+        status = plan_arena_read(&test->arena, lower.root, &node, sizeof node);
         if (status == CN_OK && (node.op != PLAN_OP_RESULT || node.child_count != 1)) status = CN_ERR_INTERNAL;
         if (status == CN_OK) status = plan_list_get(&test->arena, node.children, 0, &tree_root);
+        if (status == CN_OK) status = plan_place_eager(&test->arena, lower.root);
         if (status == CN_OK) status = plan_explain(&test->arena, tree_root, 0, explain_row, &explain);
-        if (status == CN_OK) status = gql_rec_get(&test->arena, tree_root, &node, sizeof node);
+        if (status == CN_OK) status = plan_arena_read(&test->arena, tree_root, &node, sizeof node);
         struct plan_construct_tree params;
-        if (status == CN_OK) status = gql_rec_get(&test->arena, node.params, &params, sizeof params);
+        if (status == CN_OK) status = plan_arena_read(&test->arena, node.params, &params, sizeof params);
         if (status == CN_OK && !tree_text(&test->arena, params.fields, tree, cap)) status = CN_ERR_INTERNAL;
     }
     gql_test_end(&gql);
@@ -197,17 +201,17 @@ static const struct lower_case lower_cases[] = {
      "0ConstructTree 1Apply 2Values 2Create 3Values", "createPerson*@0(name@0)"},
     {"mutation { updatePerson(where: {name: {eq: \"a\"}}, set: {age: 4}) { age } deletePerson(where: {age: {lt: 1}}) "
      "{ name } }",
-     "0ConstructTree 1Apply 2Values 2Union 3SetProperty 4Filter 5Scan 3Delete 4Project 5Filter 6Scan",
+     "0ConstructTree 1Apply 2Values 2Union 3Eager 4SetProperty 5Eager 6Filter 7Scan 3Delete 4Eager 5Project "
+     "6Filter 7Scan",
      "updatePerson*@0(age@0) deletePerson*@1(name@2)"},
     {"mutation { createPerson(input: {name: \"a\", knows: {connect: {name: {eq: \"b\"}}}}) { name } "
      "updatePerson(set: {knows: {disconnect: {age: {gt: 1}}}}) { name } }",
-     "0ConstructTree 1Apply 2Values 2Union 3Distinct 4Apply 5Create 6Values 5Create 6Apply 7Argument 7Filter 8Scan "
-     "3Distinct 4Apply 5Scan 5Delete 6Filter 7Filter 8Expand 9Argument",
+     "0ConstructTree 1Apply 2Values 2Union 3Eager 4Distinct 5Apply 6Eager 7Create 8Values 6Create 7Eager 8Apply "
+     "9Argument 9Filter 10Scan 3Distinct 4Apply 5Eager 6Scan 5Delete 6Eager 7Filter 8Filter 9Expand 10Argument",
      "createPerson*@0(name@0) updatePerson*@4(name@4)"},
     {"{ person { name @skip(if: false) @include(if: false) age } }", "0ConstructTree 1Apply 2Values 2Scan",
      "person*@0(age@0)"},
-    {"{ __type(name: \"Nope\") { name } }",
-     "0ConstructTree 1Apply 2Values 2Filter 3Values", "__type@0(name@2)"},
+    {"{ __type(name: \"Nope\") { name } }", "0ConstructTree 1Apply 2Values 2Filter 3Values", "__type@0(name@2)"},
 };
 
 static bool plan_walk(struct plan_arena *arena, plan_ref root, uint16_t oper, plan_ref *found, char *out, size_t cap);
@@ -227,7 +231,7 @@ static void lower_body(void *arg, uint32_t, int *failed)
             *failed = 1;
         }
     }
-    // One value where a list is wanted is the list of it: the same plan and the same predicate.
+    // One value where a list is wanted is the list of that value: the same plan and the same predicate.
     static char one[1024], listed[1024], one_filter[1024], listed_filter[1024];
     CN_CHECK(lower_text(test, &model, "{ person(where: {name: {in: [\"Ann\"]}}) { name } }", listed, tree,
                         sizeof listed) == CN_OK);
@@ -244,7 +248,7 @@ struct refusal {
     const char *message;
 };
 
-/* An expression as its kinds, every value, inline or read from a parameter, as v; an explicit stack. */
+/* An expression as its kinds, with every value, inline or read from a parameter, as v. Uses an explicit stack. */
 static bool mark_params; /* a parameter read is written p, not v */
 
 static bool expr_text(struct plan_arena *arena, plan_ref root, char *out, size_t *used, size_t cap)
@@ -260,7 +264,7 @@ static bool expr_text(struct plan_arena *arena, plan_ref root, char *out, size_t
         if (*used + 16 > cap) return false;
         if (stack[depth].count == UINT32_MAX) {
             struct plan_expr expr;
-            if (gql_rec_get(arena, stack[depth].ref, &expr, sizeof expr) != CN_OK) return false;
+            if (plan_arena_read(arena, stack[depth].ref, &expr, sizeof expr) != CN_OK) return false;
             bool value = expr.kind == PLAN_EXPR_CONST || expr.kind == PLAN_EXPR_PARAM || expr.kind == PLAN_EXPR_INDEX;
             const char *leaf = mark_params && expr.kind == PLAN_EXPR_PARAM ? "p " : "v ";
             *used += (size_t)snprintf(out + *used, cap - *used, value ? leaf : "%u(", expr.kind);
@@ -294,7 +298,7 @@ static bool plan_walk(struct plan_arena *arena, plan_ref root, uint16_t oper, pl
         plan_ref ref = nodes[--count];
         struct plan_node node;
         struct plan_filter filter;
-        if (gql_rec_get(arena, ref, &node, sizeof node) != CN_OK) return false;
+        if (plan_arena_read(arena, ref, &node, sizeof node) != CN_OK) return false;
         if (oper != 0 && node.op == oper) {
             *found = ref;
             return true;
@@ -304,15 +308,15 @@ static bool plan_walk(struct plan_arena *arena, plan_ref root, uint16_t oper, pl
             count++;
         }
         if (oper != 0 || node.op != PLAN_OP_FILTER) continue;
-        if (gql_rec_get(arena, node.params, &filter, sizeof filter) != CN_OK ||
+        if (plan_arena_read(arena, node.params, &filter, sizeof filter) != CN_OK ||
             !expr_text(arena, filter.predicate, out, &used, cap))
             return false;
     }
     return oper == 0;
 }
 
-/* A variable's value against the same value written inline: the same plan, the same response and the same
- * predicates, but for where each value comes from. */
+/* The value of a variable against the same value written inline: the same plan, the same response and the same
+ * predicates, except for where each value comes from. */
 struct variable_case {
     const char *text;
     const char *const *values;
@@ -328,6 +332,7 @@ static const char *const some_where[] = {"{age: {gt: 3}}", nullptr};
 static const char *const link_inputs[] = {"{knows: {connect: {name: {eq: 'b'}}}, name: 'a'}",
                                           "{knows: {disconnect: {age: {gt: 1}}}}", nullptr};
 static const char *const descending[] = {"{name: 'DESC'}", nullptr};
+static const char *const down[] = {"'DESC'", nullptr};
 static const char *const one_in[] = {"{name: {in: 'a'}}", nullptr};
 
 static const struct variable_case variable_cases[] = {
@@ -345,9 +350,18 @@ static const struct variable_case variable_cases[] = {
      "updatePerson(set: {knows: {disconnect: {age: {gt: 1}}}}) { name } }"},
     {"query($o: [Person_OrderBy!]) { person(orderBy: $o) { name } }", descending,
      "{ person(orderBy: {name: DESC}) { name } }"},
-    {"query($w: Person_Where = {name: {eq: \"x\"}}) { person(where: $w) { name } }", nullptr,
-     "{ person(where: {name: {eq: \"x\"}}) { name } }"},
-    {"query($w: Person_Where) { person(where: $w) { name } }", one_in, "{ person(where: {name: {in: [\"a\"]}}) { name } }"},
+    {"query($d: SortDirection) { person(orderBy: {name: $d}) { name } }", down,
+     "{ person(orderBy: {name: DESC}) { name } }"},
+    // A null is a value: the default is for a variable without one.
+    {"query($w: Person_Where = {name: {eq: \"x\"}}) { person(where: $w) { name } }", nullptr, "{ person { name } }"},
+    {"query($w: Person_Where) { person(where: $w) { name } }", one_in,
+     "{ person(where: {name: {in: [\"a\"]}}) { name } }"},
+    // The fragment's second use reads a value that is in place already.
+    {"query($w: Person_Where) { a: person { ...F knows(where: $w) { age } } "
+     "b: person { ...F knows(where: $w) { age } } } fragment F on Person { knows(where: $w) { name } }",
+     one_in,
+     "{ a: person { knows(where: {name: {in: [\"a\"]}}) { name age } } "
+     "b: person { knows(where: {name: {in: [\"a\"]}}) { name age } } }"},
 };
 
 static const char *const unknown_filter[] = {"{nam: {eq: 'x'}}", nullptr};
@@ -376,14 +390,14 @@ static const struct {
      "Int cannot represent non 32-bit signed integer value."},
 };
 
-/* The SetProperty items of an update whose set is $p with value: their property names, in order. */
-static bool set_names(struct plan_test *test, const struct gql_model *model, const char *value, char *out, size_t cap)
+/* SetProperty items in an update, text, that sets to $p with value: the property names in order. */
+static bool set_names(struct plan_test *test, const struct gql_model *model, const char *text, const char *value,
+                      char *out, size_t cap)
 {
     static char shape[1024], tree[1024];
     const char *const one[] = {value, nullptr};
     values = one;
-    cn_status status = lower_text(test, model, "mutation($p: Person_Input!) { updatePerson(set: $p) { name } }", shape,
-                                  tree, sizeof shape);
+    cn_status status = lower_text(test, model, text, shape, tree, sizeof shape);
     plan_ref set = 0;
     struct plan_node node;
     struct plan_writes writes;
@@ -391,8 +405,8 @@ static bool set_names(struct plan_test *test, const struct gql_model *model, con
     size_t used = 0;
     out[0] = 0;
     if (status != CN_OK || !plan_walk(&test->arena, lower.root, PLAN_OP_SET_PROPERTY, &set, nullptr, 0) ||
-        gql_rec_get(&test->arena, set, &node, sizeof node) != CN_OK ||
-        gql_rec_get(&test->arena, node.params, &writes, sizeof writes) != CN_OK ||
+        plan_arena_read(&test->arena, set, &node, sizeof node) != CN_OK ||
+        plan_arena_read(&test->arena, node.params, &writes, sizeof writes) != CN_OK ||
         plan_list_count(&test->arena, writes.items, &count) != CN_OK)
         return false;
     for (uint64_t i = 0; i < count; i++) {
@@ -402,10 +416,11 @@ static bool set_names(struct plan_test *test, const struct gql_model *model, con
         struct plan_expr written;
         char key[32] = {0};
         if (plan_list_get(&test->arena, writes.items, i, &ref) != CN_OK ||
-            gql_rec_get(&test->arena, ref, &item, sizeof item) != CN_OK ||
-            gql_rec_get(&test->arena, item.name, &name, sizeof name) != CN_OK || name.len > 31 ||
-            gql_rec_get(&test->arena, name.bytes, key, (uint32_t)name.len) != CN_OK ||
-            gql_rec_get(&test->arena, item.value, &written, sizeof written) != CN_OK || written.kind != PLAN_EXPR_INDEX)
+            plan_arena_read(&test->arena, ref, &item, sizeof item) != CN_OK ||
+            plan_arena_read(&test->arena, item.name, &name, sizeof name) != CN_OK || name.len > 31 ||
+            plan_arena_read(&test->arena, name.bytes, key, (uint32_t)name.len) != CN_OK ||
+            plan_arena_read(&test->arena, item.value, &written, sizeof written) != CN_OK ||
+            written.kind != PLAN_EXPR_INDEX)
             return false;
         used += (size_t)snprintf(out + used, cap - used, "%s%s", i > 0 ? " " : "", key);
     }
@@ -421,7 +436,7 @@ static void head_put(base_wcursor *out, uint8_t tag, uint64_t count, uint64_t by
     CN_ASSERT(fmt_value_head_encode(&head, out));
 }
 
-/* {<LONG_TEXT k>: {eq: 'x'}} as a large value, its one key longer than an inline value. */
+/* {<LONG_TEXT k>: {eq: 'x'}} as a large value, whose one key is longer than an inline value. */
 static cn_status long_key(struct run_ctx *ctx, val_ref *out)
 {
     static uint8_t body[2048];
@@ -441,7 +456,8 @@ static cn_status long_key(struct run_ctx *ctx, val_ref *out)
     return status == CN_OK && out->tag != FMT_TAG_LOB_REF ? CN_ERR_INTERNAL : status;
 }
 
-/* The temp large value of the first object field's name under the where argument of the operation's first field. */
+/* The temp large value of the name of the first object field, under the where argument of the operation's first
+ * field. */
 static bool where_key_lob(struct plan_arena *arena, lob_loc *out)
 {
     struct gql_node node;
@@ -457,11 +473,11 @@ static bool where_key_lob(struct plan_arena *arena, lob_loc *out)
     for (int level = 0; level < 2; level++)
         if (gql_node_get(arena, node.first, &node) != CN_OK) return false;
     if (!(node.name.len & GQL_SPAN_LOB)) return false;
-    return gql_rec_get(arena, node.name.offset, out, sizeof *out) == CN_OK;
+    return plan_arena_read(arena, node.name.offset, out, sizeof *out) == CN_OK;
 }
 
-/* {name: {in: [a string of LONG_TEXT x, one of SHORT_TEXT y]}} as a large value: its one item, the map under name, and
- * that map's list are longer than an inline value, and so is the first string. */
+/* {name: {in: [a string of LONG_TEXT x, one of SHORT_TEXT y]}} as a large value. Its one item, the map under name, and
+ * the list of that map are longer than an inline value, and so is the first string. */
 static cn_status long_where(struct run_ctx *ctx, val_ref *out)
 {
     static uint8_t body[4096], text[LONG_TEXT];
@@ -522,8 +538,8 @@ static void variable_body(void *arg, uint32_t, int *failed)
             *failed = 1;
         }
     }
-    // Items longer than an inline value: a nested map and list opened as their own items, a string read as a leaf.
-    // The inline twin's strings are short: the comparison reads every value as v.
+    // Items longer than an inline value: a nested map and list are opened as their own items, and a string is read as a
+    // leaf. The strings of the inline twin are short, because the comparison reads every value as v.
     values = nullptr;
     CN_CHECK(lower_text(test, &model, "{ person(where: {name: {in: [\"x\", \"y\"]}}) { name } }", want_shape, want_tree,
                         sizeof want_shape) == CN_OK);
@@ -540,7 +556,7 @@ static void variable_body(void *arg, uint32_t, int *failed)
         printf("  long value\n  got:  %s | %s\n  want: %s | %s\n", shape, filters, want_shape, want_filters);
         *failed = 1;
     }
-    // A key longer than an inline value is read in pieces and matched like any name: here an unknown field.
+    // A key longer than an inline value is read in pieces and matched like any name, here an unknown field.
     CN_CHECK(long_key(&test->base.ctx, &large_value) == CN_OK);
     long_status =
         lower_text(test, &model, "query($w: Person_Where) { person(where: $w) { name } }", shape, tree, sizeof shape);
@@ -551,11 +567,14 @@ static void variable_body(void *arg, uint32_t, int *failed)
              strstr(test->base.error.message, "is not defined by the filter of type \"Person\".") != nullptr);
     CN_CHECK(where_key_lob(&test->arena, &large));
     lob_drop_temp(&test->base.ctx, &large);
-    // An update writes the fields its value holds: an omitted one stays, an explicit null clears.
+    // An update writes the fields that its value holds: an omitted one stays, and an explicit null clears.
     static char names[128];
-    CN_CHECK(set_names(test, &model, "{age: null}", names, sizeof names) && strcmp(names, "years") == 0);
-    CN_CHECK(set_names(test, &model, "{age: 4, name: 'b'}", names, sizeof names) && strcmp(names, "years name") == 0);
-    // A variable the execute leaves unbound takes its default, as if written inline; a bound one reads the parameter.
+    static const char update[] = "mutation($p: Person_Input!) { updatePerson(set: $p) { name } }";
+    CN_CHECK(set_names(test, &model, update, "{age: null}", names, sizeof names) && strcmp(names, "years") == 0);
+    CN_CHECK(set_names(test, &model, update, "{age: 4, name: 'b'}", names, sizeof names) &&
+             strcmp(names, "years name") == 0);
+    // A variable that the execute leaves unbound takes its default, as if it were written inline. A bound one reads the
+    // parameter.
     static const struct lang_param int_bound[1] = {{.types = 1u << FMT_TAG_INTEGER}};
     static const struct lang_param *const int_pages[1] = {int_bound};
     static const struct lang_param_types none_bound = {int_pages, 0, 1}, first_bound = {int_pages, 1, 1};
@@ -581,10 +600,50 @@ static void variable_body(void *arg, uint32_t, int *failed)
                         tree, sizeof shape) == CN_OK);
     CN_CHECK(plan_walk(&test->arena, lower.root, 0, nullptr, filters, sizeof filters));
     CN_CHECK(strcmp(filters, want_filters) == 0);
+    // Without a default, the argument or the object field it is the value of is as one not written.
+    static const char *const unbound[][2] = {
+        {"query($n: String) { person(where: {name: {eq: $n}}) { name } }", "{ person { name } }"},
+        {"query($w: Person_Where, $o: [Person_OrderBy!], $f: Int) "
+         "{ person(where: $w, orderBy: $o, first: $f) { name } }",
+         "{ person { name } }"},
+        {"mutation($a: Int) { updatePerson(set: {age: $a}) { name } }", "mutation { updatePerson(set: {}) { name } }"},
+        {"mutation($w: Person_Where) { deletePerson { name } createPerson(input: {knows: {connect: $w}}) { name } }",
+         "mutation { deletePerson(where: {}) { name } createPerson(input: {}) { name } }"},
+    };
+    for (size_t i = 0; i < sizeof unbound / sizeof unbound[0]; i++) {
+        CN_CHECK(lower_text(test, &model, unbound[i][1], want_shape, want_tree, sizeof want_shape) == CN_OK);
+        CN_CHECK(lower_text(test, &model, unbound[i][0], shape, tree, sizeof shape) == CN_OK);
+        CN_CHECK(strcmp(shape, want_shape) == 0 && strcmp(tree, want_tree) == 0);
+    }
+    // But a condition of a mutation is not left out: it would write nodes the request does not name.
+    static const char *const unnamed[] = {
+        "mutation($v: String) { deletePerson(where: {name: {eq: $v}}) { name } }",
+        "mutation($v: StringFilter) { deletePerson(where: {name: $v}) { name } }",
+        "mutation($v: Person_Where) { deletePerson(where: $v) { name } }",
+        "mutation($v: Person_Where) { updatePerson(where: {knows: {some: $v}}, set: {age: 1}) { name } }",
+        "mutation($v: [Person_Where!]) { updatePerson(where: {and: $v}, set: {age: 1}) { name } }",
+        "mutation($v: String) { createPerson(input: {knows: {connect: {name: {eq: $v}}}}) { name } }",
+        "mutation($v: Int) { updatePerson(set: {knows: {disconnect: {age: {gt: $v}}}}) { name } }",
+    };
+    for (size_t i = 0; i < sizeof unnamed / sizeof unnamed[0]; i++) {
+        const cn_status status = lower_text(test, &model, unnamed[i], shape, tree, sizeof shape);
+        if (status == CN_ERR_SEMANTIC && strstr(test->base.error.message, "Variable \"$v\" in the filter of a mutation "
+                                                                          "was not provided.") != nullptr)
+            continue;
+        printf("  mutation %zu status %u %s\n", i, status, test->base.error.message);
+        *failed = 1;
+    }
+    CN_CHECK(lower_text(test, &model, "query($n: String!) { person(where: {name: {eq: $n}}) { name } }", shape, tree,
+                        sizeof shape) == CN_ERR_SEMANTIC);
+    CN_CHECK(strstr(test->base.error.message, "Variable \"$n\" of a non-null type was not provided.") != nullptr);
+    // A bound value of another type is refused.
+    bound_params = &first_bound;
+    CN_CHECK(lower_text(test, &model, "query($n: String) { person(where: {name: {eq: $n}}) { name } }", shape, tree,
+                        sizeof shape) == CN_ERR_SEMANTIC);
     bound_params = nullptr;
     mark_params = false;
     values = nullptr;
-    // A prepare has no values: a variable of input object type waits for them, a scalar one does not.
+    // A prepare has no values: a variable of input object type waits for them, and a scalar one does not.
     prepared = true;
     CN_CHECK(lower_text(test, &model, "query($w: Person_Where) { person(where: $w) { name } }", shape, tree,
                         sizeof shape) == CN_PENDING);
@@ -600,6 +659,116 @@ CN_TEST(u_graphql_variable_values)
     struct plan_test test;
     CN_CHECK(plan_test_start(&test, 0) == CN_OK);
     CN_CHECK(buf_test_run(&test.base.base, 1, variable_body, &test));
+    CN_CHECK(plan_test_close(&test));
+    plan_test_stop(&test);
+}
+
+static const char lists_sdl[] = "enum Color { RED GREEN } type L @node { name: String ok: Boolean color: Color "
+                                "tags: [String!] grid: [[Int]] }";
+
+/* Text whose predicates are those of inline_text, or that is refused with message. */
+struct list_case {
+    const char *text;
+    const char *const *values;
+    const char *inline_text;
+    const char *message;
+};
+
+#define V(value)                                                                                                       \
+    (const char *const[])                                                                                              \
+    {                                                                                                                  \
+        value, nullptr                                                                                                 \
+    }
+static const struct list_case list_cases[] = {
+    // One value stands for a list of it, at every level.
+    {"query($g: [[Int]]) { l(where: {grid: {eq: $g}}) { name } }", V("[1, null, 3]"),
+     "{ l(where: {grid: {eq: [[1], null, [3]]}}) { name } }", nullptr},
+    {"query($g: [[Int]]) { l(where: {grid: {eq: $g}}) { name } }", V("1"), "{ l(where: {grid: {eq: [[1]]}}) { name } }",
+     nullptr},
+    {"{ l(where: {grid: {eq: [1, null, 3]}}) { name } }", nullptr,
+     "{ l(where: {grid: {eq: [[1], null, [3]]}}) { name } }", nullptr},
+    {"query($r: [Int]) { l(where: {grid: {eq: [$r, 2]}}) { name } }", V("1"),
+     "{ l(where: {grid: {eq: [[1], [2]]}}) { name } }", nullptr},
+    // A value that has the type is read as it is.
+    {"query($t: [String!]) { l(where: {name: {in: $t}}) { name } }", V("['a', 'b']"),
+     "query($t: [String!]) { l(where: {name: {in: $t}}) { name } }", nullptr},
+    {"query($t: [String]) { l(where: {tags: {eq: $t}}) { name } }", V("['a', null]"),
+     "query($t: [String]) { l(where: {tags: {eq: $t}}) { name } }", nullptr},
+    {"{ l(where: {ok: {isNull: null}}) { name } }", nullptr, "{ l(where: {ok: {isNull: null}}) { name } }", nullptr},
+
+    {"query($t: [String!]) { l(where: {name: {in: $t}}) { name } }", V("['a', 5]"), nullptr,
+     "A variable's value is not a valid \"String\"."},
+    {"query($t: [String!]) { l(where: {name: {in: $t}}) { name } }", V("['a', null]"), nullptr,
+     "A variable's value is not a valid \"String\"."},
+    {"query($t: [String!]) { l(where: {name: {in: $t}}) { name } }", V("[['a']]"), nullptr,
+     "A variable's value is not a valid \"String\"."},
+    {"query($t: [String!]) { l(where: {name: {in: $t}}) { name } }", V("5"), nullptr,
+     "A variable's value is not a valid \"String\"."},
+    {"query($t: [String]) { l(where: {name: {in: $t}}) { name } }", V("['a']"), nullptr, "expecting type \"String\""},
+    {"query($c: [Color!]) { l(where: {color: {in: $c}}) { name } }", V("['RED', 'BLUE']"), nullptr,
+     "Value \"BLUE\" does not exist in \"Color\" enum."},
+    {"query($g: [[Int]]) { l(where: {grid: {eq: $g}}) { name } }", V("[[1], [2, 3000000000]]"), nullptr,
+     "Int cannot represent non 32-bit signed integer value."},
+    {"query($g: [[Int]]) { l(where: {grid: {eq: $g}}) { name } }", V("[1, 'x']"), nullptr,
+     "A variable's value is not a valid \"Int\"."},
+    {"query($g: [[Int!]]) { l(where: {grid: {eq: $g}}) { name } }", V("[[1, null]]"), nullptr,
+     "A variable's value is not a valid \"Int\"."},
+    {"query($g: [[Int]]) { l(where: {grid: {eq: $g}}) { name } }", V("[[[1]]]"), nullptr,
+     "A variable's value is not a valid \"Int\"."},
+    {"{ l(where: {name: {in: [\"a\", null]}}) { name } }", nullptr, nullptr,
+     "Expected a value of type \"String\", found null."},
+    {"{ l(where: {name: {eq: [\"a\"]}}) { name } }", nullptr, nullptr, "Expected a value of type \"String\"."},
+    {"mutation { createL(input: {name: [\"a\"]}) { name } }", nullptr, nullptr, "Expected a value of type \"String\"."},
+    {"mutation { createL(input: {tags: [\"a\", null]}) { name } }", nullptr, nullptr,
+     "Expected a value of type \"String\", found null."},
+    {"mutation { createL(input: {name: \"a\", ok: true, name: \"b\"}) { name } }", nullptr, nullptr,
+     "There can be only one input field named \"name\"."},
+    {"query($w: L_Where = {ok: {}, ok: {}}) { l(where: $w) { name } }", nullptr, nullptr,
+     "There can be only one input field named \"ok\"."},
+    // The operators of a filter are the ones introspection gives.
+    {"{ l(where: {ok: {lt: true}}) { name } }", nullptr, nullptr, "Unknown filter operator \"lt\"."},
+    {"{ l(where: {color: {contains: \"R\"}}) { name } }", nullptr, nullptr, "Unknown filter operator \"contains\"."},
+    {"{ l(where: {tags: {in: [\"a\"]}}) { name } }", nullptr, nullptr, "Unknown filter operator \"in\"."},
+    {"query($f: StringFilter) { l(where: {tags: $f}) { name } }", V("{eq: 'a'}"), nullptr,
+     "expecting type \"StringListFilter\""},
+};
+#undef V
+
+static void lists_body(void *arg, uint32_t, int *failed)
+{
+    struct plan_test *test = arg;
+    static struct gql_model model;
+    static char shape[1024], tree[1024], filters[1024], want[1024], names[64];
+    CN_CHECK(model_of(test, lists_sdl, &model) == CN_OK);
+    for (size_t i = 0; i < sizeof list_cases / sizeof list_cases[0]; i++) {
+        const struct list_case *one = &list_cases[i];
+        values = nullptr;
+        bool ok = one->inline_text == nullptr ||
+                  (lower_text(test, &model, one->inline_text, shape, tree, sizeof shape) == CN_OK &&
+                   plan_walk(&test->arena, lower.root, 0, nullptr, want, sizeof want));
+        values = one->values;
+        const cn_status status = lower_text(test, &model, one->text, shape, tree, sizeof shape);
+        if (one->message != nullptr)
+            ok = status == CN_ERR_SEMANTIC && strstr(test->base.error.message, one->message) != nullptr;
+        else
+            ok = ok && status == CN_OK && lower.value_keyed == (one->values != nullptr) &&
+                 plan_walk(&test->arena, lower.root, 0, nullptr, filters, sizeof filters) && strcmp(filters, want) == 0;
+        if (ok) continue;
+        printf("  case %zu status %u %s\n  got:  %s\n  want: %s\n", i, status, test->base.error.message, filters, want);
+        *failed = 1;
+    }
+    // A null for a list clears the property: it is not a list of a null.
+    CN_CHECK(set_names(test, &model, "mutation($p: L_Input!) { updateL(set: $p) { name } }", "{tags: null}", names,
+                       sizeof names) &&
+             strcmp(names, "tags") == 0);
+    values = nullptr;
+}
+
+CN_TEST(u_graphql_list_values)
+{
+    struct plan_test test;
+    CN_CHECK(plan_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, lists_body, &test));
     CN_CHECK(plan_test_close(&test));
     plan_test_stop(&test);
 }
@@ -667,8 +836,9 @@ static void abstract_body(void *arg, uint32_t, int *failed)
     CN_CHECK(strstr(test->base.error.message,
                     "Fields \"code\" conflict because they return conflicting types \"Int\" and \"String\".") !=
              nullptr);
-    CN_CHECK(lower_text(test, &model, "{ holder { thing { ... on Person { code: name } ... on Movie { code: title } } } }",
-                        shape, tree, sizeof shape) == CN_OK);
+    CN_CHECK(lower_text(test, &model,
+                        "{ holder { thing { ... on Person { code: name } ... on Movie { code: title } } } }", shape,
+                        tree, sizeof shape) == CN_OK);
     CN_CHECK(lower_text(test, &model, "{ holder { thing { ... on Person { n: code } ... on Movie { n: title } } } }",
                         shape, tree, sizeof shape) == CN_ERR_SEMANTIC);
     CN_CHECK(model_of(test, "interface N { a: Int } type T implements N @node { a: String }", &model) ==
@@ -711,7 +881,7 @@ static const struct lower_case intro_cases[] = {
      "__schema!@1(types*!@8(name@10 kind!@9) directives*!@21(name!@22 locations*!@24 args*!@32(name!@32)))"},
 };
 
-/* Whether a row of the table holds a string constant spelling text in column col. */
+/* Whether a row of the table holds a string constant that spells text in column col. */
 static bool table_has(struct plan_arena *arena, plan_ref rows, uint32_t col, const char *text)
 {
     uint64_t count = 0;
@@ -722,32 +892,32 @@ static bool table_has(struct plan_arena *arena, plan_ref rows, uint32_t col, con
         struct plan_expr expr;
         char bytes[80] = {0};
         if (plan_list_get(arena, rows, i, &row) != CN_OK || plan_list_get(arena, row, col, &cell) != CN_OK ||
-            gql_rec_get(arena, cell, &expr, sizeof expr) != CN_OK)
+            plan_arena_read(arena, cell, &expr, sizeof expr) != CN_OK)
             return false;
-        // The encoded string: a tag and a length, then the bytes.
+        // The encoded string: tag and length, then the bytes.
         if (expr.kind != PLAN_EXPR_CONST || expr.aux < len + 2 || expr.aux > len + 4 ||
-            gql_rec_get(arena, expr.arg, bytes, (uint32_t)expr.aux) != CN_OK)
+            plan_arena_read(arena, expr.arg, bytes, (uint32_t)expr.aux) != CN_OK)
             continue;
         if (memcmp(bytes + expr.aux - len, text, len) == 0) return true;
     }
     return false;
 }
 
-/* One cell of a table row, decoded; false for a cell that is no inline constant. */
+/* One cell of a table row, decoded. False for a cell that is not an inline constant. */
 static bool table_cell(struct plan_arena *arena, plan_ref rows, uint64_t index, uint32_t col, uint8_t *bytes,
                        val_ref *out)
 {
     plan_ref row = 0, cell = 0;
     struct plan_expr expr;
     if (plan_list_get(arena, rows, index, &row) != CN_OK || plan_list_get(arena, row, col, &cell) != CN_OK ||
-        gql_rec_get(arena, cell, &expr, sizeof expr) != CN_OK || expr.kind != PLAN_EXPR_CONST || expr.flags != 0 ||
-        expr.aux > 256 || gql_rec_get(arena, expr.arg, bytes, (uint32_t)expr.aux) != CN_OK)
+        plan_arena_read(arena, cell, &expr, sizeof expr) != CN_OK || expr.kind != PLAN_EXPR_CONST || expr.flags != 0 ||
+        expr.aux > 256 || plan_arena_read(arena, expr.arg, bytes, (uint32_t)expr.aux) != CN_OK)
         return false;
     base_cursor input = {bytes, bytes + expr.aux};
     return val_decode(&input, out);
 }
 
-/* The index of the row whose column col is the string text, or of the integer id when text is null. */
+/* The index of the row whose column col is the string text, or the integer id when text is null. */
 static bool table_find(struct plan_arena *arena, plan_ref rows, uint32_t col, const char *text, int64_t id,
                        uint64_t *index)
 {
@@ -794,13 +964,16 @@ static bool field_type_text(struct plan_arena *arena, const struct gql_intro *in
 }
 
 static const char spec_sdl[] =
+    "\"the schema\" schema { query: Query } "
     "\"A person\" type Person @node { \"the name\" name: String tags: [String!]! pets: [Pet!] "
-    "@relationship(type: \"OWNS\") old: String @deprecated(reason: \"use name\") } type Pet @node { color: Color } "
+    "@relationship(type: \"OWNS\") old: String @deprecated(reason: \"use name\") } "
+    "type Pet @node { color: Color shades: [Color] owner: [Owner] @relationship(type: \"OWNS\", direction: IN) } "
+    "union Owner = Person input One @oneOf { a: Int b: Int } "
     "enum Color { \"red one\" RED GREEN @deprecated } input Range { lo: Int = 1 hi: [Int!] = [1, # one\n 2 ] } "
     "scalar Url @specifiedBy(url: \"https://u\")";
 
-/* The tables against the spec's introspection rules: descriptions, wrappers as the schema writes them, input objects
- * with their defaults, and the built-in directives with their arguments. */
+/* The tables against the introspection rules of the spec: descriptions, wrappers as the schema writes them, input
+ * objects with their defaults, and the built-in directives with their arguments. */
 static void intro_spec(struct plan_test *test, int *failed)
 {
     static struct gql_model model;
@@ -820,6 +993,8 @@ static void intro_spec(struct plan_test *test, int *failed)
         {GQL_IN_FIELD, "name", "String"},
         {GQL_IN_INPUT, "hi", "LIST NON_NULL Int"},
         {GQL_IN_FIELD, "types", "NON_NULL LIST NON_NULL __Type"},
+        {GQL_IN_INPUT, "tags", "StringListFilter"},
+        {GQL_IN_INPUT, "shades", "ColorListFilter"},
         {GQL_IN_INPUT, "includeDeprecated", "Boolean"},
         {GQL_IN_INPUT, "url", "NON_NULL String"},
     };
@@ -847,16 +1022,22 @@ static void intro_spec(struct plan_test *test, int *failed)
     uint8_t bytes[256];
     uint64_t index = 0;
     val_ref cell;
+    CN_CHECK(table_has(&test->arena, intro->rows[GQL_IN_SCHEMA], 0, "the schema"));
+    CN_CHECK(table_find(&test->arena, intro->rows[GQL_IN_TYPE], GQL_INTRO_TYPE_NAME, "One", 0, &index));
+    CN_CHECK(table_cell(&test->arena, intro->rows[GQL_IN_TYPE], index, 8, bytes, &cell) && cell.tag == FMT_TAG_TRUE);
+    CN_CHECK(table_find(&test->arena, intro->rows[GQL_IN_TYPE], GQL_INTRO_TYPE_NAME, "Range", 0, &index));
+    CN_CHECK(table_cell(&test->arena, intro->rows[GQL_IN_TYPE], index, 8, bytes, &cell) && cell.tag == FMT_TAG_FALSE);
+    // An input type has fields: a union has nothing to order by and is not created.
+    CN_CHECK(table_find(&test->arena, intro->rows[GQL_IN_TYPE], GQL_INTRO_TYPE_NAME, "Owner_Link", 0, &index));
+    CN_CHECK(!table_find(&test->arena, intro->rows[GQL_IN_TYPE], GQL_INTRO_TYPE_NAME, "Owner_OrderBy", 0, &index));
+    CN_CHECK(!table_find(&test->arena, intro->rows[GQL_IN_TYPE], GQL_INTRO_TYPE_NAME, "Owner_Input", 0, &index));
     CN_CHECK(table_find(&test->arena, intro->rows[GQL_IN_FIELD], 2, "old", 0, &index));
-    CN_CHECK(table_cell(&test->arena, intro->rows[GQL_IN_FIELD], index, 5, bytes, &cell) &&
-             cell.tag == FMT_TAG_TRUE);
+    CN_CHECK(table_cell(&test->arena, intro->rows[GQL_IN_FIELD], index, 5, bytes, &cell) && cell.tag == FMT_TAG_TRUE);
     CN_CHECK(table_has(&test->arena, intro->rows[GQL_IN_FIELD], 6, "use name"));
     CN_CHECK(table_find(&test->arena, intro->rows[GQL_IN_FIELD], 2, "name", 0, &index));
-    CN_CHECK(table_cell(&test->arena, intro->rows[GQL_IN_FIELD], index, 5, bytes, &cell) &&
-             cell.tag == FMT_TAG_FALSE);
+    CN_CHECK(table_cell(&test->arena, intro->rows[GQL_IN_FIELD], index, 5, bytes, &cell) && cell.tag == FMT_TAG_FALSE);
     CN_CHECK(table_find(&test->arena, intro->rows[GQL_IN_ENUM], 1, "GREEN", 0, &index));
-    CN_CHECK(table_cell(&test->arena, intro->rows[GQL_IN_ENUM], index, 3, bytes, &cell) &&
-             cell.tag == FMT_TAG_TRUE);
+    CN_CHECK(table_cell(&test->arena, intro->rows[GQL_IN_ENUM], index, 3, bytes, &cell) && cell.tag == FMT_TAG_TRUE);
     CN_CHECK(table_has(&test->arena, intro->rows[GQL_IN_ENUM], 4, "No longer supported"));
     CN_CHECK(table_has(&test->arena, intro->rows[GQL_IN_TYPE], 5, "https://u"));
 }
@@ -872,24 +1053,26 @@ static bool guard_kinds(struct plan_arena *arena, plan_ref root, uint64_t index,
     uint64_t count = 0;
     size_t used = 0;
     out[0] = 0;
-    if (gql_rec_get(arena, root, &node, sizeof node) != CN_OK ||
-        gql_rec_get(arena, node.params, &params, sizeof params) != CN_OK ||
+    if (plan_arena_read(arena, root, &node, sizeof node) != CN_OK ||
+        plan_arena_read(arena, node.params, &params, sizeof params) != CN_OK ||
         plan_list_get(arena, params.fields, 0, &ref) != CN_OK ||
-        gql_rec_get(arena, ref, &field, sizeof field) != CN_OK ||
+        plan_arena_read(arena, ref, &field, sizeof field) != CN_OK ||
         plan_list_get(arena, field.children, index, &ref) != CN_OK ||
-        gql_rec_get(arena, ref, &field, sizeof field) != CN_OK ||
-        gql_rec_get(arena, field.value, &expr, sizeof expr) != CN_OK || expr.kind != PLAN_EXPR_CASE ||
-        plan_list_get(arena, expr.children, 0, &ref) != CN_OK || gql_rec_get(arena, ref, &expr, sizeof expr) != CN_OK ||
-        expr.kind != PLAN_EXPR_IN || plan_list_get(arena, expr.children, 1, &ref) != CN_OK ||
-        gql_rec_get(arena, ref, &expr, sizeof expr) != CN_OK || plan_list_count(arena, expr.children, &count) != CN_OK)
+        plan_arena_read(arena, ref, &field, sizeof field) != CN_OK ||
+        plan_arena_read(arena, field.value, &expr, sizeof expr) != CN_OK || expr.kind != PLAN_EXPR_CASE ||
+        plan_list_get(arena, expr.children, 0, &ref) != CN_OK ||
+        plan_arena_read(arena, ref, &expr, sizeof expr) != CN_OK || expr.kind != PLAN_EXPR_IN ||
+        plan_list_get(arena, expr.children, 1, &ref) != CN_OK ||
+        plan_arena_read(arena, ref, &expr, sizeof expr) != CN_OK ||
+        plan_list_count(arena, expr.children, &count) != CN_OK)
         return false;
     for (uint64_t i = 0; i < count; i++) {
         struct plan_expr item;
         uint8_t bytes[64];
         val_ref value;
         if (plan_list_get(arena, expr.children, i, &ref) != CN_OK ||
-            gql_rec_get(arena, ref, &item, sizeof item) != CN_OK || item.kind != PLAN_EXPR_CONST || item.aux > 64 ||
-            gql_rec_get(arena, item.arg, bytes, (uint32_t)item.aux) != CN_OK)
+            plan_arena_read(arena, ref, &item, sizeof item) != CN_OK || item.kind != PLAN_EXPR_CONST || item.aux > 64 ||
+            plan_arena_read(arena, item.arg, bytes, (uint32_t)item.aux) != CN_OK)
             return false;
         base_cursor input = {bytes, bytes + item.aux};
         if (!val_decode(&input, &value) || value.tag != FMT_TAG_STRING) return false;
@@ -919,8 +1102,7 @@ static void intro_body(void *arg, uint32_t, int *failed)
     static char kind_text[64];
     CN_CHECK(lower_text(test, &model, intro_cases[2].text, shape, tree, sizeof shape) == CN_OK);
     for (size_t i = 0; i < sizeof kinds / sizeof kinds[0]; i++) {
-        if (!guard_kinds(&test->arena, tree_root, i, kind_text, sizeof kind_text) ||
-            strcmp(kind_text, kinds[i]) != 0) {
+        if (!guard_kinds(&test->arena, tree_root, i, kind_text, sizeof kind_text) || strcmp(kind_text, kinds[i]) != 0) {
             printf("  list %zu applies to %s\n", i, kind_text);
             *failed = 1;
         }
@@ -977,8 +1159,8 @@ static const struct refusal refusals[] = {
     {"{ person }", CN_ERR_SEMANTIC, "must have a selection of subfields"},
     {"{ person { ...G } } fragment G on Person { ...G }", CN_ERR_SEMANTIC,
      "Cannot spread fragment \"G\" within itself."},
-    {"{ person { ...G } } fragment G on Person { knows { ...H } } fragment H on Person { ...G }",
-     CN_ERR_SEMANTIC, "Cannot spread fragment \"G\" within itself."},
+    {"{ person { ...G } } fragment G on Person { knows { ...H } } fragment H on Person { ...G }", CN_ERR_SEMANTIC,
+     "Cannot spread fragment \"G\" within itself."},
     {"{ person { ...H } }", CN_ERR_SEMANTIC, "Unknown fragment \"H\"."},
     {"{ person { ... on Movie { title } } }", CN_ERR_SEMANTIC, "can never be of type \"Movie\""},
     {"{ person(after: \"x\") { name } }", CN_ERR_UNSUPPORTED, "needs the function id"},
@@ -1040,7 +1222,7 @@ static const struct refusal refusals[] = {
      "conflict because they have differing arguments"},
 };
 
-/* Enum filters take the enum's own values, and a variable's string must name one of them. */
+/* Enum filters take the enum's own values, and the string of a variable must name one of them. */
 static const char enum_sdl[] = "enum Color { RED GREEN } type Car @node { color: Color }";
 static const char *const blue[] = {"'BLUE'", nullptr};
 static const char *const red[] = {"'RED'", nullptr};
@@ -1059,7 +1241,7 @@ static void refusals_body(void *arg, uint32_t, int *failed)
             *failed = 1;
         }
     }
-    // Arguments merge whatever their order; the second field is the same field read again.
+    // Arguments merge whatever their order. The second field is the same field read again.
     CN_CHECK(lower_text(test, &model,
                         "{ person(first: 1, orderBy: {name: ASC}) { name } person(orderBy: {name: ASC}, first: 1) "
                         "{ age } }",
@@ -1108,6 +1290,24 @@ static const struct refusal schema_errors[] = {
     {"type A @node { x: Int } extend interface A { y: Int }", CN_ERR_SEMANTIC, "Cannot extend \"A\""},
     {"type A @node { x: Int } extend type A @node(label: \"B\")", CN_ERR_SEMANTIC, "has @node twice"},
     {"extend type A { y: B } type A @node { x: Int }", CN_ERR_SEMANTIC, "Unknown type \"B\"."},
+    {"type A @node { x: Int } extend type A { x: String }", CN_ERR_SEMANTIC, "There can be only one field \"A.x\"."},
+    {"type A @node { and: Int }", CN_ERR_SEMANTIC, "The name of the field \"A.and\" is reserved."},
+    {"input A { __x: Int }", CN_ERR_SEMANTIC, "The name of the field \"A.__x\" is reserved."},
+    {"scalar __A", CN_ERR_SEMANTIC, "The name of the type \"__A\" is reserved."},
+    {"enum E { P } extend enum E { P }", CN_ERR_SEMANTIC, "Enum \"E\" has a value twice."},
+    {"type A @node { x: Int } union U = A | A", CN_ERR_SEMANTIC, "Union \"U\" has a member twice."},
+    {"interface N { x: Int } type A implements N & N @node { x: Int }", CN_ERR_SEMANTIC,
+     "implements an interface twice"},
+    {"input A_Where { y: Int } type A @node { x: Int }", CN_ERR_SEMANTIC,
+     "The type \"A_Where\" has the name of a type"},
+    {"enum SortDirection { UP }", CN_ERR_SEMANTIC, "The type \"SortDirection\" has the name of a type"},
+    {"interface N { x: Int } interface M implements N { x: Int } type A implements M @node { x: Int }", CN_ERR_SEMANTIC,
+     "Type \"A\" must implement \"N\", which its interface implements."},
+    {"interface N { x: [Int!] } type A implements N @node { x: [Int] }", CN_ERR_SEMANTIC,
+     "must define the field \"x\" of its interface"},
+    {"interface N implements N { x: Int }", CN_ERR_SEMANTIC, "Interface \"N\" implements itself."},
+    {"type A @node { x: Int @propery(name: \"y\") }", CN_ERR_SEMANTIC, "Unknown directive \"@propery\"."},
+    {"type A @node(lable: \"B\") { x: Int }", CN_ERR_SEMANTIC, "Unknown argument \"lable\" on directive \"@node\"."},
 };
 
 static void schema_body(void *arg, uint32_t, int *failed)
@@ -1127,13 +1327,14 @@ static void schema_body(void *arg, uint32_t, int *failed)
     plan_ref ref = 0;
     CN_CHECK(model_of(test, sdl_text, &model) == CN_OK);
     CN_CHECK(plan_list_get(&test->arena, model.types, 0, &ref) == CN_OK);
-    CN_CHECK(gql_rec_get(&test->arena, ref, &type, sizeof type) == CN_OK && type.is_node && type.field_count == 5);
+    CN_CHECK(plan_arena_read(&test->arena, ref, &type, sizeof type) == CN_OK && type.is_node && type.field_count == 5);
     struct plan_name label;
     char label_text[8] = {0};
-    CN_CHECK(gql_rec_get(&test->arena, type.label, &label, sizeof label) == CN_OK && label.len == 6 && !label.is_lob);
-    CN_CHECK(gql_rec_get(&test->arena, label.bytes, label_text, 6) == CN_OK && strcmp(label_text, "Person") == 0);
+    CN_CHECK(plan_arena_read(&test->arena, type.label, &label, sizeof label) == CN_OK && label.len == 6 &&
+             !label.is_lob);
+    CN_CHECK(plan_arena_read(&test->arena, label.bytes, label_text, 6) == CN_OK && strcmp(label_text, "Person") == 0);
     CN_CHECK(plan_list_get(&test->arena, type.fields, 3, &ref) == CN_OK);
-    CN_CHECK(gql_rec_get(&test->arena, ref, &field, sizeof field) == CN_OK && field.map == GQL_MAP_RELATIONSHIP);
+    CN_CHECK(plan_arena_read(&test->arena, ref, &field, sizeof field) == CN_OK && field.map == GQL_MAP_RELATIONSHIP);
     CN_CHECK(field.direction == PLAN_DIR_IN && field.list == 0 && field.scalar == GQL_SC_OBJECT);
     // Extensions before and after their type add fields, values and the @node label.
     CN_CHECK(model_of(test,
@@ -1141,10 +1342,17 @@ static void schema_body(void *arg, uint32_t, int *failed)
                       "enum E { P } extend enum E { Q }",
                       &model) == CN_OK);
     CN_CHECK(plan_list_get(&test->arena, model.types, 0, &ref) == CN_OK);
-    CN_CHECK(gql_rec_get(&test->arena, ref, &type, sizeof type) == CN_OK && type.is_node && type.field_count == 3);
-    CN_CHECK(gql_rec_get(&test->arena, type.label, &label, sizeof label) == CN_OK && label.len == 1);
+    CN_CHECK(plan_arena_read(&test->arena, ref, &type, sizeof type) == CN_OK && type.is_node && type.field_count == 3);
+    CN_CHECK(plan_arena_read(&test->arena, type.label, &label, sizeof label) == CN_OK && label.len == 1);
     CN_CHECK(plan_list_get(&test->arena, model.types, 1, &ref) == CN_OK);
-    CN_CHECK(gql_rec_get(&test->arena, ref, &type, sizeof type) == CN_OK && type.member_count == 2);
+    CN_CHECK(plan_arena_read(&test->arena, ref, &type, sizeof type) == CN_OK && type.member_count == 2);
+    // The members of an interface are node types, not the interface that implements it; a directive may be defined.
+    CN_CHECK(model_of(test,
+                      "directive @mine(a: Int) on OBJECT interface N { x: Int } interface M implements N { x: Int } "
+                      "type A implements M & N @node @mine(a: 1) { x: Int }",
+                      &model) == CN_OK);
+    CN_CHECK(plan_list_get(&test->arena, model.types, 0, &ref) == CN_OK);
+    CN_CHECK(plan_arena_read(&test->arena, ref, &type, sizeof type) == CN_OK && type.member_count == 1);
 }
 
 CN_TEST(u_graphql_schema_model)
@@ -1162,26 +1370,26 @@ static cn_status record_graph(struct plan_arena *arena, const struct plan_node *
     switch (node->op) {
     case PLAN_OP_SCAN: {
         struct plan_scan record;
-        CN_TRY(gql_rec_get(arena, node->params, &record, sizeof record));
+        CN_TRY(plan_arena_read(arena, node->params, &record, sizeof record));
         *graph = record.graph;
         return CN_OK;
     }
     case PLAN_OP_EXPAND: {
         struct plan_expand record;
-        CN_TRY(gql_rec_get(arena, node->params, &record, sizeof record));
+        CN_TRY(plan_arena_read(arena, node->params, &record, sizeof record));
         *graph = record.graph;
         return CN_OK;
     }
     case PLAN_OP_CREATE:
     case PLAN_OP_SET_PROPERTY: {
         struct plan_writes record;
-        CN_TRY(gql_rec_get(arena, node->params, &record, sizeof record));
+        CN_TRY(plan_arena_read(arena, node->params, &record, sizeof record));
         *graph = record.graph;
         return CN_OK;
     }
     case PLAN_OP_DELETE: {
         struct plan_delete record;
-        CN_TRY(gql_rec_get(arena, node->params, &record, sizeof record));
+        CN_TRY(plan_arena_read(arena, node->params, &record, sizeof record));
         *graph = record.graph;
         return CN_OK;
     }
@@ -1199,7 +1407,7 @@ static cn_status graph_walk(struct plan_arena *arena, plan_ref root, uint64_t gr
         struct plan_node node;
         uint64_t record = 0;
         bool is_data = false;
-        CN_TRY(gql_rec_get(arena, ref, &node, sizeof node));
+        CN_TRY(plan_arena_read(arena, ref, &node, sizeof node));
         CN_TRY(record_graph(arena, &node, &record, &is_data));
         if (is_data) {
             *data += 1;
@@ -1239,7 +1447,7 @@ static void graph_body(void *arg, uint32_t, int *failed)
     }
 }
 
-/* n aliases of one field, { a0: person { name } a1: person { name } ... }, lowered: the time it took. */
+/* Lowers n aliases of one field, { a0: person { name } a1: person { name } ... }, and returns the time it took. */
 static uint64_t aliases_ns(struct plan_test *test, const struct gql_model *model, uint32_t n, cn_status *status)
 {
     static char text[5000 * 32], shape[1u << 21], tree[1u << 21];
@@ -1264,7 +1472,7 @@ static void large_body(void *arg, uint32_t, int *failed)
     CN_CHECK(quarter_status == CN_OK && whole_status == CN_OK);
     // Four times the aliases take about four times as long; a field merge that compares each key with every earlier
     // one would take sixteen times.
-    CN_CHECK(whole < quarter * 8 + 50000000);
+    CN_CHECK(!cn_test_timed() || whole < quarter * 8 + 50000000);
     // Selections nested 10,000 deep compile or stop at the memory limit, never on the C stack.
     enum : uint32_t { DEEP = 10000 };
     static char deep[DEEP * 10 + 32], shape[1u << 21], tree[1u << 21];

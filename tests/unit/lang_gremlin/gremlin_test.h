@@ -1,5 +1,5 @@
-/* Helpers for the Gremlin front-end tests: one statement through the three phases in bounded turns, and tree and
- * plan queries. */
+/* Helpers for the Gremlin front-end tests: one statement through the three phases in bounded turns, and tree and plan
+ * queries. */
 #ifndef CN_GREMLIN_TEST_H
 #define CN_GREMLIN_TEST_H
 
@@ -9,12 +9,12 @@
 
 #include <string.h>
 
-/* Runs the statement through parse and check, and lowering over the registry funcs when lower is set, each phase in
- * turns of 256 units; *state keeps the tree and plan. */
+/* Runs the statement through parse and check, and through lowering over the registry funcs when lower is set, each
+ * phase in turns of 256 units. *state keeps the tree and plan. */
 enum : uint64_t { GREMLIN_TEST_GRAPH = 7 }; /* non-zero, so a record left on graph 0 shows */
-/* The table counting the temp large values of long names and literals; a test that lowers them opens it. */
+/* The table that counts the temp large values of long names and literals. A test that lowers them opens it. */
 static struct exec_lobs *gremlin_test_lobs;
-/* The execute's parameter values a test lowers with; null compiles as a prepare does. */
+/* The parameter values of the execute that a test lowers with. Null compiles as a prepare does. */
 static cn_status (*gremlin_test_param)(void *param_ctx, uint32_t index, val_ref *out);
 
 static inline cn_status gremlin_test_run_funcs(struct plan_test *test, const struct exec_funcs *funcs, const char *text,
@@ -61,8 +61,8 @@ static inline cn_status gremlin_test_run(struct plan_test *test, const char *tex
     return gremlin_test_run_funcs(test, nullptr, text, lower, state);
 }
 
-/* Lowers text, registering a stand-in for each registry function it reports missing, so the plan's shape is checked
- * now and the same test runs over exec's entries once they exist. *stubs counts the stand-ins. */
+/* Lowers text, registering a stand-in for each registry function that it reports missing. The plan's shape is thus
+ * checked now, and the same test runs over exec's entries once they exist. *stubs counts the stand-ins. */
 static inline cn_status gremlin_test_lower_stubbed(struct plan_test *test, struct exec_funcs *funcs, const char *text,
                                                    struct gremlin_state *state, uint32_t *stubs)
 {

@@ -57,8 +57,9 @@ public final class Lob extends Handle implements SeekableByteChannel {
 
     /** The whole value, if it is at most max bytes. */
     byte[] readAll(long max) {
-        long size = size();
-        if (size > max) throw new ValueTooLargeException("value of " + size + " bytes is above the limit of " + max);
+        long size = size(), limit = Math.min(max, Integer.MAX_VALUE - 8); // the longest array
+        if (size > limit)
+            throw new ValueTooLargeException("value of " + size + " bytes is above the limit of " + limit);
         ByteBuffer b = ByteBuffer.allocate((int) size);
         try {
             while (b.hasRemaining() && read(b) > 0) {}

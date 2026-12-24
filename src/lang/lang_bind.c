@@ -1,4 +1,5 @@
-/* The scope table, name records, integer literals, compile errors with suggestions, and the error-table lookup. */
+/* The scope table, name records, integer literals, compile errors with their suggestions, and the lookup in the error
+ * table. */
 #include "exec.h"
 #include "lang.h"
 #include "store.h"
@@ -6,38 +7,27 @@
 enum : uint32_t { NAME_INLINE_MAX = 1000, SUGGEST_MAX_CPS = 64, INDEX_MIN = 64 };
 #define SLOT_TOMBSTONE ((uint64_t)1) /* no arena reference is below PLAN_PAGE_HDR */
 
-/* 48 bytes in arena pages: the name record, the entry pushed before it, the entry of the same name it shadows. */
+/* On arena pages: name record, preceding entry, shadowing entry with same name. */
 struct bind_entry {
     plan_ref name;
     plan_ref below;
     plan_ref shadow;
     uint64_t declared_at;
     uint64_t ordinal;
-    uint8_t kind;
-    uint8_t nullable;
-    uint8_t pad[6]; // cppcheck-suppress unusedStructMember ; keeps the entry at 48 bytes
 };
 
 static cn_status name_read(struct plan_arena *arena, plan_ref record, struct plan_name *out)
 {
-    void *ptr = nullptr;
-    CN_TRY(plan_arena_pin(arena, record, &ptr));
-    memcpy(out, ptr, sizeof *out);
-    plan_arena_unpin(arena, record);
-    return CN_OK;
+    return plan_arena_read(arena, record, out, sizeof *out);
 }
 
 static cn_status entry_read(struct plan_arena *arena, plan_ref ref, struct bind_entry *out)
 {
-    void *ptr = nullptr;
-    CN_TRY(plan_arena_pin(arena, ref, &ptr));
-    memcpy(out, ptr, sizeof *out);
-    plan_arena_unpin(arena, ref);
-    return CN_OK;
+    return plan_arena_read(arena, ref, out, sizeof *out);
 }
 
-/* A name's bytes: in the arena up to NAME_INLINE_MAX, else a temp large value whose content is a LEB128 length, then
- * the bytes (skip is that length's size). */
+/* The bytes of a name: in the arena up to NAME_INLINE_MAX, else in a temp large value that holds a LEB128 length and
+ * then the bytes (skip is the size of that length). */
 struct name_view {
     uint64_t len;
     plan_ref bytes;
@@ -45,16 +35,6 @@ struct name_view {
     uint32_t skip;
     bool is_lob;
 };
-
-static uint32_t leb128_size(uint64_t len)
-{
-    uint32_t n = 1;
-    while (len >= 0x80) {
-        len >>= 7;
-        n++;
-    }
-    return n;
-}
 
 static cn_status view_of(struct binder *binder, const struct plan_name *name, struct name_view *out)
 {
@@ -64,7 +44,7 @@ static cn_status view_of(struct binder *binder, const struct plan_name *name, st
     CN_TRY(plan_arena_pin(binder->arena, name->bytes, &ptr));
     memcpy(&out->loc, ptr, sizeof out->loc);
     plan_arena_unpin(binder->arena, name->bytes);
-    out->skip = leb128_size(name->len);
+    out->skip = base_leb128_size(name->len);
     return CN_OK;
 }
 
@@ -75,7 +55,7 @@ static cn_status view_of_record(struct binder *binder, plan_ref record, struct n
     return view_of(binder, &name, out);
 }
 
-/* min(cap, len - off) bytes of the name from off. */
+/* min(cap, len - off) bytes of the name, starting at off. */
 static cn_status view_read(struct binder *binder, const struct name_view *view, uint64_t off, uint8_t *dst,
                            uint32_t cap, uint32_t *n)
 {
@@ -160,8 +140,8 @@ cn_status bind_names_repeat(struct binder *binder, plan_ref list, uint64_t n, bo
     return status;
 }
 
-/* The slot of record in index: the one holding an equal name (*held its list index plus one), else the empty one
- * where it goes (*held 0). */
+/* The slot of record in index: the one that holds an equal name (*held is its list index plus one), or else the empty
+ * one where it would go (*held is 0). */
 static cn_status names_probe(struct binder *binder, struct bind_name_index *index, plan_ref list, plan_ref record,
                              uint64_t *slot, uint64_t *held)
 {
@@ -180,7 +160,7 @@ static cn_status names_probe(struct binder *binder, struct bind_name_index *inde
     }
 }
 
-/* Reopens the index at twice the list's length, every entry placed again. */
+/* Reopens the index at twice the list's length and places every entry again. */
 static cn_status names_grow(struct binder *binder, struct bind_name_index *index, plan_ref list, uint64_t count)
 {
     bind_name_index_close(index);
@@ -243,15 +223,6 @@ cn_status bind_name_compare(struct binder *binder, plan_ref lhs, plan_ref rhs, i
     return CN_OK;
 }
 
-cn_status bind_name_read(struct binder *binder, plan_ref record, uint64_t off, uint8_t *dst, uint32_t cap,
-                         uint32_t *n)
-{
-    struct name_view view;
-    CN_TRY(view_of_record(binder, record, &view));
-    if (off > view.len) return CN_ERR_ARGUMENT;
-    return view_read(binder, &view, off, dst, cap, n);
-}
-
 cn_status bind_open(struct binder *binder, struct plan_arena *arena, struct run_ctx *ctx, const uint8_t key[16])
 {
     memset(binder, 0, sizeof *binder);
@@ -272,8 +243,8 @@ void bind_close(struct binder *binder)
     binder->capacity = 0;
 }
 
-/* A temp large value of the source's bytes, counted with the statement's other temp values, so a plan holding it is
- * not kept past its execution. */
+/* A temp large value with the source's bytes. It is counted with the statement's other temp values, so a plan holding
+ * it is not kept past its execution. */
 cn_status lang_name_lob(struct exec_lobs *lobs, struct run_ctx *ctx, const struct base_src *src, lob_loc *loc)
 {
     return lang_text_lob(lobs, ctx, FMT_TAG_STRING, src, loc);
@@ -290,7 +261,7 @@ cn_status lang_decimal_bytes(struct exec_lobs *lobs, struct run_ctx *ctx, const 
     if (lobs == nullptr) return CN_ERR_UNSUPPORTED;
     struct lob_writer writer;
     CN_TRY(lob_write_begin(&writer, &(struct lob_target){.ctx = ctx}, FMT_TAG_DECIMAL));
-    // The large value's tag lives in its locator.
+    // The tag of the large value is in its locator.
     cn_status status = lob_write(&writer, (cn_slice){bytes + 1, *n - 1});
     for (uint64_t used = *n; status == CN_OK && used < len; used += *n) {
         status = val_dec_stream_next(&stream, bytes, FMT_INLINE_VALUE_MAX, n);
@@ -375,7 +346,7 @@ cn_status bind_name_src(struct binder *binder, const struct base_src *src, plan_
     return CN_OK;
 }
 
-/* The index slot holding the newest entry of the name, or the free slot where it would go. */
+/* The index slot where the newest name entry is found, or the free one where it would go. */
 static cn_status slot_find(struct binder *binder, const struct name_view *key, uint64_t *slot, plan_ref *entry)
 {
     uint64_t hash = 0, mask = binder->capacity - 1, free_slot = UINT64_MAX;
@@ -466,41 +437,15 @@ cn_status bind_scope_pop(struct binder *binder)
     return CN_OK;
 }
 
-static void sym_fill(struct bind_sym *out, plan_ref ref, const struct bind_entry *entry)
-{
-    *out = (struct bind_sym){.entry = ref,
-                             .name = entry->name,
-                             .kind = entry->kind,
-                             .bound = true,
-                             .nullable = entry->nullable != 0,
-                             .declared_at = entry->declared_at};
-}
-
-static cn_status semantic_error(struct binder *binder, uint32_t detail, plan_ref name_record, const char *message)
-{
-    struct name_view name;
-    CN_TRY(view_of_record(binder, name_record, &name));
-    (void)base_error_set(binder->ctx->error, CN_ERR_SEMANTIC, detail, message);
-    if (binder->ctx->error != nullptr) {
-        binder->ctx->error->phase = CN_PHASE_COMPILE;
-        // The diagnostic keeps what it can hold of a long name.
-        uint8_t head[BASE_DIAG_NAME_BYTES];
-        uint32_t n = 0;
-        CN_TRY(view_read(binder, &name, 0, head, sizeof head, &n));
-        base_error_set_diag(binder->ctx->error, CN_DIAG_OTHER, (cn_slice){head, n});
-    }
-    return CN_ERR_SEMANTIC;
-}
-
-cn_status bind_resolve(struct binder *binder, const struct lang_name *name, uint8_t want_kind, struct bind_sym *out)
+cn_status bind_resolve(struct binder *binder, const struct lang_name *name, bool *bound, uint64_t *declared_at)
 {
     uint64_t slot = 0;
     plan_ref ref = 0;
-    *out = (struct bind_sym){0};
+    *bound = false;
     struct name_view view = {.len = name->len, .is_lob = name->is_lob != 0};
     if (view.is_lob) {
         view.loc = name->u.lob;
-        view.skip = leb128_size(name->len);
+        view.skip = base_leb128_size(name->len);
     } else {
         view.bytes = name->u.inline_bytes;
     }
@@ -508,14 +453,12 @@ cn_status bind_resolve(struct binder *binder, const struct lang_name *name, uint
     if (ref == 0) return CN_OK;
     struct bind_entry entry;
     CN_TRY(entry_read(binder->arena, ref, &entry));
-    sym_fill(out, ref, &entry);
-    if (want_kind != BIND_KIND_ANY && entry.kind != want_kind)
-        return semantic_error(binder, LANG_DETAIL_VARIABLE_TYPE_CONFLICT, entry.name,
-                              "variable already bound with another type");
+    *bound = true;
+    *declared_at = entry.declared_at;
     return CN_OK;
 }
 
-cn_status bind_declare(struct binder *binder, plan_ref name_record, uint8_t kind, struct bind_sym *out)
+cn_status bind_declare(struct binder *binder, plan_ref name_record, uint64_t *declared_at)
 {
     struct name_view name;
     uint64_t slot = 0, mark = 0;
@@ -531,10 +474,7 @@ cn_status bind_declare(struct binder *binder, plan_ref name_record, uint8_t kind
         struct bind_entry entry;
         CN_TRY(entry_read(binder->arena, ref, &entry));
         if (entry.ordinal >= mark) {
-            if (entry.kind != kind)
-                return semantic_error(binder, LANG_DETAIL_VARIABLE_ALREADY_BOUND, name_record,
-                                      "variable already bound");
-            sym_fill(out, ref, &entry);
+            *declared_at = entry.declared_at;
             return CN_OK;
         }
     }
@@ -546,8 +486,7 @@ cn_status bind_declare(struct binder *binder, plan_ref name_record, uint8_t kind
                                    .below = binder->top,
                                    .shadow = ref,
                                    .declared_at = binder->clause,
-                                   .ordinal = binder->entries,
-                                   .kind = kind};
+                                   .ordinal = binder->entries};
     plan_ref entry = 0;
     void *ptr = nullptr;
     CN_TRY(plan_arena_alloc(binder->arena, sizeof new_entry, &entry));
@@ -560,7 +499,7 @@ cn_status bind_declare(struct binder *binder, plan_ref name_record, uint8_t kind
     if (previous == 0) binder->occupied++;
     binder->top = entry;
     binder->entries++;
-    *out = (struct bind_sym){.entry = entry, .name = name_record, .kind = kind, .declared_at = binder->clause};
+    *declared_at = binder->clause;
     return CN_OK;
 }
 
@@ -581,7 +520,7 @@ cn_status bind_func_lookup(struct binder *binder, cn_lang lang, const struct lan
     return status;
 }
 
-/* Folded code points of the first bytes of a name; false when it has more than SUGGEST_MAX_CPS. */
+/* The folded code points of the first bytes of a name; false when it has more than SUGGEST_MAX_CPS. */
 static bool fold_cps(const uint8_t *bytes, uint64_t len, uint32_t *cps, uint32_t *n)
 {
     *n = 0;
@@ -595,7 +534,8 @@ static bool fold_cps(const uint8_t *bytes, uint64_t len, uint32_t *cps, uint32_t
     return true;
 }
 
-/* Optimal string alignment distance, or limit + 1 when it is above limit; rows of the band only. */
+/* The optimal string alignment distance, or limit + 1 when it is above limit. Only the rows of the band are
+ * computed. */
 static uint32_t osa_distance(const uint32_t *lhs, uint32_t n, const uint32_t *rhs, uint32_t rhs_len, uint32_t limit)
 {
     if ((n > rhs_len ? n - rhs_len : rhs_len - n) > limit) return limit + 1;
@@ -631,7 +571,7 @@ struct suggestion {
     uint8_t bytes[BASE_DIAG_NAME_BYTES];
 };
 
-/* Keeps the three closest names, ties in byte order. */
+/* Keeps the three closest names, with ties in byte order. */
 static void suggestion_offer(struct suggestion *best, uint32_t *count, uint32_t distance, const uint8_t *bytes,
                              uint32_t len)
 {
@@ -663,7 +603,8 @@ void lang_suggest_keywords(struct base_error *error, const struct lang_scan_tabl
     for (uint32_t i = 0; i < table->keyword_count; i++) {
         const char *text = table->keywords[i].text;
         const size_t text_len = strlen(text);
-        if (text_len > BASE_DIAG_NAME_BYTES || !fold_cps((const uint8_t *)text, text_len, cand_cps, &cand_len)) continue;
+        if (text_len > BASE_DIAG_NAME_BYTES || !fold_cps((const uint8_t *)text, text_len, cand_cps, &cand_len))
+            continue;
         const uint32_t dist = osa_distance(wrong_cps, n, cand_cps, cand_len, limit);
         if (dist <= limit && !(text_len == len && memcmp(text, wrong, len) == 0))
             suggestion_offer(best, &count, dist, (const uint8_t *)text, (uint32_t)text_len);
@@ -686,7 +627,7 @@ void lang_suggest_functions(struct base_error *error, const struct exec_funcs *f
             !fold_cps((const uint8_t *)entry->name, entry->name_len, cand_cps, &cand_len))
             continue;
         const uint32_t dist = osa_distance(wrong_cps, n, cand_cps, cand_len, limit);
-        // One name registered for several arities is offered once.
+        // A name registered for several arities is offered once.
         bool known = false;
         for (uint32_t i = 0; i < count; i++)
             known |= best[i].len == entry->name_len && memcmp(best[i].bytes, entry->name, entry->name_len) == 0;
@@ -696,7 +637,8 @@ void lang_suggest_functions(struct base_error *error, const struct exec_funcs *f
     for (uint32_t i = 0; i < count; i++) base_error_suggest(error, (cn_slice){best[i].bytes, best[i].len});
 }
 
-/* Names in scope within an edit distance of the misspelled one: 1 up to 3 code points, 2 up to 6, else 3. */
+/* The names in scope within a maximum edit distance of the misspelled one: 1 for up to 3 code points, 2 for up to 6,
+ * and 3 beyond that. */
 static cn_status suggest(struct binder *binder, const uint8_t *wrong, uint64_t wrong_len)
 {
     uint32_t wrong_cps[SUGGEST_MAX_CPS], cand_cps[SUGGEST_MAX_CPS], n = 0, cand_len = 0, count = 0;
@@ -711,13 +653,13 @@ static cn_status suggest(struct binder *binder, const uint8_t *wrong, uint64_t w
         uint64_t slot = 0;
         plan_ref visible = 0;
         CN_TRY(slot_find(binder, &name, &slot, &visible));
-        // A shadowed entry repeats a visible name; only the visible one is offered.
+        // A shadowed entry repeats the name of a visible one, so only the visible one is offered.
         if (visible == ref && !name.is_lob && name.len <= BASE_DIAG_NAME_BYTES && name.len != 0) {
             void *ptr = nullptr;
             CN_TRY(plan_arena_pin(binder->arena, name.bytes, &ptr));
             if (fold_cps(ptr, name.len, cand_cps, &cand_len)) {
                 uint32_t dist = osa_distance(wrong_cps, n, cand_cps, cand_len, limit);
-                // A name equal once folded is offered first; only the same bytes are not.
+                // A name that is equal once folded is offered first; only a name with the same bytes is not offered.
                 bool same = name.len == wrong_len && memcmp(ptr, wrong, wrong_len) == 0;
                 if (dist <= limit && !same) suggestion_offer(best, &count, dist, ptr, (uint32_t)name.len);
             }
@@ -774,7 +716,7 @@ static cn_status lang_digits_read(const struct base_src *src, uint64_t pos, uint
         dst[(*n)++] = '-';
         pos++;
     }
-    // pos counts kept bytes; the scan walks the token from its start, skipping '_'.
+    // pos counts the bytes kept. The scan walks the token from its start and skips '_'.
     uint64_t kept = text->negative ? 1 : 0;
     uint8_t piece[256];
     for (uint64_t at = 0; at < text->len && *n < cap;) {
@@ -888,6 +830,15 @@ cn_status bind_procedure_node(struct binder *binder, const struct func_entry *en
         if (effect->kind != 0) CN_TRY(plan_effect_add(arena, *out, write, effect->kind, effect->id));
     }
     return plan_effect_add(arena, *out, write, PLAN_EFFECT_GRAPH, graph);
+}
+
+cn_status lang_reads(struct plan_arena *arena, uint16_t oper, const void *record, plan_ref node)
+{
+    if (oper != PLAN_OP_SCAN && oper != PLAN_OP_EXPAND) return CN_OK;
+    const bool rels =
+        oper == PLAN_OP_EXPAND || ((const struct plan_scan *)record)->element == PLAN_ELEMENT_RELATIONSHIP;
+    return plan_effect_add(arena, node, false, rels ? PLAN_EFFECT_REL_EXISTENCE : PLAN_EFFECT_NODE_EXISTENCE,
+                           PLAN_ID_ANY);
 }
 
 enum : uint64_t { DEFAULT_GRAPH_INSTANCE = 1 }; /* store.h reserves instance 1 for the graph named "default" */

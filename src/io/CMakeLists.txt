@@ -1,5 +1,5 @@
 set(IO_SOURCES io_check.c io_codec.c io_conv_arrow.c io_conv_graphml.c io_conv_jsonld.c io_conv_rdfxml.c io_csv.c io_gzip.c io_hist.c io_json.c io_lz4.c io_pq_decode.c io_pq_meta.c io_pq_nested.c io_read_csv.c io_read_jsonl.c
-               io_read_nt.c io_read_ttl.c io_path.c io_pq_variant.c io_read_arrow.c io_read_parquet.c io_reader.c io_seekable.c io_snappy.c io_split.c io_thrift.c io_write.c io_write_arrow.c io_write_json.c io_write_parquet.c
+               io_read_nt.c io_read_ttl.c io_path.c io_pq_variant.c io_read_arrow.c io_read_parquet.c io_reader.c io_seekable.c io_snappy.c io_thrift.c io_write.c io_write_arrow.c io_write_json.c io_write_parquet.c
                io_write_text.c io_xml.c io_zstd.c)
 add_library(io STATIC ${IO_SOURCES})
 target_include_directories(io PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -7,6 +7,8 @@ target_link_libraries(io PUBLIC tmp mem exec PRIVATE cn_zlib cn_zstd)
 cn_trap_ubsan(io DECODER)
 cn_unit_tests(io)
 if(TARGET unit_io)
+  # About 150 s alone in release; the timeout only catches a hang.
+  set_tests_properties(unit_io PROPERTIES TIMEOUT 1500)
   target_include_directories(unit_io PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit/buf ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_definitions(unit_io PRIVATE IO_TEST_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/unit/io/data")
 endif()

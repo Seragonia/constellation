@@ -1,32 +1,30 @@
-/* Workers, owners and tasks: stride scheduling over runnable owners under one run-queue mutex, and the I/O waits. */
+/* Workers, owners and tasks: stride scheduling over the runnable owners under one run-queue mutex, and the I/O
+ * waits. */
 #include "sch_internal.h"
 
 enum : uint32_t {
     SCH_WORKERS_MAX = 64,
     SCH_BACKGROUND_EVERY = 8,
-    SCH_CLASSES = SCH_CLASS_HOUSEKEEPING + 1,
     SCH_COLLECT_BATCH = 64,
     SCH_OWNERS_EXTRA = 16,
     SCH_TIMEOUT_NONE = UINT32_MAX,
     SCH_NS_PER_MS = 1000000,
     SCH_POLL_NS = SCH_NS_PER_MS,
     SCH_HOUSEKEEPING_NS = 100 * SCH_NS_PER_MS,
-    SCH_OVERRUN_NS = 50 * SCH_NS_PER_MS,
     SCH_IO_COST_NS = 100000,
     SCH_PASS_SHIFT = 16,
 };
 
-/* Passes start just below the wrap, as Linux jiffies do, so every run crosses it; they are compared by difference,
- * which holds only while every stored pass stays at most SCH_PASS_WINDOW ahead of virtual time. */
+/* Passes start just below the wrap, as Linux jiffies do, so every run crosses it. They are compared by difference,
+ * which is valid only while every stored pass stays at most SCH_PASS_WINDOW ahead of virtual time. */
 enum : uint64_t { SCH_PASS_START = ~0ull << 32, SCH_PASS_WINDOW = 1ull << 52 };
 
 struct sch_task {
     sch_turn_fn *turn;
     void *state;
     struct sch_owner *owner;
-    struct sch_task *next; /* in its owner's run queue, the urgent queue, the parked or the polled list */
-    struct sch_wait_desc wait;
-    uint64_t due_ns; /* a housekeeping task waits for this time instead of a word */
+    struct sch_task *next;     /* in its owner's run queue, the urgent queue, the parked or the polled list */
+    struct sch_wait_desc wait; /* a housekeeping task waits for its due_ns alone */
     struct sch_request *request;
     cn_status status;
     uint8_t task_class;
@@ -87,7 +85,6 @@ struct sch {
     uint64_t poll_due_ns;
     uint64_t virtual_time;
     uint32_t since_background;
-    uint32_t overruns[SCH_CLASSES];
     bool stopping;
     struct sch_worker workers[SCH_WORKERS_MAX];
 };
@@ -112,8 +109,8 @@ static struct sch_worker *sch_this_worker(struct sch *sch)
     return &sch->workers[slot];
 }
 
-/* One thread at a time collects, and every other waiter parks on io_event, which the collector bumps whenever it
- * returns; so no completion or wake token is taken by a thread that would sleep on it. */
+/* One thread at a time collects. Every other waiter parks on io_event, which the collector bumps whenever it returns,
+ * so no completion or wake token is taken by a thread that would sleep on it. */
 static bool sch_collector_take(struct sch *sch)
 {
     uint32_t free_role = 0;
@@ -130,14 +127,13 @@ static void sch_collector_give(struct sch *sch)
 
 static void sch_collect(struct sch *sch, uint32_t timeout_ms)
 {
-    // os_io_collect runs each request's handler and publishes its done word; nothing is left to do here.
+    // os_io_collect runs the handler of each request and publishes its done word, so nothing is left to do here.
     os_io *done[SCH_COLLECT_BATCH];
     (void)os_io_collect(done, SCH_COLLECT_BATCH, timeout_ms);
     sch_collector_give(sch);
 }
 
-/* Serves completions while (*word & mask) == value, collecting itself when nobody else does. The time spent here is
- * not the turn's own, so the watchdog leaves it out. */
+/* Serves completions while (*word & mask) == value, collecting itself when nobody else does. */
 static void sch_serve_while(struct sch *sch, const _Atomic uint32_t *word, uint32_t mask, uint32_t value)
 {
     CN_ASSERT(os_rank_held() == 0);
@@ -150,7 +146,7 @@ static void sch_serve_while(struct sch *sch, const _Atomic uint32_t *word, uint3
             os_park(&sch->io_event, event, SCH_TIMEOUT_NONE);
             continue;
         }
-        // The previous collector may have finished this wait just before giving up the role.
+        // The previous collector may have finished this wait just before it gave up the role.
         if ((atomic_load_explicit(word, memory_order_acquire) & mask) == value)
             sch_collect(sch, SCH_TIMEOUT_NONE);
         else
@@ -159,7 +155,8 @@ static void sch_serve_while(struct sch *sch, const _Atomic uint32_t *word, uint3
     worker->turn_parked_ns += os_now_monotonic_ns() - begin;
 }
 
-/* Hands one idle worker a wake token; the token may reach another collector, which then wakes it through io_event. */
+/* Hands a wake token to one idle worker. The token may reach another collector, which then wakes that worker through
+ * io_event. */
 static void sch_post_wake_token(struct sch *sch)
 {
     uint64_t idle = atomic_load_explicit(&sch->idle_workers, memory_order_relaxed);
@@ -184,7 +181,7 @@ void sch_parallel(struct sch *sch, uint32_t count, void (*piece)(void *, uint32_
                 os_mutex_lock(&sch->run_lock);
             }
             sch->loop = nullptr;
-            // Only already executing callbacks remain. Never wait for a worker to become available.
+            // Only callbacks that are already executing remain. Never wait for a worker to become available.
             uint32_t active;
             while ((active = atomic_load_explicit(&loop.active, memory_order_acquire)) != 0) {
                 os_mutex_unlock(&sch->run_lock);
@@ -211,8 +208,8 @@ static void sch_make_runnable(struct sch *sch, struct sch_task *task)
     } else {
         struct sch_owner *owner = task->owner;
         if (owner->run_head == nullptr) {
-            // An owner that slept does not bank the passes it missed. Unsigned, so a pass left behind by more than half
-            // the wrap, which a signed difference would read as ahead, is caught too.
+            // An owner that slept does not bank the passes that it missed. The difference is unsigned, so it also
+            // catches a pass left behind by more than half the wrap, which a signed difference would read as ahead.
             if (owner->pass - sch->virtual_time > SCH_PASS_WINDOW) owner->pass = sch->virtual_time;
             owner->run_head = task;
             owner->next_runnable = sch->runnable;
@@ -225,8 +222,9 @@ static void sch_make_runnable(struct sch *sch, struct sch_task *task)
     sch_post_wake_token(sch);
 }
 
-/* The urgent queue first; otherwise the runnable owner with the smallest pass, or the smallest background one when
- * the last 7 turns were all foreground. Virtual time follows the smallest pass, so a background pick never moves it. */
+/* The urgent queue comes first. Otherwise it is the runnable owner with the smallest pass, or the smallest background
+ * one when the last 7 turns were all foreground. Virtual time follows the smallest pass, so a background pick never
+ * moves it. */
 static struct sch_task *sch_pick(struct sch *sch)
 {
     struct sch_task *task = sch->urgent_head;
@@ -262,34 +260,41 @@ static struct sch_task *sch_pick(struct sch *sch)
     return task;
 }
 
-/* Rechecks the polled list, then sets when it is due again: in 1 ms while a word is polled, else the next timer. */
+/* When a task on the polled list is looked at again: in 1 ms for a polled word, else at its wait's deadline. A word
+ * that is not polled is woken by sch_wake, which also walks this list. */
+static uint64_t sch_poll_due(const struct sch_task *task, uint64_t now)
+{
+    return task->wait.polled ? now + SCH_POLL_NS : task->wait.due_ns;
+}
+
+/* Rechecks the polled list, then sets when it is due again. */
 static void sch_poll(struct sch *sch, uint64_t now)
 {
     uint64_t due = UINT64_MAX;
     for (struct sch_task **link = &sch->polled; *link != nullptr;) {
         struct sch_task *task = *link;
         const struct sch_wait_desc *wait = &task->wait;
-        bool ready = wait->word == nullptr ? now >= task->due_ns
-                                           : atomic_load_explicit(wait->word, memory_order_acquire) != wait->value;
+        uint64_t task_due = sch_poll_due(task, now);
+        bool ready = now >= task_due ||
+                     (wait->word != nullptr && atomic_load_explicit(wait->word, memory_order_acquire) != wait->value);
         if (ready) {
             *link = task->next;
             sch_make_runnable(sch, task);
             continue;
         }
-        uint64_t task_due = wait->word == nullptr ? task->due_ns : now + SCH_POLL_NS;
         if (task_due < due) due = task_due;
         link = &task->next;
     }
     sch->poll_due_ns = due;
 }
 
-/* The cancel word wakes each task once, and never one whose wait the cancel does not end. */
+/* The cancel word wakes each task once, and never a task whose wait the cancel does not end. */
 static bool sch_cancel_wakes(const struct sch_task *task)
 {
     return !task->cancel_woken && !task->wait.ignores_cancel && sch_cancelled(task->owner);
 }
 
-/* A word that changed, or a cancel that found the task still running, makes it runnable at once. */
+/* A word that has changed, or a cancel that found the task still running, makes the task runnable at once. */
 static void sch_park(struct sch *sch, struct sch_task *task, uint64_t now)
 {
     const struct sch_wait_desc *wait = &task->wait;
@@ -301,11 +306,11 @@ static void sch_park(struct sch *sch, struct sch_task *task, uint64_t now)
             return;
         }
     }
-    struct sch_task **list = wait->word == nullptr || wait->polled ? &sch->polled : &sch->parked;
+    struct sch_task **list = wait->word == nullptr || wait->polled || wait->due_ns != 0 ? &sch->polled : &sch->parked;
     task->next = *list;
     *list = task;
     if (list == &sch->polled) {
-        uint64_t due = wait->word == nullptr ? task->due_ns : now + SCH_POLL_NS;
+        uint64_t due = sch_poll_due(task, now);
         if (due < sch->poll_due_ns) sch->poll_due_ns = due;
     }
 }
@@ -313,12 +318,12 @@ static void sch_park(struct sch *sch, struct sch_task *task, uint64_t now)
 static void sch_request_finish(struct sch_request *request, cn_status status)
 {
     request->status = status;
-    // The last write to the request: the host may return as soon as it sees the bit.
+    // This is the last write to the request: the host may return as soon as it sees the bit.
     atomic_fetch_or_explicit(&request->host_word, SCH_REQUEST_DONE, memory_order_release);
     os_unpark_all(&request->host_word);
 }
 
-/* A turn's measured time plus 100 us per I/O request, so an I/O-heavy owner cannot crowd out a CPU-bound one. */
+/* The measured time of a turn plus 100 us per I/O request, so an I/O-heavy owner cannot crowd out a CPU-bound one. */
 static uint64_t sch_turn_cost_measured(uint64_t turn_ns, uint32_t io_requests)
 {
     return turn_ns + (uint64_t)io_requests * SCH_IO_COST_NS;
@@ -330,23 +335,23 @@ static void sch_turn_end(struct sch *sch, struct sch_task *task, enum sch_turn_r
                          uint64_t end, const struct sch_worker *worker)
 {
     struct sch_owner *owner = task->owner;
-    // Fixed point, so a short turn of a many-ticket owner still costs something; capped, so a stride fits the window.
+    // Fixed point, so a short turn of an owner with many tickets still costs something, and capped, so a stride fits
+    // the window.
     uint64_t turn_cost = sch_turn_cost(end - start, worker->turn_io_requests);
     if (turn_cost > SCH_PASS_WINDOW >> SCH_PASS_SHIFT) turn_cost = SCH_PASS_WINDOW >> SCH_PASS_SHIFT;
     uint64_t stride = (turn_cost << SCH_PASS_SHIFT) / atomic_load_explicit(&owner->tickets, memory_order_relaxed);
-    // Unsigned: a pass left behind during a long turn starts at virtual time, and forced background picks, which run an
-    // owner ahead without bound, stop at the window's edge.
+    // Unsigned: a pass left behind during a long turn starts again at virtual time. Forced background picks, which run
+    // an owner ahead without bound, stop at the edge of the window.
     if (owner->pass - sch->virtual_time > SCH_PASS_WINDOW) owner->pass = sch->virtual_time;
     owner->pass += stride == 0 ? 1 : stride;
     if (owner->pass - sch->virtual_time > SCH_PASS_WINDOW) owner->pass = sch->virtual_time + SCH_PASS_WINDOW;
-    if (end - start - worker->turn_parked_ns > SCH_OVERRUN_NS) sch->overruns[task->task_class]++;
     switch (result) {
     case SCH_AGAIN:
         if (task->task_class != SCH_CLASS_HOUSEKEEPING) {
             sch_make_runnable(sch, task);
             break;
         }
-        task->due_ns = start + SCH_HOUSEKEEPING_NS;
+        task->wait = (struct sch_wait_desc){.due_ns = start + SCH_HOUSEKEEPING_NS};
         sch_park(sch, task, end);
         break;
     case SCH_WAIT:
@@ -354,7 +359,8 @@ static void sch_turn_end(struct sch *sch, struct sch_task *task, enum sch_turn_r
         sch_park(sch, task, end);
         break;
     case SCH_DONE:
-        // Booked before the request is told, and under run_lock, so the owner sch_owner_close frees outlives the wake.
+        // Booked before the request is told, and under run_lock, so the owner that sch_owner_close frees outlives the
+        // wake.
         if (atomic_fetch_sub_explicit(&owner->task_count, 1, memory_order_release) == 1)
             os_unpark_all(&owner->task_count);
         if (task->request != nullptr) sch_request_finish(task->request, task->status);
@@ -377,8 +383,8 @@ static bool sch_still_idle(struct sch *sch, uint64_t own_bit)
     return (atomic_load_explicit(&sch->idle_workers, memory_order_acquire) & own_bit) != 0;
 }
 
-/* Outside run_lock. A wake token for this worker may have gone to a collector that already returned; the cleared idle
- * bit says so, and the worker then looks at the queue again instead of sleeping. */
+/* Outside run_lock. A wake token for this worker may have gone to a collector that has already returned. The cleared
+ * idle bit says so, and the worker then looks at the queue again instead of sleeping. */
 static void sch_idle(struct sch *sch, uint64_t own_bit, uint32_t timeout_ms)
 {
     uint32_t event = atomic_load_explicit(&sch->io_event, memory_order_acquire);
@@ -391,7 +397,6 @@ static void sch_idle(struct sch *sch, uint64_t own_bit, uint32_t timeout_ms)
         sch_collect(sch, timeout_ms);
 }
 
-// cppcheck-suppress constParameterCallback ; os_thread_start fixes the entry's signature
 static void sch_worker_main(void *arg)
 {
     struct sch_worker *worker = arg;
@@ -496,7 +501,8 @@ void sch_runtime_stop(struct sch *sch)
     sch->stopping = true;
     while (atomic_load_explicit(&sch->idle_workers, memory_order_relaxed) != 0) sch_post_wake_token(sch);
     os_mutex_unlock(&sch->run_lock);
-    // The collector may be any worker, so one token per worker; the collector's return wakes the parked ones.
+    // The collector may be any worker, so there is one token per worker. The return of the collector wakes the parked
+    // ones.
     for (uint32_t i = 0; i < sch->started_workers; i++) os_io_wake(i);
     atomic_fetch_add_explicit(&sch->io_event, 1, memory_order_release);
     os_unpark_all(&sch->io_event);
@@ -517,11 +523,23 @@ void sch_runtime_stop(struct sch *sch)
 #ifdef SCH_TEST_FAULTS
 static _Atomic uint64_t calls, fail_at;
 
-void sch_test_fail_nth(uint64_t nth) { atomic_store(&fail_at, nth); }
-uint64_t sch_test_calls(void) { return atomic_load(&calls); }
-static bool sch_test_fail(void) { return atomic_fetch_add(&calls, 1) + 1 == atomic_load(&fail_at); }
+void sch_test_fail_nth(uint64_t nth)
+{
+    atomic_store(&fail_at, nth);
+}
+uint64_t sch_test_calls(void)
+{
+    return atomic_load(&calls);
+}
+static bool sch_test_fail(void)
+{
+    return atomic_fetch_add(&calls, 1) + 1 == atomic_load(&fail_at);
+}
 #else
-static inline bool sch_test_fail(void) { return false; }
+static inline bool sch_test_fail(void)
+{
+    return false;
+}
 #endif
 
 cn_status sch_owner_open(struct sch *sch, uint32_t tickets, _Atomic uint32_t *cancel, struct sch_owner **out)
@@ -544,7 +562,7 @@ cn_status sch_owner_open(struct sch *sch, uint32_t tickets, _Atomic uint32_t *ca
 void sch_owner_close(struct sch *sch, struct sch_owner *owner)
 {
     if (owner == nullptr) return;
-    // A task may report its end from inside its last turn, so the owner goes only once that turn is booked.
+    // A task may report its end from inside its last turn, so the owner goes away only once that turn is booked.
     uint32_t tasks = 0;
     while ((tasks = atomic_load_explicit(&owner->task_count, memory_order_acquire)) != 0) {
         CN_ASSERT(os_thread_slot() == OS_THREAD_HOST);
@@ -553,12 +571,6 @@ void sch_owner_close(struct sch *sch, struct sch_owner *owner)
     os_mutex_lock(&sch->run_lock);
     mem_pool_put(&sch->owner_pool, owner);
     os_mutex_unlock(&sch->run_lock);
-}
-
-void sch_owner_set_tickets(struct sch_owner *owner, uint32_t tickets)
-{
-    CN_ASSERT(tickets >= SCH_TICKETS_MIN && tickets <= SCH_TICKETS_MAX);
-    atomic_store_explicit(&owner->tickets, tickets, memory_order_relaxed);
 }
 
 bool sch_cancelled(const struct sch_owner *owner)
@@ -594,10 +606,10 @@ cn_status sch_task_spawn(struct sch *sch, struct sch_owner *owner, uint8_t task_
     return *out == nullptr ? CN_ERR_BUSY : CN_OK;
 }
 
-void sch_task_set_urgent(struct sch *sch, struct sch_task *task, bool urgent)
+void sch_task_set_urgent(struct sch *sch, struct sch_task *task)
 {
     os_mutex_lock(&sch->run_lock);
-    task->urgent = urgent;
+    task->urgent = true;
     os_mutex_unlock(&sch->run_lock);
 }
 
@@ -637,7 +649,7 @@ cn_status sch_request_run(struct sch *sch, struct sch_request *request, uint32_t
     uint32_t word = 0;
     while (((word = atomic_load_explicit(&request->host_word, memory_order_acquire)) & SCH_REQUEST_DONE) == 0) {
         if (slot != nullptr && sch_handoff_pending(slot)) {
-            // After a provider error the provider is not called again: the slab goes back empty.
+            // After a provider error, the provider is not called again and the slab goes back empty.
             cn_status status = sch_handoff_host(
                 sch, slot, host_status == CN_OK ? request->provider : sch_refuse_handoff, request->provider_ctx);
             if (host_status == CN_OK) host_status = status;
@@ -658,7 +670,6 @@ cn_status sch_request_run(struct sch *sch, struct sch_request *request, uint32_t
 }
 
 /* Checked under run_lock: a wake that arrives after the word went back to the parked value is stale. */
-// cppcheck-suppress constParameterPointer ; the header's signature, the word is only compared
 void sch_wake(struct sch *sch, _Atomic uint32_t *word)
 {
     os_mutex_lock(&sch->run_lock);
@@ -689,6 +700,11 @@ void sch_wait_arm(struct sch_wait_desc *wait, _Atomic uint32_t *word, uint32_t v
 void sch_wait_arm_polled(struct sch_wait_desc *wait, _Atomic uint32_t *word, uint32_t value)
 {
     *wait = (struct sch_wait_desc){.word = word, .value = value, .polled = true};
+}
+
+void sch_wait_arm_until(struct sch_wait_desc *wait, _Atomic uint32_t *word, uint32_t value, uint64_t due_ns)
+{
+    *wait = (struct sch_wait_desc){.word = word, .value = value, .due_ns = due_ns};
 }
 
 void sch_count_edit(struct sch *sch, int32_t delta)
@@ -727,13 +743,4 @@ void sch_turn_waits(struct sch *sch, uint64_t *parked_ns, uint32_t *io_requests)
     const struct sch_worker *worker = sch_this_worker(sch);
     *parked_ns = worker->turn_parked_ns;
     *io_requests = worker->turn_io_requests;
-}
-
-uint32_t sch_turn_overruns(struct sch *sch, uint8_t task_class)
-{
-    CN_ASSERT(task_class < SCH_CLASSES);
-    os_mutex_lock(&sch->run_lock);
-    uint32_t overruns = sch->overruns[task_class];
-    os_mutex_unlock(&sch->run_lock);
-    return overruns;
 }

@@ -1,6 +1,6 @@
-/* The text of IRI and string terms, of any length: sources over tokens, terms and pieces of them, terms made from a
- * source (in the arena up to LANG_TEXT_INLINE_MAX bytes, else a temp large value), and IRIs resolved against BASE (RFC
- * 3986 5.2) piece by piece. */
+/* The text of IRI and string terms, of any length: sources over tokens, terms and pieces of them; terms made from a
+ * source (in the arena up to LANG_TEXT_INLINE_MAX bytes, else as a temp large value); and IRIs resolved against BASE
+ * (RFC 3986 5.2) piece by piece. */
 #include "lower.h"
 
 #include "bt.h"
@@ -21,7 +21,8 @@ static cn_status lob_text_read(const struct base_src *src, uint64_t off, uint8_t
     return CN_OK;
 }
 
-struct base_src sparql_lob_src(struct sparql_lob_text *text, uint64_t skip, uint64_t len)
+/* len bytes of a temp large value from skip. */
+static struct base_src sparql_lob_src(struct sparql_lob_text *text, uint64_t skip, uint64_t len)
 {
     text->skip = skip;
     return (struct base_src){.len = len, .read_at = lob_text_read, .ctx = text};
@@ -53,22 +54,13 @@ cn_status sparql_term_src(struct sparql_lower *lower, const struct sparql_term *
     return CN_OK;
 }
 
-static cn_status token_text_read(const struct base_src *src, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
-{
-    const struct sparql_token_text *text = src->ctx;
-    return lang_token_text_at(text->scanner, &text->token, off, dst, cap, n);
-}
-
-cn_status sparql_token_src(struct sparql_lower *lower, const struct sparql_item *token, struct sparql_token_text *text,
+cn_status sparql_token_src(struct sparql_lower *lower, const struct sparql_item *token, struct lang_token_source *text,
                            struct base_src *out)
 {
-    *text = (struct sparql_token_text){
+    *text = (struct lang_token_source){
         .scanner = lower->parse->scanner,
         .token = {.kind = token->kind, .flags = (uint16_t)token->n, .offset = token->offset, .len = token->c}};
-    uint64_t len = 0;
-    CN_TRY(lang_token_text(text->scanner, &text->token, nullptr, 0, &len));
-    *out = (struct base_src){.len = len, .read_at = token_text_read, .ctx = text};
-    return CN_OK;
+    return lang_token_src(text, out);
 }
 
 /* Reads from the part that holds off, up to its end. */
@@ -95,11 +87,13 @@ struct base_src sparql_cat_src(struct sparql_cat *cat)
     return (struct base_src){.len = len, .read_at = cat_read, .ctx = cat};
 }
 
-/* The bytes of a prefixed name's local part, each '\' escape replaced by the byte it escapes; read in order. */
+/* The bytes of a prefixed name's local part, with each '\' escape replaced by the byte it escapes. They are read in
+ * order. */
 static cn_status local_read(const struct base_src *src, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
 {
     struct sparql_local *local = src->ctx;
-    if (off < local->out) *local = (struct sparql_local){.scanner = local->scanner, .pos = local->pos, .len = local->len};
+    if (off < local->out)
+        *local = (struct sparql_local){.scanner = local->scanner, .pos = local->pos, .len = local->len};
     *n = 0;
     while (*n < cap && local->raw < local->len) {
         uint8_t piece[256];
@@ -246,7 +240,7 @@ static cn_status piece_pop(void *ctx, struct base_iri_piece *at)
     return CN_OK;
 }
 
-/* The pieces in order, read as one source. */
+/* The pieces in order, read as a single source. */
 struct pieces {
     struct resolve *res;
     plan_ref first, cur;
@@ -287,7 +281,7 @@ cn_status sparql_iri_resolve(struct sparql_lower *lower, uint64_t pos, const str
     const struct base_iri_stack stack = {piece_push, piece_pop, &res};
     uint64_t len = 0;
     CN_TRY(base_iri_resolve(ref, base, &stack, &len));
-    // In order: each piece's link becomes the next one.
+    // In order: the link of each piece becomes the next piece.
     plan_ref next = 0;
     for (plan_ref at = res.top; at != 0;) {
         struct piece piece;

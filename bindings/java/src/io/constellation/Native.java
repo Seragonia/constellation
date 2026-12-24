@@ -3,6 +3,7 @@ package io.constellation;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -88,7 +89,14 @@ final class Native {
                     PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
                     : Files.createTempFile(dir, "lib", ".tmp");
             Files.write(tmp, lib);
-            Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            try {
+                Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AccessDeniedException e) {
+                // Another process extracted the library first and loaded it, and Windows refuses to replace a loaded
+                // library; the checksum below accepts that copy.
+                Files.deleteIfExists(tmp);
+                if (!Files.isRegularFile(file)) throw e;
+            }
             if (!sha256(Files.readAllBytes(file)).equals(expected))
                 throw new UnsatisfiedLinkError("constellation: " + file + " changed after extraction");
             return file;
@@ -123,10 +131,13 @@ final class Native {
     static native byte[] txnToken(long conn);
     static native byte[][] paramNames(long stmt);
     static native void setOption(long stmt, int option, long value);
+    static native void setTextOption(long stmt, int option, byte[] value);
     static native void bindRecord(long stmt, byte[] name, byte[] record);
     static native void bindText(long stmt, byte[] name, int type, byte[] text);
     static native long bindWriter(long stmt, byte[] name);
     static native void writerScalar(long writer, byte[] record);
+    /** The records in the first len bytes, each after its length in 4 bytes. */
+    static native void writerScalars(long writer, byte[] records, int len);
     static native void writerBytes(long writer, byte[] buf, int off, int len);
     static native void writerLarge(long writer, int type, long length);
     static native void writerBegin(long writer, int event);

@@ -1,15 +1,12 @@
-/* u_fn_lists: size, head, last, tail, reverse, range and keys over short and large lists.
- * u_fn_strings: substring, left, right, the trims, replace, split, the string predicates and reverse, on multi-byte
- * text and on strings past an inline value.
- * u_fn_case: toUpper and toLower with full case mapping (sharp s to SS, the digraph, Greek final sigma), null
- * and type errors, and a 3,000-byte string.
- * u_fn_convert: toString, toInteger, toFloat and toBoolean, with the type errors 15-opencypher.md decides.
- * u_fn_math: domain errors as null, rounding modes, sign and the constants.
- * u_fn_graph: id, startNode, endNode, the internal path call over nodes, relationships and runs, nodes(),
- * relationships() and length() on a path past an inline value.
- * u_fn_registry: every row resolves by name, ids round-trip, and a CALL through the evaluator reaches the library.
- * u_fn_signature_args: a registration signature keeps its argument names and types.
- * u_fn_vector: vector() of every element type, inline and large, and its refusals. */
+/* u_fn_lists: size, head, last, tail, reverse, range and keys over short and large lists. u_fn_strings: substring,
+ * left, right, the trims, replace, split, the string predicates and reverse, on multi-byte text and on strings past an
+ * inline value. u_fn_case: toUpper and toLower with full case mapping (sharp s to SS, the digraph, Greek final sigma),
+ * null and type errors, and a 3,000-byte string. u_fn_convert: toString, toInteger, toFloat and toBoolean, with the
+ * type errors that 15-opencypher.md decides. u_fn_math: domain errors as null, rounding modes, sign and the constants.
+ * u_fn_graph: id, startNode, endNode, the internal path call over nodes, relationships and runs, and nodes(),
+ * relationships() and length() on a path past an inline value. u_fn_registry: every row resolves by name, ids
+ * round-trip, and a CALL through the evaluator reaches the library. u_fn_signature_args: a registration signature keeps
+ * its argument names and types. u_fn_vector: vector() of every element type, inline and large, and its refusals. */
 #include "fn_test.h"
 
 #include "lang.h"
@@ -83,11 +80,14 @@ static void strings_body(void *, uint32_t, int *failed)
     CN_CHECK(fn_gives("replace", (val_ref[]){fn_s("ab"), fn_s(""), fn_s("-")}, 3, "'-a-b-'"));
     CN_CHECK(fn_gives("split", (val_ref[]){fn_s("a,b,,c"), fn_s(",")}, 2, "['a', 'b', '', 'c']"));
     CN_CHECK(fn_gives("split", (val_ref[]){fn_s("ab"), fn_s("")}, 2, "['a', 'b']"));
-    val_ref emoji = fn_s("a\xF0\x9F\x98\x80" "b");
+    val_ref emoji = fn_s("a\xF0\x9F\x98\x80"
+                         "b");
     CN_CHECK(fn_gives("split", (val_ref[]){emoji, fn_s("")}, 2, "['a', '\xF0\x9F\x98\x80', 'b']"));
     CN_CHECK(fn_gives("replace", (val_ref[]){emoji, fn_s(""), fn_s("-")}, 3, "'-a-\xF0\x9F\x98\x80-b-'"));
     CN_CHECK(fn_gives("size", (val_ref[]){fn_s("\xF0\x9F\x98\x80")}, 1, "1"));
-    CN_CHECK(fn_gives("reverse", (val_ref[]){fn_s("a\xF0\x9F\x98\x80")}, 1, "'\xF0\x9F\x98\x80" "a'"));
+    CN_CHECK(fn_gives("reverse", (val_ref[]){fn_s("a\xF0\x9F\x98\x80")}, 1,
+                      "'\xF0\x9F\x98\x80"
+                      "a'"));
     CN_CHECK(fn_gives("left", (val_ref[]){fn_s("abc"), fn_i(INT64_MAX)}, 2, "'abc'"));
     CN_CHECK(fn_fails("substring", (val_ref[]){args[0], fn_i(0), fn_i(INT64_MIN)}, 3, CN_ERR_ARGUMENT));
     CN_CHECK(fn_fails("substring", (val_ref[]){args[0], fn_i(-1)}, 2, CN_ERR_ARGUMENT));
@@ -324,7 +324,7 @@ static void graph_body(void *, uint32_t, int *failed)
     CN_CHECK(fn_gives("nodes", &path, 1, "[n3, n2, n4]") && fn_gives("relationships", &path, 1, "[r9, r11]"));
     val_ref with_null[2] = {node(3), {.tag = FMT_TAG_NULL}};
     CN_CHECK(list_of(with_null, 2, &elements[0]) == CN_OK && fn_gives("path", elements, 1, "null"));
-    /* 40 steps take 2,300 bytes: a large path */
+    /* 40 steps = 2,300 bytes: large path. */
     val_ref steps[41];
     steps[0] = node(0);
     for (uint64_t i = 0; i < 40; i++) steps[i + 1] = rel(i, i + 1, 100 + i);
@@ -361,7 +361,7 @@ static void registry_body(void *, uint32_t, int *failed)
         CN_CHECK(entry->name_len == strlen(entry->name) && entry->argc_min <= entry->argc_max);
         CN_CHECK(exec_func_id(funcs, entry) == id);
         CN_CHECK(entry->kind == FUNC_PROCEDURE_OPERATOR || entry->impl != nullptr);
-        // An entry of no language is the optimizer's own (row count sum): no name finds it.
+        // An entry of no language is the optimizer's own (row count sum), and no name finds it.
         if (entry->langs == 0) continue;
         CN_CHECK(exec_func_find(funcs, lang, (cn_slice){(const uint8_t *)entry->name, entry->name_len}, entry->argc_min,
                                 &found) == CN_OK);
@@ -463,7 +463,8 @@ static void checks_body(void *, uint32_t, int *failed)
     CN_CHECK(list_of((val_ref[]){fn_s("1"), fn_s("x"), fn_f(2.5), yes}, 4, &words) == CN_OK);
     CN_CHECK(fn_gives("isEmpty", &empty, 1, "true") && fn_gives("isEmpty", (val_ref[]){fn_s("a")}, 1, "false"));
     CN_CHECK(fn_gives("isEmpty", &nothing, 1, "null"));
-    CN_CHECK(fn_gives("isNaN", (val_ref[]){fn_f(0.0 / 0.0)}, 1, "true") && fn_gives("isNaN", (val_ref[]){fn_i(1)}, 1, "false"));
+    CN_CHECK(fn_gives("isNaN", (val_ref[]){fn_f(0.0 / 0.0)}, 1, "true") &&
+             fn_gives("isNaN", (val_ref[]){fn_i(1)}, 1, "false"));
     CN_CHECK(fn_gives("nullIf", (val_ref[]){fn_i(1), fn_i(1)}, 2, "null"));
     CN_CHECK(fn_gives("nullIf", (val_ref[]){fn_i(1), fn_f(2)}, 2, "1"));
     CN_CHECK(fn_gives("nullIf", (val_ref[]){nothing, fn_i(1)}, 2, "null"));
@@ -473,7 +474,8 @@ static void checks_body(void *, uint32_t, int *failed)
     CN_CHECK(fn_gives("toFloatOrNull", &mixed, 1, "null") && fn_gives("toFloatOrNull", (val_ref[]){fn_i(2)}, 1, "2.0"));
     CN_CHECK(fn_gives("toBooleanOrNull", (val_ref[]){fn_i(5)}, 1, "null"));
     CN_CHECK(fn_gives("toBooleanOrNull", (val_ref[]){fn_s("true")}, 1, "true"));
-    CN_CHECK(fn_gives("toStringOrNull", &empty, 1, "null") && fn_gives("toStringOrNull", (val_ref[]){fn_i(3)}, 1, "'3'"));
+    CN_CHECK(fn_gives("toStringOrNull", &empty, 1, "null") &&
+             fn_gives("toStringOrNull", (val_ref[]){fn_i(3)}, 1, "'3'"));
     CN_CHECK(fn_gives("toIntegerList", &words, 1, "[1, null, 2, null]"));
     CN_CHECK(fn_gives("toFloatList", &words, 1, "[1.0, null, 2.5, null]"));
     CN_CHECK(fn_gives("toStringList", &mixed, 1, "['1', null]"));
@@ -482,8 +484,9 @@ static void checks_body(void *, uint32_t, int *failed)
     CN_CHECK(fn_gives("valueType", (val_ref[]){fn_i(1)}, 1, "'INTEGER NOT NULL'"));
     CN_CHECK(fn_gives("valueType", &mixed, 1, "'LIST<INTEGER> NOT NULL'"));
     CN_CHECK(fn_gives("valueType", &words, 1, "'LIST<BOOLEAN NOT NULL | STRING NOT NULL | FLOAT NOT NULL> NOT NULL'"));
-    CN_CHECK(fn_gives("valueType", &empty, 1, "'LIST<NOTHING> NOT NULL'") && fn_gives("valueType", &nothing, 1, "'NULL'"));
-    /* the codes x IS :: T compiles to: 'O' members ';', each a code letter and '1' for NOT NULL */
+    CN_CHECK(fn_gives("valueType", &empty, 1, "'LIST<NOTHING> NOT NULL'") &&
+             fn_gives("valueType", &nothing, 1, "'NULL'"));
+    /* the codes that x IS :: T compiles to: 'O' members ';', each member a code letter and '1' for NOT NULL */
     CN_CHECK(fn_gives("type:is", (val_ref[]){fn_i(1), fn_s("OI0;")}, 2, "true"));
     CN_CHECK(fn_gives("type:is", (val_ref[]){nothing, fn_s("OI1;")}, 2, "false"));
     CN_CHECK(fn_gives("type:is", (val_ref[]){nothing, fn_s("OI0;")}, 2, "true"));
@@ -492,7 +495,8 @@ static void checks_body(void *, uint32_t, int *failed)
     CN_CHECK(fn_gives("type:is", (val_ref[]){fn_s("a"), fn_s("OI0S0;")}, 2, "true"));
     CN_CHECK(fn_gives("cosh", (val_ref[]){fn_i(0)}, 1, "1.0") && fn_gives("sinh", (val_ref[]){fn_i(0)}, 1, "0.0"));
     CN_CHECK(fn_gives("tanh", (val_ref[]){fn_i(0)}, 1, "0.0") && fn_gives("coth", (val_ref[]){fn_i(0)}, 1, "null"));
-    CN_CHECK(fn_gives("lower", (val_ref[]){fn_s("AB")}, 1, "'ab'") && fn_gives("upper", (val_ref[]){fn_s("ab")}, 1, "'AB'"));
+    CN_CHECK(fn_gives("lower", (val_ref[]){fn_s("AB")}, 1, "'ab'") &&
+             fn_gives("upper", (val_ref[]){fn_s("ab")}, 1, "'AB'"));
     CN_CHECK(fn_gives("char_length", (val_ref[]){fn_s("h\xC3\xA9")}, 1, "2"));
     CN_CHECK(fn_gives("btrim", (val_ref[]){fn_s("xxaxx"), fn_s("x")}, 2, "'a'"));
     CN_CHECK(fn_gives("ltrim", (val_ref[]){fn_s("xyaxy"), fn_s("yx")}, 2, "'axy'"));
@@ -502,22 +506,25 @@ static void checks_body(void *, uint32_t, int *failed)
     CN_CHECK(fn_gives("normalize:nfd", (val_ref[]){fn_s("\xC3\xA9")}, 1, "'e\xCC\x81'"));
     CN_CHECK(fn_gives("normalize:nfkc", (val_ref[]){fn_s("\xEF\xAC\x81")}, 1, "'fi'"));
     CN_CHECK(fn_gives("normalize:nfkd", (val_ref[]){fn_s("\xE2\x84\xAB")}, 1, "'A\xCC\x8A'"));
-    /* s with dot below and dot above, the marks in either order: one canonical form */
+    /* s with a dot below and a dot above, with the marks in either order: one canonical form */
     CN_CHECK(fn_gives("normalize", (val_ref[]){fn_s("s\xCC\x87\xCC\xA3")}, 1, "'\xE1\xB9\xA9'"));
     CN_CHECK(fn_gives("normalize:nfd", (val_ref[]){fn_s("\xE1\xB9\xA9")}, 1, "'s\xCC\xA3\xCC\x87'"));
     /* 40 marks of two classes, past the short-run sort, stay in class order */
-    CN_CHECK(fn_gives("size", (val_ref[]){fn_s("a\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3"
-                                                "\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3"
-                                                "\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3"
-                                                "\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3")},
-                      1, "41"));
+    CN_CHECK(
+        fn_gives("size",
+                 (val_ref[]){fn_s("a\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3"
+                                  "\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3"
+                                  "\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3"
+                                  "\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3")},
+                 1, "41"));
     val_ref marks, sorted;
-    CN_CHECK(fn_call("normalize:nfd",
-                     (val_ref[]){fn_s("a\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3"
-                                      "\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3"
-                                      "\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3"
-                                      "\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3")},
-                     1, &marks) == CN_OK);
+    CN_CHECK(
+        fn_call("normalize:nfd",
+                (val_ref[]){fn_s("a\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3"
+                                 "\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3"
+                                 "\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3"
+                                 "\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3")},
+                1, &marks) == CN_OK);
     CN_CHECK(fn_call("substring", (val_ref[]){marks, fn_i(20), fn_i(2)}, 3, &sorted) == CN_OK);
     CN_CHECK(fn_is(&sorted, "'\xCC\xA3\xCC\x81'"));
     fn_drop(&sorted);

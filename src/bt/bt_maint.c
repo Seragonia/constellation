@@ -1,4 +1,4 @@
-/* Freeing a dead tree from its left: a plan read before the edit, then one edit that unlinks and frees it. */
+/* Frees a dead tree from its left: a plan is read before the edit, then one edit unlinks and frees it. */
 #include "bt_internal.h"
 
 enum : uint32_t {
@@ -31,7 +31,7 @@ static cn_status plan_fix(struct sm *map, const bt_tree *tree, fmt_pref pref, ui
     return status;
 }
 
-/* The large values of one leaf appended to the plan; false when they do not all fit. */
+/* Appends the large values of one leaf to the plan. False when they do not all fit. */
 static cn_status leaf_lobs(struct sm *map, const bt_tree *tree, const uint8_t *leaf, struct bt_free_plan *plan,
                            bool *fit)
 {
@@ -52,7 +52,7 @@ static cn_status leaf_lobs(struct sm *map, const bt_tree *tree, const uint8_t *l
             valid = cell.value.len >= LOB_BYTES && fmt_lob_decode(&cur, &lobs[n++]);
         }
     } else {
-        const struct packed_form *form = packed_form_of(tree->keyspace);
+        const struct fmt_keyspace_info *form = packed_form_of(tree->keyspace);
         struct fmt_block *block = (struct fmt_block *)((uint8_t *)plan->slab.ptr + BLOCK_AT);
         for (uint32_t i = 0; valid && form != nullptr && form->has_value && i < pg_n(leaf); i++) {
             uint32_t off = 0, rows = 0, len = 0;
@@ -89,7 +89,8 @@ static cn_status plan_leaf(struct sm *map, const bt_tree *tree, fmt_pref pref, s
     return status;
 }
 
-/* The leftmost path; under its level-1 page, children from the left, and the pages that taking all of them empties. */
+/* The leftmost path, the children under its level-1 page from the left, and the pages that taking all of them
+ * empties. */
 static cn_status plan_read(struct sm *map, const bt_tree *tree, uint32_t max_pages, struct bt_free_plan *out)
 {
     fmt_pref root;
@@ -109,7 +110,7 @@ static cn_status plan_read(struct sm *map, const bt_tree *tree, uint32_t max_pag
     fmt_pref path[PATH_MAX];
     uint32_t counts[PATH_MAX];
     path[height - 1] = root;
-    // Children of the level-1 page, copied before its latch goes.
+    // The children of the level-1 page, copied before its latch is released.
     fmt_pref children[BT_PLAN_PAGES];
     uint32_t n_children = 0;
     for (uint32_t level = height - 1; level >= 1; level--) {
@@ -132,8 +133,8 @@ static cn_status plan_read(struct sm *map, const bt_tree *tree, uint32_t max_pag
         }
     }
     for (uint32_t i = 0; i < n_children && fit; i++) CN_TRY(plan_leaf(map, tree, children[i], out, &fit));
-    // Taking every child empties the level-1 page and each ancestor whose only child it was: all of them, or one child
-    // stays.
+    // Taking every child empties the level-1 page and each ancestor whose only child it was. Either all of them are
+    // taken, or one child stays.
     if (out->n_pages == counts[1]) {
         uint32_t top = 2;
         while (top < height && counts[top] == 1) top++;

@@ -1,4 +1,4 @@
-/* cn_result_arrow_stream on the real engine: the schema from the plan and the first batch, each type's Arrow form,
+/* cn_result_arrow_stream on the real engine: the schema from the plan and the first batch, the Arrow form of each type,
  * arrays cut to one slab, the three large_values options, the credit, and every byte given back. */
 #include "engine_test.h"
 
@@ -9,7 +9,7 @@
 #include <stdlib.h>
 
 struct query {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -36,14 +36,14 @@ static bool query_open(struct query *q, const char *name, const char *text)
     return query_prepare(q, name, text) && query_stream(q, CN_ARROW_ERROR, nullptr);
 }
 
-/* Closes everything; true when no handle is left and the file is gone. */
+/* Closes everything. Returns true when no handle is left and the file is gone. */
 static bool query_close(struct query *q)
 {
     if (q->stream.release != nullptr) q->stream.release(&q->stream);
     bool ok = cn_result_close(q->result) == CN_OK && cn_stmt_close(q->stmt) == CN_OK &&
               cn_disconnect(q->conn) == CN_OK && all_closed(q->database);
     ok = cn_close(q->database) == CN_OK && ok;
-    return DeleteFileA(q->path) && ok;
+    return cn_test_remove(q->path) && ok;
 }
 
 static bool is_valid(const struct ArrowArray *a, int64_t i)
@@ -116,7 +116,7 @@ CN_TEST(u_api_engine_arrow_ints)
     CN_CHECK(query_close(&q));
 }
 
-/* Each scalar type's Arrow form, and a list and a map of mixed values. */
+/* The Arrow form of each scalar type, and of a list and a map of mixed values. */
 CN_TEST(u_api_engine_arrow_types)
 {
     static const char text[] =
@@ -146,7 +146,7 @@ CN_TEST(u_api_engine_arrow_types)
     CN_CHECK(i64_at(c[7]->children[0], 0) == 14 && i64_at(c[7]->children[1], 0) == -3);
     CN_CHECK(i64_at(c[7]->children[2], 0) == 7 && i32_at(c[7]->children[3], 0) == 500);
     CN_CHECK(c[8]->children[0]->length == 3 && i64_at(c[8]->children[0], 2) == 3);
-    // Map keys in byte order; the values a union of int64 (type 1) and large_utf8 (type 2).
+    // Map keys are in byte order, and the values are a union of int64 (type 1) and large_utf8 (type 2).
     const struct ArrowArray *pairs = c[9]->children[0], *values = pairs->children[1];
     CN_CHECK(pairs->length == 2 && text_is(pairs->children[0], 0, "a") && text_is(pairs->children[0], 1, "b"));
     const int8_t *types = values->buffers[0];
@@ -184,7 +184,7 @@ CN_TEST(u_api_engine_arrow_union)
     CN_CHECK(query_close(&q));
 }
 
-/* A node and a relationship: their identity fields, a node's labels and a relationship's type read through
+/* A node and a relationship: their identity fields, with a node's labels and a relationship's type read through
  * cn_element_open. */
 CN_TEST(u_api_engine_arrow_elements)
 {
@@ -213,7 +213,7 @@ CN_TEST(u_api_engine_arrow_elements)
     CN_CHECK(query_close(&q));
 }
 
-/* A property column holding six types exports as one dense union of them and null. */
+/* A property column that holds six types is exported as one dense union of them and null. */
 CN_TEST(u_api_mixed_union)
 {
     static const char *const formats[] = {"n", "b", "l", "g", "U", "tdD", "+L"};
@@ -249,7 +249,7 @@ static bool bind_big(struct query *q)
 
 static const char big_query[] = "UNWIND [1, 2, 3] AS i RETURN CASE WHEN i = 2 THEN $big ELSE 'x' END AS s";
 
-/* ERROR: the stream ends at the value above a slab, and cn_result_next goes on from its row. */
+/* ERROR: the stream ends at the value above a slab, and cn_result_next continues from its row. */
 CN_TEST(u_api_engine_arrow_large_error)
 {
     struct query q = {0};
@@ -274,7 +274,7 @@ CN_TEST(u_api_engine_arrow_large_error)
     CN_CHECK(query_close(&q));
 }
 
-/* REFERENCE: the value above a slab comes as a lob handle valid until its array is released. */
+/* REFERENCE: the value above a slab comes as a lob handle that is valid until its array is released. */
 CN_TEST(u_api_engine_arrow_large_reference)
 {
     struct query q = {0};
@@ -307,7 +307,7 @@ CN_TEST(u_api_engine_arrow_large_reference)
             CN_CHECK(cn_lob_read(lob, sizeof big - 16, piece, 16, &got, nullptr) == CN_OK && got == 16);
             CN_CHECK(memcmp(piece, big, 16) == 0);
         }
-        // Two arrays out is the default credit: the third waits for a release.
+        // Two arrays out is the default credit, so the third waits for a release.
         if (n == 1) {
             struct ArrowArray waiting;
             CN_CHECK(q.stream.get_next(&q.stream, &waiting) == EAGAIN && waiting.release == nullptr);
@@ -320,7 +320,7 @@ CN_TEST(u_api_engine_arrow_large_reference)
     CN_CHECK(query_close(&q));
 }
 
-/* REFERENCE: oversized cells of different batches are out at once; one of the same batch waits for its release. */
+/* REFERENCE: oversized cells of different batches are out at once, and one of the same batch waits for its release. */
 CN_TEST(u_api_engine_arrow_references)
 {
     static const char text[] =
@@ -335,7 +335,7 @@ CN_TEST(u_api_engine_arrow_references)
     for (;;) {
         int rc = q.stream.get_next(&q.stream, &array);
         if (rc == EAGAIN) {
-            // The second cell shares the first one's batch.
+            // Second cell shares the first's batch.
             CN_CHECK(n == 1 && waits++ == 0);
             held[0].release(&held[0]);
             continue;
@@ -366,11 +366,15 @@ CN_TEST(u_api_engine_arrow_references)
 struct host {
     uint64_t live, allocs;
     bool refuse;
+    const cn_result *result; /* called from alloc when set */
+    cn_status inside;
 };
 
 static void *host_alloc(void *ctx, uint64_t bytes)
 {
     struct host *host = ctx;
+    uint32_t n = 0;
+    if (host->result != nullptr) host->inside = cn_result_column_count(*host->result, &n);
     if (host->refuse) return nullptr;
     host->live += bytes;
     host->allocs++;
@@ -383,12 +387,12 @@ static void host_free(void *ctx, void *ptr, uint64_t bytes)
     free(ptr);
 }
 
-/* HOST: the value above a slab is exported in place in host buffers, freed at the array's release; a null alloc ends
- * the stream with ENOMEM. */
+/* HOST: every array is host memory, a value above a slab in buffers of its own, freed at the array's release; a null
+ * alloc ends the stream with ENOMEM. */
 CN_TEST(u_api_engine_arrow_large_host)
 {
     struct query q = {0};
-    struct host host = {0};
+    struct host host = {.result = &q.result};
     cn_arrow_allocator allocator = {.alloc = host_alloc, .free = host_free, .ctx = &host};
     struct ArrowArray array;
     int64_t rows = 0;
@@ -404,19 +408,131 @@ CN_TEST(u_api_engine_arrow_large_host)
         array.release(&array);
         CN_CHECK(host.live == 0);
     }
-    CN_CHECK(rows == 3 && host.allocs != 0);
+    CN_CHECK(rows == 3 && host.allocs != 0 && host.inside == CN_ERR_MISUSE);
     q.stream.release(&q.stream);
     CN_CHECK(cn_result_close(q.result) == CN_OK);
     host.refuse = true;
     CN_CHECK(query_stream(&q, CN_ARROW_HOST, &allocator));
-    CN_CHECK(q.stream.get_next(&q.stream, &array) == 0 && array.length == 1);
-    array.release(&array);
     CN_CHECK(q.stream.get_next(&q.stream, &array) == ENOMEM);
-    CN_CHECK(strstr(q.stream.get_last_error(&q.stream), "row 1") != nullptr);
+    CN_CHECK(strstr(q.stream.get_last_error(&q.stream), "row 0") != nullptr);
     CN_CHECK(query_close(&q));
 }
 
-/* Arrays outlive their stream and result, and keep the result's memory until released. */
+/* HOST: every array is a copy in host memory, so a consumer keeps more arrays than the credit allows, each readable
+ * after the stream, the result and the database are gone. */
+CN_TEST(u_api_engine_arrow_host_keeps)
+{
+    enum { KEPT = 1024 };
+    struct query q = {0};
+    struct host host = {0};
+    cn_arrow_allocator allocator = {.alloc = host_alloc, .free = host_free, .ctx = &host};
+    static struct ArrowArray kept[KEPT];
+    uint32_t n = 0;
+    int64_t rows = 0;
+    CN_CHECK(query_prepare(&q, "arrow_host_keeps",
+                           "UNWIND range(1, 8000) AS i RETURN i, 'n' + toString(i) AS s, "
+                           "CASE WHEN i % 2 = 0 THEN [i] END AS l"));
+    CN_CHECK(query_stream(&q, CN_ARROW_HOST, &allocator));
+    for (; n < KEPT; n++) {
+        CN_CHECK(said(&q, q.stream.get_next(&q.stream, &kept[n])) == 0);
+        if (kept[n].release == nullptr) break;
+        rows += kept[n].length;
+    }
+    CN_CHECK(n > CN_CREDIT_BATCHES_MAX && n < KEPT && rows == 8000);
+    CN_CHECK(query_close(&q));
+    char text[16];
+    for (uint32_t i = 0, row = 1; i < n; i++) {
+        const struct ArrowArray *ints = kept[i].children[0], *strings = kept[i].children[1];
+        const struct ArrowArray *lists = kept[i].children[2];
+        for (int64_t r = 0; r < ints->length; r++, row++) {
+            snprintf(text, sizeof text, "n%u", row);
+            CN_CHECK(i64_at(ints, r) == row && large_text_is(strings, r, text, strlen(text)));
+            CN_CHECK(is_valid(lists, r) == (row % 2 == 0));
+        }
+        kept[i].release(&kept[i]);
+    }
+    CN_CHECK(host.live == 0);
+}
+
+enum { WIDE_N = 9000 };
+
+/* [1, 2, 3] in n columns: i + its number, in a list at the odd ones. */
+static bool wide_prepare(struct query *q, const char *name, uint32_t n)
+{
+    static char text[WIDE_N * 24];
+    size_t len = (size_t)snprintf(text, sizeof text, "UNWIND [1, 2, 3] AS i RETURN ");
+    for (uint32_t i = 0; i < n; i++)
+        len += (size_t)snprintf(text + len, sizeof text - len, i % 2 == 0 ? "%si + %u AS c%u" : "%s[i + %u] AS c%u",
+                                i == 0 ? "" : ", ", i, i);
+    return query_prepare(q, name, text);
+}
+
+/* The structs of a wide schema do not fit a slab: HOST has them in host memory, and ERROR refuses the schema and gives
+ * the rows back. */
+CN_TEST(u_api_engine_arrow_wide)
+{
+    static const uint32_t refused[] = {500, WIDE_N};
+    struct query q = {0};
+    struct host host = {0};
+    cn_arrow_allocator allocator = {.alloc = host_alloc, .free = host_free, .ctx = &host};
+    struct ArrowSchema schema;
+    struct ArrowArray array;
+    char name[16];
+    int64_t rows = 0;
+    CN_CHECK(wide_prepare(&q, "arrow_wide", WIDE_N) && query_stream(&q, CN_ARROW_HOST, &allocator));
+    CN_CHECK(said(&q, q.stream.get_schema(&q.stream, &schema)) == 0 && schema.n_children == WIDE_N);
+    for (uint32_t c = 0; c < WIDE_N; c++) {
+        snprintf(name, sizeof name, "c%u", c);
+        CN_CHECK(strcmp(schema.children[c]->name, name) == 0 && format_is(schema.children[c], c % 2 == 0 ? "l" : "+L"));
+    }
+    for (;;) {
+        CN_CHECK(said(&q, q.stream.get_next(&q.stream, &array)) == 0);
+        if (array.release == nullptr) break;
+        CN_CHECK(array.n_children == WIDE_N);
+        for (int64_t r = 0; r < array.length; r++, rows++)
+            for (uint32_t c = 0; c < WIDE_N; c++) {
+                const struct ArrowArray *cell = array.children[c];
+                CN_CHECK(i64_at(c % 2 == 0 ? cell : cell->children[0], r) == rows + 1 + c);
+            }
+        array.release(&array);
+    }
+    CN_CHECK(rows == 3);
+    schema.release(&schema);
+    CN_CHECK(query_close(&q) && host.live == 0);
+    for (uint32_t i = 0; i < 2; i++) {
+        cn_batch batch;
+        cn_status status;
+        uint32_t n = 0;
+        snprintf(name, sizeof name, "%u columns", refused[i]);
+        CN_CHECK(wide_prepare(&q, "arrow_wide", refused[i]) && query_stream(&q, CN_ARROW_ERROR, nullptr));
+        CN_CHECK(q.stream.get_schema(&q.stream, &schema) == EIO && schema.release == nullptr);
+        CN_CHECK(strstr(q.stream.get_last_error(&q.stream), name) != nullptr);
+        for (rows = 0; (status = cn_result_next(q.result, &batch, nullptr)) == CN_OK; rows += n)
+            CN_CHECK(cn_batch_rows(batch, &n) == CN_OK && cn_batch_release(batch) == CN_OK);
+        CN_CHECK(status == CN_EOF && rows == 3 && query_close(&q));
+    }
+}
+
+/* A stream released before its end gives the rows it did not export back to the result. */
+CN_TEST(u_api_engine_arrow_released_early)
+{
+    struct query q = {0};
+    struct ArrowArray array;
+    cn_batch batch;
+    cn_value value;
+    uint32_t rows = 0;
+    CN_CHECK(query_prepare(&q, "arrow_released_early", big_query) && bind_big(&q));
+    CN_CHECK(query_stream(&q, CN_ARROW_ERROR, nullptr));
+    CN_CHECK(said(&q, q.stream.get_next(&q.stream, &array)) == 0 && array.length == 1);
+    q.stream.release(&q.stream);
+    array.release(&array);
+    CN_CHECK(cn_result_next(q.result, &batch, nullptr) == CN_OK && cn_batch_rows(batch, &rows) == CN_OK && rows == 2);
+    CN_CHECK(cn_batch_value(batch, 0, 0, &value) == CN_OK && value.u.bytes.len == sizeof big);
+    CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_next(q.result, &batch, nullptr) == CN_EOF);
+    CN_CHECK(query_close(&q));
+}
+
+/* Arrays outlive their stream and result, and keep the memory of the result until they are released. */
 CN_TEST(u_api_engine_arrow_outlives)
 {
     struct query q = {0};
@@ -435,7 +551,7 @@ CN_TEST(u_api_engine_arrow_outlives)
     schema.release(&schema);
     CN_CHECK(cn_db_open_handles(q.database, counts, CN_KINDS) == CN_OK && counts[CN_KIND_RESULT] == 0);
     CN_CHECK(cn_disconnect(q.conn) == CN_OK && all_closed(q.database));
-    CN_CHECK(cn_close(q.database) == CN_OK && DeleteFileA(q.path));
+    CN_CHECK(cn_close(q.database) == CN_OK && cn_test_remove(q.path));
 }
 
 /* Options are checked at the call. */
@@ -454,8 +570,8 @@ CN_TEST(u_api_engine_arrow_options)
     CN_CHECK(query_close(&q));
 }
 
-/* Bound values and functions for the types the literals above do not reach, a date and a local datetime past date32
- * and timestamp[ns], and a vector above an inline value. */
+/* Bound values and functions for the types that the literals above do not reach, a date and a local datetime past
+ * date32 and timestamp[ns], and a vector above an inline value. */
 CN_TEST(u_api_engine_arrow_more_types)
 {
     static const char text[] =
@@ -527,7 +643,7 @@ CN_TEST(u_api_engine_arrow_path_decimal)
     CN_CHECK(i32_at(steps, 1) - i32_at(steps, 0) == 5 && step->length == 5);
     const struct ArrowArray *start = step->children[2], *end = step->children[3], *labels = step->children[4];
     const struct ArrowArray *type = step->children[5];
-    // Nodes at 0, 2 and 4 carry labels and no ends; relationships at 1 and 3 their ends and type.
+    // Nodes at 0, 2 and 4 carry labels and no ends. Relationships at 1 and 3 carry their ends and type.
     CN_CHECK(!is_valid(start, 0) && !is_valid(end, 2) && !is_valid(type, 4) && !is_valid(labels, 1));
     CN_CHECK(i64_at(start, 1) == i64_at(step->children[1], 0) && i64_at(end, 1) == i64_at(step->children[1], 2));
     CN_CHECK(i64_at(start, 3) == i64_at(step->children[1], 2) && i64_at(end, 3) == i64_at(step->children[1], 4));
@@ -542,8 +658,8 @@ CN_TEST(u_api_engine_arrow_path_decimal)
     CN_CHECK(query_close(&q));
 }
 
-/* A column the first batch showed as int64 meets a string in a later batch: the stream ends there with the engine's
- * message, and cn_result_next goes on from that row. */
+/* A column that the first batch showed as int64 meets a string in a later batch. The stream ends there with the
+ * engine's message, and cn_result_next continues from that row. */
 CN_TEST(u_api_engine_arrow_outside_schema)
 {
     enum { N = 20000 };

@@ -30,7 +30,7 @@ static uint64_t search_hash(const model_state *s)
     return h ^ (h >> 29);
 }
 
-/* Adds s as state n unless already seen; returns false when seen. */
+/* Adds s as state n unless it was already seen, in which case it returns false. */
 static int search_add(const model_state *s, uint32_t n)
 {
     uint32_t mask = 2 * MODEL_MAX_STATES - 1, i = (uint32_t)search_hash(s) & mask;
@@ -55,7 +55,7 @@ static int search_fail(uint32_t at, const char *msg)
     return 1;
 }
 
-/* Explores every state reachable from init. Returns 0, 1 on a violation, 2 when the table is full. */
+/* Explores every state reachable from init. Returns 0, or 1 on a violation, or 2 when the table is full. */
 static int search_run(const model_state *init, uint32_t *explored)
 {
     uint32_t tail = 1;
@@ -74,11 +74,9 @@ static int search_run(const model_state *init, uint32_t *explored)
                 printf("FAIL %s: state table full at %u states\n", MODEL_NAME, tail);
                 return 2;
             }
-            /* cppcheck-suppress knownConditionTrueFalse ; constant only in a model whose model_apply never fails */
             if (!msg && !search_add(&next, tail)) continue;
             search_parent[tail] = head;
             search_via[tail] = acts[i];
-            /* cppcheck-suppress knownConditionTrueFalse ; constant only in a model whose model_apply never fails */
             if (msg) return search_fail(tail, msg); /* the failing state is shown by its trace only */
             tail++;
         }

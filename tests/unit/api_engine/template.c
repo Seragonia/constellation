@@ -1,6 +1,6 @@
 /* Statement templates over the real engine and real files: add, prepare and run by name, the refusals of add and
- * prepare, parameters, a templates-only connection, many templates, a long text, and the close of a database that
- * holds templates. Files live under out/api_scratch and are deleted. */
+ * prepare, parameters, a templates-only connection, many templates, a long text, and the close of a database that holds
+ * templates. Files live under out/api_scratch and are deleted. */
 #include "engine_test.h"
 
 #include <stdlib.h>
@@ -17,7 +17,7 @@ static cn_status prepare_template(cn_conn conn, const char *name, cn_stmt *out)
     return cn_template_prepare(conn, name, strlen(name), out, nullptr);
 }
 
-/* The first cell of the first row of an executed statement, as plain text, run to its end. */
+/* The first cell of the first row of an executed statement, as plain text. The statement is run to its end. */
 static cn_status run_first(cn_stmt stmt, char *out, uint32_t cap, uint64_t *rows)
 {
     cn_result result;
@@ -49,7 +49,7 @@ static cn_status run_first(cn_stmt stmt, char *out, uint32_t cap, uint64_t *rows
     return status;
 }
 
-/* Prepares a template by name, runs it and checks its first value and row count. */
+/* Prepares a template by name, runs it, and checks its first value and row count. */
 static bool template_gives(cn_conn conn, const char *name, const char *want, uint64_t rows)
 {
     char got[256];
@@ -61,7 +61,7 @@ static bool template_gives(cn_conn conn, const char *name, const char *want, uin
     return cn_stmt_close(stmt) == CN_OK && ok;
 }
 
-/* The GraphQL schema the queries of the database run against, sent as its SDL. */
+/* The GraphQL schema against which the queries of the database run, sent as its SDL. */
 static cn_status graphql_schema(cn_conn conn)
 {
     static const char sdl[] = "type P @node(label: \"P\") { id: ID! @id name: String }";
@@ -75,8 +75,8 @@ static cn_status graphql_schema(cn_conn conn)
     return status;
 }
 
-/* Each language the header defines: the built front ends add, prepare and run a read-only template; the others are
- * refused at add with CN_ERR_UNSUPPORTED. */
+/* Each language that the header defines: the built front ends add, prepare and run a read-only template, and the others
+ * are refused at add with CN_ERR_UNSUPPORTED. */
 CN_TEST(u_api_template_languages)
 {
     static const struct {
@@ -92,7 +92,7 @@ CN_TEST(u_api_template_languages)
         {CN_LANG_GRAPHQL, "lang_graphql", "{ __typename }", "{\"data\":{\"__typename\":\"Query\"}}"},
     };
     const uint32_t no_language = 3;
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     scratch_path(path, sizeof path, "template_languages");
@@ -106,13 +106,14 @@ CN_TEST(u_api_template_languages)
     CN_CHECK(add_template(database, "lang_no_language", no_language, "RETURN 1", nullptr) == CN_ERR_ARGUMENT);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* A duplicate name is refused and the first template stays; an unknown name is refused; a name of any length works. */
+/* A duplicate name is refused and the first template stays. An unknown name is refused, and a name of any length
+ * works. */
 CN_TEST(u_api_template_names)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     static char long_name[10000];
@@ -143,13 +144,54 @@ CN_TEST(u_api_template_names)
     CN_CHECK(cn_template_prepare(conn, long_name, sizeof long_name - 3, &stmt, nullptr) == CN_ERR_ARGUMENT);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* A text that does not parse is refused at add, with the parser's error; the name is then not registered. */
+static cn_status run_gql(cn_conn conn, const char *text)
+{
+    char got[16];
+    uint64_t rows = 0;
+    cn_stmt stmt;
+    cn_status status = cn_prepare(conn, CN_LANG_GQL, text, strlen(text), 0, &stmt, nullptr);
+    if (status != CN_OK) return status;
+    status = run_first(stmt, got, sizeof got, &rows);
+    return cn_stmt_close(stmt) == CN_OK ? status : CN_ERR_INTERNAL;
+}
+
+/* A template whose graph is gone says so when it is prepared. A name that is no text is refused at each way to add,
+ * and the list goes on working. */
+CN_TEST(u_api_template_errors)
+{
+    static const char bad[] = "a\xFF";
+    char path[CN_TEST_PATH];
+    cn_db database;
+    cn_conn conn;
+    cn_error error;
+    cn_stmt stmt;
+    cn_stmt_builder builder;
+    cn_result result;
+    scratch_path(path, sizeof path, "template_errors");
+    CN_CHECK(db_open_at(path, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(run_gql(conn, "CREATE GRAPH g ANY") == CN_OK);
+    CN_CHECK(add_template(database, "g", CN_LANG_GQL, "USE g MATCH (n) RETURN count(n)", nullptr) == CN_OK);
+    CN_CHECK(template_gives(conn, "g", "0", 1));
+    CN_CHECK(run_gql(conn, "DROP GRAPH g") == CN_OK);
+    CN_CHECK(cn_template_prepare(conn, "g", 1, &stmt, &error) == CN_ERR_ENTITY_NOT_FOUND);
+    CN_CHECK(strstr(cn_error_message(&error), "no graph has this name") != nullptr);
+    CN_CHECK(cn_template_add(database, bad, 2, CN_LANG_OPENCYPHER, "RETURN 1", 8, &error) == CN_ERR_ARGUMENT);
+    CN_CHECK(strstr(cn_error_message(&error), "UTF-8") != nullptr);
+    CN_CHECK(cn_template_add_begin(database, bad, 2, CN_LANG_OPENCYPHER, &builder, &error) == CN_ERR_ARGUMENT);
+    CN_CHECK(cn_template_list(conn, &result, nullptr) == CN_OK && cn_result_close(result) == CN_OK);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK);
+    CN_CHECK(cn_test_remove(path));
+}
+
+/* A text that does not parse is refused at add with the parser's error, and the name is then not registered. */
 CN_TEST(u_api_template_parse_error)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_error error;
@@ -164,13 +206,13 @@ CN_TEST(u_api_template_parse_error)
     CN_CHECK(template_gives(conn, "broken", "5", 1));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
 /* A statement that writes is refused at add, whether it writes alone or after a read. */
 CN_TEST(u_api_template_read_only)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -183,13 +225,53 @@ CN_TEST(u_api_template_read_only)
     CN_CHECK(prepare_template(conn, "writer", &stmt) == CN_ERR_ARGUMENT);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
+}
+
+/* A document whose operation is named after the prepare can turn out to write: a template of it runs its queries and
+ * never its mutation, and a connection restricted inside an open read-write transaction refuses the mutation too. */
+CN_TEST(u_api_template_late_write)
+{
+    static const char document[] =
+        "query Read { __typename } mutation Write { createP(input: {name: \"Eve\"}) { name } }";
+    char path[CN_TEST_PATH], got[64];
+    cn_db database;
+    cn_conn conn;
+    cn_stmt stmt;
+    uint64_t rows = 0;
+    scratch_path(path, sizeof path, "template_late_write");
+    CN_CHECK(db_open_at(path, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(graphql_schema(conn) == CN_OK);
+    CN_CHECK(add_template(database, "late", CN_LANG_GRAPHQL, document, nullptr) == CN_OK);
+    CN_CHECK(prepare_template(conn, "late", &stmt) == CN_OK);
+    CN_CHECK(cn_stmt_set_text(stmt, CN_STMT_GRAPHQL_OPERATION, "Write", 5, nullptr) == CN_OK);
+    CN_CHECK(run_first(stmt, got, sizeof got, &rows) == CN_ERR_NOT_ALLOWED);
+    CN_CHECK(cn_begin(conn, 0, nullptr) == CN_OK);
+    CN_CHECK(run_first(stmt, got, sizeof got, &rows) == CN_ERR_NOT_ALLOWED);
+    CN_CHECK(cn_rollback(conn) == CN_OK);
+    CN_CHECK(cn_stmt_set_text(stmt, CN_STMT_GRAPHQL_OPERATION, "Read", 4, nullptr) == CN_OK);
+    CN_CHECK(run_first(stmt, got, sizeof got, &rows) == CN_OK && rows == 1);
+    CN_CHECK(strcmp(got, "{\"data\":{\"__typename\":\"Query\"}}") == 0);
+    CN_CHECK(cn_stmt_close(stmt) == CN_OK);
+
+    CN_CHECK(cn_begin(conn, 0, nullptr) == CN_OK && cn_conn_restrict(conn, CN_CONN_READ_ONLY) == CN_OK);
+    CN_CHECK(cn_prepare(conn, CN_LANG_GRAPHQL, document, sizeof document - 1, 0, &stmt, nullptr) == CN_OK);
+    CN_CHECK(cn_stmt_set_text(stmt, CN_STMT_GRAPHQL_OPERATION, "Write", 5, nullptr) == CN_OK);
+    CN_CHECK(run_first(stmt, got, sizeof got, &rows) == CN_ERR_NOT_ALLOWED);
+    CN_CHECK(cn_stmt_close(stmt) == CN_OK && cn_rollback(conn) == CN_OK);
+    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, "MATCH (n) RETURN count(n)", 25, 0, &stmt, nullptr) == CN_OK);
+    CN_CHECK(run_first(stmt, got, sizeof got, &rows) == CN_OK && strcmp(got, "0") == 0);
+    CN_CHECK(cn_stmt_close(stmt) == CN_OK);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK);
+    CN_CHECK(cn_test_remove(path));
 }
 
 /* The parameters of a template are bound on the statement prepared from it, and each execution takes its values. */
 CN_TEST(u_api_template_parameters)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -216,13 +298,13 @@ CN_TEST(u_api_template_parameters)
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
 /* A connection restricted to templates refuses free text with CN_ERR_NOT_ALLOWED and prepares its templates. */
 CN_TEST(u_api_template_templates_only)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -240,13 +322,14 @@ CN_TEST(u_api_template_templates_only)
     CN_CHECK(template_gives(conn, "late", "7", 1));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* Templates of any count: 5,000 registered, a sample of them prepared and run by name, and a repeated name refused. */
+/* Any number of templates: 5,000 are registered, a sample of them is prepared and run by name, and a repeated name is
+ * refused. */
 CN_TEST(u_api_template_many)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     scratch_path(path, sizeof path, "template_many");
@@ -268,13 +351,13 @@ CN_TEST(u_api_template_many)
     CN_CHECK(template_gives(conn, "t04999", "4999", 1));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* A template of 2 MiB text: added, prepared and run, its one string value of the body's length. */
+/* A template of 2 MiB of text is added, prepared and run. Its one string value has the length of the body. */
 CN_TEST(u_api_template_long_text)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -304,12 +387,12 @@ CN_TEST(u_api_template_long_text)
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
     free(text);
 }
 
-/* A template of 3 MiB text added in pieces of sizes that cycle, then prepared and run; the refusals of the piece calls
- * leave no template behind. */
+/* A template of 3 MiB of text, added in pieces whose sizes cycle, then prepared and run. The refusals of the piece
+ * calls leave no template behind. */
 CN_TEST(u_api_template_pieces)
 {
     static const uint64_t sizes[] = {1, 7, 4099, 65537, 70001};
@@ -317,7 +400,7 @@ CN_TEST(u_api_template_pieces)
     static const char tail[] = "' AS s";
     const uint64_t total = 3u << 20;
     const uint64_t body = total - (sizeof head - 1) - (sizeof tail - 1);
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database, none = {0};
     cn_conn conn;
     cn_stmt stmt;
@@ -379,15 +462,15 @@ CN_TEST(u_api_template_pieces)
     CN_CHECK(add_template(database, "bad", CN_LANG_OPENCYPHER, "RETURN 5 AS five", nullptr) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
     free(text);
 }
 
-/* Templates live until the database closes: a database closed with templates and a prepared statement from one
- * closes with no leak, and a reopen has none of them. */
+/* Templates live until the database closes. A database that is closed with templates, and with a prepared statement
+ * from one of them, closes with no leak, and a reopen has none of them. */
 CN_TEST(u_api_template_lifetime)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -408,13 +491,13 @@ CN_TEST(u_api_template_lifetime)
     CN_CHECK(template_gives(conn, "a", "3", 1));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
 /* Refusals of the arguments and of closed handles. */
 CN_TEST(u_api_template_misuse)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -433,10 +516,10 @@ CN_TEST(u_api_template_misuse)
     CN_CHECK(cn_template_prepare(conn, "x", 1, &stmt, nullptr) == CN_ERR_HANDLE_CLOSED);
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(cn_template_add(database, "x", 1, CN_LANG_OPENCYPHER, "RETURN 1", 8, nullptr) == CN_ERR_HANDLE_CLOSED);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* fmt with every %s replaced by a name of LONG_NAME bytes of fill; freed by the caller. */
+/* fmt with every %s replaced by a name of LONG_NAME bytes of fill. The caller frees it. */
 static char *with_long_name(const char *fmt, char fill)
 {
     enum : size_t { LONG_NAME = 100000 };
@@ -462,12 +545,12 @@ static char *with_long_name(const char *fmt, char fill)
     return out;
 }
 
-/* A GraphQL template over nodes written before and after a reopen, its schema a large value with a field and a property
- * key of 100,000 bytes: one row and one column named response, the JSON text. */
+/* A GraphQL template over nodes written before and after a reopen. Its schema is a large value with a field and a
+ * property key of 100,000 bytes. The result is one row and one column named response, the JSON text. */
 CN_TEST(u_api_template_graphql_response)
 {
     static const char want[] = "{\"data\":{\"p\":[{\"name\":\"Ann\"},{\"name\":\"Bo\"}]}}";
-    char path[MAX_PATH], got[256], name[16];
+    char path[CN_TEST_PATH], got[256], name[16];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -503,10 +586,9 @@ CN_TEST(u_api_template_graphql_response)
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
     free(sdl);
     free(first);
     free(second);
     free(people);
 }
-

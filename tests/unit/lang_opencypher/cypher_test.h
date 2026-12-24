@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Parses text; *root is the query node on success, *turns the turns it took. */
+/* Parses text. *root is the query node on success, and *turns the number of turns it took. */
 static inline cn_status cypher_test_parse_n(struct plan_test *test, const char *text, uint64_t len, plan_ref *root,
                                             uint32_t *turns)
 {
@@ -44,7 +44,8 @@ static inline cn_status cypher_test_parse(struct plan_test *test, const char *te
     return cypher_test_parse_n(test, text, strlen(text), root, nullptr);
 }
 
-/* How many nodes of kind (and op, unless op is 0) the tree under root holds; a fixed stack, enough for tests. */
+/* The number of nodes of kind (and of oper, unless oper is 0) in the tree under root. The fixed stack is large enough
+ * for tests. */
 static inline uint32_t cypher_test_count(struct plan_test *test, plan_ref root, uint16_t kind, uint16_t oper)
 {
     enum { STACK = 4096 };
@@ -67,7 +68,7 @@ static inline uint32_t cypher_test_count(struct plan_test *test, plan_ref root, 
     return found;
 }
 
-/* The node at a dot-separated child index path below root, like "0.1.2"; 0 for an empty slot. False when a step
+/* The node at a dot-separated child index path below root, like "0.1.2", or 0 for an empty slot. False when a step
  * leaves the tree. */
 static inline bool cypher_test_at(struct plan_test *test, plan_ref root, const char *path, plan_ref *out,
                                   struct lang_ast *node)
@@ -96,7 +97,7 @@ static inline bool cypher_test_at(struct plan_test *test, plan_ref root, const c
     return true;
 }
 
-/* Resolves the corpus escapes \\ \n \r \t in place; returns the new length. */
+/* Resolves the corpus escapes \\ \n \r \t in place and returns the new length. */
 static inline size_t cypher_test_unescape(char *text)
 {
     size_t out = 0;
@@ -116,7 +117,7 @@ static inline size_t cypher_test_unescape(char *text)
     return out;
 }
 
-/* Splits a corpus line "kind TAB name TAB text TAB error" in place; false for a malformed line. */
+/* Splits a corpus line "kind TAB name TAB text TAB error" in place. False for a malformed line. */
 static inline bool cypher_test_split(char *line, const char **kind, const char **name, char **text, const char **error)
 {
     char *field[4] = {line};

@@ -6,7 +6,7 @@
 
 #include "cn_test.h"
 
-enum : uint64_t { G = 100, EMPTY_G = 555, CLEAN_NODES = 3000, FAULT_NODES = 600, BATCH = 500 };
+enum : uint64_t { G = 100, EMPTY_G = 555, CLEAN_NODES = 3000, FAULT_NODES = 600, SMALL_NODES = 24, BATCH = 500 };
 
 static struct txn_test check_test;
 static struct store_check check_state;
@@ -36,7 +36,7 @@ static cn_status test_commit(struct ckpt *ckpt, struct txn *txn, struct sch_wait
 
 static void spin(const struct sch_wait_desc *wait)
 {
-    while (atomic_load_explicit(wait->word, memory_order_acquire) == wait->value) SwitchToThread();
+    while (atomic_load_explicit(wait->word, memory_order_acquire) == wait->value) cn_test_yield();
 }
 
 static struct txn *begin_stmt(struct txn_test *test)
@@ -192,14 +192,19 @@ static cn_status collect_pending(void *ctx, const struct store_check_problem *pr
     return ++calls % 2 == 0 ? CN_PENDING : CN_OK;
 }
 
-/* One walk in calls of rows records; a sink that asks for a pause gets the calls it needs. */
-static cn_status check_resume(struct txn *txn, uint64_t graph, uint32_t rows, bool pending)
+static cn_status collect_always_pending(void *ctx, const struct store_check_problem *problem)
+{
+    collect(ctx, problem);
+    return n_seen < SEEN_MAX ? CN_PENDING : CN_ERR_BUSY;
+}
+
+/* One walk in calls of rows records. A sink that asks for a pause gets the calls that it needs. */
+static cn_status check_resume(struct txn *txn, uint64_t graph, uint32_t rows, store_check_sink_fn *sink)
 {
     n_seen = 0;
     struct run_ctx ctx = check_test.b.ctx;
     ctx.cancel = &check_never;
     memset(&check_state, 0, sizeof check_state);
-    store_check_sink_fn *sink = pending ? collect_pending : collect;
     bool done = false;
     cn_status status = CN_OK;
     while (!done && (status == CN_OK || status == CN_PENDING))
@@ -209,7 +214,7 @@ static cn_status check_resume(struct txn *txn, uint64_t graph, uint32_t rows, bo
 
 static cn_status check_graph(struct txn *txn, uint64_t graph)
 {
-    return check_resume(txn, graph, UINT32_MAX, false);
+    return check_resume(txn, graph, UINT32_MAX, collect);
 }
 
 static bool count_is(uint8_t kind, uint16_t keyspace, uint32_t want)
@@ -242,8 +247,8 @@ static bool put_index(struct txn *txn, uint64_t id, uint64_t label, uint64_t key
                       uint8_t element)
 {
     const uint8_t kind = unique ? CAT_CONSTRAINT_UNIQUE : CAT_INDEX_VALUE;
-    uint8_t body[1 + 8 * 3 + 1 + 1 + 1 + 1 + 8 + 2], key[11] = {FMT_KS_CATALOG >> 8, FMT_KS_CATALOG & 0xFF,
-                                                                unique ? CAT_CONSTRAINT : CAT_INDEX};
+    uint8_t body[1 + 8 * 3 + 1 + 1 + 1 + 1 + 8 + 2],
+        key[11] = {FMT_KS_CATALOG >> 8, FMT_KS_CATALOG & 0xFF, unique ? CAT_CONSTRAINT : CAT_INDEX};
     base_wcursor out = {body, body + sizeof body};
     const bool ok = base_wr_u8(&out, 0) && base_wr_u64le(&out, G) && base_wr_u64le(&out, label) &&
                     base_wr_u64le(&out, key_index) && base_wr_u8(&out, kind) && base_wr_u8(&out, element) &&
@@ -395,7 +400,7 @@ enum : uint32_t { DRAIN_STEPS = 100000 };
 static struct store *check_store;
 static struct store_maint check_maint;
 
-/* Drain steps until the delta holds nothing to fold: the graphs' trees then have base trees. */
+/* Runs drain steps until the delta holds nothing to fold. The trees of the graphs then have base trees. */
 static cn_status drain_all(void)
 {
     cn_status status = CN_OK;
@@ -407,8 +412,8 @@ static cn_status drain_all(void)
     return CN_ERR_BUSY;
 }
 
-/* The graph drained into base trees, then property writes over the base: the delta holds the newest value of every
- * ninth node's property, so every check reads base rows and delta rows at once. */
+/* The graph is drained into base trees, then properties are written over the base: the delta holds the newest value of
+ * the property of every ninth node, so every check reads base rows and delta rows at once. */
 static bool build_drained(struct txn_test *test, uint32_t n)
 {
     if (!build(test, n) || drain_all() != CN_EOF) return false;
@@ -430,6 +435,18 @@ static void fault_body(void *arg, uint32_t, int *failed)
 static void drained_body(void *arg, uint32_t, int *failed)
 {
     CN_CHECK(build_drained(arg, FAULT_NODES));
+}
+
+/* The graphs of the walks whose cost grows with the graph: one record a call, or a rebuild for every record count. */
+static void small_body(void *arg, uint32_t, int *failed)
+{
+    CN_CHECK(build(arg, SMALL_NODES));
+}
+
+static void small_drained_body(void *arg, uint32_t, int *failed)
+{
+    memset(&check_maint, 0, sizeof check_maint);
+    CN_CHECK(build_drained(arg, SMALL_NODES));
 }
 
 static bool run_prepared(buf_test_body *prep, buf_test_body *corrupt)
@@ -620,7 +637,8 @@ CN_TEST(u_check_cancel)
     txn_test_stop(test);
 }
 
-/* Every call takes one record, or the sink asks for a pause after every second problem: the same seven problems. */
+/* Every call takes one record, or the sink asks for a pause after every second problem: the same seven problems are
+ * found. */
 static void resume_fault_body(void *arg, uint32_t, int *failed)
 {
     struct txn *txn = begin_stmt(arg);
@@ -629,13 +647,13 @@ static void resume_fault_body(void *arg, uint32_t, int *failed)
     CN_CHECK(del_logical(txn, key_ids(&key, FMT_KS_NODE, (const uint64_t[]){node_ids[3]}, 1)) == CN_OK);
     CN_CHECK(end_commit(arg, txn));
     txn = begin_stmt(arg);
-    CN_CHECK(txn != nullptr && check_resume(txn, G, 1, false) == CN_OK);
+    CN_CHECK(txn != nullptr && check_resume(txn, G, 1, collect) == CN_OK);
     CN_CHECK(n_seen == 10 && count_is(STORE_CHECK_TWIN, FMT_KS_LABEL, 2) &&
              count_is(STORE_CHECK_TWIN, FMT_KS_NPROP, 1) && count_is(STORE_CHECK_MISSING, FMT_KS_OUT, 2) &&
              count_is(STORE_CHECK_STAT, FMT_KS_STATDELTA, 1));
     txn_rollback(txn);
     txn = begin_stmt(arg);
-    CN_CHECK(txn != nullptr && check_resume(txn, G, 1, true) == CN_OK);
+    CN_CHECK(txn != nullptr && check_resume(txn, G, 1, collect_pending) == CN_OK);
     CN_CHECK(n_seen == 10 && count_is(STORE_CHECK_TWIN, FMT_KS_LABEL, 2) &&
              count_is(STORE_CHECK_TWIN, FMT_KS_NPROP, 1) && count_is(STORE_CHECK_MISSING, FMT_KS_OUT, 2) &&
              count_is(STORE_CHECK_STAT, FMT_KS_STATDELTA, 1));
@@ -644,7 +662,8 @@ static void resume_fault_body(void *arg, uint32_t, int *failed)
 
 CN_TEST(u_check_resume_fault)
 {
-    CN_CHECK(run_fault(resume_fault_body));
+    CN_CHECK(run_prepared(small_body, resume_fault_body));
+    CN_CHECK(run_prepared(small_drained_body, resume_fault_body));
 }
 
 static void resume_clean_body(void *arg, uint32_t, int *failed)
@@ -652,7 +671,7 @@ static void resume_clean_body(void *arg, uint32_t, int *failed)
     struct txn_test *test = arg;
     CN_CHECK(build(test, CLEAN_NODES));
     struct txn *txn = begin_stmt(test);
-    CN_CHECK(txn != nullptr && check_resume(txn, G, 97, true) == CN_OK && n_seen == 0);
+    CN_CHECK(txn != nullptr && check_resume(txn, G, 97, collect_pending) == CN_OK && n_seen == 0);
     txn_rollback(txn);
 }
 
@@ -679,7 +698,7 @@ static const struct seen *find_seen(uint8_t kind, uint16_t keyspace)
     return nullptr;
 }
 
-/* A node's label without its KS_LABEL entry: one twin problem for the label, and the label count is one short. */
+/* A label of a node without its KS_LABEL entry: one twin problem for the label, and the label count is one short. */
 static void label_missing_body(void *arg, uint32_t, int *failed)
 {
     struct txn *txn = begin_stmt(arg);
@@ -702,7 +721,7 @@ CN_TEST(u_check_label_missing)
     CN_CHECK(run_fault(label_missing_body));
 }
 
-/* A KS_LABEL entry for a label the node does not carry: one twin problem, and the label count is one over. */
+/* A KS_LABEL entry for a label that the node does not carry: one twin problem, and the label count is one over. */
 static void label_extra_body(void *arg, uint32_t, int *failed)
 {
     struct txn *txn = begin_stmt(arg);
@@ -725,8 +744,8 @@ CN_TEST(u_check_label_extra)
     CN_CHECK(run_fault(label_extra_body));
 }
 
-/* Invariant 2: a property the node or the relationship carries without its row, and a row for a property it does not
- * carry. Each moves the property's statistic too, so each walk reports two problems. */
+/* Invariant 2: a property that the node or the relationship carries without its row, and a row for a property that it
+ * does not carry. Each moves the statistic of the property too, so each walk reports two problems. */
 static void nprop_missing_body(void *arg, uint32_t, int *failed)
 {
     struct txn *txn = begin_stmt(arg);
@@ -839,7 +858,7 @@ static bool seen_page(uint8_t kind, uint64_t page, int64_t expected)
     return false;
 }
 
-/* Sets or clears one bit of the space map's leaf page 0, on disk, between a flush and a read: a fault of the map. */
+/* Sets or clears one bit of leaf page 0 of the space map, on disk, between a flush and a read: a fault of the map. */
 static bool sm_bit_edit(struct txn_test *test, uint64_t page, bool set)
 {
     uint8_t *bytes = test->b.s.base.scratch;
@@ -943,7 +962,7 @@ static cn_status check_all_graphs(struct txn *txn)
         CN_TRY(store_check_next_graph(txn, from, &graph, &found));
         if (!found) return CN_OK;
         from = graph + 1;
-        CN_TRY(check_resume(txn, graph, UINT32_MAX, false));
+        CN_TRY(check_resume(txn, graph, UINT32_MAX, collect));
     }
 }
 
@@ -960,8 +979,8 @@ static cn_status make_graph_id(struct txn_test *test, uint64_t graph)
     return status == CN_OK && end_commit(test, txn) ? CN_OK : CN_ERR_INTERNAL;
 }
 
-/* Two graphs, the second with three nodes and one wrong node total: the walk of every listed graph reports that graph's
- * stat and nothing of the first. */
+/* Two graphs, the second with three nodes and one wrong node total: the walk of every listed graph reports the stat of
+ * that graph and nothing of the first. */
 static void two_graphs_body(void *arg, uint32_t, int *failed)
 {
     struct txn_test *test = arg;
@@ -1024,8 +1043,8 @@ static bool page_edit(struct txn_test *test, uint64_t page, void (*change)(uint8
     return buf_test_io(&test->b.s.base, test->b.s.file.file, OS_IO_WRITE, page, bytes) == CN_OK;
 }
 
-/* An inner page's cells: the slot offsets from byte 32, each cell's child preference (page id, then write generation)
- * from byte 4 of the cell. */
+/* The cells of an inner page: the slot offsets start at byte 32, and the child preference of each cell (page id, then
+ * write generation) starts at byte 4 of the cell. */
 enum : uint32_t { PAGE_SLOTS_AT = 32, PAGE_CHILD_AT = 4, PAGE_PREF_BYTES = 16 };
 static uint64_t dup_child;
 
@@ -1041,7 +1060,7 @@ static uint64_t le64_at(const uint8_t *p)
     return val;
 }
 
-/* The second child of the root links the first child's page: that page has two parents. */
+/* The second child of the root links the page of the first child, so that page has two parents. */
 static void dup_first_child(uint8_t *bytes)
 {
     const uint32_t first = page_u16(bytes, PAGE_SLOTS_AT), second = page_u16(bytes, PAGE_SLOTS_AT + 2);
@@ -1089,8 +1108,8 @@ static bool has_kind(uint8_t kind)
     return false;
 }
 
-/* A page marked allocated but unreached is found when nothing changes; here a writer commits between the first call
- * and the rest. The allocation comparison may not report, so the only row is inexact. */
+/* A page marked allocated but unreached is found when nothing changes. Here a writer commits between the first call and
+ * the rest, so the allocation comparison may not report, and the only row is inexact. */
 static void pages_writer_body(void *arg, uint32_t, int *failed)
 {
     struct txn_test *test = arg;
@@ -1130,7 +1149,7 @@ static void drained_clean_body(void *arg, uint32_t, int *failed)
     CN_CHECK(pages_resume(txn, UINT32_MAX) == CN_OK && n_seen == 0);
     txn_rollback(txn);
     txn = begin_ro(arg);
-    CN_CHECK(txn != nullptr && check_resume(txn, G, 97, true) == CN_OK && n_seen == 0);
+    CN_CHECK(txn != nullptr && check_resume(txn, G, 97, collect_pending) == CN_OK && n_seen == 0);
     CN_CHECK(pages_resume(txn, 7) == CN_OK && n_seen == 0);
     txn_rollback(txn);
 }
@@ -1141,10 +1160,10 @@ CN_TEST(u_check_drained_clean)
 }
 
 static buf_test_body *const fault_cases[] = {
-    stat_total_body,        stat_label_body,      stat_prop_body,    missing_twin_body,  missing_node_body,
-    duplicate_rel_body,     label_missing_body,   label_extra_body,  nprop_missing_body, nprop_extra_body,
-    eprop_missing_body,     eprop_extra_body,     resume_fault_body, pages_clean_body,   pages_writes_body,
-    pages_unallocated_body, pages_unreached_body,
+    stat_total_body,    stat_label_body,    stat_prop_body,         missing_twin_body,
+    missing_node_body,  duplicate_rel_body, label_missing_body,     label_extra_body,
+    nprop_missing_body, nprop_extra_body,   eprop_missing_body,     eprop_extra_body,
+    pages_clean_body,   pages_writes_body,  pages_unallocated_body, pages_unreached_body,
 };
 
 /* Every injected fault of the cases above, on the drained shape. */
@@ -1211,10 +1230,12 @@ static bool entry_of(struct txn *txn, uint64_t key_index, uint64_t prop, uint64_
     return store_key_entry(txn, key_index, &prop, 1, &owner, key, len, &present, &cut) == CN_OK && present;
 }
 
-/* Quads of the clean quad fixture: three in the default graph, one in named graph 77. */
+/* Quads of the clean quad fixture, three in the default graph and one in named graph 77. */
 static cn_status put_quads(struct txn *txn)
 {
-    const uint64_t q[4][4] = {{inl(1), inl(2), inl(3), 0}, {inl(1), inl(2), inl(4), 0}, {inl(5), inl(2), inl(3), 0},
+    const uint64_t q[4][4] = {{inl(1), inl(2), inl(3), 0},
+                              {inl(1), inl(2), inl(4), 0},
+                              {inl(5), inl(2), inl(3), 0},
                               {inl(1), inl(6), inl(3), 77}};
     for (uint32_t i = 0; i < 4; i++) {
         bool was_new = false;
@@ -1257,7 +1278,7 @@ CN_TEST(u_check_entry_missing)
     CN_CHECK(run_indexed(index_missing_body));
 }
 
-/* The entry of node 0 moved to node 2, which has no p: an entry with no covered row. */
+/* The entry of node 0 is moved to node 2, which has no p: an entry with no covered row. */
 static void index_extra_body(void *arg, uint32_t, int *failed)
 {
     struct txn *txn = begin_stmt(arg);
@@ -1281,7 +1302,7 @@ CN_TEST(u_check_entry_extra)
     CN_CHECK(run_indexed(index_extra_body));
 }
 
-/* Node 6 of label A takes the value of node 0 in the unique index: both owners hold it. */
+/* Node 6 of label A takes the value of node 0 in the unique index, so both owners hold it. */
 static void index_unique_body(void *arg, uint32_t, int *failed)
 {
     struct txn *txn = begin_stmt(arg);
@@ -1329,6 +1350,33 @@ CN_TEST(u_check_index_stat)
     CN_CHECK(run_indexed(index_stat_body));
 }
 
+/* A dictionary row whose term has another id, which leaves one dictionary with a row more, and an index statistic one
+ * too high: a sink that pauses at each finding gets each one once. */
+static void pause_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    struct store_key key;
+    // Interning alone writes the dictionaries, and never a wrong row: this one is installed below the store.
+    static const uint8_t term[10] = {FMT_DELTA_VALUE, FMT_TAG_INTEGER, 5};
+    CN_CHECK(txn_test_install(arg, txn, key_ids(&key, FMT_KS_ID2TERM, (const uint64_t[]){4242}, 1),
+                              (cn_slice){term, sizeof term}, 0) == CN_OK);
+    CN_CHECK(add_stat(txn, key_stat(&key, STAT_INDEX_KEYS, KEYI_X, 0), 1) == CN_OK);
+    CN_CHECK(end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_resume(txn, G, UINT32_MAX, collect_always_pending) == CN_OK && n_seen == 3);
+    CN_CHECK(seen[0].kind == STORE_CHECK_TERM && seen[0].keyspace == FMT_KS_ID2TERM && seen[0].subject == 4242);
+    CN_CHECK(seen[1].kind == STORE_CHECK_TERM && seen[1].keyspace == FMT_KS_TERM2ID);
+    CN_CHECK(seen[1].expected == 1 && seen[1].found == 0);
+    CN_CHECK(seen[2].kind == STORE_CHECK_STAT && seen[2].stat == STAT_INDEX_KEYS && seen[2].subject == ID_X);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_pause_once)
+{
+    CN_CHECK(run_indexed(pause_body));
+}
+
 static void quad_clean_body(void *arg, uint32_t, int *failed)
 {
     struct txn *txn = begin_stmt(arg);
@@ -1346,7 +1394,7 @@ CN_TEST(u_check_quad_clean)
     CN_CHECK(run_indexed(quad_clean_body));
 }
 
-/* The quad (1, 2, 3) of the default graph leaves POSG only. */
+/* The quad (1, 2, 3) of the default graph is removed from POSG only. */
 static void quad_order_body(void *arg, uint32_t, int *failed)
 {
     struct txn *txn = begin_stmt(arg);
@@ -1444,7 +1492,8 @@ static cn_status prop_bytes(struct txn *txn, const struct store_owner *owner, ui
     return status;
 }
 
-/* Two 600-byte values equal in their first 400 bytes: a cut key of each, with the same prefix and other hashes. */
+/* Two 600-byte values that are equal in their first 400 bytes: a cut key of each, with the same prefix and different
+ * hashes. */
 static void cut_value(uint8_t *out, uint8_t tail)
 {
     memset(out, 'a', CUT_LEN);
@@ -1474,7 +1523,7 @@ CN_TEST(u_check_cut_distinct)
     CN_CHECK(run_indexed(cut_distinct_body));
 }
 
-/* Two cut entries counted in STAT_INDEX_KEYS, one more counted: the count is the statistic's finding. */
+/* Two cut entries counted in STAT_INDEX_KEYS, and one more counted: the count is the finding of the statistic. */
 static void cut_stat_body(void *arg, uint32_t, int *failed)
 {
     struct txn *txn = begin_stmt(arg);
@@ -1501,7 +1550,7 @@ CN_TEST(u_check_cut_stat)
     CN_CHECK(run_indexed(cut_stat_body));
 }
 
-/* Node 6 of label A takes the cut value of node 0 in the unique index: both owners hold equal full values. */
+/* Node 6 of label A takes the cut value of node 0 in the unique index, so both owners hold equal full values. */
 static void cut_duplicate_body(void *arg, uint32_t, int *failed)
 {
     struct txn *txn = begin_stmt(arg);
@@ -1536,7 +1585,7 @@ CN_TEST(u_check_cut_duplicate)
     CN_CHECK(run_indexed(cut_duplicate_body));
 }
 
-/* The entry of relationship 0 of the relationship index is gone. */
+/* The entry of relationship 0 in the relationship index is gone. */
 static void rel_missing_body(void *arg, uint32_t, int *failed)
 {
     struct txn *txn = begin_stmt(arg);
@@ -1565,20 +1614,14 @@ CN_TEST(u_check_rel_entry_missing)
     CN_CHECK(run_indexed(rel_missing_body));
 }
 
-/* ---- the checks beside maintenance: k calls, then a drain step and a checkpoint, then the rest ---- */
+/* ---- the checks beside maintenance: k records, then a drain step and a checkpoint, then the rest ---- */
 
-enum : uint32_t { ILV_NODES = 24, ILV_FAULT_CALLS = 3 };
-enum : uint32_t { ILV_NONE = UINT32_MAX };
-static uint32_t ilv_k, ilv_total;
+enum : uint32_t { ILV_FAULT_CALLS = 3 };
+static uint32_t ilv_k;
+static bool ilv_ended; /* the first call of the round took the whole walk: no record is left past k */
 static uint64_t ilv_root;
 
-static void ilv_prepare_body(void *arg, uint32_t, int *failed)
-{
-    memset(&check_maint, 0, sizeof check_maint);
-    CN_CHECK(build_drained(arg, ILV_NODES));
-}
-
-/* A drain step that may fail on a damaged page, then the publication a checkpoint makes. */
+/* A drain step that may fail on a damaged page, then the publication that a checkpoint makes. */
 static void maintain(struct txn_test *test)
 {
     struct sch_wait_desc wait = {0};
@@ -1591,43 +1634,32 @@ static void maintain(struct txn_test *test)
     sch_gate_release(test->env.gate);
 }
 
-static cn_status pages_walk(struct txn_test *test, struct txn *txn, uint32_t k, uint32_t *calls)
+static cn_status pages_call(struct txn *txn, const struct run_ctx *ctx, uint32_t rows, bool *done)
+{
+    return store_check_pages(txn, ctx, rows, &pages_state, collect, nullptr, done);
+}
+
+static cn_status model_call(struct txn *txn, const struct run_ctx *ctx, uint32_t rows, bool *done)
+{
+    return store_check_graph(txn, ctx, G, rows, &check_state, check_iters, collect, nullptr, done);
+}
+
+typedef cn_status walk_call(struct txn *txn, const struct run_ctx *ctx, uint32_t rows, bool *done);
+
+/* One call of k records, a drain step and a checkpoint, then the rest in one call. */
+static cn_status ilv_walk(struct txn_test *test, struct txn *txn, walk_call *call, uint32_t k)
 {
     struct run_ctx ctx = test->b.ctx;
     ctx.cancel = &check_never;
     n_seen = 0;
     memset(&pages_state, 0, sizeof pages_state);
-    bool done = false, ran = false;
-    cn_status status = CN_OK;
-    *calls = 0;
-    while (!done && (status == CN_OK || status == CN_PENDING)) {
-        if (*calls == k && !ran) {
-            ran = true;
-            maintain(test);
-        }
-        status = store_check_pages(txn, &ctx, 1, &pages_state, collect, nullptr, &done);
-        (*calls)++;
-    }
-    return status;
-}
-
-static cn_status model_walk(struct txn_test *test, struct txn *txn, uint32_t k, uint32_t *calls)
-{
-    struct run_ctx ctx = test->b.ctx;
-    ctx.cancel = &check_never;
-    n_seen = 0;
     memset(&check_state, 0, sizeof check_state);
-    bool done = false, ran = false;
+    bool done = false;
     cn_status status = CN_OK;
-    *calls = 0;
-    while (!done && (status == CN_OK || status == CN_PENDING)) {
-        if (*calls == k && !ran) {
-            ran = true;
-            maintain(test);
-        }
-        status = store_check_graph(txn, &ctx, G, 1, &check_state, check_iters, collect, nullptr, &done);
-        (*calls)++;
-    }
+    if (k > 0) status = call(txn, &ctx, k, &done);
+    ilv_ended = done;
+    if (!done && (status == CN_OK || status == CN_PENDING)) maintain(test);
+    while (!done && (status == CN_OK || status == CN_PENDING)) status = call(txn, &ctx, UINT32_MAX, &done);
     return status;
 }
 
@@ -1643,44 +1675,32 @@ static bool only_inexact(void)
 static void ilv_pages_body(void *arg, uint32_t, int *failed)
 {
     struct txn *txn = begin_ro(arg);
-    CN_CHECK(txn != nullptr);
-    uint32_t calls = 0;
-    CN_CHECK(pages_walk(arg, txn, ilv_k, &calls) == CN_OK && only_inexact());
-    if (ilv_k == ILV_NONE) ilv_total = calls;
+    CN_CHECK(txn != nullptr && ilv_walk(arg, txn, pages_call, ilv_k) == CN_OK && only_inexact());
     txn_rollback(txn);
 }
 
 static void ilv_model_body(void *arg, uint32_t, int *failed)
 {
     struct txn *txn = begin_ro(arg);
-    CN_CHECK(txn != nullptr);
-    uint32_t calls = 0;
-    CN_CHECK(model_walk(arg, txn, ilv_k, &calls) == CN_OK && n_seen == 0);
-    if (ilv_k == ILV_NONE) ilv_total = calls;
+    CN_CHECK(txn != nullptr && ilv_walk(arg, txn, model_call, ilv_k) == CN_OK && n_seen == 0);
     txn_rollback(txn);
 }
 
-/* The page check after every call count, with a drain step and a checkpoint at that point: no finding but the
- * inexact row, on a clean graph. */
+/* The page check with a drain step and a checkpoint after every record count, until no record is left: no finding but
+ * the inexact row, on a clean graph. */
 CN_TEST(u_check_pages_interleaved)
 {
-    ilv_k = ILV_NONE;
-    CN_CHECK(run_prepared(ilv_prepare_body, ilv_pages_body) && ilv_total > 0);
-    for (uint32_t k = 0; k < ilv_total; k++) {
-        ilv_k = k;
-        CN_CHECK(run_prepared(ilv_prepare_body, ilv_pages_body));
-    }
+    ilv_ended = false;
+    for (ilv_k = 0; !ilv_ended && *failed == 0; ilv_k++) CN_CHECK(run_prepared(small_drained_body, ilv_pages_body));
+    CN_CHECK(ilv_k > 2);
 }
 
-/* The model check after every call count, with a drain step and a checkpoint at that point: no finding. */
+/* The model check with a drain step and a checkpoint after every record count, until no record is left: no finding. */
 CN_TEST(u_check_model_interleaved)
 {
-    ilv_k = ILV_NONE;
-    CN_CHECK(run_prepared(ilv_prepare_body, ilv_model_body) && ilv_total > 0);
-    for (uint32_t k = 0; k < ilv_total; k++) {
-        ilv_k = k;
-        CN_CHECK(run_prepared(ilv_prepare_body, ilv_model_body));
-    }
+    ilv_ended = false;
+    for (ilv_k = 0; !ilv_ended && *failed == 0; ilv_k++) CN_CHECK(run_prepared(small_drained_body, ilv_model_body));
+    CN_CHECK(ilv_k > 2);
 }
 
 /* A page of the delta's root that no longer matches its checksum: the page check reports it while the drain and the
@@ -1717,8 +1737,7 @@ static void fault_maint_body(void *arg, uint32_t, int *failed)
     for (uint32_t k = 1; k <= ILV_FAULT_CALLS; k++) {
         struct txn *txn = begin_ro(test);
         CN_CHECK(txn != nullptr);
-        uint32_t calls = 0;
-        CN_CHECK(pages_walk(test, txn, k, &calls) == CN_OK && only_damage_and_inexact());
+        CN_CHECK(ilv_walk(test, txn, pages_call, k) == CN_OK && only_damage_and_inexact());
         txn_rollback(txn);
     }
 }

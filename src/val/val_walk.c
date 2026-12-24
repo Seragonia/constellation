@@ -1,5 +1,5 @@
-/* Depth-first walk of a value: lists, sets and maps with an explicit stack, paths step by step; a large one through a
- * window, its containers longer than an inline value in deep frames. */
+/* Depth-first walk of a value: lists, sets and maps with an explicit stack, and paths step by step. A large value is
+ * walked through a window, with its containers longer than an inline value in deep frames. */
 #include "val_internal.h"
 
 enum : uint8_t { WALK_START, WALK_RUN, WALK_LAST, WALK_DONE };
@@ -58,7 +58,7 @@ static struct val_deep *deep_top(struct val_walk *walk)
     return &walk->deep[(walk->n_deep - 1) % VAL_DEEP_FRAMES];
 }
 
-/* The container holding the next item: the innermost frame's kind, or none. */
+/* The container that holds the next item: the kind of the innermost frame, or none. */
 static uint8_t walk_in(struct val_walk *walk)
 {
     if (walk->depth > 0) {
@@ -89,7 +89,7 @@ static bool checked(struct val_walk *walk, bool valid)
     return valid;
 }
 
-/* Map keys are strings in strictly increasing byte order; each value is read past, not walked. */
+/* Map keys are strings in strictly increasing byte order. Each value is read past, not walked. */
 static bool map_keys_sorted(base_cursor items, uint64_t count)
 {
     cn_slice previous = {nullptr, 0};
@@ -140,7 +140,7 @@ static void node_ref(const uint8_t *bytes, val_ref *out)
     memcpy(out->u.raw, bytes, VAL_NODE_BYTES);
 }
 
-/* A step is a relationship, its direction flag and the next node; the relationship must join the two nodes. */
+/* A step is a relationship, its direction flag and the next node. The relationship must join the two nodes. */
 static bool path_step(struct val_walk *walk, struct val_item *item)
 {
     const uint8_t *rel = nullptr;
@@ -177,13 +177,13 @@ static bool map_key_read(struct val_walk *walk, struct val_item *item)
     return true;
 }
 
-/* The offset in the large value of the cursor. */
+/* Offset of large value in the cursor. */
 static uint64_t walk_pos(const struct val_walk *walk)
 {
     return walk->large->fill - (uint64_t)(walk->large_end - walk->cur.p);
 }
 
-/* Keeps at least an inline value's bytes ahead of the cursor, or the rest of the value. */
+/* Keeps at least the bytes of an inline value ahead of the cursor, or the rest of the value. */
 static bool large_fill(struct val_walk *walk)
 {
     struct val_large *large = walk->large;
@@ -201,7 +201,7 @@ static bool large_fill(struct val_walk *walk)
     return true;
 }
 
-/* Moves the cursor forward to target, in the window or past it. */
+/* Moves the cursor forward to target, inside the window or past it. */
 static void large_seek(struct val_walk *walk, uint64_t target)
 {
     struct val_large *large = walk->large;
@@ -214,7 +214,7 @@ static void large_seek(struct val_walk *walk, uint64_t target)
     walk->cur = (base_cursor){large->window, large->window};
 }
 
-/* The len bytes at off, in the window when off is in it, else in the large value; bytes that ran past the window
+/* The len bytes at off, in the window when off is in it, otherwise in the large value. Bytes that ran past the window
  * moved it past them. */
 static struct val_span large_span(const struct val_walk *walk, uint64_t off, uint64_t len)
 {
@@ -232,7 +232,7 @@ static bool large_peek(struct val_walk *walk, uint64_t off, uint8_t *buf, uint32
     return val_large_read(walk->large, off, buf, *n);
 }
 
-/* The body length after the head of a literal or a property, whose body starts at off. */
+/* The length of the body after the head of a literal or a property, whose body starts at off. */
 static bool body_peek(struct val_walk *walk, const struct fmt_value_head *head, uint64_t off, uint64_t *body)
 {
     uint8_t buf[10];
@@ -257,7 +257,8 @@ static bool body_peek(struct val_walk *walk, const struct fmt_value_head *head, 
            !ckd_add(body, *body, (uint64_t)1);
 }
 
-/* The whole encoding length of the value at the cursor, at offset start, read from its head; false for a bad head. */
+/* The length of the whole encoding of the value at the cursor, at offset start, read from its head. false for a bad
+ * head. */
 static bool value_extent(struct val_walk *walk, uint64_t start, struct fmt_value_head *head, uint64_t *len)
 {
     static const uint8_t elem_bytes[] = {[FMT_VEC_F16] = 2, [FMT_VEC_F32] = 4, [FMT_VEC_F64] = 8, [FMT_VEC_I8] = 1};
@@ -309,12 +310,12 @@ static bool deep_push(struct val_walk *walk, uint8_t tag, uint64_t count, uint64
     return true;
 }
 
-/* A large value that is not a list, set, map or path: its bytes after the tag, past a string's length. */
+/* A large value that is not a list, set, map or path: its bytes after the tag, and past the length for a string. */
 static bool large_scalar(struct val_walk *walk, struct val_item *item)
 {
     uint64_t len = walk->stop - walk->at;
     item->span = (struct val_span){.large = walk->large, .off = walk->at, .len = len};
-    if (walk->top.tag != FMT_TAG_STRING && walk->top.tag != FMT_TAG_BYTES && walk->top.tag != FMT_TAG_IRI) return true;
+    if (!val_content_tag(walk->top.tag)) return true;
     if (!large_fill(walk) || !base_rd_leb128(&walk->cur, &len) || len != walk->stop - walk_pos(walk)) return false;
     item->span.off = walk_pos(walk);
     item->span.len = len;
@@ -330,7 +331,7 @@ static void path_open_deep(struct val_walk *walk, uint64_t steps, uint64_t end)
     walk->path_stop = end;
 }
 
-/* The large value's own head: a path's step count, or a count and byte length. */
+/* The large value's own head: the step count of a path, or a count and byte length. */
 static bool large_open(struct val_walk *walk)
 {
     uint64_t count = 0;
@@ -346,8 +347,8 @@ static bool large_open(struct val_walk *walk)
     return deep_push(walk, walk->top.tag, count, walk->stop);
 }
 
-/* Steps the innermost deep frame onto its next item at *start: a key, which it keeps as the map's last and steps over,
- * or a value whose head it reads, the cursor left on it. */
+/* Steps the innermost deep frame onto its next item at *start. This is either a key, which it keeps as the map's last
+ * key and steps over, or a value, whose head it reads with the cursor left on it. */
 static bool deep_step(struct val_walk *walk, bool *key, struct fmt_value_head *head, uint64_t *start, uint64_t *len)
 {
     struct val_deep *frame = deep_top(walk);
@@ -366,9 +367,9 @@ static bool deep_step(struct val_walk *walk, bool *key, struct fmt_value_head *h
 }
 
 /* Shortcut: only the last VAL_DEEP_FRAMES deep frames are kept. When the walk climbs above them, they are found again
- * by reading the value from its start up to the cursor, stepping over every item before the path down, so a value d
- * levels deep is read at most 1 + (d - 1) / 32 times. Values both wide and deep pay that again for each 32 levels they
- * climb; a walk over a whole value that may be that deep gives a spill instead. */
+ * by reading the value from its start up to the cursor and stepping over every item before the path down, so a value d
+ * levels deep is read at most 1 + (d - 1) / 32 times. Values that are both wide and deep pay that again for each 32
+ * levels they climb. A walk over a whole value that may be that deep gives a spill instead. */
 static bool rescan(struct val_walk *walk)
 {
     uint64_t target = walk_pos(walk);
@@ -396,8 +397,8 @@ static bool rescan(struct val_walk *walk)
     return true;
 }
 
-/* A value longer than an inline one: a list, set or map opens a deep frame, a path its steps; the bytes u.s would hold
- * of any other kind are the item's span. */
+/* Opens a value longer than an inline one. A list, set or map opens a deep frame, and a path opens its steps. For any
+ * other kind, the bytes that u.s would hold are the item's span. */
 static bool big_open(struct val_walk *walk, const struct fmt_value_head *head, uint64_t start, uint64_t len,
                      struct val_item *item)
 {
@@ -427,7 +428,7 @@ static bool big_open(struct val_walk *walk, const struct fmt_value_head *head, u
     return true;
 }
 
-/* The frame of level n_deep, back from the spill, or found again. */
+/* The frame of level n_deep, brought back from the spill or found again. */
 static bool unspill(struct val_walk *walk)
 {
     if (walk->spill == nullptr) return rescan(walk);
@@ -452,8 +453,8 @@ static bool deep_close(struct val_walk *walk, struct val_item *item)
     return true;
 }
 
-/* The next item of a deep frame. A map key orders after the last one, read again from the value when the window has
- * moved past it. */
+/* The next item of a deep frame. A map key must order after the last one, which is read again from the value when the
+ * window has moved past it. */
 static bool deep_next(struct val_walk *walk, struct val_item *item)
 {
     struct val_deep *frame = deep_top(walk);
@@ -490,7 +491,7 @@ static bool deep_next(struct val_walk *walk, struct val_item *item)
     return base_utf8_check(text.ptr, text.len) == text.len;
 }
 
-/* Skips the rest of a deep frame; a map's values are read for nulls. */
+/* Skips the rest of a deep frame. The values of a map are read for nulls. */
 static bool deep_skip(struct val_walk *walk, bool *map_null)
 {
     struct val_deep *frame = deep_top(walk);
@@ -615,8 +616,8 @@ bool val_walk_next(struct val_walk *walk, struct val_item *item)
     return checked(walk, frame_next(walk, item));
 }
 
-/* The last key and value, with their spans when they are longer than an inline value; a short key of a large value is
- * copied, as reading the value can move the window. */
+/* The last key and value, with their spans when they are longer than an inline value. A short key of a large value is
+ * copied, because reading the value can move the window. */
 struct items_state {
     struct val_walk walk;
     struct val_large large;
@@ -651,7 +652,6 @@ cn_status val_items_open(struct val_items *items, const val_ref *value, struct b
         val_large_init(large, pool, value);
         tag = large->loc.lob.inner_tag;
     }
-    if (!val_is_container(tag) || tag == FMT_TAG_PATH) return CN_ERR_TYPE;
     val_walk_init(&state->walk, value, large);
     return items_begin(state, tag);
 }
@@ -716,8 +716,7 @@ cn_status val_items_next(struct val_items *items, val_ref *key, val_ref *value)
         state->key = item.v;
         state->key_span = item.span;
         if (walk->large != nullptr && item.span.large == nullptr &&
-            ((fmt_value_head_layout(item.v.tag) & FMT_HEAD_COUNT) != 0 || item.v.tag == FMT_TAG_VECTOR ||
-             item.v.tag == FMT_TAG_PROPERTY)) {
+            (val_content_tag(item.v.tag) || val_body_tag(item.v.tag))) {
             memcpy(state->key_copy, item.v.u.s.ptr, item.v.u.s.len);
             state->key.u.s.ptr = state->key_copy;
         }
@@ -740,21 +739,7 @@ cn_status val_items_read(const struct val_items *items, bool key, uint64_t off, 
     const val_ref *item = key ? &state->key : &state->value;
     const struct val_span *span = key ? &state->key_span : &state->value_span;
     *n = 0;
-    switch (item->tag) {
-    case FMT_TAG_STRING:
-    case FMT_TAG_BYTES:
-    case FMT_TAG_IRI:
-    case FMT_TAG_LIST:
-    case FMT_TAG_SET:
-    case FMT_TAG_MAP:
-    case FMT_TAG_VALUE_MAP:
-    case FMT_TAG_OBJECT_PATH:
-    case FMT_TAG_PATH:
-    case FMT_TAG_DECIMAL:
-    case FMT_TAG_VECTOR:
-    case FMT_TAG_RDF_LITERAL: break;
-    default: return CN_ERR_TYPE;
-    }
+    if (item->tag == FMT_TAG_PROPERTY || !(val_content_tag(item->tag) || val_body_tag(item->tag))) return CN_ERR_TYPE;
     if (off > item->u.s.len) return CN_ERR_ARGUMENT;
     uint64_t left = item->u.s.len - off;
     uint32_t take = left < cap ? (uint32_t)left : cap;

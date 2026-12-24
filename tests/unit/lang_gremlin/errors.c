@@ -1,11 +1,11 @@
-/* u_gremlin_error_messages: the runtime error table gives TinkerPop's message for each step's check, with the raising
- * function's strings in %1..%3, and the compile phase raises TinkerPop's construction-time messages.
+/* u_gremlin_error_messages: the runtime error table gives TinkerPop's message for each step's check, with the strings
+ * of the raising function in %1..%3, and the compile phase raises TinkerPop's construction-time messages.
  * u_gremlin_compile_errors: those messages, and syntax errors for a sign or range cut off by the end of the text. */
 #include "gremlin_test.h"
 
 #include "exec.h"
 
-/* The message of the row for (detail, func), its %n replaced by args. */
+/* The message of the row for (detail, func), with each %n replaced by args. */
 static bool format_row(uint32_t detail, const char *func, const char *const *args, char *out, size_t cap)
 {
     const struct lang_error_map *row = lang_error_find(&lang_gremlin_frontend, detail, func);
@@ -85,7 +85,7 @@ static const struct runtime_case runtime_cases[] = {
 
 CN_TEST(u_gremlin_error_messages)
 {
-    // Rows sorted by (detail, func) and unique, every one with a message and a code.
+    // Rows are sorted by (detail, func) and unique, and every one has a message and a code.
     for (uint32_t i = 0; i < GREMLIN_ERROR_COUNT; i++) {
         const struct lang_error_map *row = &gremlin_errors[i];
         CN_CHECK(row->message != nullptr && row->func != nullptr && row->code != CN_OK);

@@ -1,10 +1,10 @@
-/* COPY (query) TO over the real engine: to a file under the write grant and to a bound host sink, in every format the
- * writers take, then read back by COPY ... FROM; and the failures: a file that exists, a lossy column, a failing host
- * sink, each leaving no file and giving the sink one finish(0). */
+/* COPY (query) TO over the real engine: to a file under the write grant and to a bound host sink, in every format that
+ * the writers take, then read back by COPY ... FROM. Also the failures: a file that exists, a lossy column and a
+ * failing host sink, each of which leaves no file and gives the sink one finish(0). */
 #include "engine_test.h"
 
 static cn_error error;
-static char dir[MAX_PATH];
+static char dir[CN_TEST_PATH];
 
 enum : uint32_t { SINK_MAX = 1u << 20, PEOPLE = 500 };
 
@@ -12,7 +12,7 @@ struct sink_state {
     uint8_t bytes[SINK_MAX];
     uint32_t len;
     uint32_t writes, finishes, commit;
-    uint32_t fail_at; /* the write that fails, 0 for none */
+    uint32_t fail_at;                 /* the write that fails, 0 for none */
     uint32_t last_write, finished_at; /* in the events of both sinks */
 };
 
@@ -66,21 +66,22 @@ static cn_status source_read(void *ctx, uint8_t *dst, uint32_t cap, uint32_t *n)
 
 static void dir_make(const char *name)
 {
-    CreateDirectoryA(CN_SCRATCH_DIR, nullptr);
-    snprintf(dir, sizeof dir, "%s/%s_%lu", CN_SCRATCH_DIR, name, GetCurrentProcessId());
-    CreateDirectoryA(dir, nullptr);
+    cn_test_mkdir(CN_SCRATCH_DIR);
+    snprintf(dir, sizeof dir, "%s/%s_%lu", CN_SCRATCH_DIR, name, cn_test_pid());
+    cn_test_mkdir(dir);
 }
 
 static void file_path(char *out, const char *name)
 {
-    snprintf(out, MAX_PATH, "%s/%s", dir, name);
+    snprintf(out, CN_TEST_PATH, "%s/%s", dir, name);
 }
 
 static bool open_granted(const char *name, char *path, cn_db *database, cn_conn *conn)
 {
-    scratch_path(path, MAX_PATH, name);
+    scratch_path(path, CN_TEST_PATH, name);
     cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
                                .struct_size = sizeof options,
+                               .busy_timeout_ms = UINT32_MAX,
                                .memory_limit = 256ull << 20,
                                .threads = 2,
                                .file_access = CN_FS_GRANTED_ONLY};
@@ -91,11 +92,11 @@ static bool open_granted(const char *name, char *path, cn_db *database, cn_conn 
 
 static bool close_granted(const char *path, cn_db database, cn_conn conn)
 {
-    return cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK && DeleteFileA(path);
+    return cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK && cn_test_remove(path);
 }
 
-/* Runs text with $out bound to the sink when sink is set, and $rels to the second sink when rel is: its one row's
- * first cell, or the failure's status. */
+/* Runs text with $out bound to the sink when sink is set, and $rels bound to the second sink when rel is set. Gives the
+ * first cell of its one row, or the status of the failure. */
 static cn_status run_pair(cn_conn conn, const char *text, bool sink, bool rel, int64_t *rows)
 {
     cn_stmt stmt;
@@ -104,11 +105,13 @@ static cn_status run_pair(cn_conn conn, const char *text, bool sink, bool rel, i
     cn_status status = cn_prepare(conn, CN_LANG_OPENCYPHER, text, strlen(text), 0, &stmt, &error);
     if (status != CN_OK) return status;
     if (sink) {
-        const cn_sink bound = {.struct_size = sizeof bound, .write = sink_write, .finish = sink_finish, .ctx = &sink_state};
+        const cn_sink bound = {
+            .struct_size = sizeof bound, .write = sink_write, .finish = sink_finish, .ctx = &sink_state};
         status = cn_bind_sink(stmt, "out", 3, &bound);
     }
     if (rel && status == CN_OK) {
-        const cn_sink bound = {.struct_size = sizeof bound, .write = sink_write, .finish = sink_finish, .ctx = &rel_state};
+        const cn_sink bound = {
+            .struct_size = sizeof bound, .write = sink_write, .finish = sink_finish, .ctx = &rel_state};
         status = cn_bind_sink(stmt, "rels", 4, &bound);
     }
     if (status == CN_OK) status = cn_execute(stmt, &result, &error);
@@ -137,7 +140,7 @@ static cn_status count_of(cn_conn conn, const char *text, int64_t *out)
 
 static uint32_t file_read(const char *name, uint8_t *out, uint32_t cap)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     file_path(path, name);
     FILE *file = fopen(path, "rb");
     if (file == nullptr) return UINT32_MAX;
@@ -148,32 +151,22 @@ static uint32_t file_read(const char *name, uint8_t *out, uint32_t cap)
 
 static bool file_exists(const char *name)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     file_path(path, name);
-    return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+    return cn_test_exists(path);
 }
 
 static void file_remove(const char *name)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     file_path(path, name);
-    DeleteFileA(path);
+    cn_test_remove(path);
 }
 
-/* The files a run left in dir besides the named ones: a staged file that was not removed. */
+/* The files that a run left in dir besides the named ones, such as a staged file that was not removed. */
 static uint32_t stray_files(void)
 {
-    char pattern[MAX_PATH];
-    WIN32_FIND_DATAA found;
-    uint32_t n = 0;
-    snprintf(pattern, sizeof pattern, "%s/*", dir);
-    HANDLE find = FindFirstFileA(pattern, &found);
-    if (find == INVALID_HANDLE_VALUE) return 0;
-    do {
-        if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) n++;
-    } while (FindNextFileA(find, &found));
-    FindClose(find);
-    return n;
+    return cn_test_entries(dir, "", false, nullptr, 0);
 }
 
 static const char people[] =
@@ -191,7 +184,8 @@ struct format_case {
 
 static const struct format_case cases[] = {
     {"p.csv", "{format: 'csv'}", "{key: 'id', header: true, types: {born: 'date'}}"},
-    {"p.tsv", "{format: 'tsv', null_text: 'NULL'}", "{key: 'id', format: 'tsv', header: true, null_text: 'NULL', types: {born: 'date'}}"},
+    {"p.tsv", "{format: 'tsv', null_text: 'NULL'}",
+     "{key: 'id', format: 'tsv', header: true, null_text: 'NULL', types: {born: 'date'}}"},
     {"p.csv.gz", "{format: 'csv', outer_codec: 'gzip', delimiter: ';'}",
      "{key: 'id', header: true, delimiter: ';', outer_codec: 'gzip', types: {born: 'date'}}"},
     {"p.parquet", "{format: 'parquet', outer_codec: 'snappy'}", "{key: 'id', format: 'parquet'}"},
@@ -223,7 +217,7 @@ static bool same_rows(cn_conn conn, const char *label)
 CN_TEST(u_api_export_formats)
 {
     static uint8_t file_bytes[SINK_MAX];
-    char path[MAX_PATH], text[1024];
+    static char path[CN_TEST_PATH], text[1024];
     cn_db database;
     cn_conn conn;
     int64_t rows = 0;
@@ -231,7 +225,7 @@ CN_TEST(u_api_export_formats)
     CN_CHECK(open_granted("export_formats", path, &database, &conn));
     CN_CHECK(exec_text(conn, people) == CN_OK);
     for (uint32_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
-        char target[MAX_PATH], label[16];
+        char target[CN_TEST_PATH], label[16];
         file_path(target, cases[i].file);
         file_remove(cases[i].file);
         snprintf(text, sizeof text, "COPY (%s) TO '%s' %s", query, target, cases[i].options);
@@ -245,7 +239,7 @@ CN_TEST(u_api_export_formats)
         rows = 0;
         CN_CHECK(run_one(conn, text, true, &rows) == CN_OK && rows == PEOPLE);
         CN_CHECK(sink_state.finishes == 1 && sink_state.commit == 1);
-        // Parquet and gzip carry no time or random bytes: the two outputs are equal.
+        // Parquet and gzip carry no time or random bytes, so the two outputs are equal.
         CN_CHECK(sink_state.len == len && memcmp(sink_state.bytes, file_bytes, len) == 0);
         snprintf(label, sizeof label, "F%u", i);
         snprintf(text, sizeof text, "COPY %s FROM '%s' %s", label, target, cases[i].read_options);
@@ -267,25 +261,26 @@ CN_TEST(u_api_export_formats)
     }
     const char *dialects[] = {"quote: \"'\"", "escape: '\\\\'"};
     for (uint32_t i = 0; i < 2; i++) {
-        char target[MAX_PATH];
+        char target[CN_TEST_PATH];
         file_path(target, "quotes.csv");
-        snprintf(text, sizeof text, "COPY (RETURN 'a\"b,c' AS v, \"it's\" AS w, 'a\\\\b' AS x) TO '%s' {%s}",
-                 target, dialects[i]);
+        snprintf(text, sizeof text, "COPY (RETURN 'a\"b,c' AS v, \"it's\" AS w, 'a\\\\b' AS x) TO '%s' {%s}", target,
+                 dialects[i]);
         CN_CHECK(run_one(conn, text, false, &rows) == CN_OK && rows == 1);
         snprintf(text, sizeof text, "COPY Q%u FROM '%s' {header: true, %s}", i, target, dialects[i]);
         CN_CHECK(exec_text(conn, text) == CN_OK);
-        snprintf(text, sizeof text, "MATCH (n:Q%u) WHERE n.v = 'a\"b,c' AND n.w = \"it's\" AND n.x = 'a\\\\b' RETURN count(n)", i);
+        snprintf(text, sizeof text,
+                 "MATCH (n:Q%u) WHERE n.v = 'a\"b,c' AND n.w = \"it's\" AND n.x = 'a\\\\b' RETURN count(n)", i);
         CN_CHECK(count_of(conn, text, &rows) == CN_OK && rows == 1);
         file_remove("quotes.csv");
     }
     CN_CHECK(stray_files() == 0);
     CN_CHECK(close_granted(path, database, conn));
-    RemoveDirectoryA(dir);
+    cn_test_rmdir(dir);
 }
 
 CN_TEST(u_api_export_numeric_text)
 {
-    char path[MAX_PATH], text[512], target[MAX_PATH];
+    char path[CN_TEST_PATH], text[512], target[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     int64_t rows = 0;
@@ -296,18 +291,55 @@ CN_TEST(u_api_export_numeric_text)
     CN_CHECK(run_one(conn, text, false, &rows) == CN_OK && rows == 1);
     snprintf(text, sizeof text, "COPY X FROM '%s' {header: true}", target);
     CN_CHECK(exec_text(conn, text) == CN_OK);
-    CN_CHECK(count_of(conn, "MATCH (x:X) WHERE x.zip = '02134' AND x.b = true AND x.n = 42 RETURN count(x)",
-                      &rows) == CN_OK && rows == 1);
+    CN_CHECK(count_of(conn, "MATCH (x:X) WHERE x.zip = '02134' AND x.b = true AND x.n = 42 RETURN count(x)", &rows) ==
+                 CN_OK &&
+             rows == 1);
     file_remove("t.csv");
     CN_CHECK(close_granted(path, database, conn));
-    CN_CHECK(RemoveDirectoryA(dir));
+    CN_CHECK(cn_test_rmdir(dir));
+}
+
+/* A delimiter or quote that a number or a date's text holds: the field is quoted and reads back whole. A graph's
+ * label holding the delimiter, which no quote can hold, is refused before any file is written. */
+CN_TEST(u_api_export_delimiter_in_value)
+{
+    static const char *const dialects[] = {"delimiter: '.'", "delimiter: '-'", "delimiter: ':'", "quote: '5'"};
+    static char path[CN_TEST_PATH], text[512], target[CN_TEST_PATH], rels[CN_TEST_PATH];
+    cn_db database;
+    cn_conn conn;
+    int64_t rows = 0;
+    dir_make("delimiter_in_value");
+    CN_CHECK(open_granted("delimiter_in_value", path, &database, &conn));
+    file_path(target, "t.csv");
+    for (uint32_t i = 0; i < sizeof dialects / sizeof dialects[0]; i++) {
+        snprintf(text, sizeof text,
+                 "COPY (RETURN 1.5 AS v, -3 AS i, localtime('12:34:56') AS t, date('2024-02-29') AS d) TO '%s' {%s}",
+                 target, dialects[i]);
+        CN_CHECK(run_one(conn, text, false, &rows) == CN_OK && rows == 1);
+        snprintf(text, sizeof text, "COPY D%u FROM '%s' {header: true, %s}", i, target, dialects[i]);
+        CN_CHECK(exec_text(conn, text) == CN_OK);
+        snprintf(text, sizeof text,
+                 "MATCH (x:D%u) WHERE size(keys(x)) = 4 AND x.v = 1.5 AND x.i = -3 AND toString(x.t) = '12:34:56' "
+                 "AND toString(x.d) = '2024-02-29' RETURN count(x)",
+                 i);
+        CN_CHECK(count_of(conn, text, &rows) == CN_OK && rows == 1);
+        file_remove("t.csv");
+    }
+    CN_CHECK(exec_text(conn, "CREATE (:`a\tb`)") == CN_OK);
+    file_path(target, "nodes.csv");
+    file_path(rels, "rels.csv");
+    snprintf(text, sizeof text, "COPY GRAPH TO '%s' {relationships: '%s', delimiter: '\t'}", target, rels);
+    CN_CHECK(run_one(conn, text, false, &rows) == CN_ERR_EXPORT_LOSSY);
+    CN_CHECK(!file_exists("nodes.csv") && !file_exists("rels.csv") && stray_files() == 0);
+    CN_CHECK(close_granted(path, database, conn));
+    CN_CHECK(cn_test_rmdir(dir));
 }
 
 /* The exact text of a small CSV and N-Quads export, and the default format with a header. */
 CN_TEST(u_api_export_text)
 {
     static uint8_t bytes[4096];
-    char path[MAX_PATH], text[1024], target[MAX_PATH];
+    static char path[CN_TEST_PATH], text[1024], target[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     int64_t rows = 0;
@@ -358,7 +390,7 @@ CN_TEST(u_api_export_text)
     CN_CHECK(run_one(conn, "COPY (RETURN null AS n) TO $out {null_text: 'a,b'}", true, &rows) == CN_ERR_ARGUMENT);
     sink_reset(0);
     CN_CHECK(run_one(conn, "COPY (RETURN true AS n) TO $out {format: 'tsv', null_text: 'true'}", true, &rows) ==
-          CN_ERR_EXPORT_LOSSY);
+             CN_ERR_EXPORT_LOSSY);
     sink_reset(0);
     CN_CHECK(run_one(conn, "COPY (RETURN 'a\tb' AS s) TO $out {format: 'tsv'}", true, &rows) == CN_ERR_EXPORT_LOSSY);
     CN_CHECK(sink_state.finishes == 1 && sink_state.commit == 0);
@@ -368,14 +400,14 @@ CN_TEST(u_api_export_text)
     CN_CHECK(sink_state.len == 2 && memcmp(sink_state.bytes, "x\n", 2) == 0 && sink_state.finishes == 1 &&
              sink_state.commit == 1);
     CN_CHECK(close_granted(path, database, conn));
-    RemoveDirectoryA(dir);
+    cn_test_rmdir(dir);
 }
 
-/* An existing target, a node column, a sink write that fails and a key of COPY FROM: each fails, publishes nothing, and
- * a sink the statement took gets one finish(0). */
+/* An existing target, a node column, a sink write that fails and a key of COPY FROM. Each one fails and publishes
+ * nothing, and a sink that the statement took gets one finish(0). */
 CN_TEST(u_api_export_failures)
 {
-    char path[MAX_PATH], text[1024], target[MAX_PATH];
+    static char path[CN_TEST_PATH], text[1024], target[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     int64_t rows = 0;
@@ -392,13 +424,13 @@ CN_TEST(u_api_export_failures)
     file_path(target, "lossy.csv");
     snprintf(text, sizeof text, "COPY (MATCH (p:P) RETURN p) TO '%s'", target);
     CN_CHECK(run_one(conn, text, false, &rows) == CN_ERR_EXPORT_LOSSY && !file_exists("lossy.csv"));
-    // A value found unrepresentable after output began: the staged file goes.
+    // A value found to be unrepresentable after output began: the staged file goes.
     snprintf(text, sizeof text, "COPY (UNWIND [1, 2, 'x'] AS v RETURN v) TO '%s' {format: 'parquet'}", target);
     CN_CHECK(run_one(conn, text, false, &rows) == CN_ERR_EXPORT_LOSSY && !file_exists("lossy.csv"));
     sink_reset(0);
     CN_CHECK(run_one(conn, "COPY (MATCH (p:P) RETURN p) TO $out", true, &rows) == CN_ERR_EXPORT_LOSSY);
     CN_CHECK(sink_state.writes == 0 && sink_state.finishes == 1 && sink_state.commit == 0);
-    // Found after the first row: the host had nothing yet, and gets the discard.
+    // Found after the first row: the host had received nothing yet, and gets the discard.
     sink_reset(0);
     CN_CHECK(run_one(conn, "COPY (UNWIND [1, 2, 'x'] AS v RETURN v) TO $out {format: 'parquet'}", true, &rows) ==
              CN_ERR_EXPORT_LOSSY);
@@ -431,10 +463,83 @@ CN_TEST(u_api_export_failures)
     CN_CHECK(cn_stmt_close(stmt) == CN_OK && sink_state.writes == 0);
     CN_CHECK(stray_files() == 0);
     CN_CHECK(close_granted(path, database, conn));
-    RemoveDirectoryA(dir);
+    cn_test_rmdir(dir);
 }
 
-/* The exported file is exactly want; printed when not. */
+cn_status api_stmt_plan_has(cn_stmt handle, uint16_t op, bool *out); /* api's test hook */
+
+enum : uint16_t { OP_ARGUMENT = 1 }; /* PLAN_OP_ARGUMENT */
+
+/* A path whose extension names another format needs its format; a statement's errors past compile have no position;
+ * a folder that takes no new file is named as such; the query of COPY plans as a statement of its own. */
+CN_TEST(u_api_export_named_files)
+{
+    static char path[CN_TEST_PATH], text[1024], target[CN_TEST_PATH], locked[CN_TEST_PATH];
+    cn_db database;
+    cn_conn conn;
+    int64_t rows = 0;
+    dir_make("export_named");
+    CN_CHECK(open_granted("export_named", path, &database, &conn));
+    CN_CHECK(exec_text(conn, people) == CN_OK);
+    file_path(target, "people.parquet");
+    snprintf(text, sizeof text, "COPY (%s) TO '%s'", query, target);
+    CN_CHECK(run_one(conn, text, false, &rows) == CN_ERR_ARGUMENT && !file_exists("people.parquet"));
+    CN_CHECK(strstr(cn_error_message(&error), "format: 'parquet'") != nullptr);
+    file_path(target, "people.JSONL.gz");
+    snprintf(text, sizeof text, "COPY (%s) TO '%s' {outer_codec: 'gzip'}", query, target);
+    CN_CHECK(run_one(conn, text, false, &rows) == CN_ERR_ARGUMENT && !file_exists("people.JSONL.gz"));
+    CN_CHECK(strstr(cn_error_message(&error), "format: 'jsonl'") != nullptr);
+    file_path(target, "people.parquet");
+    snprintf(text, sizeof text, "COPY (%s) TO '%s' {format: 'csv', header: true}", query, target);
+    CN_CHECK(run_one(conn, text, false, &rows) == CN_OK && file_exists("people.parquet"));
+    snprintf(text, sizeof text, "COPY Q FROM '%s' {key: 'id', header: true}", target);
+    CN_CHECK(run_one(conn, text, false, &rows) == CN_ERR_ARGUMENT);
+    CN_CHECK(strstr(cn_error_message(&error), "format: 'parquet'") != nullptr);
+    snprintf(text, sizeof text, "COPY Q FROM '%s' {key: 'id', header: true, format: 'csv'}", target);
+    CN_CHECK(run_one(conn, text, false, &rows) == CN_OK);
+    file_remove("people.parquet");
+
+    file_path(target, "bad.csv");
+    FILE *file = fopen(target, "wb");
+    CN_CHECK(file != nullptr);
+    if (file != nullptr) {
+        fputs("id\n\"1\"x\n", file);
+        fclose(file);
+    }
+    snprintf(text, sizeof text, "COPY B FROM '%s' {key: 'id', header: true}", target);
+    CN_CHECK(run_one(conn, text, false, &rows) == CN_ERR_IMPORT_CORRUPT);
+    CN_CHECK(cn_error_phase(&error) == CN_PHASE_RUNTIME && cn_error_position(&error) == UINT64_MAX);
+    file_remove("bad.csv");
+
+    snprintf(locked, sizeof locked, "%s/locked", dir);
+    CN_CHECK(cn_test_mkdir(locked));
+    CN_CHECK(cn_test_dir_writable(locked, false));
+    snprintf(text, sizeof text, "COPY (%s) TO '%s/out.csv'", query, locked);
+    cn_status status = run_one(conn, text, false, &rows);
+    CN_CHECK(cn_test_dir_writable(locked, true));
+    CN_CHECK(status == CN_ERR_FILE_ACCESS_DENIED && strstr(cn_error_message(&error), "cn-stage") == nullptr);
+    CN_CHECK(cn_test_rmdir(locked));
+
+    cn_stmt stmt;
+    cn_result result;
+    cn_batch batch;
+    bool argument = true;
+    const char *copy = "COPY (MATCH (p:P) RETURN p.id AS id) TO $out";
+    const cn_sink bound = {.struct_size = sizeof bound, .write = sink_write, .finish = sink_finish, .ctx = &sink_state};
+    sink_reset(0);
+    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, copy, strlen(copy), 0, &stmt, &error) == CN_OK);
+    CN_CHECK(cn_bind_sink(stmt, "out", 3, &bound) == CN_OK && cn_execute(stmt, &result, &error) == CN_OK);
+    CN_CHECK(cn_result_next(result, &batch, &error) == CN_OK);
+    cn_batch_release(batch);
+    CN_CHECK(cn_result_close(result) == CN_OK && sink_state.commit == 1);
+    CN_CHECK(api_stmt_plan_has(stmt, OP_ARGUMENT, &argument) == CN_OK && !argument);
+    CN_CHECK(cn_stmt_close(stmt) == CN_OK);
+    CN_CHECK(stray_files() == 0);
+    CN_CHECK(close_granted(path, database, conn));
+    cn_test_rmdir(dir);
+}
+
+/* The exported file is exactly want. It is printed when it is not. */
 static bool file_is(const char *name, const char *want)
 {
     static uint8_t bytes[8192];
@@ -450,14 +555,14 @@ static int64_t id_of(cn_conn conn, const char *text)
     return count_of(conn, text, &id) == CN_OK ? id : -1;
 }
 
-/* COPY GRAPH: a CSV pair and GraphML of the property graph, exact, to files and to host sinks; N-Quads and TriG of
- * its quads, exact, read back; a property of two types, a list in GraphML, a triple format with a named graph, a
- * format parameter, a missing relationships target and one sink for both refused, publishing nothing; COPY GRAPH FROM
+/* COPY GRAPH. A CSV pair and GraphML of the property graph are exact, to files and to host sinks. N-Quads and TriG of
+ * its quads are exact and read back. Refused, publishing nothing: a property of two types, a list in GraphML, a triple
+ * format with a named graph, a format parameter, a missing relationships target, and one sink for both. COPY GRAPH FROM
  * still loads label GRAPH. */
 CN_TEST(u_api_export_graph)
 {
     static char want[4096];
-    char path[MAX_PATH], text[1024], target[MAX_PATH], rels[MAX_PATH];
+    static char path[CN_TEST_PATH], text[1024], target[CN_TEST_PATH], rels[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     int64_t rows = 0;
@@ -476,7 +581,7 @@ CN_TEST(u_api_export_graph)
     snprintf(want, sizeof want, "\":START_ID\",\":END_ID\",\":TYPE\",\"w\"\n%lld,%lld,\"R\",1.5\n", (long long)a,
              (long long)c);
     CN_CHECK(file_is("rels.csv", want));
-    // The same pair to two host sinks, each finished once both have all their bytes; then nodes to a host sink and
+    // The same pair to two host sinks, each finished once both have all their bytes. Then nodes to a host sink and
     // relationships to a path.
     static uint8_t nodes_bytes[4096];
     const uint32_t nodes_len = file_read("nodes.csv", nodes_bytes, sizeof nodes_bytes);
@@ -491,7 +596,14 @@ CN_TEST(u_api_export_graph)
     snprintf(text, sizeof text, "COPY GRAPH TO $out {relationships: '%s'}", rels);
     CN_CHECK(run_one(conn, text, true, &rows) == CN_OK && rows == 3 && sink_state.len == nodes_len);
     CN_CHECK(sink_state.commit == 1 && file_is("rels.csv", want));
+    // A host sink that fails leaves no file of the pair.
     file_remove("nodes.csv");
+    file_remove("rels.csv");
+    sink_reset(1);
+    CN_CHECK(run_one(conn, text, true, &rows) == CN_ERR_IO && sink_state.commit == 0);
+    CN_CHECK(!file_exists("rels.csv") && stray_files() == 0);
+    sink_reset(0);
+    CN_CHECK(run_one(conn, text, true, &rows) == CN_OK && file_is("rels.csv", want));
     file_remove("rels.csv");
     file_path(target, "g.graphml");
     snprintf(text, sizeof text, "COPY GRAPH TO '%s' {format: 'graphml'}", target);
@@ -518,8 +630,8 @@ CN_TEST(u_api_export_graph)
     CN_CHECK(run_one(conn, "COPY GRAPH TO $out {format: 'graphml'}", true, &rows) == CN_OK && rows == 3);
     CN_CHECK(sink_state.len == len && memcmp(sink_state.bytes, file_bytes, len) == 0 && sink_state.commit == 1);
     file_remove("g.graphml");
-    // A triple in each RDF format; then a named graph's quad: default graph first, TriG puts the named one in a block,
-    // and a triple format cannot hold it.
+    // A triple in each RDF format, then a quad of a named graph. The default graph comes first, TriG puts the named one
+    // in a block, and a triple format cannot hold it.
     static const char triple[] = "<http://e/s> <http://e/p> \"v\"@en .\n";
     static const char quads[] =
         "<http://e/s> <http://e/p> \"v\"@en .\n<http://e/s> <http://e/p> <http://e/o> <http://e/g> .\n";
@@ -528,13 +640,16 @@ CN_TEST(u_api_export_graph)
     } rdf[] = {
         {"turtle", "t.ttl", triple, nullptr},
         {"rdfxml", "t.rdf",
-         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n"
+         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rdf:RDF "
+         "xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n"
          "<rdf:Description rdf:about=\"http://e/s\"><p:p xmlns:p=\"http://e/\" xml:lang=\"en\">v</p:p>"
          "</rdf:Description>\n</rdf:RDF>\n",
          nullptr},
-        {"jsonld", "t.jsonld", "[\n{\"@id\":\"http://e/s\",\"http://e/p\":[{\"@value\":\"v\",\"@language\":\"en\"}]}\n]\n",
+        {"jsonld", "t.jsonld",
+         "[\n{\"@id\":\"http://e/s\",\"http://e/p\":[{\"@value\":\"v\",\"@language\":\"en\"}]}\n]\n",
          "[\n{\"@id\":\"http://e/s\",\"http://e/p\":[{\"@value\":\"v\",\"@language\":\"en\"}]},\n"
-         "{\"@id\":\"http://e/g\",\"@graph\":[{\"@id\":\"http://e/s\",\"http://e/p\":[{\"@id\":\"http://e/o\"}]}]}\n]\n"},
+         "{\"@id\":\"http://e/g\",\"@graph\":[{\"@id\":\"http://e/s\",\"http://e/p\":[{\"@id\":\"http://e/"
+         "o\"}]}]}\n]\n"},
     };
     for (uint32_t i = 0; i < 2; i++) {
         file_path(target, "in.nq");
@@ -567,8 +682,9 @@ CN_TEST(u_api_export_graph)
     file_path(target, "out.trig");
     snprintf(text, sizeof text, "COPY GRAPH `default` TO '%s' {format: 'trig'}", target);
     CN_CHECK(run_one(conn, text, false, &rows) == CN_OK && rows == 2);
-    CN_CHECK(file_is("out.trig",
-                     "<http://e/s> <http://e/p> \"v\"@en .\n<http://e/g> { <http://e/s> <http://e/p> <http://e/o> . }\n"));
+    CN_CHECK(
+        file_is("out.trig",
+                "<http://e/s> <http://e/p> \"v\"@en .\n<http://e/g> { <http://e/s> <http://e/p> <http://e/o> . }\n"));
     file_remove("out.trig");
     // Refusals.
     file_path(target, "bad.csv");
@@ -576,6 +692,8 @@ CN_TEST(u_api_export_graph)
     CN_CHECK(run_one(conn, text, false, &rows) == CN_ERR_ARGUMENT && !file_exists("bad.csv"));
     sink_reset(0);
     CN_CHECK(run_one(conn, "COPY GRAPH TO $out {relationships: $out}", true, &rows) == CN_ERR_ARGUMENT);
+    snprintf(text, sizeof text, "COPY GRAPH TO '%s' {relationships: '%s'}", target, target);
+    CN_CHECK(run_one(conn, text, false, &rows) == CN_ERR_ARGUMENT && !file_exists("bad.csv") && stray_files() == 0);
     CN_CHECK(sink_state.writes == 0 && sink_state.commit == 0);
     CN_CHECK(run_one(conn, "COPY GRAPH TO $out {format: $f}", true, &rows) == CN_ERR_SEMANTIC);
     CN_CHECK(run_one(conn, "COPY GRAPH TO $out {format: 'parquet'}", true, &rows) == CN_ERR_SEMANTIC);
@@ -583,14 +701,16 @@ CN_TEST(u_api_export_graph)
     CN_CHECK(run_one(conn, "COPY (RETURN 1 AS x) TO $out {format: 'graphml'}", true, &rows) == CN_ERR_UNSUPPORTED);
     CN_CHECK(exec_text(conn, "CREATE (:M {p: 1}), (:M {p: 'one'}), (:L {tags: ['t']})") == CN_OK);
     snprintf(text, sizeof text, "COPY GRAPH TO '%s' {relationships: '%s'}", target, rels);
-    CN_CHECK(run_one(conn, text, false, &rows) == CN_ERR_EXPORT_LOSSY && strstr(cn_error_message(&error), "'p'") != nullptr);
+    CN_CHECK(run_one(conn, text, false, &rows) == CN_ERR_EXPORT_LOSSY &&
+             strstr(cn_error_message(&error), "'p'") != nullptr);
     CN_CHECK(!file_exists("bad.csv") && !file_exists("rels.csv"));
     CN_CHECK(exec_text(conn, "MATCH (m:M {p: 'one'}) DELETE m") == CN_OK);
     file_path(target, "bad.graphml");
     snprintf(text, sizeof text, "COPY GRAPH TO '%s' {format: 'graphml'}", target);
-    CN_CHECK(run_one(conn, text, false, &rows) == CN_ERR_EXPORT_LOSSY && strstr(cn_error_message(&error), "'tags'") != nullptr);
+    CN_CHECK(run_one(conn, text, false, &rows) == CN_ERR_EXPORT_LOSSY &&
+             strstr(cn_error_message(&error), "'tags'") != nullptr);
     CN_CHECK(!file_exists("bad.graphml") && stray_files() == 0);
-    // Gzip ends the nodes file's stream and starts the relationships file's: both read back.
+    // Gzip ends the stream of the nodes file and starts that of the relationships file. Both read back.
     CN_CHECK(exec_text(conn, "MATCH (l:L) DELETE l") == CN_OK);
     file_path(target, "nodes.csv.gz");
     file_path(rels, "rels.csv.gz");
@@ -615,16 +735,72 @@ CN_TEST(u_api_export_graph)
     snprintf(text, sizeof text, "COPY GRAPH FROM '%s' {key: 'id', header: true}", target);
     CN_CHECK(exec_text(conn, text) == CN_OK);
     CN_CHECK(count_of(conn, "MATCH (g:GRAPH) RETURN count(g)", &rows) == CN_OK && rows == 2);
+    // The second file has the bad record: the error, met while its header is read, names that file.
+    file_path(rels, "h.csv");
+    file = fopen(rels, "wb");
+    CN_CHECK(file != nullptr);
+    if (file != nullptr) {
+        fputs("id\n\"5\n", file);
+        fclose(file);
+    }
+    snprintf(text, sizeof text, "COPY H FROM ['%s', '%s'] {key: 'id', header: true}", target, rels);
+    CN_CHECK(run_one(conn, text, false, &rows) == CN_ERR_IMPORT_CORRUPT);
+    CN_CHECK(strstr(cn_error_message(&error), "source #1:1: quoted field not closed") != nullptr);
+    // A row without its key names its source too.
+    for (uint32_t i = 0; i < 2; i++) {
+        file = fopen(i == 0 ? target : rels, "wb");
+        CN_CHECK(file != nullptr);
+        if (file != nullptr) {
+            fputs(i == 0 ? "id,v\n1,1\n" : "id,v\n,1\n", file);
+            fclose(file);
+        }
+    }
+    CN_CHECK(run_one(conn, text, false, &rows) == CN_ERR_CONSTRAINT);
+    CN_CHECK(strstr(cn_error_message(&error), "of source 1 has no key") != nullptr);
+    file_remove("h.csv");
     file_remove("g.csv");
+    // The names RDF/XML has for its own syntax are predicates in the other formats: it would not read them back.
+    static const char *const names[] = {"li",       "RDF",       "ID",          "about", "nodeID",    "resource",
+                                        "datatype", "parseType", "Description", "bagID", "aboutEach", "aboutEachPrefix",
+                                        "type",     "_1"};
+    for (uint32_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        cn_stmt stmt;
+        cn_result result;
+        cn_batch batch;
+        snprintf(want, sizeof want, "<http://e/s> <http://www.w3.org/1999/02/22-rdf-syntax-ns#%s> <http://e/o> .\n",
+                 names[i]);
+        snprintf(text, sizeof text, "CREATE GRAPH syntax%u ANY", i);
+        CN_CHECK(cn_prepare(conn, CN_LANG_GQL, text, strlen(text), 0, &stmt, &error) == CN_OK);
+        CN_CHECK(cn_execute(stmt, &result, &error) == CN_OK && cn_result_next(result, &batch, &error) == CN_EOF);
+        CN_CHECK(cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
+        file_path(target, "name.nt");
+        file = fopen(target, "wb");
+        CN_CHECK(file != nullptr);
+        if (file != nullptr) {
+            fputs(want, file);
+            fclose(file);
+        }
+        snprintf(text, sizeof text, "COPY _ FROM '%s' {format: 'ntriples'} OPTIONS {graph: 'syntax%u'}", target, i);
+        CN_CHECK(exec_text(conn, text) == CN_OK);
+        file_remove("name.nt");
+        snprintf(text, sizeof text, "COPY GRAPH syntax%u TO '%s' {format: 'ntriples'}", i, target);
+        CN_CHECK(run_one(conn, text, false, &rows) == CN_OK && rows == 1 && file_is("name.nt", want));
+        file_remove("name.nt");
+        file_path(target, "name.rdf");
+        snprintf(text, sizeof text, "COPY GRAPH syntax%u TO '%s' {format: 'rdfxml'}", i, target);
+        CN_CHECK(run_one(conn, text, false, &rows) == (i < 12 ? CN_ERR_EXPORT_LOSSY : CN_OK));
+        CN_CHECK(file_exists("name.rdf") == (i >= 12));
+        file_remove("name.rdf");
+    }
     CN_CHECK(close_granted(path, database, conn));
-    RemoveDirectoryA(dir);
+    cn_test_rmdir(dir);
 }
 
-/* A Parquet export of more than 1,000,000 rows is two row groups, cut by ParquetTranspose; every row loads back. */
+/* A Parquet export of more than 1,000,000 rows is two row groups, cut by ParquetTranspose. Every row loads back. */
 CN_TEST(u_api_export_parquet_groups)
 {
     enum : int64_t { ROWS = 1000001 };
-    char path[MAX_PATH], text[1024], target[MAX_PATH];
+    char path[CN_TEST_PATH], text[1024], target[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     int64_t rows = 0;
@@ -644,16 +820,16 @@ CN_TEST(u_api_export_parquet_groups)
     CN_CHECK(count_of(conn, "MATCH (g:G {i: 1000000}) RETURN size(g.s)", &rows) == CN_OK && rows == 8);
     file_remove("groups.parquet");
     CN_CHECK(close_granted(path, database, conn));
-    RemoveDirectoryA(dir);
+    cn_test_rmdir(dir);
 }
 
-/* JSON Lines and JSON of nested lists and maps, exact; a list above an inline value with a large list inside; a
- * float NaN, a date in a list and a node refused, publishing nothing. */
+/* JSON Lines and JSON of nested lists and maps, exact, and a list above an inline value with a large list inside. A
+ * float NaN, a date in a list and a node are refused, publishing nothing. */
 CN_TEST(u_api_export_json)
 {
     static char want[16384];
     static uint8_t bytes[16384];
-    char path[MAX_PATH], text[1024], target[MAX_PATH];
+    static char path[CN_TEST_PATH], text[1024], target[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     int64_t rows = 0;
@@ -694,7 +870,8 @@ CN_TEST(u_api_export_json)
     int at = snprintf(want, sizeof want, "{\"big\":[[");
     for (int i = 1; i <= 400; i++) at += snprintf(want + at, sizeof want - (size_t)at, i > 1 ? ",%d" : "%d", i);
     at += snprintf(want + at, sizeof want - (size_t)at, "],[");
-    for (int i = 1; i <= 300; i++) at += snprintf(want + at, sizeof want - (size_t)at, i > 1 ? ",\"abcdefgh\"" : "\"abcdefgh\"");
+    for (int i = 1; i <= 300; i++)
+        at += snprintf(want + at, sizeof want - (size_t)at, i > 1 ? ",\"abcdefgh\"" : "\"abcdefgh\"");
     snprintf(want + at, sizeof want - (size_t)at, "],{\"k\":[1]}]}\n");
     CN_CHECK(sink_state.len == strlen(want) && memcmp(sink_state.bytes, want, sink_state.len) == 0);
     // Four large levels, so two wait saved while the deepest is read, then the items after them.
@@ -719,10 +896,10 @@ CN_TEST(u_api_export_json)
     }
     CN_CHECK(stray_files() == 0);
     CN_CHECK(close_granted(path, database, conn));
-    RemoveDirectoryA(dir);
+    cn_test_rmdir(dir);
 }
 
-/* Runs text with $u, $d and $x bound to a UUID, the decimal -12.50 and three bytes, to a file: its status. */
+/* Runs text to a file, with $u, $d and $x bound to a UUID, the decimal -12.50 and three bytes. Returns its status. */
 static cn_status run_typed(cn_conn conn, const char *text, int64_t *rows)
 {
     static const uint8_t uuid[16] = {0x12, 0x3e, 0x45, 0x67, 0xe8, 0x9b, 0x12, 0xd3,
@@ -736,7 +913,8 @@ static cn_status run_typed(cn_conn conn, const char *text, int64_t *rows)
     cn_value u = {.type = CN_TYPE_UUID}, x = {.type = CN_TYPE_BYTES, .u.bytes = {raw, sizeof raw}};
     memcpy(u.u.uuid, uuid, sizeof uuid);
     if (strstr(text, "$u") != nullptr) status = cn_bind_value(stmt, "u", 1, &u);
-    if (status == CN_OK && strstr(text, "$d") != nullptr) status = cn_bind_text(stmt, "d", 1, CN_TYPE_DECIMAL, "-12.50", 6, nullptr);
+    if (status == CN_OK && strstr(text, "$d") != nullptr)
+        status = cn_bind_text(stmt, "d", 1, CN_TYPE_DECIMAL, "-12.50", 6, nullptr);
     if (status == CN_OK && strstr(text, "$x") != nullptr) status = cn_bind_value(stmt, "x", 1, &x);
     if (status == CN_OK) status = cn_execute(stmt, &result, &error);
     if (status == CN_OK) {
@@ -752,49 +930,45 @@ static cn_status run_typed(cn_conn conn, const char *text, int64_t *rows)
     return status;
 }
 
-/* The arrow_stream of a column of integers and one of strings with a null, as pyarrow reads it. */
+/* The arrow_stream of a column of integers and a column of strings with a null, as pyarrow reads it. */
 static const uint8_t arrow_small[] = {
-    0xff, 0xff, 0xff, 0xff, 0xc8, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x18, 0x00,
-    0x04, 0x00, 0x06, 0x00, 0x08, 0x00, 0x10, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x04, 0x00, 0x01, 0x00,
-    0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x08, 0x00, 0x08, 0x00, 0x00, 0x00, 0x04, 0x00, 0x08, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
-    0x02, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x5c, 0x00, 0x00, 0x00, 0x10, 0x00, 0x16, 0x00,
-    0x04, 0x00, 0x14, 0x00, 0x15, 0x00, 0x08, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x10, 0x00, 0x00, 0x00,
-    0x14, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x01, 0x02, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, 0x00, 0x00, 0x08, 0x00, 0x09, 0x00,
-    0x04, 0x00, 0x08, 0x00, 0x08, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x16, 0x00, 0x04, 0x00, 0x14, 0x00, 0x15, 0x00, 0x08, 0x00,
-    0x00, 0x00, 0x0c, 0x00, 0x10, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x1c, 0x00, 0x00, 0x00,
-    0x1c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x14, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
-    0x73, 0x00, 0x00, 0x00, 0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0xff, 0xff, 0xff, 0xff, 0xd0, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x18, 0x00,
-    0x04, 0x00, 0x06, 0x00, 0x08, 0x00, 0x10, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x04, 0x00, 0x03, 0x00,
-    0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x0a, 0x00, 0x18, 0x00, 0x10, 0x00, 0x04, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x10, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
-    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x48, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x31, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+    0xff, 0xff, 0xff, 0xff, 0xc8, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x18, 0x00, 0x04, 0x00, 0x06,
+    0x00, 0x08, 0x00, 0x10, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x08, 0x00, 0x00, 0x00, 0x04, 0x00, 0x08,
+    0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x5c, 0x00, 0x00, 0x00,
+    0x10, 0x00, 0x16, 0x00, 0x04, 0x00, 0x14, 0x00, 0x15, 0x00, 0x08, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x10, 0x00, 0x00,
+    0x00, 0x14, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02,
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, 0x00, 0x00, 0x08, 0x00, 0x09, 0x00, 0x04, 0x00, 0x08, 0x00, 0x08,
+    0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x16, 0x00,
+    0x04, 0x00, 0x14, 0x00, 0x15, 0x00, 0x08, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x10, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00,
+    0x00, 0x1c, 0x00, 0x00, 0x00, 0x1c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x14, 0x00, 0x00, 0x01, 0x00,
+    0x00, 0x00, 0x73, 0x00, 0x00, 0x00, 0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff,
+    0xff, 0xff, 0xff, 0xd0, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x18, 0x00, 0x04, 0x00, 0x06, 0x00,
+    0x08, 0x00, 0x10, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x04, 0x00, 0x03, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x50, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x18, 0x00, 0x10, 0x00, 0x04, 0x00, 0x08, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x48, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x31, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
 };
 
-/* Arrow IPC: a stream's exact bytes; the file around the same stream, to a path and to a host sink; every type in
- * both, read back by pyarrow when written; an empty result; a value without an Arrow form, two types in one column,
- * a column null in the first batch and valued in the second, and gzip refused, publishing nothing. */
+/* Arrow IPC: the exact bytes of a stream, and the file around the same stream, to a path and to a host sink. Also
+ * every type in both, read back by pyarrow when written, and an empty result. Refused, publishing nothing: a value
+ * without an Arrow form, two types in one column, a column that is null in the first batch and has values in the
+ * second, and gzip. */
 CN_TEST(u_api_export_arrow)
 {
     static uint8_t bytes[16384];
-    char path[MAX_PATH], text[2048], target[MAX_PATH];
+    static char path[CN_TEST_PATH], text[2048], target[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     int64_t rows = 0;
@@ -849,5 +1023,5 @@ CN_TEST(u_api_export_arrow)
     CN_CHECK(run_one(conn, text, false, &rows) == CN_ERR_UNSUPPORTED && !file_exists("bad.arrow"));
     CN_CHECK(stray_files() == 0);
     CN_CHECK(close_granted(path, database, conn));
-    RemoveDirectoryA(dir);
+    cn_test_rmdir(dir);
 }

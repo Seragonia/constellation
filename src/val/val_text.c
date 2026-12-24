@@ -1,5 +1,5 @@
 /* Scalars as text, in a plain style and as JSON, and temporal text back to values: ISO 8601 extended forms, a zone name
- * in brackets after the offset, durations as P..Y..M..DT..H..M..S. */
+ * in brackets after the offset, and durations as P..Y..M..DT..H..M..S. */
 #include "val_internal.h"
 
 enum : int64_t { DAY_SECONDS = 86400, SECOND_NANOS = 1000000000 };
@@ -25,11 +25,6 @@ static void put_int(struct val_out *out, int64_t value)
     put_uint(out, value < 0 ? 0 - (uint64_t)value : (uint64_t)value, 1);
 }
 
-static int64_t floor_div(int64_t value, int64_t divisor)
-{
-    return value / divisor - (value % divisor < 0);
-}
-
 /* Four digits from 0 to 9999, else a sign and at least four. */
 static void put_date(struct val_out *out, int64_t days)
 {
@@ -45,7 +40,7 @@ static void put_date(struct val_out *out, int64_t days)
     put_uint(out, day, 2);
 }
 
-/* Nanoseconds as a point and up to nine digits without trailing zeros; nothing for 0. */
+/* Nanoseconds as a point and up to nine digits without trailing zeros. Writes nothing for 0. */
 static void put_fraction(struct val_out *out, uint32_t nanos)
 {
     if (nanos == 0) return;
@@ -85,20 +80,20 @@ static void put_offset(struct val_out *out, int32_t offset)
 
 static void put_local(struct val_out *out, int64_t seconds, uint32_t nanos)
 {
-    int64_t days = floor_div(seconds, DAY_SECONDS);
+    int64_t days = base_floor_div(seconds, DAY_SECONDS);
     put_date(out, days);
     val_out_byte(out, 'T');
     put_time(out, (seconds - days * DAY_SECONDS) * SECOND_NANOS + nanos);
 }
 
-/* Each part with its own sign, as java.time prints them; PT0S when all are zero. */
+/* Each part has its own sign, as java.time prints them. PT0S when all are zero. */
 static void put_duration(struct val_out *out, const uint8_t *raw)
 {
     int64_t months = val_rd_i64(raw);
     int64_t days = val_rd_i64(raw + 8);
     int64_t seconds = val_rd_i64(raw + 16);
     int64_t nanos = val_rd_u32(raw + 24);
-    // Toward zero, so every part of the time has the sign of the whole.
+    // Rounds toward zero, so every part of the time has the sign of the whole.
     if (seconds < 0 && nanos > 0) {
         seconds++;
         nanos -= SECOND_NANOS;
@@ -134,7 +129,7 @@ static void put_hex(struct val_out *out, const uint8_t *bytes, uint64_t n)
     }
 }
 
-/* RFC 8259: quotes, backslashes and control characters escaped; the rest is already UTF-8. */
+/* RFC 8259: quotes, backslashes and control characters are escaped. The rest is already UTF-8. */
 static void put_json_string(struct val_out *out, cn_slice text)
 {
     val_out_byte(out, '"');
@@ -158,7 +153,7 @@ static void put_json_string(struct val_out *out, cn_slice text)
     val_out_byte(out, '"');
 }
 
-/* A sink that collects a short text, so JSON can quote and escape it. */
+/* A sink that collects a short text, so that JSON can quote and escape it. */
 struct short_sink {
     struct val_sink sink;
     uint32_t len;
@@ -174,7 +169,7 @@ static cn_status short_write(struct val_sink *sink, const uint8_t *bytes, uint32
     return CN_OK;
 }
 
-/* The text of a scalar that is not a string, as plain text; JSON quotes those that are not numbers or booleans. */
+/* The plain text of a scalar that is not a string. JSON quotes those that are not numbers or booleans. */
 static cn_status scalar_text(const val_ref *value, struct val_out *out)
 {
     const uint8_t *raw = value->u.raw;
@@ -241,7 +236,7 @@ cn_status val_text(const val_ref *value, uint8_t style, struct val_sink *sink)
     case FMT_TAG_INTEGER:
     case FMT_TAG_DECIMAL: return val_dec_sci_text(value, sink);
     case FMT_TAG_FLOAT:
-        // JSON has no NaN or infinities; they become the strings that float text reads back.
+        // JSON has no NaN or infinities, so they become the strings that float text reads back.
         if (json && !__builtin_isfinite(value->u.f)) {
             put_text(&out, __builtin_isnan(value->u.f) ? "\"NaN\"" : value->u.f > 0 ? "\"Infinity\"" : "\"-Infinity\"");
             break;
@@ -249,22 +244,18 @@ cn_status val_text(const val_ref *value, uint8_t style, struct val_sink *sink)
         return val_float_text(value->u.f, sink);
     case FMT_TAG_STRING:
     case FMT_TAG_IRI:
-        if (json)
-            put_json_string(&out, value->u.s);
-        else
-            val_out_put(&out, value->u.s.ptr, value->u.s.len);
-        break;
     case FMT_TAG_RDF_LITERAL: {
-        base_cursor body = {value->u.s.ptr, value->u.s.ptr + value->u.s.len};
-        cn_slice lexical = {0};
-        uint64_t len = 0;
-        bool ok = base_rd_leb128(&body, &len) && base_cursor_remaining(&body) >= len;
-        CN_ASSERT(ok);
-        lexical = (cn_slice){body.p, len};
+        cn_slice text = value->u.s;
+        if (value->tag == FMT_TAG_RDF_LITERAL) {
+            base_cursor body = {text.ptr, text.ptr + text.len};
+            bool ok = base_rd_leb128(&body, &text.len) && base_cursor_remaining(&body) >= text.len;
+            CN_ASSERT(ok);
+            text.ptr = body.p;
+        }
         if (json)
-            put_json_string(&out, lexical);
+            put_json_string(&out, text);
         else
-            val_out_put(&out, lexical.ptr, lexical.len);
+            val_out_put(&out, text.ptr, text.len);
         break;
     }
     case FMT_TAG_BYTES:
@@ -291,7 +282,7 @@ static bool take(struct scan *scan, uint8_t byte)
     return true;
 }
 
-/* Between min and max digits; false on fewer or on overflow. */
+/* Reads between min and max digits. false on fewer digits or on overflow. */
 static bool digits(struct scan *scan, uint32_t min, uint32_t max, uint64_t *value, uint32_t *n)
 {
     *value = 0;
@@ -352,11 +343,6 @@ static bool offset_read(struct scan *scan, int32_t *offset)
     return minute < 60 && second < 60;
 }
 
-static void put_le(uint8_t *raw, uint64_t value, uint32_t n)
-{
-    for (uint32_t i = 0; i < n; i++) raw[i] = (uint8_t)(value >> (8 * i));
-}
-
 /* [-]digits and a unit, the units in order; only seconds take a fraction. */
 static bool duration_read(struct scan *scan, uint8_t *raw)
 {
@@ -395,15 +381,16 @@ static bool duration_read(struct scan *scan, uint8_t *raw)
               !ckd_mul(&parts[3], parts[3], 3600) && !ckd_mul(&parts[4], parts[4], 60) &&
               !ckd_add(&seconds, parts[3], parts[4]) && !ckd_add(&seconds, seconds, parts[5]) &&
               (fraction >= 0 || !ckd_sub(&seconds, seconds, 1));
-    put_le(raw, (uint64_t)months, 8);
-    put_le(raw + 8, (uint64_t)parts[2], 8);
-    put_le(raw + 16, (uint64_t)seconds, 8);
-    put_le(raw + 24, (uint64_t)(fraction < 0 ? fraction + SECOND_NANOS : fraction), 4);
+    base_put_le_n(raw, (uint64_t)months, 8);
+    base_put_le_n(raw + 8, (uint64_t)parts[2], 8);
+    base_put_le_n(raw + 16, (uint64_t)seconds, 8);
+    base_put_le_n(raw + 24, (uint64_t)(fraction < 0 ? fraction + SECOND_NANOS : fraction), 4);
     return ok;
 }
 
-/* A datetime's instant from its local time and offset; with a zone, the offset must be the zone's there. */
-static cn_status zoned_read(struct scan *scan, int64_t local, int32_t offset, uint8_t *raw)
+/* Datetime's instant from local time and offset, with zone, offset must be the zone's there. A zone with no offset
+ * takes the zone's, as datetime() does: the earlier one in an overlap, past a gap. */
+static cn_status zoned_read(struct scan *scan, int64_t local, bool has_offset, int32_t offset, uint8_t *raw)
 {
     uint16_t id = 0;
     int64_t utc = local - offset;
@@ -413,12 +400,15 @@ static cn_status zoned_read(struct scan *scan, int64_t local, int32_t offset, ui
         if (!val_tz_find(val_tz_table(), (cn_slice){name, (uint64_t)(scan->p - name)}, &id) || !take(scan, ']'))
             return CN_ERR_ARGUMENT;
         int32_t actual = 0;
-        CN_TRY(val_tz_local(val_tz_table(), id, local, offset, &utc, &actual));
-        if (actual != offset) return CN_ERR_ARGUMENT;
+        CN_TRY(val_tz_local(val_tz_table(), id, local, has_offset ? offset : INT32_MIN, &utc, &actual));
+        if (has_offset && actual != offset) return CN_ERR_ARGUMENT;
+        offset = actual;
+    } else if (!has_offset) {
+        return CN_ERR_ARGUMENT;
     }
-    put_le(raw, (uint64_t)utc, 8);
-    put_le(raw + 12, (uint64_t)(uint32_t)offset, 4);
-    put_le(raw + 16, id, 2);
+    base_put_le_n(raw, (uint64_t)utc, 8);
+    base_put_le_n(raw + 12, (uint64_t)(uint32_t)offset, 4);
+    base_put_le_n(raw + 16, id, 2);
     return CN_OK;
 }
 
@@ -434,25 +424,26 @@ cn_status val_temporal_parse(uint8_t tag, cn_slice text, struct val_sink *sink)
     switch (tag) {
     case FMT_TAG_DATE:
         ok = date_read(&scan, &days);
-        put_le(raw, (uint64_t)days, 8);
+        base_put_le_n(raw, (uint64_t)days, 8);
         break;
     case FMT_TAG_LOCAL_TIME:
     case FMT_TAG_TIME:
         ok = time_read(&scan, &day_nanos) && (tag == FMT_TAG_LOCAL_TIME || offset_read(&scan, &offset));
-        put_le(raw, (uint64_t)day_nanos, 8);
-        put_le(raw + 8, (uint64_t)(uint32_t)offset, 4);
+        base_put_le_n(raw, (uint64_t)day_nanos, 8);
+        base_put_le_n(raw + 8, (uint64_t)(uint32_t)offset, 4);
         break;
     case FMT_TAG_LOCAL_DATETIME:
     case FMT_TAG_DATETIME: {
         ok = date_read(&scan, &days) && take(&scan, 'T') && time_read(&scan, &day_nanos);
         int64_t local = days * DAY_SECONDS + day_nanos / SECOND_NANOS;
-        put_le(raw + 8, (uint64_t)(day_nanos % SECOND_NANOS), 4);
+        base_put_le_n(raw + 8, (uint64_t)(day_nanos % SECOND_NANOS), 4);
         if (tag == FMT_TAG_LOCAL_DATETIME) {
-            put_le(raw, (uint64_t)local, 8);
+            base_put_le_n(raw, (uint64_t)local, 8);
             break;
         }
-        ok = ok && offset_read(&scan, &offset);
-        if (ok) CN_TRY(zoned_read(&scan, local, offset, raw));
+        const bool has_offset = scan.p == scan.end || *scan.p != '[';
+        ok = ok && (!has_offset || offset_read(&scan, &offset));
+        if (ok) CN_TRY(zoned_read(&scan, local, has_offset, offset, raw));
         break;
     }
     case FMT_TAG_DURATION: ok = duration_read(&scan, raw); break;

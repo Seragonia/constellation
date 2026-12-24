@@ -3,6 +3,12 @@
 
 #include <stdio.h>
 
+cn_status io_cancelled(const struct run_ctx *ctx)
+{
+    if (ctx->cancel == nullptr || atomic_load_explicit(ctx->cancel, memory_order_relaxed) == 0) return CN_OK;
+    return base_error_set(ctx->error, CN_ERR_CANCELLED, 0, "cancelled");
+}
+
 static struct io_codec_state *codec_state(struct io_codec *handle)
 {
     return (struct io_codec_state *)handle->state;
@@ -143,8 +149,7 @@ cn_status io_codec_run(struct io_codec *handle, cn_slice input, bool in_end, uin
     }
     if (status == CN_OK && state->produced >= state->cancel_mark) {
         state->cancel_mark = state->produced + IO_CANCEL_EVERY;
-        if (state->ctx->cancel != nullptr && atomic_load_explicit(state->ctx->cancel, memory_order_relaxed) != 0)
-            status = base_error_set(state->ctx->error, CN_ERR_CANCELLED, 0, "cancelled");
+        status = io_cancelled(state->ctx);
     }
     state->failed = status != CN_OK;
     state->done = status == CN_OK && *done;

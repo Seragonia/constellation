@@ -12,7 +12,7 @@ enum writer_state { WRITER_IDLE, WRITER_ACTIVE, WRITER_COMMITTED, WRITER_ABORTED
 enum reader_phase { READER_IDLE, READER_ACTIVE, READER_ENDED };
 enum reader_step { READER_START, READER_END, READER_READ_ISSUE, READER_READ_COMPLETE, READER_STEP_COUNT };
 enum drain_phase { DRAIN_IDLE, DRAIN_FROZEN, DRAIN_BUILT, DRAIN_SPLICED };
-/* Each scenario is searched apart: their states add up instead of multiplying. */
+/* Each scenario is searched apart, so their states add up instead of multiplying. */
 enum scenario { SCENARIO_RECOVERY, SCENARIO_SCAN, SCENARIO_READERS, SCENARIO_COUNT };
 
 enum {
@@ -45,7 +45,7 @@ enum {
     PAGE_ID_MASK = 0xf,
 };
 
-/* CN_MODEL_BROKEN=1 breaks every rule; CN_MODEL_BROKEN=rule breaks that one alone. */
+/* CN_MODEL_BROKEN=1 breaks every rule. CN_MODEL_BROKEN=rule breaks only that one. */
 enum broken_rule {
     RULE_RELEASE_AFTER_VIEWS = 2,
     RULE_RELEASE_AFTER_ROOTS,
@@ -69,7 +69,7 @@ static const struct {
     {2, KEY_B, ENTRY_ADD, 2}, {3, KEY_A, ENTRY_PUT, 0}, {3, KEY_B, ENTRY_ADD, 4},
 };
 
-/* The snapshot each read-write writer holds in the snapshot table while active. */
+/* The snapshot that each read-write writer holds in the snapshot table while active. */
 static const uint8_t writer_snapshot[WRITER_COUNT] = {0, 0, 1, 2};
 
 enum action {
@@ -94,7 +94,7 @@ enum action {
     ACTION_COUNT = ACT_RELEASE + PAGE_COUNT,
 };
 
-/* epoch is the write epoch of a live page and the free epoch of a freed one; content stays until release. */
+/* epoch is the write epoch of a live page and the free epoch of a freed one. The content stays until release. */
 typedef struct {
     uint8_t status, epoch;
     uint16_t content;
@@ -108,7 +108,7 @@ typedef struct {
     uint8_t phase, snapshot, view, inflight_page;
 } reader_slot;
 
-/* The durable_ fields are what the last checkpoint's root holds; a crash keeps only them and the log. */
+/* The durable_ fields are what the last checkpoint's root holds. A crash keeps only them and the log. */
 typedef struct {
     page_slot page[PAGE_COUNT];
     frozen_view frozen[FROZEN_MAX];
@@ -191,7 +191,7 @@ static const char *view_read(const model_state *state, const uint8_t *roots, uin
         const char *msg = roots[i] == NO_PAGE ? NULL : page_reached(state, roots[i]);
         if (msg) return msg;
     }
-    /* A snapshot below the replacement resolves the graph's name to the old instance G. */
+    /* A snapshot below the replacement resolves the name of the graph to the old instance G. */
     if (snapshot < GRAPH_REPLACED_CSN &&
         (roots[ROOT_GRAPH] == NO_PAGE || state->page[roots[ROOT_GRAPH]].content != GRAPH_ROWS))
         return "a reader that resolved graph G before its replacement finds G purged";
@@ -258,7 +258,7 @@ static uint8_t root_for_write(model_state *state, int root)
     return new_page;
 }
 
-/* Freezes the current view where it stands for the readers that hold it and starts the next epoch. */
+/* Freezes the current view where it stands, for the readers that hold it, and starts the next epoch. */
 static const char *publish_view(model_state *state)
 {
     uint8_t refs = 0;
@@ -279,7 +279,7 @@ static const char *publish_view(model_state *state)
     return NULL;
 }
 
-/* Every splice and trim step moves fold_gen; the model keeps only whether it moved since the scan decoded a block. */
+/* Every splice and trim step moves fold_gen. The model keeps only whether it moved since the scan decoded a block. */
 static void fold_gen_advance(model_state *state)
 {
     if (state->scan_block != NO_BLOCK) state->scan_fold_moved = 1;
@@ -297,7 +297,7 @@ static const char *drain_build(model_state *state)
         content = plain_value(state, meta, delta, base, horizon, KEY_A, &lob_page);
         if (plain_value(state, meta, delta, base, horizon, KEY_D, &lob_page)) content |= BASE_D_BIT;
         if (plain_value(state, meta, delta, base, horizon, KEY_C, &lob_page)) {
-            /* A large value that stays in the base is copied into the step's own pages; the old copy is freed. */
+            /* A large value that stays in the base is copied into the step's own pages, and the old copy is freed. */
             uint8_t copy = page_alloc(state, LARGE_VALUE_WRITER);
             if (copy == NO_PAGE) return "model sizing: page pool exhausted";
             content = (uint16_t)(content | BASE_C_BIT | copy << BASE_LOB_SHIFT);
@@ -368,7 +368,8 @@ static const char *trim(model_state *state, int tree)
     return NULL;
 }
 
-/* The old read-write transaction's scan emits its next key from its decoded base block and a fresh delta read. */
+/* The scan of the old read-write transaction emits its next key from its decoded base block and a fresh read of the
+ * delta. */
 static const char *scan_emit(model_state *state)
 {
     /* Broken rule: the scan ignores fold_gen and pairs a block decoded before a drain with a delta read after its
@@ -407,7 +408,7 @@ static bool release_allowed(const model_state *state, uint8_t page_id)
     if (state->page[page_id].status != PAGE_FREED) return false;
     for (int i = 0; i < READER_COUNT; i++)
         if (state->reader[i].inflight_page == page_id) return false;
-    /* Broken rule: release ignores the last checkpoint's root, which a crash recovers. */
+    /* Broken rule: release ignores the root of the last checkpoint, which a crash recovers. */
     if (state->page[page_id].epoch > state->durable_epoch && !RULE_BROKEN(RULE_RELEASE_AFTER_ROOTS)) return false;
     for (int i = 0; i < FROZEN_MAX; i++)
         /* Broken rule: release ignores the referenced views, so a reader pinned to a frozen view loses its pages. */
@@ -482,7 +483,7 @@ static const char *install(model_state *state, uint8_t writer)
     return NULL;
 }
 
-/* The KS_STATUS insert and the publication happen together; the writer leaves the transaction table at once. */
+/* The KS_STATUS insert and the publication happen together, and the writer leaves the transaction table at once. */
 static const char *commit(model_state *state, uint8_t writer)
 {
     uint8_t meta_page = root_for_write(state, ROOT_META);
@@ -516,7 +517,7 @@ static const char *checkpoint(model_state *state)
    tombstone on the checkpoint path. */
 static const char *purge(model_state *state)
 {
-    /* Broken rule: purge reads M without freezing the view, so it frees a page a pinned reader still reads. */
+    /* Broken rule: purge reads M without freezing the view, so it frees a page that a pinned reader still reads. */
     const char *msg = RULE_BROKEN(RULE_PURGE_FREEZES) ? NULL : publish_view(state);
     if (msg) return msg;
     page_free(state, state->current_roots[ROOT_GRAPH]);
@@ -534,7 +535,7 @@ static const char *reader_step(model_state *state, int reader, int step)
     case READER_END:
         if (slot->view != VIEW_CURRENT && --state->frozen[slot->view - 1].refs == 0)
             state->frozen[slot->view - 1] = (frozen_view){0};
-        /* An ended reader's read stays in flight until the worker collects it. */
+        /* The read of an ended reader stays in flight until the worker collects it. */
         *slot = (reader_slot){READER_ENDED, 0, VIEW_CURRENT, slot->inflight_page};
         break;
     case READER_READ_ISSUE:
@@ -559,7 +560,7 @@ static void rename_one(page_renaming *renaming, uint8_t page_id, uint8_t kind)
     renaming->kind[page_id] = kind;
 }
 
-/* The page, then the large value it names. */
+/* Page, then large value it names. */
 static void rename_page(page_renaming *renaming, const model_state *state, uint8_t page_id, uint8_t kind)
 {
     rename_one(renaming, page_id, kind);
@@ -582,7 +583,7 @@ static void apply_renaming(const page_renaming *renaming, uint8_t *page_id)
     if (*page_id != NO_PAGE) *page_id = renaming->new_id[*page_id];
 }
 
-/* Epochs matter only by their order, so they are numbered densely from 1; 0 stays "written before this epoch". */
+/* Epochs matter only by their order, so they are numbered densely from 1. 0 still means "written before this epoch". */
 static void canonicalize_epochs(model_state *state)
 {
     bool used[UINT8_MAX + 1] = {false};

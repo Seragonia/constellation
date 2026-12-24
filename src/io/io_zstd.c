@@ -1,5 +1,5 @@
-/* zstd frames: headers, raw and RLE blocks here; each compressed block is staged in a temp stream and decoded by the
- * ported block decoder into io_hist, then handed to dst from the history. */
+/* zstd frames: headers, raw blocks and RLE blocks are handled here; each compressed block is staged in a temp stream
+ * and decoded by the ported block decoder into io_hist, then handed to dst from the history. */
 #include "io_internal.h"
 #include "zstd_block.h"
 
@@ -37,7 +37,6 @@ struct io_zstd_dec {
     uint8_t phase;
     uint8_t descriptor;
     bool last_block;
-    bool block_open;
     bool any_frame;
     uint8_t scratch[ZSTD_SCRATCH_BYTES];
 };
@@ -48,13 +47,6 @@ static void field_next(struct io_zstd_dec *dec, uint8_t phase, uint8_t need)
     dec->phase = phase;
     dec->field_len = 0;
     dec->field_need = need;
-}
-
-static uint64_t rd_le(const uint8_t *bytes, uint32_t n)
-{
-    uint64_t value = 0;
-    for (uint32_t i = 0; i < n; i++) value |= (uint64_t)bytes[i] << (8 * i);
-    return value;
 }
 
 cn_status io_zstd_open(struct io_codec_state *codec)
@@ -78,7 +70,7 @@ void io_zstd_close(struct io_codec_state *codec)
     codec->u.zstd = nullptr;
 }
 
-/* Output of a frame goes to the history and the content checksum. */
+/* The output of a frame goes to the history and the content checksum. */
 static cn_status produce(struct io_codec_state *codec, const uint8_t *bytes, uint32_t n)
 {
     struct io_zstd_dec *dec = codec->u.zstd;
@@ -131,7 +123,6 @@ static cn_status decode_staged_block(struct io_codec_state *codec)
     const struct zstd_block_io calls = {block_fetch, block_literals, block_match, codec};
     int result = zstd_block_decode(&dec->tables, &calls, dec->block_size);
     tmp_stream_drop(&dec->block);
-    dec->block_open = false;
     if (result == ZSTD_CORRUPT) return io_codec_corrupt(codec, dec->tables.message);
     return (cn_status)result;
 }
@@ -152,14 +143,15 @@ static cn_status frame_header(struct io_codec_state *codec)
         dec->window = base + base / 8 * (*bytes & 7);
         bytes++;
     }
-    if (rd_le(bytes, dict_bytes) != 0)
+    if (base_le_n(bytes, dict_bytes) != 0)
         return io_fail_at(codec->ctx, CN_ERR_UNSUPPORTED, codec->consumed, "zstd frame needs a dictionary");
     bytes += dict_bytes;
     dec->content_size = UINT64_MAX;
-    if (fcs_bytes != 0) dec->content_size = rd_le(bytes, fcs_bytes) + (fcs_bytes == 2 ? 256 : 0);
+    if (fcs_bytes != 0) dec->content_size = base_le_n(bytes, fcs_bytes) + (fcs_bytes == 2 ? 256 : 0);
     if (single) dec->window = dec->content_size;
     dec->block_max = dec->window < ZSTD_BLOCK_MAX ? (uint32_t)dec->window : ZSTD_BLOCK_MAX;
-    // Undrained output of one block always stays in reach: the history keeps at least a block; a kept output all.
+    // Undrained output of one block always stays in reach: the history keeps at least a block, and all of a kept
+    // output.
     if (!codec->keep)
         ((struct io_hist_state *)codec->hist.state)->window =
             dec->window > ZSTD_BLOCK_MAX ? dec->window : ZSTD_BLOCK_MAX;
@@ -196,7 +188,7 @@ static cn_status block_done(struct io_codec_state *codec)
 static cn_status block_header(struct io_codec_state *codec)
 {
     struct io_zstd_dec *dec = codec->u.zstd;
-    uint32_t header = (uint32_t)rd_le(dec->field, 3);
+    uint32_t header = (uint32_t)base_le_n(dec->field, 3);
     dec->last_block = header & 1;
     uint32_t type = (header >> 1) & 3;
     dec->block_size = header >> 3;
@@ -211,13 +203,12 @@ static cn_status block_header(struct io_codec_state *codec)
     } else {
         if (dec->block_size == 0) return io_codec_corrupt(codec, "zstd compressed block is empty");
         CN_TRY(tmp_stream_create(codec->ctx, TMP_REWINDABLE, &dec->block));
-        dec->block_open = true;
         dec->phase = ZPHASE_STAGE;
     }
     return dec->phase == ZPHASE_RAW && dec->block_size == 0 ? block_done(codec) : CN_OK;
 }
 
-/* One step of the current phase; progress false when it waits for input. */
+/* One step of the current phase; progress is false when it waits for input. */
 static cn_status zstd_phase(struct io_codec_state *codec, cn_slice input, uint32_t *used, bool *progress)
 {
     struct io_zstd_dec *dec = codec->u.zstd;
@@ -253,7 +244,7 @@ static cn_status zstd_phase(struct io_codec_state *codec, cn_slice input, uint32
     }
     switch (dec->phase) {
     case ZPHASE_MAGIC: {
-        uint32_t magic = (uint32_t)rd_le(dec->field, 4);
+        uint32_t magic = (uint32_t)base_le_n(dec->field, 4);
         if ((magic & 0xFFFFFFF0u) == 0x184D2A50u) {
             field_next(dec, ZPHASE_SKIP_SIZE, 4);
             return CN_OK;
@@ -264,7 +255,7 @@ static cn_status zstd_phase(struct io_codec_state *codec, cn_slice input, uint32
         return CN_OK;
     }
     case ZPHASE_SKIP_SIZE:
-        dec->skip_left = rd_le(dec->field, 4);
+        dec->skip_left = base_le_n(dec->field, 4);
         dec->phase = ZPHASE_SKIP;
         return CN_OK;
     case ZPHASE_DESCRIPTOR: {
@@ -290,7 +281,7 @@ static cn_status zstd_phase(struct io_codec_state *codec, cn_slice input, uint32
         return block_done(codec);
     }
     default:
-        if (rd_le(dec->field, 4) != (io_xxh64_final(&dec->xxh) & 0xFFFFFFFFu))
+        if (base_le_n(dec->field, 4) != (io_xxh64_final(&dec->xxh) & 0xFFFFFFFFu))
             return io_codec_corrupt(codec, "zstd content checksum mismatch");
         return frame_end(codec);
     }
@@ -326,7 +317,8 @@ cn_status io_zstd_decode(struct io_codec_state *codec, cn_slice input, bool in_e
     *out_len = out;
     CN_TRY(status);
     if (!in_end || used < input.len || dec->drain_pos < io_hist_length(&codec->hist)) return CN_OK;
-    if (dec->phase != ZPHASE_MAGIC || dec->field_len != 0 || !dec->any_frame)
+    // A kept decoder may get no page at all.
+    if (dec->phase != ZPHASE_MAGIC || dec->field_len != 0 || (!dec->any_frame && !codec->keep))
         return io_codec_corrupt(codec, "zstd input ends inside a frame");
     *done = true;
     return CN_OK;

@@ -1,0 +1,2 @@
+{"@context":{"@vocab":"http://e/","n":{"@id":"http://e/n","@type":"@id"},"l":{"@container":"@list"},"m":{"@container":"@language"}},
+"@id":"http://e/a","@type":"T","n":"http://e/b","l":[1,2.5,true,null],"m":{"en":"x","fr":["y"]},"@graph":[{"@id":"_:b","@reverse":{"p":{"@id":"http://e/c"}}}]}

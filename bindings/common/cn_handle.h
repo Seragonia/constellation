@@ -1,4 +1,4 @@
-/* Closes any handle by its kind, for the bindings' generic close paths. */
+/* Closes any handle by its kind, used by the bindings' generic close paths. */
 #ifndef CN_HANDLE_H
 #define CN_HANDLE_H
 

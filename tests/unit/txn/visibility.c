@@ -15,27 +15,27 @@ static void visibility_body(void *arg, uint32_t, int *failed)
     struct txn *writer = begin(test, 0), *early = begin(test, TXN_READ_ONLY);
     CN_CHECK(writer != nullptr && early != nullptr);
     CN_CHECK(txn_test_write(test, writer, 1, 11) == CN_OK);
-    // Rule 1: the writer sees its own statements; nobody else sees an active writer.
+    // Rule 1: the writer sees its own statements, and nobody else sees an active writer.
     CN_CHECK(txn_test_read(test, writer, 1) == 11 && txn_test_read(test, early, 1) == -1);
     struct txn_status outcome;
     CN_CHECK(txn_status_get(early, txn_id(writer), false, &outcome) == CN_OK && outcome.state == TXN_ACTIVE);
     CN_CHECK(txn_visible(writer, txn_id(writer), 1, &outcome) && !txn_visible(writer, txn_id(writer), 2, &outcome));
     uint64_t wid = txn_id(writer);
     CN_CHECK(txn_test_commit(test, writer) == CN_OK);
-    // Rule 2: committed after the reader's snapshot stays invisible; a later snapshot sees it.
+    // Rule 2: a version committed after the snapshot of the reader stays invisible, and a later snapshot sees it.
     struct txn *late = begin(test, TXN_READ_ONLY);
     CN_CHECK(late != nullptr);
     CN_CHECK(txn_test_read(test, early, 1) == -1 && txn_test_read(test, late, 1) == 11);
     CN_CHECK(txn_status_get(late, wid, false, &outcome) == CN_OK && outcome.state == TXN_COMMITTED && outcome.csn == 1);
-    // The cache evicted: the status row answers, and an id found nowhere is aborted.
+    // With the cache evicted, the status row answers, and an id found nowhere is aborted.
     for (uint32_t i = 0; i < test->mgr->cache.n_slabs; i++) memset(test->mgr->cache.slabs[i], 0, MEM_SLAB_BYTES);
     CN_CHECK(txn_test_read(test, late, 1) == 11);
     CN_CHECK(txn_status_get(late, 999, false, &outcome) == CN_OK && outcome.state == TXN_ABORTED);
-    // OUTCOME_ONLY reads as aborted, with its flag.
+    // OUTCOME_ONLY reads as aborted.
     CN_CHECK(txn_test_status_row(test, 777, 1, 5, FMT_STATUS_OUTCOME_ONLY) == CN_OK);
-    CN_CHECK(txn_status_get(late, 777, false, &outcome) == CN_OK && outcome.state == TXN_ABORTED &&
-             outcome.flags == FMT_STATUS_OUTCOME_ONLY && !txn_visible(late, 777, 1, &outcome));
-    // A row with csn 0 is damage, never a status.
+    CN_CHECK(txn_status_get(late, 777, false, &outcome) == CN_OK && outcome.state == TXN_ABORTED && outcome.csn == 1 &&
+             !txn_visible(late, 777, 1, &outcome));
+    // row with csn 0: damage, never status.
     CN_CHECK(txn_test_status_row(test, 778, 0, 5, 0) == CN_OK);
     CN_CHECK(txn_status_get(late, 778, false, &outcome) == CN_ERR_CORRUPT_PAGE);
     // Publication moves the outcome to the status cache, which answers before any row exists.
@@ -47,7 +47,7 @@ static void visibility_body(void *arg, uint32_t, int *failed)
     txn_end(cached);
     CN_CHECK(txn_status_get(late, cached_id, false, &outcome) == CN_OK && outcome.state == TXN_COMMITTED &&
              outcome.csn == cached_csn);
-    // A frozen view keeps its meta: a commit after the freeze is not in its status rows.
+    // A frozen view keeps its meta, so a commit after the freeze is not in its status rows.
     sch_gate_freeze(&test->b.s.gate);
     buf_epoch_advance(bt_test_pool(&test->b), test->b.s.file.slot);
     txn_view_publish(test->mgr, buf_epoch(bt_test_pool(&test->b), test->b.s.file.slot));
@@ -84,7 +84,7 @@ CN_TEST(u_txn_visibility)
     txn_test_stop(test);
 }
 
-/* Aborted versions fill the key's first leaf and hide a committed newer version on the next leaf. */
+/* Aborted versions fill the first leaf of the key and hide a committed newer version on the next leaf. */
 static void spans_body(void *arg, uint32_t, int *failed)
 {
     struct txn_test *test = arg;
@@ -110,7 +110,7 @@ static void spans_body(void *arg, uint32_t, int *failed)
     uint64_t other;
     txn_conflict(old, &keyspace, &other);
     CN_CHECK(keyspace == FMT_KS_NODE && other == cid);
-    // The same through a group check of the prefix.
+    // same through group check on prefix.
     struct txn *old2 = begin(test, 0);
     txn_rollback(old);
     CN_CHECK(old2 != nullptr);
@@ -125,7 +125,7 @@ static void spans_body(void *arg, uint32_t, int *failed)
     status = txn_group_check(old2, &test->cur[0], key_slice, TXN_CHECK_EMPTY, &pos);
     txn_key_unguard(test->mgr, key_slice);
     CN_CHECK(status == CN_ERR_CONSTRAINT);
-    // A resumed check starts after pos: an active writer's version before it is not met again.
+    // A resumed check starts after pos, so a version of an active writer before it is not met again.
     struct txn *active = begin(test, 0);
     CN_CHECK(active != nullptr && txn_test_write(test, active, 4, 1) == CN_OK);
     uint8_t graph_prefix[10];
@@ -163,7 +163,7 @@ static void outcome_body(void *arg, uint32_t, int *failed)
     cn_slice key_slice = txn_test_key(key, 7);
     memcpy(full, key, TXN_TEST_KEY);
     const uint8_t image[2] = {FMT_DELTA_VALUE, 1}, twin[2] = {FMT_DELTA_VALUE, 2};
-    // The image id is above the twin's, so its entry sorts first, as after a replay that reused ids.
+    // The image id is above that of the twin, so its entry sorts first, as after a replay that reused ids.
     txn_suffix(full + TXN_TEST_KEY, 50, 1);
     CN_CHECK(bt_test_put(&test->b, &test->mgr->delta, (cn_slice){full, sizeof full}, (cn_slice){image, 2}, 0) == CN_OK);
     txn_suffix(full + TXN_TEST_KEY, 40, 0);
@@ -172,11 +172,11 @@ static void outcome_body(void *arg, uint32_t, int *failed)
     CN_CHECK(txn_test_status_row(test, 40, 1, 0, 0) == CN_OK);
     test->next_csn = 1;
     atomic_store(&test->mgr->published_csn, 1);
-    txn_counter_raise(test->mgr, FMT_SEQ_TXN, 100);
+    atomic_store(&test->mgr->next_txn_id, 100);
     struct txn *reader = begin(test, TXN_READ_ONLY), *writer = begin(test, 0);
     CN_CHECK(reader != nullptr && writer != nullptr);
     CN_CHECK(txn_test_read(test, reader, 7) == 2);
-    // No conflict with the image for a later writer, by install or by group check.
+    // A later writer has no conflict with the image, by install or by group check.
     struct txn_group_pos pos = {0};
     uint32_t stmt_no;
     CN_CHECK(txn_stmt_begin(writer, true, &stmt_no) == CN_OK);
@@ -197,7 +197,7 @@ CN_TEST(u_txn_outcome_only_aborted)
     txn_test_stop(test);
 }
 
-/* Same-key rules: an active writer, the own entry replaced in place, a MERGE_SUM key that never conflicts. */
+/* Same-key rules: an active writer, the own entry replaced in place, and a MERGE_SUM key that never conflicts. */
 static uint32_t cleared;
 
 static void count_clear(void *, void *)
@@ -212,10 +212,10 @@ static void install_body(void *arg, uint32_t, int *failed)
     CN_CHECK(first != nullptr && second != nullptr);
     CN_CHECK(txn_test_write(test, first, 3, 1) == CN_OK);
     CN_CHECK(txn_test_write(test, second, 3, 2) == CN_ERR_CONFLICT);
-    // The second wrote: its failed statement made it abort-only.
+    // The second wrote, so its failed statement made it abort-only.
     uint32_t stmt_no;
     CN_CHECK(txn_stmt_begin(second, false, &stmt_no) == CN_ERR_TXN_ABORTED);
-    // store's statement state is cleared at the statement's end and at a rollback.
+    // store's statement state is cleared at the end of the statement and at a rollback.
     cleared = 0;
     test->env.stmt_clear = count_clear;
     *txn_stmt_state(second) = &cleared;
@@ -225,7 +225,7 @@ static void install_body(void *arg, uint32_t, int *failed)
     *txn_stmt_state(first) = &cleared;
     CN_CHECK(txn_stmt_end(first, CN_OK) == CN_OK && cleared == 2 && *txn_stmt_state(first) == nullptr);
     test->env.stmt_clear = nullptr;
-    // Two installs of one statement: one entry, the last value.
+    // Two installs of one statement: one entry, with the last value.
     uint8_t key[TXN_TEST_KEY], val1[2] = {0, 5}, val2[2] = {0, 6};
     cn_slice key_slice = txn_test_key(key, 4);
     CN_CHECK(txn_stmt_begin(first, true, &stmt_no) == CN_OK);
@@ -253,7 +253,7 @@ static void install_body(void *arg, uint32_t, int *failed)
     CN_CHECK(txn_test_commit(test, first) == CN_OK && txn_test_commit(test, third) == CN_OK);
 }
 
-/* The next key after two absent groups is still checked, even if it is the batch's last key. */
+/* The next key after two absent groups is still checked, even if it is the last key of the batch. */
 static void install_gap_body(void *arg, uint32_t, int *failed)
 {
     struct txn_test *test = arg;
@@ -304,7 +304,7 @@ CN_TEST(u_txn_install_rules)
     txn_test_stop(test);
 }
 
-/* The id index through inserts and removals in random orders: every id still in it is found, no removed one is. */
+/* The id index through inserts and removals in random orders: every id still in it is found, and no removed one is. */
 CN_TEST(u_txn_id_index)
 {
     struct txn_test *test = &vis_test;

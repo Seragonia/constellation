@@ -1,22 +1,22 @@
-/* Exact decimal parse, text, sum, difference and product, streamed: limbs are read in place and written least
+/* Exact decimal parse, text, sum, difference and product, all streamed. Limbs are read in place and written least
  * significant first, so a long result never sits in memory. */
 #include "val_internal.h"
 
 enum : uint64_t {
-    /* A result beyond 2^32 limbs (38 billion digits) only comes from aligning two far-apart scales. */
+    /* A result beyond 2^32 limbs (38 billion digits) can only come from aligning two scales that are far apart. */
     LIMBS_MAX = 1ull << 32,
     SCALE_MAX = INT64_MAX,
 };
 enum : uint32_t {
     CHUNK = 256,
     OWN_LIMBS = 3,
-    /* One limb more than an inline decimal holds; a longer quotient needs paged arrays. */
+    /* One limb more than an inline decimal holds. A longer quotient needs paged arrays. */
     QUOTIENT_LIMBS = (FMT_INLINE_VALUE_MAX - 12) / 4 + 1,
 };
 
 static const uint32_t pow10[9] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000};
 
-/* sign x limbs x 10^-scale, limbs borrowed from a decimal body or owned for an integer. */
+/* sign x limbs x 10^-scale. The limbs are borrowed from a decimal body, or owned for an integer. */
 struct dec {
     const uint8_t *limb_bytes;
     const struct val_num *paged;
@@ -91,12 +91,12 @@ static int aligned_compare(const struct aligned *left, const struct aligned *rig
     return 0;
 }
 
-/* The decimal head: tag, sign, scale, limb count; the limbs follow. */
-/* The tag and head of a decimal of n limbs, into bytes (24); its length. */
+/* The decimal head: tag, sign, scale and limb count. The limbs follow. */
+/* Writes the tag and head of a decimal of n limbs into bytes (24) and returns their length. */
 static uint32_t head_of(bool negative, int64_t scale, uint64_t n, uint8_t *bytes)
 {
     uint8_t fixed[9] = {negative && n != 0};
-    for (uint32_t i = 0; i < 8; i++) fixed[1 + i] = (uint8_t)((uint64_t)scale >> (8 * i));
+    base_put_le64(fixed + 1, (uint64_t)scale);
     base_wcursor cur = {bytes, bytes + 24};
     struct fmt_value_head head = {.fixed = {fixed, sizeof fixed}, .count = n, .tag = FMT_TAG_DECIMAL};
     bool ok = fmt_value_head_encode(&head, &cur);
@@ -112,7 +112,8 @@ static void put_head(struct val_out *out, bool negative, int64_t scale, uint64_t
 
 static void put_limb(struct val_out *out, uint32_t limb)
 {
-    uint8_t bytes[4] = {(uint8_t)limb, (uint8_t)(limb >> 8), (uint8_t)(limb >> 16), (uint8_t)(limb >> 24)};
+    uint8_t bytes[4];
+    base_put_le32(bytes, limb);
     val_out_put(out, bytes, sizeof bytes);
 }
 
@@ -130,10 +131,10 @@ static uint32_t sum_limb(const struct aligned *big, const struct aligned *small,
     return (uint32_t)(limb - *carry * VAL_LIMB_BASE);
 }
 
-/* |big| + |small| or |big| - |small| (big not smaller). The first pass finds the top non-zero limb and crosses a gap
- * where both are zero in one step, as it writes nothing a sink could stop: a borrow fills the gap with 999999999, and
- * no carry reaches one, as a window's top limb holds the high part of a shift, below 10^8. The second pass writes the
- * limbs. */
+/* |big| + |small| or |big| - |small|, where big is not smaller. The first pass finds the top non-zero limb. It crosses
+ * a gap where both are zero in one step, as it writes nothing that a sink could stop: a borrow fills the gap with
+ * 999999999, and no carry reaches one, because the top limb of a window holds the high part of a shift, below 10^8. The
+ * second pass writes the limbs. */
 static void put_sum(struct val_out *out, const struct aligned *big, const struct aligned *small, bool subtract,
                     bool negative, int64_t scale)
 {
@@ -172,7 +173,7 @@ static cn_status add_signed(struct dec left_dec, struct dec right_dec, bool flip
     return val_out_flush(&out);
 }
 
-/* A product has n+m limbs or one fewer. Count before writing the header. */
+/* A product has n+m limbs or one fewer. Count them before writing the header. */
 static cn_status multiply(struct dec left, struct dec right, struct val_sink *sink)
 {
     int64_t scale;
@@ -194,14 +195,17 @@ static cn_status multiply(struct dec left, struct dec right, struct val_sink *si
             }
             uint32_t limb = (uint32_t)(low % VAL_LIMB_BASE);
             carry = high + low / VAL_LIMB_BASE;
-            if (pass) put_limb(&out, limb);
-            else if (limb) top = pos + 1;
+            if (pass)
+                put_limb(&out, limb);
+            else if (limb)
+                top = pos + 1;
         }
     }
     return val_out_flush(&out);
 }
 
-/* The sum of three, adding two of opposite signs first so only a true overflow fails; then *sum keeps its sign. */
+/* The sum of three values. Two of opposite signs are added first, so only a true overflow fails, and *sum then keeps
+ * its sign. */
 static bool sum3(int64_t one, int64_t two, int64_t three, int64_t *sum)
 {
     if ((one < 0) == (two < 0) && (one < 0) != (three < 0)) {
@@ -214,7 +218,7 @@ static bool sum3(int64_t one, int64_t two, int64_t three, int64_t *sum)
     return false;
 }
 
-/* Long division uses the same base-10^9 digits in a small local array or in temp pages. */
+/* Long division uses the same base-10^9 digits, in a small local array or in temp pages. */
 struct digits {
     uint32_t *local;
     struct pc_array pages;
@@ -236,11 +240,13 @@ static uint32_t digit_get(struct digits *digits, uint64_t index)
 
 static void digit_set(struct digits *digits, uint64_t index, uint32_t limb)
 {
-    if (digits->local) digits->local[index] = limb;
-    else if (digits->status == CN_OK) digits->status = pc_array_set(&digits->pages, index, &limb);
+    if (digits->local)
+        digits->local[index] = limb;
+    else if (digits->status == CN_OK)
+        digits->status = pc_array_set(&digits->pages, index, &limb);
 }
 
-/* number x 10^digits into limbs; false when it needs more than cap limbs. */
+/* Writes number x 10^digits into limbs. false when it needs more than cap limbs. */
 static bool scaled_limbs(const struct dec *number, uint64_t digits, struct digits *limbs, uint64_t cap, uint64_t *n)
 {
     struct aligned shifted = {number, digits / 9, pow10[digits % 9], number->n + 1 + digits / 9};
@@ -266,7 +272,8 @@ static void multiply_small(struct digits *limbs, uint64_t n, uint32_t factor)
     digit_set(limbs, n, (uint32_t)carry);
 }
 
-/* Subtracts digit x div from num[place ...]; false when that went below zero, which adds div back. */
+/* Subtracts digit x div from num[place ...]. Returns false when that went below zero, in which case div is added
+ * back. */
 static bool subtract_product(struct division *work, uint64_t place, uint64_t digit)
 {
     int64_t borrow = 0;
@@ -281,14 +288,15 @@ static bool subtract_product(struct division *work, uint64_t place, uint64_t dig
     if (borrow == 0) return true;
     uint64_t sum_carry = 0;
     for (uint64_t i = 0; i <= work->div_n; i++) {
-        uint64_t sum = (uint64_t)digit_get(&work->num, place + i) + (i < work->div_n ? digit_get(&work->div, i) : 0) + sum_carry;
+        uint64_t sum =
+            (uint64_t)digit_get(&work->num, place + i) + (i < work->div_n ? digit_get(&work->div, i) : 0) + sum_carry;
         digit_set(&work->num, place + i, (uint32_t)(sum % VAL_LIMB_BASE));
         sum_carry = sum / VAL_LIMB_BASE;
     }
     return false;
 }
 
-/* Leaves quotient limb j in num[j + div_n] and the remainder, times the normalizing factor, in num[0, div_n). */
+/* Leaves quotient limb j in num[j + div_n], and the remainder times the normalizing factor in num[0, div_n). */
 static void long_divide(struct division *work)
 {
     CN_ASSERT(work->num_n >= work->div_n && work->div_n > 0);
@@ -299,7 +307,8 @@ static void long_divide(struct division *work)
     uint64_t top = digit_get(&work->div, work->div_n - 1);
     uint64_t next = work->div_n > 1 ? digit_get(&work->div, work->div_n - 2) : 0;
     for (uint64_t j = work->num_n - work->div_n + 1; j-- > 0;) {
-        uint64_t high = (uint64_t)digit_get(&work->num, j + work->div_n) * VAL_LIMB_BASE + digit_get(&work->num, j + work->div_n - 1);
+        uint64_t high = (uint64_t)digit_get(&work->num, j + work->div_n) * VAL_LIMB_BASE +
+                        digit_get(&work->num, j + work->div_n - 1);
         if (work->num.status || work->div.status) return;
         uint64_t digit = high / top;
         uint64_t rest = high % top;
@@ -314,7 +323,7 @@ static void long_divide(struct division *work)
     }
 }
 
-/* Twice the remainder against the divisor: -1, 0 or 1. */
+/* Compares twice the remainder with the divisor: -1, 0 or 1. */
 static int half_order(struct division *work)
 {
     uint32_t carry = 0;
@@ -350,8 +359,9 @@ static cn_status divide_digits(struct division *work, const struct dec *left, co
     uint64_t start = work->div_n, end = work->num_n + 1;
     int half = half_order(work);
     CN_TRY(work->div.status);
-    bool carry = rounding == VAL_ROUND_HALF_UP ? half >= 0 :
-                 rounding == VAL_ROUND_HALF_EVEN && (half > 0 || (half == 0 && digit_get(&work->num, start) % 2));
+    bool carry = rounding == VAL_ROUND_HALF_UP
+                     ? half >= 0
+                     : rounding == VAL_ROUND_HALF_EVEN && (half > 0 || (half == 0 && digit_get(&work->num, start) % 2));
     digit_set(&work->num, end, 0);
     for (uint64_t i = start; carry; i++) {
         uint32_t limb = digit_get(&work->num, i) + 1;
@@ -427,7 +437,7 @@ static cn_status operand(struct run_ctx *ctx, const val_ref *value, struct dec *
 }
 
 [[gnu::noinline]] static cn_status eval_right(struct run_ctx *ctx, uint8_t op, struct dec a, const val_ref *right,
-                                             int64_t scale, uint8_t rounding, struct val_sink *sink)
+                                              int64_t scale, uint8_t rounding, struct val_sink *sink)
 {
     struct dec b;
     struct val_large large;
@@ -455,21 +465,6 @@ cn_status val_dec_eval(struct run_ctx *ctx, uint8_t op, const val_ref *left, con
     cn_status status = eval_right(ctx, op, a, right, scale, rounding, sink);
     if (a.paged) CN_TRY(large.status);
     return status;
-}
-
-cn_status val_dec_add(const val_ref *left, const val_ref *right, struct val_sink *sink)
-{
-    return val_dec_eval(nullptr, VAL_DEC_ADD, left, right, 0, 0, sink);
-}
-
-cn_status val_dec_sub(const val_ref *left, const val_ref *right, struct val_sink *sink)
-{
-    return val_dec_eval(nullptr, VAL_DEC_SUB, left, right, 0, 0, sink);
-}
-
-cn_status val_dec_mul(const val_ref *left, const val_ref *right, struct val_sink *sink)
-{
-    return val_dec_eval(nullptr, VAL_DEC_MUL, left, right, 0, 0, sink);
 }
 
 cn_status val_dec_div(const val_ref *left, const val_ref *right, int64_t scale, uint8_t rounding, struct val_sink *sink)
@@ -512,7 +507,7 @@ struct parsed {
     int64_t scale;
 };
 
-/* The exponent's digits; past 2^64 the scale is out of range whatever the fraction. */
+/* The digits of the exponent. Past 2^64 the scale is out of range whatever the fraction is. */
 static cn_status exponent_read(struct reader *reader, uint64_t off, struct parsed *parsed)
 {
     uint8_t byte = 0;
@@ -582,7 +577,7 @@ cn_status val_dec_parse(const struct base_src *text, struct val_sink *sink)
     struct val_out out = {.sink = sink};
     put_head(&out, parsed.negative, parsed.scale, n);
     reader.backward = true;
-    // Backward from the last digit, nine digits a limb; the point is skipped.
+    // Goes backward from the last digit, nine digits per limb, and skips the point.
     uint64_t off = parsed.digits_end;
     for (uint64_t limb_index = 0; limb_index < n && out.status == CN_OK; limb_index++) {
         uint32_t limb = 0;
@@ -624,7 +619,7 @@ cn_status val_dec_stream_next(struct val_dec_stream *stream, uint8_t *dst, uint3
             continue;
         }
         if (stream->limb == stream->limbs) break;
-        // The limb's digits backward from off, the point skipped: at most nine digits and the point.
+        // The digits of the limb, backward from off with the point skipped: at most nine digits and the point.
         const uint64_t left = stream->limb + 1 < stream->limbs ? 9 : stream->significant - 9 * stream->limb;
         const uint32_t window = (uint32_t)(stream->off < left + 1 ? stream->off : left + 1);
         uint8_t text[10];
@@ -638,7 +633,7 @@ cn_status val_dec_stream_next(struct val_dec_stream *stream, uint8_t *dst, uint3
             if (byte == '.') continue;
             limb += (uint32_t)(byte - '0') * pow10[place++];
         }
-        for (uint32_t i = 0; i < 4; i++) stream->part[i] = (uint8_t)(limb >> (8 * i));
+        base_put_le32(stream->part, limb);
         stream->part_pos = 0;
         stream->limb++;
     }
@@ -681,7 +676,7 @@ static void put_digits(const struct dec *number, uint64_t point, struct val_out 
     }
 }
 
-/* Zero prints as one digit 0, so 0 with scale 2 is 0.00. */
+/* Zero prints as the single digit 0, so 0 with scale 2 is 0.00. */
 cn_status val_dec_text(const val_ref *value, struct val_sink *sink)
 {
     struct dec number;
@@ -713,8 +708,9 @@ cn_status val_dec_digits(const val_ref *value, bool *negative, int64_t *scale, s
     return val_out_flush(&out);
 }
 
-/* The General Decimal Arithmetic to-scientific-string: plain when the exponent is at most 0 and the adjusted exponent
- * at least -6, else one digit, the others after a point, and E with the signed adjusted exponent. */
+/* The to-scientific-string form of General Decimal Arithmetic: plain when the exponent is at most 0 and the adjusted
+ * exponent at least -6. Otherwise it is one digit, the others after a point, and E with the signed adjusted
+ * exponent. */
 cn_status val_dec_sci_text(const val_ref *value, struct val_sink *sink)
 {
     struct dec number;

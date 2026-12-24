@@ -30,7 +30,8 @@ static val_ref *arg_values(struct proc_state *state)
     return (val_ref *)(void *)((uint8_t *)state->slab.ptr + ARGS_AT);
 }
 
-/* One output row: the input row, then each yielded value in its column. CN_PENDING: not taken, out was emitted. */
+/* One output row: the input row, then each yielded value in its column. CN_PENDING: the row was not taken because out
+ * was emitted. */
 static cn_status proc_row(struct exec_proc_sink *sink, const val_ref *values, uint32_t n)
 {
     struct proc_state *state = (struct proc_state *)(void *)sink;
@@ -50,6 +51,25 @@ static cn_status proc_row(struct exec_proc_sink *sink, const val_ref *values, ui
     }
     if (status != CN_OK) return exec_row_fail(oper, out, status);
     return exec_row_end_or_emit(oper, out);
+}
+
+/* Between two rows of input the slab holds nothing, so a parked call gives it back. */
+static cn_status proc_park(exec_op *oper)
+{
+    struct proc_state *state = proc_of(oper);
+    if (state->phase != PH_ARGS || state->slab.ptr == nullptr) return CN_OK;
+    exec_op_slab_put(oper, state->slab);
+    state->slab = (mem_slab){0};
+    return CN_OK;
+}
+
+static cn_status proc_unpark(exec_op *oper)
+{
+    struct proc_state *state = proc_of(oper);
+    if (state->slab.ptr != nullptr) return CN_OK;
+    CN_TRY(exec_op_slab(oper, &state->slab));
+    state->sink.state = state->slab.ptr;
+    return CN_OK;
 }
 
 static cn_status proc_open(exec_op *oper, struct exec_ctx *ctx)
@@ -73,12 +93,11 @@ static cn_status proc_open(exec_op *oper, struct exec_ctx *ctx)
     CN_TRY(exec_exprs_open(ctx, params.args, &state->args, &state->n_args));
     if (state->n_args > (MEM_SLAB_BYTES - ARGS_AT) / (sizeof(val_ref) + FMT_INLINE_VALUE_MAX))
         return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0, "too many procedure arguments");
-    CN_TRY(exec_op_slab(oper, &state->slab));
-    state->sink.state = state->slab.ptr;
-    return CN_OK;
+    state->sink.extra = oper->slabs_extra;
+    return proc_unpark(oper);
 }
 
-/* The row's argument values, their bytes copied after them. */
+/* The argument values of the row, with their bytes copied after them. */
 static cn_status args_eval(struct proc_state *state, const struct exec_batch *batch, uint32_t row)
 {
     struct exec_ctx *ctx = exec_op_ctx(state->oper);
@@ -113,7 +132,6 @@ static cn_status proc_push(exec_op *oper, struct exec_batch *batch)
             const struct func_entry *outer_entry = ctx->entry;
             ctx->func = (cn_slice){(const uint8_t *)state->entry->name, state->entry->name_len};
             ctx->entry = state->entry;
-            // NOLINTNEXTLINE(performance-no-int-to-ptr): impl holds the procedure's function pointer
             exec_proc_fn *call = (exec_proc_fn *)(uintptr_t)state->entry->impl;
             cn_status status = call(ctx, arg_values(state), state->n_args, &state->sink);
             ctx->func = outer;
@@ -140,11 +158,10 @@ static void proc_close(exec_op *oper)
     state->slab = (mem_slab){0};
 }
 
-const exec_vtab exec_proc_vtab = {proc_open,    proc_push,      nullptr,   exec_no_park,
-                                  exec_no_park, exec_no_shrink, proc_close};
+const exec_vtab exec_proc_vtab = {proc_open, proc_push, nullptr, proc_park, proc_unpark, proc_close};
 
-/* One argument as EXPLAIN knows it, its bytes copied to *bytes; FMT_TAG_UNBOUND when it fails, as one reading the
- * input row, which EXPLAIN does not have, or an unbound parameter does. */
+/* One argument as EXPLAIN knows it, with its bytes copied to *bytes. FMT_TAG_UNBOUND when its evaluation fails, as for
+ * an argument that reads the input row, which EXPLAIN does not have, or an unbound parameter. */
 static cn_status explain_arg(struct exec_ctx *ctx, plan_ref ref, val_ref *out, uint8_t **bytes)
 {
     struct exec_expr program;
@@ -198,7 +215,6 @@ cn_status exec_proc_explain(struct exec_ctx *ctx, plan_ref node_ref, char *out, 
         const struct func_entry *outer_entry = ctx->entry;
         ctx->func = (cn_slice){(const uint8_t *)entry->name, entry->name_len};
         ctx->entry = entry;
-        // NOLINTNEXTLINE(performance-no-int-to-ptr): impl holds the procedure's function pointer
         status = ((exec_proc_fn *)(uintptr_t)entry->impl)(ctx, args, (uint32_t)n, &sink);
         ctx->func = outer;
         ctx->entry = outer_entry;

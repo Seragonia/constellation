@@ -1,16 +1,15 @@
 /* The default busy timeout under a checkpoint, over the real engine. */
-#include "engine_test.h"
 #include "ckpt_internal.h"
+#include "engine_test.h"
 
 /* A zero-initialized options struct writes 48 MB, over 10,000 pages, through the 8 MiB log in transactions of 500
  * nodes with a 900-byte inline string each, so log checkpoints run while the writes go on: no statement gets
  * CN_ERR_BUSY. */
 CN_TEST(u_api_busy_default)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     scratch_path(path, sizeof path, "busy_default");
-    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
-                               .struct_size = sizeof options};
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS, .struct_size = sizeof options};
     cn_db database;
     cn_conn conn;
     CN_CHECK(cn_open(path, strlen(path), &options, &database, nullptr) == CN_OK);
@@ -29,17 +28,20 @@ CN_TEST(u_api_busy_default)
     }
     CN_CHECK(logged > 5 * (8ull << 20)); // the log was restarted by checkpoints several times
     CN_CHECK(cn_disconnect(conn) == CN_OK && cn_close(database) == CN_OK);
-    DeleteFileA(path);
+    cn_test_remove(path);
 }
 
 cn_status api_db_ckpt(cn_db handle, struct ckpt **out);
 
 CN_TEST(u_api_reader_across_checkpoints)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     scratch_path(path, sizeof path, "reader_checkpoints");
-    cn_open_options opts = {.struct_size = sizeof opts, .threads = 2, .memory_limit = 64ull << 20,
-                            .flags = CN_OPEN_ALLOW_UNVERIFIED_FS, .log_bytes = FMT_LOG_BYTES_MIN};
+    cn_open_options opts = {.struct_size = sizeof opts,
+                            .threads = 2,
+                            .memory_limit = 64ull << 20,
+                            .flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                            .log_bytes = FMT_LOG_BYTES_MIN};
     cn_db db;
     cn_conn reader, writer;
     CN_CHECK(cn_open(path, strlen(path), &opts, &db, nullptr) == CN_OK);
@@ -59,5 +61,5 @@ CN_TEST(u_api_reader_across_checkpoints)
     CN_CHECK(cn_rollback(reader) == CN_OK && query_i64(reader, count) == writes);
     CN_CHECK(cn_memory_stats(db, &stats) == CN_OK && stats.oldest_view_age_ms == 0);
     CN_CHECK(cn_disconnect(reader) == CN_OK && cn_disconnect(writer) == CN_OK && cn_close(db) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }

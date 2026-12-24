@@ -8,7 +8,6 @@ struct ck_alloc {
     uint32_t n;
 };
 
-// cppcheck-suppress constParameterCallback ; buf_with_reserve's callback signature
 static cn_status alloc_body(void *arg)
 {
     const struct ck_alloc *job = arg;
@@ -16,10 +15,10 @@ static cn_status alloc_body(void *arg)
     return CN_OK;
 }
 
-/* Worker: a reservation of n pages as a status insert makes it, allocating them all when take. */
+/* Worker: a reservation of n pages, made as a status insert makes it. Allocates them all when take is set. */
 static cn_status ck_reserve(struct ckpt *ckp, uint32_t n, bool take)
 {
-    // One reserving task at a time; the edit is too large for a task's stack.
+    // Only one task reserves at a time, and the edit is too large for a task's stack.
     static struct sm_edit edit;
     memset(&edit, 0, sizeof edit);
     struct sch_wait_desc wait = {0};
@@ -33,8 +32,8 @@ static cn_status ck_reserve(struct ckpt *ckp, uint32_t n, bool take)
     return status;
 }
 
-/* Worker: the database file keeps room for one status insert and not for a second (none with ck_no_room), and the
- * volume holds two more temp extents but not the database's next growth. */
+/* Worker: the database file keeps room for one status insert and not for a second (none with ck_no_room). The volume
+ * holds two more temp extents but not the database's next growth. */
 static bool ck_no_room;
 
 static void exhaust_body(void *arg, uint32_t, int *failed)
@@ -60,13 +59,14 @@ CN_TEST(f_commit_status_disk_full)
         CN_CHECK(many[i].txn != nullptr);
     }
     CN_CHECK(buf_test_run(&tst->base, 1, exhaust_body, tst));
-    // The first entry takes the room left; the second must grow the file while the volume is full; the third grows it.
+    // The first entry takes the room left, the second must grow the file while the volume is full, and the third grows
+    // it.
     os_sim_disk_limit(UINT64_MAX);
     os_sim_fail_nth(OS_SIM_CALL_RESIZE, os_sim_calls(OS_SIM_CALL_RESIZE) + 1, OS_SIM_FAIL, CN_ERR_DISK_FULL, false);
     CN_CHECK(ck_commit_many(tst, many, 3, true));
     CN_CHECK(many[0].status == CN_OK && many[1].status == CN_ERR_DISK_FULL && many[2].status == CN_OK);
     CN_CHECK(many[2].info.csn == many[0].info.csn + 1 && ckpt_halted(tst->ckp) == CN_OK);
-    // A freeze waits for every open edit: the checkpoint ends only if no turn left one open.
+    // A freeze waits for every open edit, so the checkpoint ends only if no turn left one open.
     CN_CHECK(ck_checkpoint(tst, CKPT_REASON_LOG) == CN_OK);
     CN_CHECK(ck_recover(tst, 0) == CN_OK);
     CN_CHECK(ck_outcome(tst, many[0].info.token, nullptr) == CN_OUTCOME_COMMITTED);
@@ -79,8 +79,8 @@ CN_TEST(f_commit_redo_read_retry)
 {
     struct ck_test *tst = &ck_test;
     CN_CHECK(ck_start(tst, 41, "C:\\ck.db") && ck_create(tst) && ck_recover(tst, 0) == CN_OK);
-    // A first commit leaves the status pages resident; then two values past one temp extent, so the only reads of the
-    // next commit are P4's of its redo list.
+    // A first commit leaves the status pages resident. Then come two values past one temp extent, so the only reads of
+    // the next commit are P4's of its redo list.
     struct txn *txn = ck_txn_put(tst, 9, 20);
     CN_CHECK(txn != nullptr && ck_commit(tst, txn, nullptr) == CN_OK);
     txn = ck_txn_big(tst, 1, 2, 60000);
@@ -89,7 +89,7 @@ CN_TEST(f_commit_redo_read_retry)
     struct cn_commit_info info;
     CN_CHECK(txn != nullptr && ck_commit(tst, txn, &info) == CN_OK && info.log_bytes > 120000);
     CN_CHECK(os_sim_calls(OS_SIM_CALL_READ) >= reads + 2 && ckpt_halted(tst->ckp) == CN_OK);
-    // Twice at the same place: the batch is never completed and writes halt.
+    // Twice at the same place: the batch is never completed, and writes halt.
     txn = ck_txn_big(tst, 2, 2, 60000);
     reads = os_sim_calls(OS_SIM_CALL_READ);
     os_sim_fail_nth(OS_SIM_CALL_READ, reads + 1, OS_SIM_FAIL, CN_ERR_IO, false);
@@ -114,7 +114,7 @@ CN_TEST(f_ckpt_log_full_disk_full)
     CN_CHECK(ck_start(tst, 42, "C:\\ck.db") && ck_attach(tst, true) == CN_OK);
     tst->log_bytes = FMT_LOG_BYTES_MIN;
     CN_CHECK(buf_test_run(&tst->base, 1, create_body, tst) && tst->status == CN_OK && ck_recover(tst, 0) == CN_OK);
-    // Two as large as a batch holds fill half the run, then the volume is full and a sequence moved.
+    // Two transactions as large as a batch holds fill half the run, then the volume is full and a sequence has moved.
     uint32_t len = (uint32_t)((tst->ckp->batch_payload_max - 1000) / 3);
     struct txn *txns[4];
     for (uint64_t i = 0; i < 4; i++) {
@@ -136,7 +136,7 @@ CN_TEST(f_ckpt_log_full_disk_full)
     CN_CHECK(tst->ckp->root.generation == generation && 2 * tst->ckp->log.next_block == tst->ckp->log.log_blocks);
     CN_CHECK(ck_commit(tst, txns[3], nullptr) == CN_ERR_DISK_FULL && ckpt_halted(tst->ckp) == CN_OK);
     os_sim_disk_limit(UINT64_MAX);
-    // Space freed: the full run asks for a checkpoint, which now succeeds, and every commit goes through.
+    // Space is freed: the full run asks for a checkpoint, which now succeeds, and every commit goes through.
     for (uint64_t key = 4; key < 8; key++) {
         struct txn *txn = ck_txn_big(tst, key, 3, len);
         CN_CHECK(txn != nullptr && ck_commit(tst, txn, nullptr) == CN_OK);
@@ -182,8 +182,8 @@ CN_TEST(f_ckpt_no_log_write)
     }
     // A durable pin sends the last one down the checkpoint path.
     CN_CHECK(ckpt_pin_add(tst->ckp, 5, many[LOGGED].txn) == CN_OK);
-    // The checkpoint-path entry's C1 cleans with leadership free; the test takes it then, so the log-path entries
-    // queue ahead of the checkpoint-path one and the leader meets all of them in one pass.
+    // C1 of the checkpoint-path entry cleans with leadership free. The test takes leadership then, so the log-path
+    // entries queue ahead of the checkpoint-path one and the leader meets all of them in one pass.
     struct sch_owner *owner = nullptr;
     struct sch_task *task = nullptr;
     struct txn_mgr *mgr = ckpt_txn_mgr(tst->ckp);
@@ -214,7 +214,8 @@ CN_TEST(f_ckpt_no_log_write)
         CN_CHECK(many[i].status == CN_OK && (many[i].info.log_bytes == 0) == (i == LOGGED));
         txn_end(many[i].txn);
     }
-    // A log block written from C2 to C8 would belong to an epoch the new root abandons: every commit survives a crash.
+    // A log block written from C2 to C8 would belong to an epoch that the new root abandons. Every commit survives a
+    // crash.
     CN_CHECK(ck_recover(tst, 0) == CN_OK);
     for (uint32_t i = 0; i <= LOGGED; i++)
         CN_CHECK(ck_outcome(tst, many[i].info.token, nullptr) == CN_OUTCOME_COMMITTED);
@@ -231,8 +232,8 @@ static void slots_same_body(void *arg, uint32_t, int *failed)
     CN_CHECK(ck_slot(tst, 1, OS_IO_READ) == CN_OK && memcmp(ck_slot_copy, tst->base.scratch, FMT_ROOT_BYTES) == 0);
 }
 
-/* A database on a volume without verified overwrite whose root write number fail_at, counted from the reopen (seen) or
- * from the checkpoint, fails: with fail_at 0 only the writes are counted. */
+/* A database on a volume without verified overwrite whose root write number fail_at fails, counted from the reopen
+ * (seen) or from the checkpoint. With fail_at 0 the writes are only counted. */
 static uint64_t repair_run(struct ck_test *tst, uint64_t seed, bool seen, uint64_t fail_at)
 {
     if (!ck_start(tst, seed, "D:\\ck.db") ||
@@ -243,7 +244,7 @@ static uint64_t repair_run(struct ck_test *tst, uint64_t seed, bool seen, uint64
     if (txn == nullptr || ck_commit(tst, txn, nullptr) != CN_OK) return 0;
     uint64_t base = os_sim_calls(OS_SIM_CALL_WRITE);
     if (fail_at != 0) os_sim_fail_nth(OS_SIM_CALL_WRITE, base + fail_at, OS_SIM_FAIL, CN_ERR_DISK_FULL, false);
-    // Not seen: C7 fails after C6 synced the newer root, so the epoch the reopen finds is empty.
+    // Not seen: C7 fails after C6 synced the newer root, so the epoch that the reopen finds is empty.
     if (!seen && ck_checkpoint(tst, CKPT_REASON_LOG) != (fail_at != 0 ? CN_ERR_DISK_FULL : CN_OK)) return 0;
     if (fail_at != 0 && !seen) os_sim_disk_limit(1);
     if (ck_recover(tst, 0) != CN_OK) return 0;
@@ -254,7 +255,7 @@ CN_TEST(f_recover_repair_pending)
 {
     struct ck_test *tst = &ck_test;
     for (uint32_t seen = 0; seen < 2; seen++) {
-        // A run without the fault finds the last root write: C7's, or R10 step 3's.
+        // A run without the fault finds the last root write: C7's, or that of R10 step 3.
         uint64_t writes = repair_run(tst, 44, seen, 0);
         uint64_t generation = tst->ckp->root.generation;
         CN_CHECK(writes > 0 && !tst->info.repair_pending);
@@ -309,10 +310,10 @@ static void create_any_body(void *arg, uint32_t, int *)
 static void resume_creation(void *arg, uint32_t, int *failed)
 {
     struct ck_test *tst = arg;
-    bool empty;
+    bool restart;
     uint8_t id[16];
-    CN_CHECK(ckpt_read_id(tst->base.sch, tst->file, id, &empty) == CN_OK);
-    if (empty) {
+    CN_CHECK(ckpt_probe(tst->base.sch, tst->file, id, &restart) == CN_OK);
+    if (restart) {
         CN_CHECK(os_file_resize(tst->file, 0) == CN_OK);
         create_body(tst, 0, failed);
         CN_CHECK(tst->status == CN_OK);

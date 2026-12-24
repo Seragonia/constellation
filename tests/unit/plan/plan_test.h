@@ -1,4 +1,4 @@
-/* Helpers for the plan tests: an arena over the tmp test space, hand-built plans, and the plan's shape as text. */
+/* Helpers for the plan tests: an arena over the tmp test space, hand-built plans, and the shape of a plan as text. */
 #ifndef CN_PLAN_TEST_H
 #define CN_PLAN_TEST_H
 
@@ -25,7 +25,7 @@ static inline void plan_test_close_body(void *arg, uint32_t, int *)
     plan_arena_close(&((struct plan_test *)arg)->arena);
 }
 
-/* Closes the arena on a worker; true when every extent went back. */
+/* Closes the arena on a worker. True when every extent went back. */
 static inline bool plan_test_close(struct plan_test *test)
 {
     return buf_test_run(&test->base.base, 1, plan_test_close_body, test) && tmp_test_balanced(&test->base, 0);
@@ -37,14 +37,14 @@ static inline void plan_test_stop(struct plan_test *test)
     tmp_test_stop(&test->base);
 }
 
-/* An effect entry for plan_test_node: kind, id, and whether it is written. */
+/* An effect entry for plan_test_node: the kind, the id, and whether it is written. */
 struct plan_test_effect {
     uint8_t kind;
     bool write;
     uint64_t id;
 };
 
-/* A node of oper with n_children children (plan_refs) then n_effects struct plan_test_effect, all as varargs. */
+/* A node of oper with n_children children (plan_refs), then n_effects struct plan_test_effect, all as varargs. */
 static inline plan_ref plan_test_node(struct plan_test *test, uint16_t oper, uint32_t n_children, uint32_t n_effects,
                                       ...)
 {
@@ -77,7 +77,7 @@ struct plan_test_shape {
     size_t len;
 };
 
-/* Appends "<depth><OpName>" or "<depth>Eager<reason>" per row, space separated. */
+/* Appends "<depth><OpName>" or "<depth>Eager<reason>" for each row, separated by spaces. */
 static inline cn_status plan_test_shape_row(void *ctx, const struct plan_explain_row *row)
 {
     struct plan_test_shape *shape = ctx;
@@ -91,7 +91,7 @@ static inline cn_status plan_test_shape_row(void *ctx, const struct plan_explain
     return CN_OK;
 }
 
-/* Places Eagers, validates, and compares the shape with want. */
+/* Places the Eagers, validates, and compares the shape with want. */
 static inline bool plan_test_shape_is(struct plan_test *test, plan_ref root, const char *want)
 {
     struct plan_test_shape shape = {0};

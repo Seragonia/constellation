@@ -1,5 +1,5 @@
-/* The GraphQL grammar as the parser implements it, one accepted and one rejected document per production. Written
- * from our parser; the specification's grammar text is not copied. */
+/* The GraphQL grammar as the parser implements it, with one accepted and one rejected document per production. It is
+ * written from this parser; the specification's grammar text is not copied. */
 #include "gql_internal.h"
 
 #define GQL_SRC "parse.c"

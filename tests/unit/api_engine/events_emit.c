@@ -2,9 +2,7 @@
  * run, and the STMT_END counters of temp bytes written. */
 #include "engine_test.h"
 
-#include <stdatomic.h>
-
-enum : uint32_t { HOLDERS = 32, RING = 910 };
+enum : uint32_t { RING = 910 };
 
 static cn_event events[RING];
 
@@ -15,84 +13,74 @@ static const cn_event *find(uint32_t n, uint8_t kind)
     return nullptr;
 }
 
-/* Statements that each keep their result, and so their grant, open until the main thread closes them. */
-struct holders {
-    cn_db database;
-    cn_conn conns[HOLDERS];
-    cn_stmt stmts[HOLDERS];
-    cn_result results[HOLDERS];
-    _Atomic uint32_t held;  /* results[0 .. held) are open */
-    _Atomic bool stop;
-    cn_status last;
+struct queued {
+    cn_conn conn;
+    cn_stmt stmt;
+    cn_status status;
 };
 
-static DWORD WINAPI hold(void *arg)
+static int run_queued(void *arg)
 {
-    struct holders *h = arg;
-    static const char text[] = "UNWIND range(1, 100000) AS i RETURN i";
-    for (uint32_t i = 0; i < HOLDERS && !atomic_load(&h->stop); i++) {
-        h->last = cn_connect(h->database, &h->conns[i], nullptr);
-        if (h->last != CN_OK) break;
-        h->last = cn_prepare(h->conns[i], CN_LANG_OPENCYPHER, text, strlen(text), 0, &h->stmts[i], nullptr);
-        if (h->last != CN_OK) break;
-        h->last = cn_execute(h->stmts[i], &h->results[i], nullptr);
-        if (h->last != CN_OK) break;
-        atomic_store(&h->held, i + 1);
-    }
+    struct queued *q = arg;
+    cn_result result;
+    q->status = cn_execute(q->stmt, &result, nullptr);
+    if (q->status == CN_OK) q->status = cn_result_close(result);
     return 0;
 }
 
-/* A statement queued behind others' grants: once one of them closes, it runs, and its wait is a GRANT_WAIT. */
+/* A statement queued behind the grant of one that runs: when that one ends, it runs, and the wait is a GRANT_WAIT. */
 CN_TEST(u_api_engine_events_grant_wait)
 {
-    char path[MAX_PATH];
-    static struct holders h;
+    static const char text[] = "RETURN 1";
+    char path[CN_TEST_PATH];
+    cn_db database;
+    static struct holder holder;
+    struct queued queued = {0};
     uint32_t n = 0;
     uint64_t lost = 0;
     scratch_path(path, sizeof path, "events_grant_wait");
-    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
-                               .struct_size = sizeof options, .memory_limit = 32ull << 20, .threads = 2};
-    CN_CHECK(cn_open(path, strlen(path), &options, &h.database, nullptr) == CN_OK);
-    CN_CHECK(cn_events_read(h.database, events, RING, &n, &lost) == CN_OK);
-    HANDLE thread = CreateThread(nullptr, 0, hold, &h, 0, nullptr);
+    CN_CHECK(one_grant_open(path, 2, &database) == CN_OK && cn_connect(database, &queued.conn, nullptr) == CN_OK);
+    CN_CHECK(cn_prepare(queued.conn, CN_LANG_OPENCYPHER, text, strlen(text), 0, &queued.stmt, nullptr) == CN_OK);
+    CN_CHECK(holder_start(database, &holder));
+    CN_CHECK(cn_events_read(database, events, RING, &n, &lost) == CN_OK);
+    cn_test_thread *thread = cn_test_thread_start(run_queued, &queued);
     CN_CHECK(thread != nullptr);
     struct cn_memory_stats stats = {.struct_size = sizeof stats};
-    const ULONGLONG until = GetTickCount64() + 60000;
-    while (cn_memory_stats(h.database, &stats) == CN_OK && stats.admissions_waiting == 0 &&
-           WaitForSingleObject(thread, 0) == WAIT_TIMEOUT && GetTickCount64() < until)
-        SwitchToThread();
+    bool ended = false;
+    while (cn_memory_stats(database, &stats) == CN_OK && stats.admissions_waiting == 0 &&
+           !(ended = cn_test_thread_wait(thread, 0, nullptr)))
+        cn_test_yield();
     CN_CHECK(stats.admissions_waiting == 1);
-    atomic_store(&h.stop, true);
-    const uint32_t held = atomic_load(&h.held);
-    CN_CHECK(held > 0 && cn_result_close(h.results[0]) == CN_OK);
-    CN_CHECK(WaitForSingleObject(thread, 60000) == WAIT_OBJECT_0 && CloseHandle(thread));
-    CN_CHECK(h.last == CN_OK && atomic_load(&h.held) == held + 1);
-    for (uint32_t i = 1; i <= held; i++) CN_CHECK(cn_result_close(h.results[i]) == CN_OK);
-    for (uint32_t i = 0; i <= held; i++)
-        CN_CHECK(cn_stmt_close(h.stmts[i]) == CN_OK && cn_disconnect(h.conns[i]) == CN_OK);
+    CN_CHECK(holder_end(&holder));
+    CN_CHECK((ended || cn_test_thread_wait(thread, UINT32_MAX, nullptr)) && queued.status == CN_OK);
+    CN_CHECK(cn_stmt_close(queued.stmt) == CN_OK && cn_disconnect(queued.conn) == CN_OK);
 
-    CN_CHECK(cn_events_read(h.database, events, RING, &n, &lost) == CN_OK && lost == 0);
+    CN_CHECK(cn_events_read(database, events, RING, &n, &lost) == CN_OK && lost == 0);
     const cn_event *wait = find(n, CN_EVENT_GRANT_WAIT);
     CN_CHECK(wait != nullptr && wait->outcome == CN_OK && wait->version == 1);
     CN_CHECK(wait->counters[1] >= 19 * 65536 && wait->counters[2] == wait->counters[1]);
     uint32_t waits = 0;
     for (uint32_t i = 0; i < n; i++) waits += events[i].kind == CN_EVENT_GRANT_WAIT;
     CN_CHECK(waits == 1);
-    CN_CHECK(all_closed(h.database) && cn_close(h.database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(all_closed(database) && cn_close(database) == CN_OK);
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* A sort past its grant writes runs: one SPILL, naming the same execution as its STMT_END; a sort that fits, none. */
+/* A sort past its grant writes runs and gives one SPILL, naming the same execution as its STMT_END. A sort that fits
+ * gives none. */
 CN_TEST(u_api_engine_events_spill)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     uint32_t n = 0;
     uint64_t lost = 0;
     scratch_path(path, sizeof path, "events_spill");
     cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
-                               .struct_size = sizeof options, .memory_limit = 32ull << 20, .threads = 2};
+                               .struct_size = sizeof options,
+                               .busy_timeout_ms = UINT32_MAX,
+                               .memory_limit = 32ull << 20,
+                               .threads = 2};
     CN_CHECK(cn_open(path, strlen(path), &options, &database, nullptr) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     CN_CHECK(cn_events_read(database, events, RING, &n, &lost) == CN_OK);
@@ -112,21 +100,24 @@ CN_TEST(u_api_engine_events_spill)
     CN_CHECK(spill->counters[0] >= 65536 && spill->counters[1] >= 4 * 65536);
     CN_CHECK(end->counters[0] == 400000 && end->counters[2] >= 65536);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* Writes past a 256 KiB log: each checkpoint gives a CHECKPOINT at its C1 start and one at its end, with the pages it
- * wrote; after a reopen, a statement reading the nodes counts the pages it read. */
+/* Writes past a 256 KiB log: each checkpoint gives one CHECKPOINT at its C1 start and one at its end, with the pages it
+ * wrote. After a reopen, a statement that reads the nodes counts the pages it read. */
 CN_TEST(u_api_engine_events_checkpoint)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     uint32_t n = 0;
     uint64_t lost = 0;
     scratch_path(path, sizeof path, "events_checkpoint");
     cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
-                               .struct_size = sizeof options, .memory_limit = 256ull << 20, .threads = 2,
+                               .struct_size = sizeof options,
+                               .busy_timeout_ms = UINT32_MAX,
+                               .memory_limit = 256ull << 20,
+                               .threads = 2,
                                .log_bytes = 262144};
     static cn_error error;
     cn_status opened = cn_open(path, strlen(path), &options, &database, &error);
@@ -164,5 +155,5 @@ CN_TEST(u_api_engine_events_checkpoint)
     const cn_event *end = find(n, CN_EVENT_STMT_END);
     CN_CHECK(end != nullptr && end->counters[1] > 0 && end->counters[2] == 0);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }

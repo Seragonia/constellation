@@ -1,12 +1,12 @@
-/* SPARQL graph patterns into plans (18.2.2): quad scans joined with unbound-compatible keys, OPTIONAL as a left join
- * with the group's filters on the merged row, UNION padded with unbound columns, MINUS, BIND, VALUES, and property
- * paths: sequences and alternatives as joins and unions, '*', '+' and '?' as a reachability search over the path's
- * position automaton. Columns are named by the symbols in a pattern's list. */
+/* Turns SPARQL graph patterns into plans (18.2.2): quad scans joined on unbound-compatible keys, OPTIONAL as a left
+ * join with the filters of the group on the merged row, UNION padded with unbound columns, MINUS, BIND, VALUES, and
+ * property paths. In paths, sequences and alternatives are joins and unions, and '*', '+' and '?' are a reachability
+ * search over the position automaton of the path. Columns are named by the symbols in the list of a pattern. */
 #include "lower.h"
 
 #include <string.h>
 
-/* A pattern's column i symbol, its maybe-unbound bit kept. */
+/* The symbol of column i of the pattern, with its maybe-unbound bit kept. */
 static cn_status column_sym(struct sparql_lower *lower, const struct sparql_item *item, uint32_t index, plan_ref *out)
 {
     return sparql_list_get(lower, item->b, index, out);
@@ -32,7 +32,7 @@ cn_status sparql_unit(struct sparql_lower *lower, struct sparql_item *out)
     return sparql_node(lower, PLAN_OP_VALUES, 0, &values, sizeof values, &out->a);
 }
 
-/* Join, then one Project that merges each shared variable into one column and drops hidden columns. */
+/* A join, then one Project that merges each shared variable into one column and drops the hidden columns. */
 cn_status sparql_join(struct sparql_lower *lower, struct sparql_item *left, const struct sparql_item *right,
                       uint8_t join_kind, plan_ref predicate)
 {
@@ -42,8 +42,8 @@ cn_status sparql_join(struct sparql_lower *lower, struct sparql_item *left, cons
         left->c = filter;
         return CN_OK;
     }
-    struct plan_join join = {
-        .predicate = predicate, .mark_col = PLAN_COL_NONE, .missing_rule = PLAN_UNBOUND_COMPATIBLE};
+    if (join_kind == PLAN_JOIN_INNER) left->flags |= right->flags & ITEM_READS;
+    struct plan_join join = {.predicate = predicate, .missing_rule = PLAN_UNBOUND_COMPATIBLE};
     struct plan_project merge = {0};
     plan_ref vars = 0;
     for (uint32_t i = 0; i < left->n; i++) {
@@ -56,11 +56,13 @@ cn_status sparql_join(struct sparql_lower *lower, struct sparql_item *left, cons
         if (j != SPARQL_COLS_NONE) {
             plan_ref other = 0, key_left = 0, key_right = 0;
             CN_TRY(column_sym(lower, right, j, &other));
+            // A left join pads a left row that no right row matches, so its right side may be unbound too.
+            if (join_kind == PLAN_JOIN_LEFT) other |= SPARQL_MAYBE;
             CN_TRY(col_expr(lower, i, &key_left));
             CN_TRY(col_expr(lower, left->n + j, &key_right));
             CN_TRY(plan_list_append(lower->arena, &join.left_keys, key_left));
             CN_TRY(plan_list_append(lower->arena, &join.right_keys, key_right));
-            // A merged column is the bound side; only two maybe-unbound sides need the run-time choice.
+            // A merged column is its bound side. Only two maybe-unbound sides need the choice at run time.
             if ((sym & SPARQL_MAYBE) && !(other & SPARQL_MAYBE)) CN_TRY(col_expr(lower, left->n + j, &item));
             if ((sym & SPARQL_MAYBE) && (other & SPARQL_MAYBE)) {
                 plan_ref args = 0, merged = 0;
@@ -199,7 +201,8 @@ cn_status sparql_project(struct sparql_lower *lower, struct sparql_item *pattern
     return CN_OK;
 }
 
-/* Union of n patterns of the item stack from base: one column per variable of any branch, padded with unbound. */
+/* The Union of n patterns of the item stack from base: one column for each variable of any branch, padded with
+ * unbound. */
 cn_status sparql_union(struct sparql_lower *lower, uint64_t base, uint64_t n, struct sparql_item *out)
 {
     plan_ref vars = 0;
@@ -219,7 +222,7 @@ cn_status sparql_union(struct sparql_lower *lower, uint64_t base, uint64_t n, st
             }
         }
     }
-    struct plan_set_op set = {.by_name = PLAN_UNION_PAD_UNBOUND};
+    struct plan_set_op set = {0};
     plan_ref node = 0, flagged = 0;
     CN_TRY(plan_node_new(lower->arena, PLAN_OP_UNION, &node));
     for (uint64_t col = 0; col < width; col++) {
@@ -262,20 +265,33 @@ cn_status sparql_union(struct sparql_lower *lower, uint64_t base, uint64_t n, st
     return CN_OK;
 }
 
-/* MINUS: the left rows with no compatible right row sharing a bound variable. */
+/* MINUS: the left rows for which no compatible right row shares a bound variable. */
 static cn_status minus(struct sparql_lower *lower, struct sparql_item *left, struct sparql_item *right)
 {
     CN_TRY(sparql_finish_group(lower, right));
     struct plan_set_op set = {0};
     plan_ref left_map = 0, right_map = 0;
+    uint32_t graph_col = SPARQL_COLS_NONE;
     for (uint32_t i = 0; i < left->n; i++) {
-        plan_ref sym = 0;
+        plan_ref sym_ref = 0;
+        struct sparql_sym sym;
         uint32_t j = SPARQL_COLS_NONE;
-        CN_TRY(column_sym(lower, left, i, &sym));
-        CN_TRY(sparql_column(lower, right->b, sym & ~SPARQL_MAYBE, &j));
+        CN_TRY(column_sym(lower, left, i, &sym_ref));
+        sym_ref &= ~SPARQL_MAYBE;
+        CN_TRY(sparql_column(lower, right->b, sym_ref, &j));
         CN_TRY(plan_list_append(lower->arena, &left_map, i));
         CN_TRY(plan_list_append(lower->arena, &right_map, j == SPARQL_COLS_NONE ? PLAN_COL_NONE : j));
-        if (j != SPARQL_COLS_NONE && (sym & ~SPARQL_MAYBE) != 0) CN_TRY(plan_list_append(lower->arena, &set.keys, i));
+        if (j == SPARQL_COLS_NONE) continue;
+        CN_TRY(sparql_rec_read(lower, sym_ref, &sym, sizeof sym));
+        // The only hidden symbol that both sides can have is the graph of GRAPH ?g.
+        if (sym.space == SPARQL_SYM_VAR)
+            CN_TRY(plan_list_append(lower->arena, &set.keys, i));
+        else
+            graph_col = i;
+    }
+    if (set.keys != 0 && graph_col != SPARQL_COLS_NONE) {
+        CN_TRY(plan_list_append(lower->arena, &set.keys, graph_col));
+        set.graph_key = 1;
     }
     CN_TRY(plan_list_append(lower->arena, &set.columns, left_map));
     CN_TRY(plan_list_append(lower->arena, &set.columns, right_map));
@@ -287,7 +303,7 @@ static cn_status minus(struct sparql_lower *lower, struct sparql_item *left, str
     return CN_OK;
 }
 
-/* The graph a pattern reads: (quad graph expression, dataset list, symbol of the graph column). */
+/* The graph that a pattern reads: (quad graph expression, dataset list, symbol of the graph column). */
 struct graph_ctx {
     plan_ref g, dataset, sym;
 };
@@ -309,7 +325,7 @@ static cn_status graph_of(struct sparql_lower *lower, plan_ref graph, struct gra
     return sparql_expr(lower, PLAN_EXPR_WILDCARD, 0, 0, 0, &out->g);
 }
 
-/* The quad position of a term: a constant, or 0 with the term's symbol naming the column. */
+/* The quad position of a term: a constant, or 0 when the term's symbol names the column. */
 static cn_status position(struct sparql_lower *lower, plan_ref term_ref, plan_ref *expr, plan_ref *sym)
 {
     struct sparql_term term;
@@ -322,7 +338,7 @@ static cn_status position(struct sparql_lower *lower, plan_ref term_ref, plan_re
     return sparql_term_expr(lower, term_ref, false, expr);
 }
 
-/* Keeps rows whose columns a and b hold one term, and hides b. */
+/* Keeps the rows whose columns a and b hold the same term, and hides b. */
 static cn_status same_term(struct sparql_lower *lower, struct sparql_item *pattern, uint32_t col_a, uint32_t col_b,
                            plan_ref b_expr)
 {
@@ -345,7 +361,8 @@ static cn_status same_term(struct sparql_lower *lower, struct sparql_item *patte
     return CN_OK;
 }
 
-/* Hides later columns of a symbol already named by an earlier one, keeping rows where they hold one term. */
+/* Hides the later columns of a symbol that an earlier column already names, and keeps the rows where they hold the same
+ * term. */
 static cn_status dedupe(struct sparql_lower *lower, struct sparql_item *pattern)
 {
     for (uint32_t i = 1; i < pattern->n; i++)
@@ -371,11 +388,10 @@ cn_status sparql_scan(struct sparql_lower *lower, plan_ref subject, plan_ref pre
         CN_TRY(position(lower, object, &quad.o, &syms[2]));
     }
     CN_TRY(graph_of(lower, graph, &ctx));
-    lower->scans++;
     quad.g = ctx.g;
     syms[3] = ctx.sym;
-    struct plan_scan record = {.element = PLAN_ELEMENT_QUAD, .graph = lower->graph, .dataset = ctx.dataset,
-                               .graph_names = subject == 0};
+    struct plan_scan record = {
+        .element = PLAN_ELEMENT_QUAD, .graph = lower->graph, .dataset = ctx.dataset, .graph_names = subject == 0};
     CN_TRY(sparql_rec_new(lower, &quad, sizeof quad, &record.quad));
     *out = (struct sparql_item){.what = ITEM_PATTERN, .offset = pos, .n = 4};
     CN_TRY(sparql_node(lower, PLAN_OP_SCAN, 0, &record, sizeof record, &out->a));
@@ -391,15 +407,15 @@ static cn_status path_new(struct sparql_lower *lower, uint8_t oper, plan_ref chi
     return sparql_rec_new(lower, &path, sizeof path, out);
 }
 
-/* One position of the automaton: the predicates it takes and the direction. */
+/* One position of the automaton: the predicates it takes and its direction. */
 struct position {
     plan_ref types;
     uint8_t direction;
     uint8_t pad[7];
 };
 
-/* What a subpath contributes to the automaton: whether it matches the empty path, its first and last positions, and
- * the positions and follow pairs it created, in [pos_lo, pos_hi) and [fol_lo, fol_hi). */
+/* What a subpath adds to the automaton: whether it matches the empty path, its first and last positions, and the
+ * positions and follow pairs it created, in [pos_lo, pos_hi) and [fol_lo, fol_hi). */
 struct glushkov {
     uint8_t nullable;
     uint8_t pad[7];
@@ -445,7 +461,8 @@ static cn_status follow_all(struct sparql_lower *lower, struct automaton *autom,
     return CN_OK;
 }
 
-/* The negated set's types for one direction: NOT over the list of its member IRIs; *any says it has members. */
+/* The types of the negated set for one direction: NOT over the list of its member IRIs. *any says whether it has
+ * members. */
 static cn_status neg_types(struct sparql_lower *lower, plan_ref list, bool inverse, plan_ref *out, bool *any)
 {
     plan_ref iris = 0;
@@ -499,7 +516,7 @@ static cn_status glushkov_leaf(struct sparql_lower *lower, struct automaton *aut
     return CN_OK;
 }
 
-/* ^p: directions flip, follow pairs reverse, first and last swap. */
+/* ^p: directions are flipped, follow pairs are reversed, and first and last are swapped. */
 static cn_status glushkov_invert(struct automaton *autom, struct glushkov *glu)
 {
     for (uint64_t i = glu->pos_lo; i < glu->pos_hi; i++) {
@@ -521,7 +538,7 @@ static cn_status glushkov_invert(struct automaton *autom, struct glushkov *glu)
     return CN_OK;
 }
 
-/* a then b, a earlier in the post-order. */
+/* a then b, where a comes earlier in the post-order. */
 static cn_status glushkov_seq(struct sparql_lower *lower, struct automaton *autom, struct glushkov *lhs,
                               const struct glushkov *rhs)
 {
@@ -548,8 +565,8 @@ static cn_status glushkov_alt(struct sparql_lower *lower, const struct automaton
     return CN_OK;
 }
 
-/* The position automaton of a path, by a post-order walk with an explicit stack: a frame is visited before its
- * children (stage 0), then combines their results (stage 1). */
+/* The position automaton of a path, built by a post-order walk with an explicit stack. A frame is visited before its
+ * children (stage 0) and then combines their results (stage 1). */
 struct glu_frame {
     plan_ref path;
     uint64_t stage, children;
@@ -593,7 +610,7 @@ static cn_status glushkov_build(struct sparql_lower *lower, struct automaton *au
             }
             continue;
         }
-        // Children results are on the stack last child first; fold from the right.
+        // The results of the children are on the stack with the last child on top, so they are folded from the right.
         status = pc_stack_pop(&results, &glu);
         for (uint64_t i = 1; i < frame.children && status == CN_OK; i++) {
             struct glushkov before;
@@ -631,13 +648,13 @@ static cn_status transition(struct sparql_lower *lower, struct automaton *autom,
     return plan_list_append(lower->arena, list, ref);
 }
 
-/* Every node of graph (0: the active graph), a subject or an object, once each; by_graph adds the graph column after
+/* Every node of graph (0: the active graph), whether subject or object, once each. by_graph adds the graph column after
  * the node, for GRAPH ?g. */
 static cn_status graph_nodes(struct sparql_lower *lower, plan_ref graph, bool by_graph, uint64_t pos,
                              struct sparql_item *out)
 {
     static const uint32_t node_cols[2] = {0, 2};
-    struct plan_set_op set = {.by_name = PLAN_UNION_BY_POSITION};
+    struct plan_set_op set = {0};
     struct sparql_item scans[2];
     for (uint32_t i = 0; i < 2; i++) {
         plan_ref subject = 0, predicate = 0, object = 0, columns = 0;
@@ -660,7 +677,8 @@ static cn_status graph_nodes(struct sparql_lower *lower, plan_ref graph, bool by
     return plan_list_append(lower->arena, &out->b, g_sym);
 }
 
-/* (subject, g) for each graph g of graph: a constant subject reaches itself in every graph, nodes or not. */
+/* (subject, g) for each graph g of graph. A constant subject reaches itself in every graph, even where it is not a
+ * node. */
 static cn_status subject_graphs(struct sparql_lower *lower, plan_ref graph, plan_ref s_expr, uint64_t pos,
                                 struct sparql_item *out)
 {
@@ -680,9 +698,82 @@ static cn_status subject_graphs(struct sparql_lower *lower, plan_ref graph, plan
     return plan_list_append(lower->arena, &out->b, g_sym);
 }
 
-/* The start rows of a closure and the graph its walk keeps to: the subject's constant, else every node of the
- * graph. Under GRAPH ?g, or a graph that FROM NAMED limits, each row also holds its graph, column 1, and the walk
- * keeps to it; a constant subject is paired with every graph, since it reaches itself in each. */
+/* The hidden symbol of the graph that a group in GRAPH ?g reads, 0 for any other group. */
+static cn_status graph_sym(struct sparql_lower *lower, plan_ref *sym)
+{
+    struct sparql_term term;
+    *sym = 0;
+    if (lower->cur.graph == 0) return CN_OK;
+    CN_TRY(sparql_rec_read(lower, lower->cur.graph, &term, sizeof term));
+    if (term.kind != TERM_IRI) *sym = term.sym;
+    return CN_OK;
+}
+
+/* GRAPH ?g evaluates its group once per graph (18.6): the rows of a pattern that did not read a graph are in each. */
+static cn_status graph_bind(struct sparql_lower *lower, struct sparql_item *pattern)
+{
+    plan_ref sym = 0;
+    uint32_t col = SPARQL_COLS_NONE;
+    CN_TRY(graph_sym(lower, &sym));
+    if (sym == 0) return CN_OK;
+    CN_TRY(sparql_column(lower, pattern->b, sym, &col));
+    if (col != SPARQL_COLS_NONE) return CN_OK;
+    struct sparql_item graphs;
+    CN_TRY(subject_graphs(lower, lower->cur.graph, 0, pattern->offset, &graphs));
+    return sparql_join(lower, pattern, &graphs, PLAN_JOIN_INNER, 0);
+}
+
+cn_status sparql_graph_enter(struct sparql_lower *lower, struct sparql_item *pattern)
+{
+    plan_ref sym = 0;
+    CN_TRY(graph_sym(lower, &sym));
+    if (sym == 0) return CN_OK;
+    struct sparql_item row = {.what = ITEM_PATTERN, .offset = pattern->offset, .n = 1};
+    CN_TRY(sparql_node(lower, PLAN_OP_ARGUMENT, 0, nullptr, 0, &row.a));
+    CN_TRY(plan_list_append(lower->arena, &row.b, sym));
+    CN_TRY(sparql_join(lower, &row, pattern, PLAN_JOIN_INNER, 0));
+    *pattern = row;
+    return CN_OK;
+}
+
+cn_status sparql_graph_again(struct sparql_lower *lower, struct sparql_item *pattern)
+{
+    plan_ref sym = 0, node = 0, row = 0;
+    CN_TRY(graph_sym(lower, &sym));
+    if (sym == 0) return CN_OK;
+    const struct plan_join join = {0};
+    CN_TRY(sparql_node(lower, PLAN_OP_ARGUMENT, 0, nullptr, 0, &row));
+    CN_TRY(sparql_node(lower, PLAN_OP_JOIN, pattern->a, &join, sizeof join, &node));
+    CN_TRY(plan_node_child_add(lower->arena, node, row));
+    CN_TRY(sparql_node_flags(lower, node, 0, PLAN_JOIN_INNER));
+    CN_TRY(plan_list_append(lower->arena, &pattern->b, sym));
+    pattern->a = node;
+    pattern->n++;
+    return CN_OK;
+}
+
+cn_status sparql_graph_leave(struct sparql_lower *lower, struct sparql_item *pattern)
+{
+    plan_ref sym = 0, node = 0, vars = 0;
+    CN_TRY(graph_sym(lower, &sym));
+    if (sym == 0) return CN_OK;
+    struct sparql_item graphs;
+    struct plan_apply apply = {.mark_col = PLAN_COL_NONE};
+    CN_TRY(subject_graphs(lower, lower->cur.graph, 0, pattern->offset, &graphs));
+    CN_TRY(plan_list_append(lower->arena, &apply.arguments, 0));
+    CN_TRY(sparql_node(lower, PLAN_OP_APPLY, graphs.a, &apply, sizeof apply, &node));
+    CN_TRY(plan_node_child_add(lower->arena, node, pattern->a));
+    CN_TRY(sparql_node_flags(lower, node, 0, PLAN_JOIN_INNER));
+    CN_TRY(list_union(lower, graphs.b, pattern->b, &vars));
+    pattern->a = node;
+    pattern->b = vars;
+    pattern->n++;
+    return CN_OK;
+}
+
+/* The start rows of a closure and the graph that its walk keeps to: the subject's constant, else every node of the
+ * graph. Under GRAPH ?g, or a graph that FROM NAMED limits, each row also holds its graph in column 1, and the walk
+ * stays in it. A constant subject is paired with every graph, because it reaches itself in each. */
 static cn_status closure_start(struct sparql_lower *lower, plan_ref graph, plan_ref s_expr, uint64_t pos,
                                struct plan_path_search *search, struct sparql_item *out)
 {
@@ -711,12 +802,12 @@ static cn_status closure_start(struct sparql_lower *lower, plan_ref graph, plan_
     return CN_OK;
 }
 
-/* s path o for a path with '*', '+' or '?': the pairs the automaton reaches, as a set. */
+/* s path o for a path with '*', '+' or '?': the pairs that the automaton reaches, as a set. */
 static cn_status path_search(struct sparql_lower *lower, plan_ref path, plan_ref subject, plan_ref object,
                              plan_ref graph, uint64_t pos, struct sparql_item *out)
 {
-    // A variable subject and a constant object walk back from the object, which then reaches itself in zero steps
-    // even when no triple holds it (18.4 ZeroLengthPath).
+    // With a variable subject and a constant object, the walk goes back from the object, which reaches itself in zero
+    // steps even when no triple holds it (18.4 ZeroLengthPath).
     struct sparql_term ends[2];
     CN_TRY(sparql_rec_read(lower, subject, &ends[0], sizeof ends[0]));
     CN_TRY(sparql_rec_read(lower, object, &ends[1], sizeof ends[1]));
@@ -772,8 +863,8 @@ static cn_status path_search(struct sparql_lower *lower, plan_ref path, plan_ref
     return dedupe(lower, out);
 }
 
-/* !(a|^b): forward triples whose predicate is none of the forward members, and reversed ones for the inverse
- * members; with no members at all, every forward triple. */
+/* !(a|^b): the forward triples whose predicate is none of the forward members, and the reversed ones for the inverse
+ * members. With no members at all, every forward triple. */
 static cn_status negated_scan(struct sparql_lower *lower, const struct sparql_path *path, plan_ref subject,
                               plan_ref object, plan_ref graph, uint64_t pos, struct sparql_item *out)
 {
@@ -791,7 +882,7 @@ static cn_status negated_scan(struct sparql_lower *lower, const struct sparql_pa
         CN_TRY(sparql_hidden_term(lower, &predicate));
         CN_TRY(
             sparql_scan(lower, inverse ? object : subject, predicate, inverse ? subject : object, graph, pos, &part));
-        // NOT (predicate IN members): rewrite the NOT's list into an IN over column 1.
+        // NOT (predicate IN members): rewrites the list of the NOT into an IN over column 1.
         struct plan_expr node;
         plan_ref list = 0, pred = 0, in_list = 0;
         CN_TRY(sparql_expr_read(lower, not_in, &node));
@@ -817,7 +908,7 @@ static cn_status negated_scan(struct sparql_lower *lower, const struct sparql_pa
     return CN_OK;
 }
 
-/* One path step of the expansion: path from s to o, its result pushed at the item stack. */
+/* One step of the path expansion: path from s to o, whose result is pushed on the item stack. */
 struct path_task {
     plan_ref path, s, o;
     uint64_t base; /* stage 1: the item stack height its children's results start at */
@@ -825,8 +916,8 @@ struct path_task {
     uint8_t pad[6];
 };
 
-/* s path o by an explicit stack: a sequence joins its steps through hidden joints, an alternative is a union of
- * its branches (bags, as 18.2.2.4 says); only repetitions search. */
+/* s path o, with an explicit stack. A sequence joins its steps through hidden joints, and an alternative is a union of
+ * its branches (bags, as 18.2.2.4 says). Only repetitions use a search. */
 static cn_status path_pattern(struct sparql_lower *lower, plan_ref root, plan_ref subject, plan_ref object,
                               plan_ref graph, uint64_t pos, struct sparql_item *out)
 {
@@ -870,7 +961,7 @@ static cn_status path_pattern(struct sparql_lower *lower, plan_ref root, plan_re
             status = sparql_list_count(lower, path.list, &n);
             struct path_task combine = {.path = task.path, .base = lower->n_items, .stage = 1, .op = path.op};
             if (status == CN_OK) status = pc_stack_push(&tasks, &combine);
-            // Children run in order, so they are pushed last first; a sequence's joints are fresh hidden nodes.
+            // Children run in order, so they are pushed last first. The joints of a sequence are fresh hidden nodes.
             plan_ref joint_after = task.o;
             for (uint64_t i = n; i > 0 && status == CN_OK; i--) {
                 struct path_task child = {.s = task.s, .o = task.o};
@@ -912,12 +1003,17 @@ cn_status sparql_bgp(struct sparql_lower *lower, plan_ref triples, plan_ref grap
             CN_TRY(sparql_scan(lower, triple.s, path.a, triple.o, quad_graph, out->offset, &one));
         else
             CN_TRY(path_pattern(lower, triple.path, triple.s, triple.o, quad_graph, out->offset, &one));
+        // A path from or to a constant may be of no length.
+        plan_ref expr = 0, from = 0, to = 0;
+        CN_TRY(position(lower, triple.s, &expr, &from));
+        CN_TRY(position(lower, triple.o, &expr, &to));
+        if (path.op == PATH_TERM || (from != 0 && to != 0)) one.flags |= ITEM_READS;
         CN_TRY(sparql_join(lower, out, &one, PLAN_JOIN_INNER, 0));
     }
     return CN_OK;
 }
 
-/* Triples of term items: (subject, path, object) per pair, and the triples nested terms bring. */
+/* The triples of term items: (subject, path, object) for each pair, and the triples that nested terms bring. */
 static cn_status add_extra(struct sparql_lower *lower, plan_ref term_ref, plan_ref *triples)
 {
     struct sparql_term term;
@@ -937,7 +1033,7 @@ static cn_status triple_add(struct sparql_lower *lower, plan_ref *triples, plan_
     return plan_list_append(lower->arena, triples, ref);
 }
 
-/* A pair of a property list: the verb's path and one object term. */
+/* A pair of a property list: the path of the verb and one object term. */
 struct pair {
     plan_ref path, object;
 };
@@ -1009,7 +1105,7 @@ static cn_status node_term(struct sparql_lower *lower, plan_ref triples, plan_re
     return sparql_rec_new(lower, &term, sizeof term, out);
 }
 
-/* ( a b c ): cells with rdf:first and rdf:rest, the last rest rdf:nil. */
+/* ( a b c ): cells with rdf:first and rdf:rest, where the last rest is rdf:nil. */
 static cn_status collection(struct sparql_lower *lower, uint64_t base, plan_ref *out)
 {
     plan_ref triples = 0, first_path = 0, rest_path = 0, first = 0, rest = 0, nil = 0, head = 0, prev = 0;
@@ -1062,8 +1158,8 @@ static cn_status triples_concat(struct sparql_lower *lower, uint64_t base, plan_
     return CN_OK;
 }
 
-/* VALUES: rows of constants, UNDEF an unbound cell. One variable takes one value a row; otherwise a row is
- * parenthesized, or NIL for no variables. */
+/* VALUES: rows of constants, with UNDEF for an unbound cell. One variable takes one value per row; otherwise a row is
+ * parenthesized, or NIL when there are no variables. */
 static cn_status values(struct sparql_lower *lower, uint64_t base, struct sparql_item *out)
 {
     struct plan_values record = {0};
@@ -1143,12 +1239,12 @@ static cn_status optional_columns(struct sparql_lower *lower, struct sparql_item
     CN_TRY(sparql_node(lower, PLAN_OP_PROJECT, apply, &merge, sizeof merge, &left->a));
     left->b = vars;
     left->n = n;
-    left->flags = 0;
+    left->flags &= ITEM_READS;
     return CN_OK;
 }
 
-/* OPTIONAL { P FILTER (... EXISTS ...) }: EXISTS needs the merged row as a pattern to join with, so the right side
- * runs once per left row as Apply(LEFT) over Filter(Join(Argument, P)). */
+/* OPTIONAL { P FILTER (... EXISTS ...) }: EXISTS needs the merged row as a pattern to join with, so the right side runs
+ * once per left row, as Apply(LEFT) over Filter(Join(Argument, P)). */
 static cn_status optional_apply(struct sparql_lower *lower, struct sparql_item *left, struct sparql_item right)
 {
     struct sparql_item inner = *left;
@@ -1170,10 +1266,11 @@ static cn_status optional_apply(struct sparql_lower *lower, struct sparql_item *
     return optional_columns(lower, left, &inner, node);
 }
 
-/* GroupGraphPatternSub (18.2.2.6): triples blocks and the other patterns joined in order, OPTIONAL as left joins,
- * MINUS, BIND extending what came before, FILTERs kept for the whole group. */
+/* GroupGraphPatternSub (18.2.2.6): the triples blocks and the other patterns are joined in order, OPTIONAL is a left
+ * join, MINUS applies, BIND extends what came before, and FILTERs are kept for the whole group. */
 static cn_status group(struct sparql_lower *lower, uint64_t base, struct sparql_item *out)
 {
+    bool exists = false;
     CN_TRY(sparql_unit(lower, out));
     for (uint64_t i = base; i < lower->n_items; i++) {
         struct sparql_item item;
@@ -1188,10 +1285,14 @@ static cn_status group(struct sparql_lower *lower, uint64_t base, struct sparql_
             break;
         }
         case SPARQL_P_FILTER: CN_TRY(and_into(lower, &out->c, item.a)); break;
-        case SPARQL_P_BIND: CN_TRY(sparql_extend(lower, out, item.b, item.a)); break;
+        case SPARQL_P_BIND:
+            CN_TRY(sparql_has_exists(lower, item.a, &exists));
+            if (exists) CN_TRY(graph_bind(lower, out));
+            CN_TRY(sparql_extend(lower, out, item.b, item.a));
+            break;
         case SPARQL_P_OPTIONALGRAPHPATTERN: {
             plan_ref predicate = 0, filters = out->c;
-            bool exists = false;
+            CN_TRY(graph_bind(lower, out));
             CN_TRY(sparql_has_exists(lower, item.c, &exists));
             if (exists) {
                 CN_TRY(optional_apply(lower, out, item));
@@ -1204,36 +1305,50 @@ static cn_status group(struct sparql_lower *lower, uint64_t base, struct sparql_
             out->c = filters;
             break;
         }
-        case SPARQL_P_MINUSGRAPHPATTERN: CN_TRY(minus(lower, out, &item)); break;
+        case SPARQL_P_MINUSGRAPHPATTERN:
+            CN_TRY(graph_bind(lower, out));
+            CN_TRY(minus(lower, out, &item));
+            break;
         default:
             CN_TRY(sparql_finish_group(lower, &item));
             CN_TRY(sparql_join(lower, out, &item, PLAN_JOIN_INNER, 0));
             break;
         }
     }
-    return CN_OK;
+    CN_TRY(sparql_has_exists(lower, out->c, &exists));
+    return exists ? graph_bind(lower, out) : CN_OK;
 }
 
 static cn_status union_group(struct sparql_lower *lower, uint64_t base, struct sparql_item *out)
 {
     uint64_t n = 0, start = lower->n_items;
+    uint8_t reads = ITEM_READS;
     for (uint64_t i = base; i < start; i++) {
         struct sparql_item item;
         CN_TRY(sparql_item_get(lower, i, &item));
         if (item.what != ITEM_PATTERN) continue;
         CN_TRY(sparql_finish_group(lower, &item));
         CN_TRY(sparql_item_push(lower, &item));
+        reads &= item.flags;
         n++;
     }
-    if (n == 1)
+    for (uint64_t i = 0; i < n && n > 1; i++) {
+        struct sparql_item item;
+        CN_TRY(sparql_item_get(lower, start + i, &item));
+        CN_TRY(graph_bind(lower, &item));
+        CN_TRY(pc_array_set(&lower->items, start + i, &item));
+    }
+    if (n == 1) {
         CN_TRY(sparql_item_get(lower, start, out));
-    else
+    } else {
         CN_TRY(sparql_union(lower, start, n, out));
+        out->flags |= reads;
+    }
     lower->n_items = start;
     return CN_OK;
 }
 
-/* The one item that is not a token, its kind kept or replaced. */
+/* The one item that is not a token, with its kind kept or replaced. */
 static cn_status pass(struct sparql_lower *lower, uint64_t base, uint16_t kind, struct sparql_item *out)
 {
     for (uint64_t i = base; i < lower->n_items; i++) {
@@ -1253,7 +1368,7 @@ static cn_status token_term(struct sparql_lower *lower, const struct sparql_item
     if (token->kind == SPARQL_T_A) return rdf_type_term(lower, &out->a);
     if (token->kind == SPARQL_T_NIL)
         return sparql_iri_term(lower, (const uint8_t *)sparql_rdf_nil, (uint32_t)strlen(sparql_rdf_nil), &out->a);
-    // UNDEF: an unbound constant, flagged for the VALUES columns.
+    // UNDEF: unbound constant, flagged for VALUES columns.
     val_ref value = {.tag = FMT_TAG_UNBOUND};
     struct sparql_term term = {.kind = TERM_CONST};
     out->flags = ITEM_SILENT;
@@ -1303,7 +1418,7 @@ static cn_status path_exit(struct sparql_lower *lower, uint16_t kind, uint64_t b
         bool inverse = first.what == ITEM_TOKEN && first.kind == SPARQL_T_HAT;
         struct sparql_item operand = last;
         *out = (struct sparql_item){.what = ITEM_PATH, .offset = first.offset};
-        if (operand.what == ITEM_TOKEN) CN_TRY(token_term(lower, &operand, &operand));
+        if (operand.what == ITEM_TOKEN) CN_TRY(token_term(lower, &last, &operand));
         if (operand.what == ITEM_TERM) CN_TRY(path_new(lower, PATH_TERM, operand.a, 0, &operand.a));
         if (!inverse) {
             out->a = operand.a;
@@ -1325,7 +1440,7 @@ static cn_status path_exit(struct sparql_lower *lower, uint16_t kind, uint64_t b
     }
 }
 
-/* The exit of a term, property list or triples production; any other kind is a path's. */
+/* The exit of a term, property list or triples production. Any other kind belongs to a path. */
 static cn_status triples_exit(struct sparql_lower *lower, uint16_t kind, uint64_t base, struct sparql_item first,
                               struct sparql_item last, struct sparql_item *out)
 {
@@ -1355,7 +1470,7 @@ static cn_status triples_exit(struct sparql_lower *lower, uint16_t kind, uint64_
         return CN_OK;
     case SPARQL_P_PROPERTYLIST:
     case SPARQL_P_PROPERTYLISTPATH:
-        // Its one child, PropertyListNotEmpty, already made the pairs.
+        // Its one child, PropertyListNotEmpty, has already made the pairs.
         *out = lower->n_items > base ? first : (struct sparql_item){.what = ITEM_LIST};
         return CN_OK;
     case SPARQL_P_PROPERTYLISTNOTEMPTY:
@@ -1400,8 +1515,8 @@ static cn_status triples_exit(struct sparql_lower *lower, uint16_t kind, uint64_
     }
 }
 
-/* GRAPH ?g after its group: the hidden graph column becomes ?g, or the group is joined with every graph name as ?g
- * when it kept no quad's graph; a group that binds ?g itself keeps the rows where both agree. */
+/* GRAPH ?g following its group: the hidden graph column is ?g, or the group is joined with all graph names as ?g when
+ * it kept no quad's graph, or a group that binds ?g itself keeps rows where both agree or its own ?g is unbound. */
 static cn_status graph_var(struct sparql_lower *lower, struct sparql_item name, struct sparql_item *out)
 {
     struct sparql_term var, hidden;
@@ -1417,12 +1532,19 @@ static cn_status graph_var(struct sparql_lower *lower, struct sparql_item name, 
         return sparql_join(lower, out, &graphs, PLAN_JOIN_INNER, 0);
     }
     CN_TRY(sparql_column(lower, out->b, var.sym, &own));
-    if (own != SPARQL_COLS_NONE) return same_term(lower, out, own, col, 0);
+    if (own != SPARQL_COLS_NONE) {
+        plan_ref mine = 0, theirs = 0, args = 0, either = 0;
+        CN_TRY(col_expr(lower, own, &mine));
+        CN_TRY(col_expr(lower, col, &theirs));
+        CN_TRY(two_args(lower, mine, theirs, &args));
+        CN_TRY(sparql_call(lower, name.offset, "COALESCE", 8, args, &either));
+        CN_TRY(same_term(lower, out, col, SPARQL_COLS_NONE, either));
+    }
     plan_ref vars = 0;
     for (uint32_t i = 0; i < out->n; i++) {
         plan_ref sym = 0;
         CN_TRY(column_sym(lower, out, i, &sym));
-        CN_TRY(plan_list_append(lower->arena, &vars, i == col ? (sym & SPARQL_MAYBE) | var.sym : sym));
+        CN_TRY(plan_list_append(lower->arena, &vars, i == col ? (sym & SPARQL_MAYBE) | var.sym : i == own ? 0 : sym));
     }
     out->b = vars;
     return CN_OK;
@@ -1447,12 +1569,14 @@ cn_status sparql_pattern_exit(struct sparql_lower *lower, uint16_t kind, uint64_
         struct sparql_item name;
         CN_TRY(sparql_item_get(lower, base + 1, &name));
         CN_TRY(pass(lower, base + 2, kind, out));
+        const bool reads = (out->flags & ITEM_READS) != 0;
+        out->flags &= (uint8_t)~ITEM_READS; // of its own graph, not of one around it
         if (name.b != 0) {
             CN_TRY(sparql_finish_group(lower, out));
             return graph_var(lower, name, out);
         }
-        // A group that read no quad of the graph still needs the graph in the dataset.
-        if (lower->scans == name.c) {
+        // A row that matched no quad of the graph still has the graph in the dataset.
+        if (!reads) {
             struct sparql_item graphs;
             CN_TRY(subject_graphs(lower, name.a, 0, name.offset, &graphs));
             CN_TRY(sparql_join(lower, out, &graphs, PLAN_JOIN_INNER, 0));
@@ -1468,7 +1592,8 @@ cn_status sparql_pattern_exit(struct sparql_lower *lower, uint16_t kind, uint64_
         CN_TRY(sparql_item_get(lower, base + 1, &second));
         if (second.kind != SPARQL_T_SILENT)
             return sparql_fail(lower, CN_ERR_UNSUPPORTED, 0, first.offset, "network access is disabled");
-        // SERVICE SILENT is one empty solution: the remote failure it hides is the only one possible here.
+        // SERVICE SILENT is one empty solution, because the remote failure that it hides is the only possible outcome
+        // here.
         CN_TRY(sparql_unit(lower, out));
         out->flags = 0;
         out->kind = kind;

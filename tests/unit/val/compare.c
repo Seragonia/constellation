@@ -52,7 +52,7 @@ static int ord_of(const char *left, const char *right)
     return ord;
 }
 
-/* What a >= b answers: 1 true, 0 false, -1 null. */
+/* What a >= b answers: 1 for true, 0 for false, -1 for null. */
 static int8_t at_least(uint8_t rel)
 {
     return (int8_t)(rel == VAL_REL_NULL ? -1 : rel == VAL_REL_EQ || rel == VAL_REL_GT);
@@ -71,14 +71,14 @@ struct case3 {
 
 CN_TEST(u_val_cypher_nan)
 {
-    // Comparison1[8]: NaN = x is false and NaN <> x true against 1, 1.0, NaN and 'a'; null stays null.
+    // Comparison1[8]: NaN = x is false and NaN <> x is true against 1, 1.0, NaN and 'a', and null stays null.
     static const char *const others[] = {"1", "1.0", "NaN", "'a'"};
     for (uint32_t i = 0; i < 4; i++) {
         CN_CHECK(eq_of("NaN", others[i]) == 0);
         CN_CHECK(eq_of(others[i], "NaN") == 0);
     }
     CN_CHECK(eq_of("NaN", "null") == -1);
-    // Comparison2[5]: every relational test false against numbers, null against a string or null.
+    // Comparison2[5]: relational tests => false against numbers; null => false against a string or null.
     CN_CHECK(rel_of("NaN", "1") == VAL_REL_UNORDERED);
     CN_CHECK(rel_of("NaN", "1.0") == VAL_REL_UNORDERED);
     CN_CHECK(rel_of("1", "NaN") == VAL_REL_UNORDERED);
@@ -94,7 +94,7 @@ CN_TEST(u_val_cypher_nan)
     enum { N_ORDERED = sizeof ordered / sizeof ordered[0] };
     for (uint32_t i = 0; i < N_ORDERED; i++)
         for (uint32_t j = 0; j < N_ORDERED; j++) CN_CHECK(ord_of(ordered[i], ordered[j]) == (i > j) - (i < j));
-    // A relationship is its graph and rel_id: endpoints and type never decide its order, equality or key.
+    // A relationship is its graph and rel_id: its endpoints and type never decide its order, equality or key.
     CN_CHECK(ord_of("R(1,9,7,9,5)", "R(1,1,3,2,5)") == 0 && eq_of("R(1,9,7,9,5)", "R(1,1,3,2,5)") == 1);
     CN_CHECK(ord_of("R(1,9,7,9,4)", "R(1,1,3,2,5)") == -1);
     CN_CHECK(ord_of("R(2,1,1,1,0)", "R(1,9,9,9,9)") == 1);
@@ -162,7 +162,7 @@ static void append(char *text, const char *part)
     strncat(text, part, TEXT_MAX - 1 - strlen(text));
 }
 
-/* A scalar, a list or a map of up to three items, each a scalar or a list of scalars. */
+/* A scalar, or a list or a map of up to three items, each a scalar or a list of scalars. */
 static void random_value(uint64_t *rng, char *text)
 {
     static const char *const keys[] = {"a: ", "b: ", "c: "};
@@ -227,8 +227,9 @@ static val_ref raw_value(const uint8_t *bytes, uint32_t len)
 
 CN_TEST(u_val_gremlin_containers)
 {
-    static const uint8_t pairs[] = {FMT_TAG_VALUE_MAP, 2, 9, FMT_TAG_FALSE, FMT_TAG_NULL, FMT_TAG_LIST, 1, 1,
-                                    FMT_TAG_TRUE, FMT_TAG_OBJECT_PATH, 0, 0};
+    static const uint8_t pairs[] = {
+        FMT_TAG_VALUE_MAP,   2, 9, FMT_TAG_FALSE, FMT_TAG_NULL, FMT_TAG_LIST, 1, 1, FMT_TAG_TRUE,
+        FMT_TAG_OBJECT_PATH, 0, 0};
     static const uint8_t broken[] = {FMT_TAG_VALUE_MAP, 1, 1, FMT_TAG_TRUE};
     static const uint8_t strings[] = {FMT_TAG_MAP, 1, 3, 1, 'a', FMT_TAG_NULL};
     static const uint8_t walk[18] = {FMT_TAG_PATH, 0};
@@ -241,7 +242,8 @@ CN_TEST(u_val_gremlin_containers)
     CN_CHECK(!val_decode(&bad, &value) && bad.p == broken);
     CN_CHECK(val_items_open(&items, &map, nullptr) == CN_OK);
     CN_CHECK(val_items_next(&items, &key, &value) == CN_OK && key.tag == FMT_TAG_FALSE && value.tag == FMT_TAG_NULL);
-    CN_CHECK(val_items_next(&items, &key, &value) == CN_OK && key.tag == FMT_TAG_LIST && value.tag == FMT_TAG_OBJECT_PATH);
+    CN_CHECK(val_items_next(&items, &key, &value) == CN_OK && key.tag == FMT_TAG_LIST &&
+             value.tag == FMT_TAG_OBJECT_PATH);
     CN_CHECK(val_items_next(&items, &key, &value) == CN_EOF);
     int8_t ord = 0, eq = 0;
     uint8_t rel = 0;
@@ -255,8 +257,8 @@ CN_TEST(u_val_gremlin_containers)
     CN_CHECK(lhs.len == rhs.len && memcmp(a, b, lhs.len) == 0);
     CN_CHECK(val_key(&map, VAL_CMP_CYPHER, nullptr, &lhs.sink) == CN_ERR_TYPE);
     CN_CHECK(val_key(&path, VAL_CMP_SQL, nullptr, &lhs.sink) == CN_ERR_TYPE);
-    static const uint8_t nested[] = {FMT_TAG_VALUE_MAP, 1, 8, FMT_TAG_SET, 1, 4, FMT_TAG_SET, 1, 1,
-                                     FMT_TAG_TRUE, FMT_TAG_NULL};
+    static const uint8_t nested[] = {FMT_TAG_VALUE_MAP, 1, 8, FMT_TAG_SET,  1,           4,
+                                     FMT_TAG_SET,       1, 1, FMT_TAG_TRUE, FMT_TAG_NULL};
     val_ref keyed = raw_value(nested, sizeof nested);
     CN_CHECK(val_items_open(&items, &keyed, nullptr) == CN_OK);
     CN_CHECK(val_items_next(&items, &key, &value) == CN_OK && key.tag == FMT_TAG_SET);
@@ -274,7 +276,8 @@ static cn_status refusing_write(struct val_sink *sink, const uint8_t *bytes, uin
     return CN_ERR_MEMORY_LIMIT;
 }
 
-/* Types Cypher does not order are refused wherever they sit, large values wait for lob, sink errors pass through. */
+/* Types that Cypher does not order are refused wherever they sit, large values wait for lob, and sink errors pass
+ * through. */
 static void refusals(int *failed)
 {
     static const uint8_t uuid[] = {FMT_TAG_UUID, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
@@ -295,16 +298,16 @@ static void refusals(int *failed)
         CN_CHECK(val_compare(&one, &refused[i], VAL_CMP_CYPHER, &ctx, &ord, &rel) == CN_ERR_TYPE);
         CN_CHECK(ord == 0 && rel == VAL_REL_NULL);
     }
-    // A large value needs a pool to be read; ctx has none.
+    // A large value needs a pool to be read, and ctx has none.
     val_ref large = {.tag = FMT_TAG_LOB_REF};
     struct test_sink sink = test_sink_of(key, sizeof key);
     CN_CHECK(val_key(&large, VAL_CMP_CYPHER, nullptr, &sink.sink) == CN_ERR_ARGUMENT);
     CN_CHECK(val_equal(&large, &one, VAL_CMP_CYPHER, &ctx, &tri) == CN_ERR_ARGUMENT);
     CN_CHECK(val_compare(&one, &large, VAL_CMP_CYPHER, &ctx, &ord, &rel) == CN_ERR_ARGUMENT);
     val_ref two = lit("2");
-    CN_CHECK(val_dec_add(&large, &two, &sink.sink) == CN_ERR_UNSUPPORTED);
-    CN_CHECK(val_dec_sub(&two, &large, &sink.sink) == CN_ERR_UNSUPPORTED);
-    CN_CHECK(val_dec_mul(&large, &two, &sink.sink) == CN_ERR_UNSUPPORTED);
+    CN_CHECK(val_dec_eval(nullptr, VAL_DEC_ADD, &large, &two, 0, 0, &sink.sink) == CN_ERR_UNSUPPORTED);
+    CN_CHECK(val_dec_eval(nullptr, VAL_DEC_SUB, &two, &large, 0, 0, &sink.sink) == CN_ERR_UNSUPPORTED);
+    CN_CHECK(val_dec_eval(nullptr, VAL_DEC_MUL, &large, &two, 0, 0, &sink.sink) == CN_ERR_UNSUPPORTED);
     CN_CHECK(val_dec_div(&two, &large, 0, VAL_ROUND_DOWN, &sink.sink) == CN_ERR_UNSUPPORTED);
     CN_CHECK(val_dec_text(&large, &sink.sink) == CN_ERR_UNSUPPORTED);
     struct val_sink refusing = {refusing_write};
@@ -316,8 +319,8 @@ static void refusals(int *failed)
     CN_CHECK(val_key(&short_value, VAL_CMP_CYPHER, nullptr, &refusing) == CN_ERR_MEMORY_LIMIT);
     CN_CHECK(val_key(&long_value, VAL_CMP_CYPHER, nullptr, &refusing) == CN_ERR_MEMORY_LIMIT);
     CN_CHECK(val_dec_text(&short_value, &refusing) == CN_ERR_MEMORY_LIMIT);
-    CN_CHECK(val_dec_add(&short_value, &short_value, &refusing) == CN_ERR_MEMORY_LIMIT);
-    CN_CHECK(val_dec_mul(&short_value, &short_value, &refusing) == CN_ERR_MEMORY_LIMIT);
+    CN_CHECK(val_dec_eval(nullptr, VAL_DEC_ADD, &short_value, &short_value, 0, 0, &refusing) == CN_ERR_MEMORY_LIMIT);
+    CN_CHECK(val_dec_eval(nullptr, VAL_DEC_MUL, &short_value, &short_value, 0, 0, &refusing) == CN_ERR_MEMORY_LIMIT);
 }
 
 struct mode_case {
@@ -327,7 +330,7 @@ struct mode_case {
     uint8_t rel;
 };
 
-/* eq and rel of a mode; the key order agrees with the order, swapped sides agree. */
+/* The eq and rel of a mode. The key order agrees with the order, and swapped sides agree. */
 static bool mode_case_holds(uint8_t mode, const struct mode_case *test_case)
 {
     static uint8_t left_key[LIT_BYTES];
@@ -354,7 +357,7 @@ static bool mode_case_holds(uint8_t mode, const struct mode_case *test_case)
     return ok;
 }
 
-/* The values are listed in the mode's total order; ties are equivalent. */
+/* The values are listed in the total order of the mode, and ties are equivalent. */
 static bool ordered_in(uint8_t mode, const char *const *texts, const int8_t *group, uint32_t n)
 {
     static uint8_t left_key[LIT_BYTES];
@@ -396,7 +399,8 @@ static cn_status status_in(uint8_t mode, const char *left, const char *right)
 
 enum : uint8_t { LT = VAL_REL_LT, EQ = VAL_REL_EQ, GT = VAL_REL_GT, UN = VAL_REL_UNORDERED, NL = VAL_REL_NULL };
 
-/* SQL: numbers by value with NaN equal to itself and above every number, intervals by class, other families refused. */
+/* SQL: numbers by value, with NaN equal to itself and above every number, intervals by class, and other families
+ * refused. */
 static void sql_mode(int *failed)
 {
     static const struct mode_case cases[] = {
@@ -459,8 +463,8 @@ static void sql_mode(int *failed)
     CN_CHECK(ordered_in(VAL_CMP_SQL, day_times, day_time_groups, 6));
 }
 
-/* Gremlin: equality by value across number types, equivalence by type; null equal to null; NaN equal to nothing yet
- * one group; collections and elements equal or not, never less or greater. */
+/* Gremlin: equality is by value across number types, and equivalence is by type. null equals null. NaN equals nothing,
+ * yet forms one group. Collections and elements are equal or not, never less or greater. */
 static void gremlin_mode(int *failed)
 {
     static const struct mode_case cases[] = {
@@ -487,7 +491,7 @@ static void gremlin_mode(int *failed)
         {"P(N(1,1))", "P(N(1,1))", 1, NL},
     };
     for (uint32_t i = 0; i < sizeof cases / sizeof cases[0]; i++) CN_CHECK(mode_case_holds(VAL_CMP_GREMLIN, &cases[i]));
-    // TinkerPop's type order; equal numbers of other types are apart, an integer first.
+    // TinkerPop's type order: equal numbers of other types are apart, with an integer first.
     static const char *const texts[] = {"null",      "false",        "true",    "1",      "1.0",    "d1.0",
                                         "d1.00",     "NaN",          "date(0)", "lt(0)",  "t(0,0)", "ldt(0,0)",
                                         "dt(0,0,0)", "dur(0,0,0,0)", "'a'",     "U(0,0)", "N(1,1)", "R(1,1,7,2,0)",
@@ -497,7 +501,8 @@ static void gremlin_mode(int *failed)
     CN_CHECK(status_in(VAL_CMP_GREMLIN, "unbound", "1") == CN_ERR_TYPE);
 }
 
-/* SPARQL terms: one term per datatype and lexical form; blank nodes, IRIs and literals in ORDER BY's order. */
+/* SPARQL terms: one term per datatype and lexical form, with blank nodes, IRIs and literals in the order of ORDER
+ * BY. */
 static void sparql_term_mode(int *failed)
 {
     static const struct mode_case cases[] = {
@@ -531,7 +536,8 @@ static void sparql_term_mode(int *failed)
     }
 }
 
-/* SPARQL values: XPath's operators, RDFterm-equal for the rest, a zoned and a local time 14 hours apart at least. */
+/* SPARQL values: the operators of XPath, RDFterm-equal for the rest, and a zoned and a local time at least 14 hours
+ * apart. */
 static void sparql_value_mode(int *failed)
 {
     static const struct mode_case cases[] = {
@@ -577,7 +583,7 @@ static void sparql_value_mode(int *failed)
     };
     for (uint32_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
         CN_CHECK(mode_case_holds(VAL_CMP_SPARQL_VALUE, &cases[i]));
-    // Equal after promotion to double, yet the keys stay exact and differ: SPARQL = never goes through keys.
+    // Equal after promotion to double, yet the keys stay exact and differ, so SPARQL = never goes through keys.
     static uint8_t integer_key[LIT_BYTES];
     static uint8_t double_key[LIT_BYTES];
     val_ref integer = lit("9007199254740993");
@@ -593,7 +599,8 @@ static void sparql_value_mode(int *failed)
     CN_CHECK(ordered_in(VAL_CMP_SPARQL_VALUE, texts, groups, sizeof texts / sizeof texts[0]));
 }
 
-/* Random scalars of each mode: the key order is the order, swapped sides agree, a decided relation agrees with it. */
+/* Random scalars of each mode: the key order is the order, swapped sides agree, and a decided relation agrees with
+ * it. */
 static void modes_random(int *failed)
 {
     static const char *const values[] = {
@@ -685,7 +692,7 @@ static void modes_random(int *failed)
     CN_CHECK(val_equal(&one, &one, VAL_CMP_SPARQL_VALUE + 1, &ctx, &tri) == CN_ERR_ARGUMENT);
 }
 
-/* Gremlin's property values: equal by owner, key and ordinal, never less or greater. */
+/* Gremlin's property values are equal by owner, key and ordinal, and never less or greater. */
 static void property_values(int *failed)
 {
     static const uint8_t node_owned[] = {FMT_TAG_PROPERTY,
@@ -771,7 +778,7 @@ static void property_values(int *failed)
     CN_CHECK(lit_bytes_order(left_key, left_len, right_key, right_len) == -1);
     CN_CHECK(val_equal(&first, &first, VAL_CMP_CYPHER, &ctx, &tri) == CN_ERR_TYPE);
 
-    // A relationship's property belongs to its graph and rel_id, whatever endpoints the owner value carries.
+    // A property of a relationship belongs to its graph and rel_id, whatever endpoints the owner value carries.
     static const uint64_t owners[3][5] = {{1, 9, 7, 9, 5}, {1, 1, 3, 2, 5}, {1, 9, 9, 9, 4}};
     static uint8_t rel_owned[3][2 + 40 + 16];
     val_ref owned[3];

@@ -5,10 +5,11 @@ enum { OS_COLLECT_BATCH = 64, OS_COLLECT_SLICE_MS = 50 };
 
 static_assert(offsetof(os_io, os_private) % alignof(OVERLAPPED) == 0 && sizeof(OVERLAPPED) <= 64);
 static_assert(sizeof(os_io) == 128);
-// A request the port refused waits for the collector on a list linked through the bytes after its OVERLAPPED.
+// A request that the port refused waits for the collector on a list, which is linked through the bytes after its
+// OVERLAPPED.
 static_assert(sizeof(OVERLAPPED) + sizeof(os_io *) <= sizeof(((os_io *)nullptr)->os_private));
 
-// The handler sees the final status; the release store publishes status, done_len and the handler's work.
+// The handler sees the final status. The release store publishes status, done_len and the work of the handler.
 static void os_io_finish(os_io *req)
 {
     if (req->complete != nullptr) req->complete(req);
@@ -26,7 +27,6 @@ static os_io *os_io_from(OVERLAPPED *overlapped)
     return (os_io *)((uint8_t *)overlapped - offsetof(os_io, os_private));
 }
 
-// cppcheck-suppress constParameterPointer ; the link is written through the result
 static os_io **os_io_next(os_io *req)
 {
     return (os_io **)(req->os_private + sizeof(OVERLAPPED));
@@ -60,8 +60,8 @@ static void CALLBACK os_io_alerted(ULONG_PTR param)
     (void)param; // the APC only ends the alertable wait
 }
 
-/* Ends the wait of every collector blocked on the port, for a refused request or a wake the port could not take: an
- * APC ends their alertable wait. The caller published the reason first. */
+/* Ends the wait of every collector blocked on the port, for a refused request or for a wake that the port could not
+ * take. An APC ends their alertable wait. The caller has already published the reason. */
 static void os_io_alert(void)
 {
     atomic_thread_fence(memory_order_seq_cst);
@@ -71,13 +71,15 @@ static void os_io_alert(void)
         os_count(OS_CALL_WAKE);
         HANDLE thread = OpenThread(THREAD_SET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION, FALSE, id);
         if (thread == nullptr) continue; // the thread has ended
-        // The collector may have left and its id gone to another process's thread; one of ours only wakes early.
+        // The collector may have left, and its id may now belong to a thread of another process. A thread of this
+        // process only wakes early.
         if (GetProcessIdOfThread(thread) == GetCurrentProcessId()) QueueUserAPC(os_io_alerted, thread, 0);
         CloseHandle(thread);
     }
 }
 
-/* Registers the calling thread as a collector that os_io_alert reaches; OS_COLLECTORS when every slot is taken. */
+/* Registers the calling thread as a collector that os_io_alert reaches; returns OS_COLLECTORS when every slot is
+ * taken. */
 static uint32_t os_collector_enter(void)
 {
     DWORD self = GetCurrentThreadId();
@@ -133,7 +135,8 @@ cn_status os_io_submit(os_io **reqs, uint32_t n)
         os_count(read ? OS_CALL_READ : OS_CALL_WRITE);
         // A request past the largest file is refused before Windows could take its offset as the file pointer.
         bool in_range = os_io_in_range(req->offset, req->len);
-        bool faulted = !read && os_write_faulted(req);        BOOL started = in_range && !faulted &&
+        bool faulted = !read && os_write_faulted(req);
+        BOOL started = in_range && !faulted &&
                        (read ? ReadFile(file->handle, req->buf, req->len, nullptr, overlapped)
                              : WriteFile(file->handle, req->buf, req->len, nullptr, overlapped));
         DWORD err = !in_range ? ERROR_INVALID_PARAMETER
@@ -141,8 +144,8 @@ cn_status os_io_submit(os_io **reqs, uint32_t n)
                     : started ? ERROR_SUCCESS
                               : GetLastError();
         if (started || err == ERROR_IO_PENDING) continue;
-        // A request refused at once still goes to the collector, through the port or, when the port cannot take the
-        // packet, through the refused list, so the submitter never sees a request finish.
+        // A request that is refused at once still goes to the collector, through the port or, when the port cannot take
+        // the packet, through the refused list. The submitter therefore never sees a request finish.
         req->status = read && err == ERROR_HANDLE_EOF ? CN_ERR_CORRUPT_TRUNCATED : os_io_status(err);
         os_count(OS_CALL_OTHER);
         if (!os_io_post(port, OS_KEY_FAILED, overlapped)) {
@@ -154,7 +157,7 @@ cn_status os_io_submit(os_io **reqs, uint32_t n)
     return CN_OK;
 }
 
-/* A short read is truncation when it reaches past the end of the file, else an I/O error. */
+/* A short read is truncation when it reaches past the end of the file; otherwise it is an I/O error. */
 static cn_status os_io_short_status(const os_io *req)
 {
     if (req->op != OS_IO_READ) return CN_ERR_IO;
@@ -181,7 +184,7 @@ uint32_t os_io_collect(os_io **done, uint32_t cap, uint32_t timeout_ms)
     if (cap == 0) return 0;
     HANDLE port = os_port();
     CN_ASSERT(port != nullptr);
-    // Registered before the checks below: a refusal or failed wake published after them alerts this thread.
+    // Registered before the checks below, so a refusal or a failed wake published after them alerts this thread.
     uint32_t slot = os_collector_enter();
     atomic_thread_fence(memory_order_seq_cst);
     uint32_t refused = os_io_take_refused(done, cap);
@@ -189,7 +192,7 @@ uint32_t os_io_collect(os_io **done, uint32_t cap, uint32_t timeout_ms)
         os_collector_leave(slot);
         return refused;
     }
-    // A thread past the slots cannot be alerted, so it waits in short slices.
+    // A thread beyond the slots cannot be alerted, so it waits in short slices.
     DWORD wait = slot < OS_COLLECTORS || timeout_ms < OS_COLLECT_SLICE_MS ? timeout_ms : OS_COLLECT_SLICE_MS;
     OVERLAPPED_ENTRY entries[OS_COLLECT_BATCH];
     ULONG removed = 0;
@@ -223,7 +226,7 @@ void os_io_wake(uint32_t worker)
     HANDLE port = os_port();
     os_count(OS_CALL_WAKE);
     if (port != nullptr && os_io_post(port, OS_KEY_WAKE, nullptr)) return;
-    // Like a refused request: the next collect returns at once, and a blocked one is alerted.
+    // As for a refused request, the next collect returns at once and a blocked one is alerted.
     atomic_store_explicit(&os_state.wake_pending, true, memory_order_seq_cst);
     os_io_alert();
 }

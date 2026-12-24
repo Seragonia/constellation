@@ -1,5 +1,6 @@
 #include "cn_test.h"
 #include "exec_test.h"
+#include "refused.h"
 
 #include <math.h>
 
@@ -59,7 +60,7 @@ static bool cell_is(const val_ref *cell, const char *text, size_t len)
 {
     if (cell->tag == FMT_TAG_STRING) return cell->u.s.len == len && memcmp(cell->u.s.ptr, text, len) == 0;
     if (cell->tag != FMT_TAG_LOB_REF) return false;
-    /* A large text's body is its length, as a LEB128, then the bytes. */
+    /* The body of a large text is its length, as a LEB128, then the bytes. */
     const lob_loc *loc = (const lob_loc *)(const void *)cell->u.raw;
     uint8_t chunk[512], head[10];
     uint32_t got = 0, n = 0;
@@ -79,12 +80,12 @@ static bool cell_is(const val_ref *cell, const char *text, size_t len)
     return at == len;
 }
 
-static bool runs(plan_ref root, uint32_t grant, const char *text)
+static cn_status run(plan_ref root, uint32_t grant, const char *text, bool *matched)
 {
     struct exec_stmt stmt;
     uint8_t buf[FMT_INLINE_VALUE_MAX];
     size_t len = strlen(text);
-    bool matched = false;
+    *matched = false;
     if (len > 0 && text[len - 1] == ';') len--;
     cn_status status = exec_stmt_open(&stmt, &fixture.ctx, root, grant);
     while (status == CN_OK || status == CN_PENDING || status == CN_WAIT) {
@@ -96,13 +97,19 @@ static bool runs(plan_ref root, uint32_t grant, const char *text)
         struct exec_batch *batch = slab.ptr;
         val_ref cell = {0};
         if (exec_cell_read(&fixture.ctx, batch, 0, exec_live_row(batch, 0), buf, &cell) == CN_OK) {
-            matched = cell_is(&cell, text, len);
+            *matched = cell_is(&cell, text, len);
         }
         exec_batch_unref(fixture.ctx.lobs, batch);
         mem_slab_put(fixture.ctx.run.runtime, fixture.ctx.run.account, slab);
     }
     exec_stmt_close(&stmt);
-    return (status == CN_EOF || status == CN_OK) && matched;
+    return status == CN_EOF ? CN_OK : status;
+}
+
+static bool runs(plan_ref root, uint32_t grant, const char *text)
+{
+    bool matched = false;
+    return run(root, grant, text, &matched) == CN_OK && matched;
 }
 
 static void flat_and_order(int *failed)
@@ -198,7 +205,7 @@ static void null_propagation(int *failed)
         CN_CHECK(runs(root1, 40,
                       "{\"data\":null,\"errors\":[{\"message\":\"Cannot return null for non-nullable field.\","
                       "\"path\":[\"one\",\"name\"]}]};"));
-    /* An item of a [Person!] list that fails nulls the list: [Person!]! then nulls Ann, [Person!] only the list. */
+    /* An item of a [Person!] list that fails nulls the list: [Person!]! then nulls Ann, and [Person!] only the list. */
     plan_ref null_cell = exec_test_const(&fixture, &(val_ref){.tag = FMT_TAG_NULL});
     plan_ref in2 = exec_test_values(&fixture, 2, 4,
                                     (plan_ref[]){exec_test_int(&fixture, 1), exec_test_str(&fixture, "Ann"),
@@ -210,10 +217,10 @@ static void null_propagation(int *failed)
         plan_ref friend_name = field("name", exec_test_col(&fixture, 3), PLAN_TREE_FIELD_NON_NULL, 0, 0, 0);
         plan_ref person_children[2];
         person_children[0] = field("name", exec_test_col(&fixture, 1), 0, 0, 0, 0);
-        person_children[1] = field("friends", exec_test_col(&fixture, 2),
-                                   PLAN_TREE_FIELD_LIST | PLAN_TREE_FIELD_ITEM_NON_NULL |
-                                       (non_null ? PLAN_TREE_FIELD_NON_NULL : 0),
-                                   exec_test_list(&fixture, 1, &friend_name), key_of(1, (uint32_t[]){2}), 0);
+        person_children[1] =
+            field("friends", exec_test_col(&fixture, 2),
+                  PLAN_TREE_FIELD_LIST | PLAN_TREE_FIELD_ITEM_NON_NULL | (non_null ? PLAN_TREE_FIELD_NON_NULL : 0),
+                  exec_test_list(&fixture, 1, &friend_name), key_of(1, (uint32_t[]){2}), 0);
         plan_ref person = field("person", exec_test_col(&fixture, 0), PLAN_TREE_FIELD_LIST,
                                 exec_test_list(&fixture, 2, person_children), key_of(1, (uint32_t[]){0}), 0);
         plan_ref root2 = tree(in2, 1, &person);
@@ -226,7 +233,7 @@ static void null_propagation(int *failed)
                                  "\"message\":\"Cannot return null for non-nullable field.\",\"path\":[\"person\",0,"
                                  "\"friends\",1,\"name\"]}]};"));
     }
-    /* The same items with no ITEM_NON_NULL keep the list and null only the item. */
+    /* The same items without ITEM_NON_NULL keep the list and null only the item. */
     plan_ref plain_name = field("name", exec_test_col(&fixture, 3), PLAN_TREE_FIELD_NON_NULL, 0, 0, 0);
     plan_ref plain_friends = field("friends", exec_test_col(&fixture, 2), PLAN_TREE_FIELD_LIST,
                                    exec_test_list(&fixture, 1, &plain_name), key_of(1, (uint32_t[]){2}), 0);
@@ -384,6 +391,41 @@ CN_TEST(u_exec_construct_tree_ops)
 {
     CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
     bool ok = exec_test_run(&fixture, tree_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
+/* A plan page refused at any read: the same text, or the statement ends. */
+static void refused_body(void *, uint32_t, int *failed)
+{
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    plan_ref cells[8] = {exec_test_int(&fixture, 1),  exec_test_int(&fixture, 10), exec_test_int(&fixture, 1),
+                         exec_test_int(&fixture, 11), exec_test_int(&fixture, 2),  exec_test_int(&fixture, 12),
+                         exec_test_int(&fixture, 2),  exec_test_int(&fixture, 13)};
+    plan_ref in = exec_test_values(&fixture, 4, 2, cells, any2);
+    plan_ref value = field("v", exec_test_col(&fixture, 1), 0, 0, 0, 0);
+    plan_ref item = field("q", exec_test_col(&fixture, 1), PLAN_TREE_FIELD_LIST, exec_test_list(&fixture, 1, &value),
+                          key_of(1, (uint32_t[]){1}), 0);
+    plan_ref top = field("p", exec_test_col(&fixture, 0), PLAN_TREE_FIELD_LIST, exec_test_list(&fixture, 1, &item),
+                         key_of(1, (uint32_t[]){0}), 0);
+    plan_ref root = tree(in, 1, &top);
+    const char *text = "{\"data\":{\"p\":[{\"q\":[{\"v\":10},{\"v\":11}]},{\"q\":[{\"v\":12},{\"v\":13}]}]}};";
+    CN_CHECK(runs(root, 40, text));
+    uint32_t ended = 0;
+    for (uint32_t at = 0; exec_refuse_next(REFUSE_TREE, &at, UINT32_MAX);) {
+        bool matched = false;
+        const cn_status status = run(root, 40, text, &matched);
+        CN_CHECK(status == CN_OK ? matched : status == CN_ERR_NO_FRAME || status == CN_ERR_MEMORY_LIMIT);
+        ended += status == CN_ERR_MEMORY_LIMIT;
+    }
+    CN_CHECK(ended > 0);
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_exec_tree_refused)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, refused_body);
     exec_test_stop(&fixture);
     CN_CHECK(ok);
 }

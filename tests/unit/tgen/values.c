@@ -1,4 +1,4 @@
-﻿/* Boundary scalars are present and indexed safely; the long decimal literal streams with exact length and zeros. */
+/* Boundary scalars are present and indexed safely; the long decimal literal streams with exact length and zeros. */
 #include "cn_test.h"
 
 #include "tgen.h"
@@ -85,7 +85,7 @@ CN_TEST(u_tgen_decimal_literal_stream)
     CN_CHECK(checked.one_at == prefix_len + CHECKED_ZEROS);
     CN_CHECK(checked.bad_in_zeros == 0);
 
-    // The published boundary is 2^31 - 1 zeros; the total is computed without touching every byte.
+    // The published boundary is 2^31 - 1 zeros. The total is computed without touching every byte.
     uint64_t counted = 0;
     sink = (tgen_sink){.write = count_write, .ctx = &counted};
     const uint64_t boundary_zeros = 2147483647u;

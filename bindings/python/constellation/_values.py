@@ -79,6 +79,9 @@ class Triple(NamedTuple):
     object: object
 
 
+RECORDS = (Temporal, Duration, Node, Relationship, RdfTerm, Vector, Triple)
+
+
 class Path(tuple):
     """Alternating nodes and relationships."""
 
@@ -132,7 +135,7 @@ def _temporal(kind, days, nanos, offset, zone):
     return value if value is not None else Temporal(kind, days, nanos, offset, zone)
 
 
-def decode(record):  # noqa: PLR0911, PLR0912 - one branch per type
+def decode(record):
     """The Python value of a scalar record (not LARGE, not a container)."""
     kind, flags = head(record)
     if flags & LARGE or kind in CONTAINERS:
@@ -188,7 +191,9 @@ def _blob(kind, data):
 
 
 def _time_nanos(t):
-    return ((t.hour * 60 + t.minute) * 60 + t.second) * 1_000_000_000 + t.microsecond * 1000
+    # pandas.Timestamp carries nanoseconds below the microsecond.
+    nanos = ((t.hour * 60 + t.minute) * 60 + t.second) * 1_000_000_000 + t.microsecond * 1000
+    return nanos + getattr(t, "nanosecond", 0)
 
 
 def _fixed_offset(value):
@@ -203,7 +208,7 @@ def _temporal_record(kind, days, nanos, offset=0, zone=""):
     return struct.pack("<IIqqiI", kind, 0, days, nanos, offset, len(z)) + z
 
 
-def encode(value):  # noqa: PLR0911, PLR0912 - one branch per type
+def encode(value):
     """The record of a scalar Python value the extension does not bind itself; TypeError for anything else."""
     if isinstance(value, int):
         return encode(decimal.Decimal(value))
@@ -220,7 +225,8 @@ def encode(value):  # noqa: PLR0911, PLR0912 - one branch per type
         days = value.date().toordinal() - _EPOCH
         if value.tzinfo is None:
             return _temporal_record(LOCAL_DATETIME, days, _time_nanos(value))
-        zone = getattr(value.tzinfo, "key", "") or ""
+        # zoneinfo names its zone in key, pytz in zone.
+        zone = getattr(value.tzinfo, "key", "") or getattr(value.tzinfo, "zone", "") or ""
         return _temporal_record(DATETIME, days, _time_nanos(value), _fixed_offset(value), zone)
     if isinstance(value, dt.date):
         return _temporal_record(DATE, value.toordinal() - _EPOCH, 0)
@@ -229,9 +235,12 @@ def encode(value):  # noqa: PLR0911, PLR0912 - one branch per type
             return _temporal_record(LOCAL_TIME, 0, _time_nanos(value))
         return _temporal_record(TIME, 0, _time_nanos(value), _fixed_offset(value))
     if isinstance(value, Duration):
-        return struct.pack("<IIqqqi", DURATION, 0, *value)
+        # The engine keeps nanos in [0, 1e9); the carry into seconds keeps the value.
+        carry, nanos = divmod(value.nanos, 1_000_000_000)
+        return struct.pack("<IIqqqi", DURATION, 0, value.months, value.days, value.seconds + carry, nanos)
     if isinstance(value, dt.timedelta):
-        return struct.pack("<IIqqqi", DURATION, 0, 0, value.days, value.seconds, value.microseconds * 1000)
+        nanos = value.microseconds * 1000 + getattr(value, "nanoseconds", 0)
+        return struct.pack("<IIqqqi", DURATION, 0, 0, value.days, value.seconds, nanos)
     if isinstance(value, uuid.UUID):
         return struct.pack("<II", UUID, 0) + value.bytes
     if isinstance(value, Vector):

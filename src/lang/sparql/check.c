@@ -1,6 +1,7 @@
-/* The static checks of a SPARQL 1.1 request that the grammar cannot express (19.6 and the notes of 19.8): an iterative
- * walk in document order, except that a query's SELECT clause comes after its pattern and modifiers, and a query's
- * trailing VALUES before the query, so that every scope is known when the clause that depends on it is reached. */
+/* The static checks of a SPARQL 1.1 request that the grammar cannot express (19.6 and the notes of 19.8). They are an
+ * iterative walk in document order, except that a query's SELECT clause comes after its pattern and modifiers, and its
+ * trailing VALUES comes before the query. Every scope is therefore known when the walk reaches the clause that depends
+ * on it. */
 #include "sparql_internal.h"
 
 #include "exec.h"
@@ -42,7 +43,7 @@ static cn_status child_read(struct sparql_check *check, plan_ref children, uint6
     return node_read(check, *ref, out);
 }
 
-/* The symbol of a leaf's name, the first skip bytes (sigil, "_:") left out; prefix_only stops at the first ':'. */
+/* The symbol of a leaf's name, without its first skip bytes (a sigil or "_:"); prefix_only stops at the first ':'. */
 static cn_status leaf_sym(struct sparql_check *check, const struct lang_ast *leaf, uint8_t space, uint32_t skip,
                           bool prefix_only, plan_ref *out)
 {
@@ -52,7 +53,7 @@ static cn_status leaf_sym(struct sparql_check *check, const struct lang_ast *lea
     return sparql_sym_get_src(check->syms, space, &name, out);
 }
 
-/* An error at the node; message is a format with one %.*s for the node's text. */
+/* An error at the node. The message is a format with one %.*s for the text of the node. */
 static cn_status fail(struct sparql_check *check, uint32_t detail, uint8_t diag, const struct lang_ast *node_ast,
                       const char *format)
 {
@@ -80,7 +81,7 @@ static cn_status var_sym(struct sparql_check *check, plan_ref var, plan_ref *out
     return leaf_sym(check, &leaf, SPARQL_SYM_VAR, 1, false, out);
 }
 
-/* The last child of kind among the children of node; 0 when none. */
+/* The last child of the given kind among the children of node; 0 when there is none. */
 static cn_status child_of_kind(struct sparql_check *check, plan_ref node, uint16_t kind, plan_ref *out)
 {
     struct lang_ast ast, child;
@@ -96,8 +97,9 @@ static cn_status child_of_kind(struct sparql_check *check, plan_ref node, uint16
     return CN_OK;
 }
 
-/* The text of a call's IRI as written, a prefixed name with its prefix's declared IRI, into check->name; false when
- * it does not fit. A relative IRI is not resolved against BASE: lowering looks the resolved one up. */
+/* The text of a call's IRI as written, into check->name; a prefixed name is written with the IRI declared for its
+ * prefix. False when it does not fit. A relative IRI is not resolved against BASE here; lowering looks up the resolved
+ * one. */
 static cn_status call_iri(struct sparql_check *check, const struct lang_ast *leaf, uint32_t *len, bool *fits)
 {
     uint64_t at = leaf->offset, n = leaf->len, head = 0;
@@ -171,8 +173,9 @@ static cn_status is_aggregate(struct sparql_check *check, plan_ref ref, const st
 
 enum subtree_mode : uint8_t { FIND_AGGREGATE, CHECK_GROUPED, MARK_GROUPED };
 
-/* Walks the tree under root without entering nested groups (EXISTS) or aggregates. Finds an aggregate, checks that
- * every variable met is grouped or projected by the SELECT of serial, or marks every variable met as grouped. */
+/* Walks the tree under root without entering nested groups (EXISTS) or aggregates. Depending on mode, it finds an
+ * aggregate, checks that every variable met is grouped or is projected by the SELECT of serial, or marks every variable
+ * met as grouped. */
 static cn_status subtree(struct sparql_check *check, plan_ref root, enum subtree_mode mode, bool *found)
 {
     *found = false;
@@ -217,8 +220,8 @@ static cn_status subtree(struct sparql_check *check, plan_ref root, enum subtree
     return status;
 }
 
-/* Marks the variables a query groups by, and those of its trailing VALUES, joined before the SELECT expressions;
- * says whether it groups at all (GROUP BY, HAVING). */
+/* Marks the variables that a query groups by, and those of its trailing VALUES, which is joined before the SELECT
+ * expressions. Says whether the query groups at all (GROUP BY, HAVING). */
 static cn_status mark_grouping(struct sparql_check *check, plan_ref query, bool *grouping)
 {
     plan_ref modifier = 0, group = 0, having = 0, values = check->request_values;
@@ -251,8 +254,8 @@ static cn_status mark_grouping(struct sparql_check *check, plan_ref query, bool 
     return CN_OK;
 }
 
-/* The SELECT clause of the query frame q: no SELECT * when grouping, projected variables grouped, and an alias neither
- * in scope in the query's pattern nor projected twice. */
+/* Checks the SELECT clause of the query frame q: there is no SELECT * when grouping, projected variables are grouped,
+ * and an alias is neither in scope in the query's pattern nor projected twice. */
 static cn_status select_check(struct sparql_check *check, struct sparql_check_frame *query, plan_ref clause)
 {
     check->serial++;
@@ -305,7 +308,7 @@ static cn_status select_check(struct sparql_check *check, struct sparql_check_fr
     return CN_OK;
 }
 
-/* After a subquery its projected variables are the only ones it brings into scope. */
+/* After a subquery, its projected variables are the only ones it brings into scope. */
 static cn_status subselect_exit(struct sparql_check *check, const struct sparql_check_frame *frame)
 {
     if (frame->aux != 0) return CN_OK; /* SELECT *: everything in scope inside stays in scope */
@@ -419,7 +422,8 @@ static cn_status leaf_check(struct sparql_check *check, const struct sparql_chec
     return CN_OK;
 }
 
-/* Sets up the child frame from its parent; may update the parent (a group's current basic graph pattern). */
+/* Sets up the child frame from its parent. It may update the parent, namely the current basic graph pattern of a
+ * group. */
 static cn_status enter(struct sparql_check *check, struct sparql_check_frame *parent, struct sparql_check_frame *frame,
                        const struct lang_ast *ast)
 {
@@ -507,7 +511,8 @@ static cn_status leave(struct sparql_check *check, const struct sparql_check_fra
     return CN_OK;
 }
 
-/* The order children are visited in: SELECT clauses last in their query, a request's VALUES before its query. */
+/* The order in which children are visited: a SELECT clause comes last in its query, and the VALUES of a request comes
+ * before its query. */
 static uint64_t visit_index(uint16_t kind, uint64_t count, uint64_t index)
 {
     if (kind == SPARQL_P_SELECTQUERY || kind == SPARQL_P_SUBSELECT) return (index + 1) % count;

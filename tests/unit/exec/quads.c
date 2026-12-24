@@ -2,7 +2,8 @@
 #include "exec_test.h"
 #include "store_double.h"
 
-/* UpdateQuads over the store double's terms and quads: the double interns strings only, so IRIs are added first. */
+/* UpdateQuads over the terms and quads of the store double. The double interns only strings, so IRIs are added
+ * first. */
 
 enum : uint64_t { GRAPH = 3 };
 enum : uint32_t { TERM_TAGS = 1u << FMT_TAG_IRI | 1u << FMT_TAG_STRING };
@@ -26,7 +27,7 @@ static bool has(uint64_t s, uint64_t p, uint64_t o, uint64_t g)
     return sd_quad_find(GRAPH, (const uint64_t[]){s, p, o, g}) != UINT32_MAX;
 }
 
-/* Runs root, parking the statement after every turn; the number of parks that gave back slabs. */
+/* Runs root, parking the statement after every turn. *parks counts the parks that gave back slabs. */
 static cn_status run_parked(plan_ref root, uint32_t *parks)
 {
     struct exec_stmt stmt;
@@ -43,9 +44,9 @@ static cn_status run_parked(plan_ref root, uint32_t *parks)
     return status == CN_EOF ? CN_OK : status;
 }
 
-/* DELETE { ?x :p ?y } INSERT { ?y :p ?x } over (a, b), (b, a), ("lit", a), (null, a): row by row, the second row would
- * delete what the first inserted; with every delete first, both swapped quads stay. A string subject and a null value
- * skip their quad; "lit" is interned as the insert's object. */
+/* DELETE { ?x :p ?y } INSERT { ?y :p ?x } over (a, b), (b, a), ("lit", a), (null, a). Row by row, the second row would
+ * delete what the first inserted. With every delete first, both swapped quads stay. A string subject and a null value
+ * skip their quad. "lit" is interned as the insert's object. */
 static void swap(bool wait, bool park, int *failed)
 {
     sd_reset();
@@ -58,7 +59,7 @@ static void swap(bool wait, bool park, int *failed)
     sd_quad_add(GRAPH, a, p, b, 0);
     sd_quad_add(GRAPH, b, p, a, 0);
     const plan_ref null = exec_test_const(&fixture, &(val_ref){.tag = FMT_TAG_NULL});
-    // Parked, enough rows that skip their quads follow for the write passes to take several turns.
+    // Parked: enough rows that skip their quads follow for the write passes to take several turns.
     enum : uint32_t { FILL = 2500 };
     static plan_ref cells[2 * (4 + FILL)];
     const plan_ref head[] = {iri("ex:a"), iri("ex:b"), iri("ex:b"), iri("ex:a"), exec_test_str(&fixture, "lit"),
@@ -93,8 +94,8 @@ static void swap(bool wait, bool park, int *failed)
     CN_CHECK(exec_test_close(&fixture));
 }
 
-/* INSERT { GRAPH :g { ?x :p ?x } }, one template: rows are written as they come, the graph slot interned. A DELETE of
- * a quad whose term the dictionary lacks interns nothing and deletes nothing. */
+/* INSERT { GRAPH :g { ?x :p ?x } }, one template: rows are written as they come, with the graph slot interned. A DELETE
+ * of a quad with a term that the dictionary lacks interns nothing and deletes nothing. */
 static void named(bool wait, int *failed)
 {
     sd_reset();

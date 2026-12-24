@@ -1,4 +1,5 @@
-/* Helpers for the paged container tests: a temp space over the buf test pool, and element values from an index. */
+/* Helpers for the paged container tests: a temp space over the buf test pool, and element values computed from an
+ * index. */
 #ifndef CN_PC_TEST_H
 #define CN_PC_TEST_H
 

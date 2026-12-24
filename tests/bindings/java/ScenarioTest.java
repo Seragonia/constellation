@@ -108,12 +108,15 @@ public final class ScenarioTest {
                 case "cancel": {
                     Connection conn = get(w[1]);
                     long ms = Long.parseLong(w[2]);
+                    // The first statement to run on conn after ms: a cancel reaches only the running call, and the
+                    // prepare (state 1) is one of its own.
                     Thread t = new Thread(() -> {
                         try {
                             Thread.sleep(ms);
                         } catch (InterruptedException e) {
                             return;
                         }
+                        while (conn.progress().get("state") < 2) Thread.yield();
                         conn.cancel();
                     });
                     cancellers.add(t);

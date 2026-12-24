@@ -1,4 +1,4 @@
-/* The unicode61, porter and trigram tokenizers of SQLite FTS5, on streamed text, and their catalog options. */
+/* The unicode61, porter and trigram tokenizers of SQLite FTS5, working on streamed text, and their catalog options. */
 #include "fts_internal.h"
 
 #include "bt.h"
@@ -11,7 +11,7 @@ enum : uint32_t {
     EXCEPTIONS_AT = WINDOW_AT + WINDOW_BYTES,
     BUILDER_AT = 32768, /* past the exceptions of the longest option strings */
     CANCEL_EVERY = 1u << 20,
-    /* SQLite's default token categories, "L* N* Co", with category 0 (unassigned) as FTS5 sets it. */
+    /* SQLite's default token categories, "L* N* Co", with category 0 (unassigned) set as FTS5 does. */
     TOKEN_CATEGORIES = 1u << 0 | 0x1Fu << 5 | 7u << 13 | 3u << 30,
 };
 
@@ -52,34 +52,10 @@ static struct val_builder *token_builder(const struct tok_state *state)
     return (struct val_builder *)(void *)(state->slab + BUILDER_AT);
 }
 
-/* Length of the UTF-8 sequence a lead byte starts, 0 for a byte that starts none. */
+/* The length of the UTF-8 sequence that a lead byte starts, or 0 for a byte that starts none. */
 static uint32_t utf8_length(uint8_t lead)
 {
     return lead < 0x80 ? 1 : lead < 0xC2 ? 0 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : lead < 0xF5 ? 4 : 0;
-}
-
-static uint32_t utf8_write(uint32_t code_point, uint8_t *out)
-{
-    if (code_point < 0x80) {
-        out[0] = (uint8_t)code_point;
-        return 1;
-    }
-    if (code_point < 0x800) {
-        out[0] = (uint8_t)(0xC0 | code_point >> 6);
-        out[1] = (uint8_t)(0x80 | (code_point & 0x3F));
-        return 2;
-    }
-    if (code_point < 0x10000) {
-        out[0] = (uint8_t)(0xE0 | code_point >> 12);
-        out[1] = (uint8_t)(0x80 | (code_point >> 6 & 0x3F));
-        out[2] = (uint8_t)(0x80 | (code_point & 0x3F));
-        return 3;
-    }
-    out[0] = (uint8_t)(0xF0 | code_point >> 18);
-    out[1] = (uint8_t)(0x80 | (code_point >> 12 & 0x3F));
-    out[2] = (uint8_t)(0x80 | (code_point >> 6 & 0x3F));
-    out[3] = (uint8_t)(0x80 | (code_point & 0x3F));
-    return 4;
 }
 
 /* The code points of an option string, in order; false at the end. The string was checked as UTF-8. */
@@ -105,7 +81,7 @@ static bool option_valid(cn_slice text)
     return !contains(text, 0);
 }
 
-/* The one validator of tokenizer options, for the catalog codec and the tokenizer. */
+/* The single validator of tokenizer options, for the catalog codec and the tokenizer. */
 static cn_status spec_check(const struct fts_tok_spec *spec)
 {
     uint64_t chars = spec->tokenchars.len, separators_len = spec->separators.len;
@@ -150,7 +126,7 @@ cn_status fts_spec_decode(cn_slice bytes, struct fts_tok_spec *out)
     uint8_t tokenizer = 0, format = 0;
     if (bytes.len > FTS_SPEC_MAX || !base_rd_u8(&cur, &tokenizer) || !base_rd_u8(&cur, &format))
         return CN_ERR_CORRUPT_PAGE;
-    // Another version's options may have another layout, so they are not read.
+    // The options of another version may have a different layout, so they are not read.
     if (tokenizer != FTS_TOKENIZER_VERSION || format != FTS_FORMAT_VERSION) return CN_ERR_INDEX_VERSION;
     if (!base_rd_u8(&cur, &spec.kind) || !base_rd_u8(&cur, &spec.remove_diacritics) ||
         !base_rd_u8(&cur, &case_sensitive) || case_sensitive > 1 || !base_rd_leb128(&cur, &chars_len) ||
@@ -185,8 +161,8 @@ static bool is_exception(const struct tok_state *state, uint32_t code_point)
     return false;
 }
 
-/* SQLite's rule: an ASCII option character sets its bit; another flips its category's answer unless the category
- * already gives it or it is a combining mark. */
+/* SQLite's rule: an ASCII option character sets its bit; any other character flips the answer of its category, unless
+ * the category already gives that answer or the character is a combining mark. */
 static void add_exceptions(struct tok_state *state, cn_slice text, bool token)
 {
     uint32_t *list = exception_list(state);
@@ -229,7 +205,7 @@ cn_status fts_tok_open(struct fts_tok *tok, const struct fts_tok_spec *spec, str
     return CN_OK;
 }
 
-/* Ready for a new text, also after an error. */
+/* Ready for new text, also after error. */
 static void text_reset(struct tok_state *state)
 {
     state->position = 0;
@@ -261,7 +237,7 @@ static cn_status emit_token(struct tok_state *state, const uint8_t *bytes, uint3
     return CN_OK;
 }
 
-/* A token past an inline value goes on in a builder, the buffer being its next piece. */
+/* A token longer than an inline value continues in a builder, with the buffer as its next piece. */
 static cn_status token_spill(struct tok_state *state)
 {
     if (!state->large) {
@@ -315,7 +291,7 @@ static cn_status word_char(struct tok_state *state, uint32_t code_point, fts_emi
         code_point < 128 ? fts_unicode_fold(code_point, 0) : fts_unicode_fold(code_point, state->remove_diacritics);
     if (folded == 0) return CN_OK;
     uint8_t bytes[4];
-    uint32_t len = utf8_write(folded, bytes);
+    uint32_t len = base_utf8_put(folded, bytes);
     if (len > TOKEN_MAX - state->token_len) CN_TRY(token_spill(state));
     memcpy(state->slab + state->token_len, bytes, len);
     state->token_len += len;
@@ -335,7 +311,7 @@ static cn_status trigram_char(struct tok_state *state, uint32_t code_point, fts_
     if (state->trigram_len < 3) return CN_OK;
     uint8_t bytes[12];
     uint32_t len = 0;
-    for (uint32_t i = 0; i < 3; i++) len += utf8_write(state->trigram[i], bytes + len);
+    for (uint32_t i = 0; i < 3; i++) len += base_utf8_put(state->trigram[i], bytes + len);
     return emit_token(state, bytes, len, emit, emit_ctx);
 }
 
@@ -348,7 +324,8 @@ static cn_status code_point_in(struct tok_state *state, uint32_t code_point, boo
     return word_char(state, code_point, emit, emit_ctx);
 }
 
-/* Completes a sequence the last chunk cut with the first bytes of this one; *used is what it took. */
+/* Completes a sequence that the last chunk cut, using the first bytes of this one; *used is the number of bytes it
+ * took. */
 static cn_status pending_in(struct tok_state *state, cn_slice chunk, fts_emit_fn *emit, void *emit_ctx, uint64_t *used)
 {
     uint32_t need = utf8_length(state->pending[0]);

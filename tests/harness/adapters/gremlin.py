@@ -53,10 +53,13 @@ EXCLUDED_TAGS = {
     "@GraphComputerOnly": "needs a GraphComputer (16-languages.md, X25)",
     "@WithVertexProgramStrategy": "needs a GraphComputer (16-languages.md, X25)",
 }
-# Steps 16-languages.md's Gremlin "Refused by name" row names: a scenario using one is excluded with that citation.
+# The steps named by the "Refused by name" row for Gremlin in 16-languages.md. A scenario that uses one is excluded with
+# that citation.
 REFUSED_STEPS = (
-    (re.compile(r"\.\s*(shortestPath|pageRank|connectedComponent|peerPressure)\("),
-     "a GraphComputer-only step (16-languages.md, Gremlin: Algorithms and search, Refused by name)"),
+    (
+        re.compile(r"\.\s*(shortestPath|pageRank|connectedComponent|peerPressure)\("),
+        "a GraphComputer-only step (16-languages.md, Gremlin: Algorithms and search, Refused by name)",
+    ),
     (re.compile(r"\.io\("), "io() to locations the host has not granted (16-languages.md, Gremlin: Refused by name)"),
 )
 PARAM_STEP = re.compile(r'using the (parameter|side effect) (\w+) defined as "(.*)"')
@@ -65,7 +68,16 @@ ERROR_STEP = re.compile(
     r'the traversal will raise an error(?: with message (containing|starting with|ending with) text of "(.*)")?'
 )
 RESULT_COUNT_STEP = re.compile(r"the result should have a count of (\d+)")
-NUMBER_SUFFIX = {"i": "int", "l": "int", "s": "int", "b": "int", "n": "decimal", "f": "float", "d": "float", "m": "decimal"}
+NUMBER_SUFFIX = {
+    "i": "int",
+    "l": "int",
+    "s": "int",
+    "b": "int",
+    "n": "decimal",
+    "f": "float",
+    "d": "float",
+    "m": "decimal",
+}
 
 
 class HarnessError(Exception):
@@ -138,8 +150,8 @@ def load_graphson(path: Path) -> Graph:
             for edge in edges:
                 edge_props = {key: graphson_value(value) for key, value in edge.get("properties", {}).items()}
                 graph.edges.append((graphson_value(edge["id"]), label, vid, graphson_value(edge["inV"]), edge_props))
-    # Reconstruct insertion order from both adjacency lists. Some labels (followedBy) have conflicting
-    # constraints, so keep outE order for those.
+    # Rebuilds the insertion order from both adjacency lists. Some labels (followedBy) have conflicting constraints, so
+    # those keep the outE order.
     rank: dict[Any, int] = {}
     for order in orders.values():
         try:
@@ -155,9 +167,7 @@ def cypher_name(name: str) -> str:
     return "`" + name.replace("`", "``") + "`"
 
 
-def load_statements(
-    graph: Graph, ids: dict[Any, int], edge_ids: bool = False
-) -> Iterator[tuple[str, dict[str, Any]]]:
+def load_statements(graph: Graph, ids: dict[Any, int], edge_ids: bool = False) -> Iterator[tuple[str, dict[str, Any]]]:
     """openCypher statements and their parameters that create the graph. A vertex statement returns the node's id,
     which the caller puts in ids under the vertex's GraphSON id before it takes the first edge statement. An edge
     finds its ends by those ids. The edges of one label go together, in file order, EDGES_PER_STATEMENT at a time:
@@ -408,8 +418,10 @@ def local_scenario(name: str, scenario: Scenario) -> Scenario:
             'm[{"d[1].i":{"software":["v[ripple]"],"person":["v[vadas]","v[peter]"]},'
             '"d[3].i":{"software":["v[lop]"],"person":["v[marko]","v[josh]"]}}]'
         ]
-    elif name == ("g_V_repeatXunionXoutXknowsX_groupXaX_byXageX__outXcreatedX_groupXbX_byXnameX_"
-                  "byXcountXX_groupXaX_byXnameXX_timesX2X_capXa_bX"):
+    elif name == (
+        "g_V_repeatXunionXoutXknowsX_groupXaX_byXageX__outXcreatedX_groupXbX_byXnameX_"
+        "byXcountXX_groupXaX_byXnameXX_timesX2X_capXa_bX"
+    ):
         scenario.traversal = (
             "g.V().repeat(union(out('knows').group('a').by('age'),out('created').group('b').by('name')"
             ".by(count())).group('a').by('name')).times(2).cap('a','b')"
@@ -420,10 +432,13 @@ def local_scenario(name: str, scenario: Scenario) -> Scenario:
             '"vadas":["v[vadas]"]},"b":{"ripple":2,"lop":4}}]'
         ]
     elif name == "g_injectXg_VX1X_propertiesXnameX_nextX_value":
-        # A property cannot be bound through the C API. Resolve it inside the traversal.
+        # A property cannot be bound through the C API, so it is resolved inside the traversal.
         scenario.traversal = "g.inject(1).map(V().has('name','marko').properties('name')).value()"
         scenario.table = ["marko"]
-    elif name in ("g_V_hasXageX_properties_hasXid_nameIdX_value", "g_V_hasXageX_properties_hasXid_nameIdAsStringX_value"):
+    elif name in (
+        "g_V_hasXageX_properties_hasXid_nameIdX_value",
+        "g_V_hasXageX_properties_hasXid_nameIdAsStringX_value",
+    ):
         scenario.tags += ("@UserSuppliedVertexPropertyIds",)
         ident = "'0'" if "AsString" in name else "0"  # marko's name property in tinkerpop-modern.json
         scenario.traversal = f"g.V().has('age').properties().has(T.id,{ident}).value()"
@@ -662,7 +677,7 @@ class Driver:
         status = getattr(self.lib, name)(*args)
         if status not in (CN_OK, CN_EOF):
             message = self.lib.cn_error_message(ctypes.byref(self.error)).decode("utf-8", "replace")
-            # The generic sentence says nothing of the cause: the status does.
+            # The generic sentence says nothing about the cause, but the status does.
             raise EngineError(f"{message} (status {status})" if message == "the statement failed" else message)
         return status
 
@@ -714,7 +729,11 @@ class Driver:
             if code in BEGIN_EVENTS:
                 stack.append([BEGIN_EVENTS[code], [], value.type, None])
                 continue
-            done = self.scalar(value) if code in (VE_SCALAR, VE_MAP_KEY, VE_PATH_NODE, VE_PATH_REL) else closed(stack.pop())
+            done = (
+                self.scalar(value)
+                if code in (VE_SCALAR, VE_MAP_KEY, VE_PATH_NODE, VE_PATH_REL)
+                else closed(stack.pop())
+            )
             if not stack:
                 return done
             frame = stack[-1]
@@ -855,8 +874,9 @@ def plain_json(value: Value) -> Any:
     raise CaseError(f"a parameter of kind {value.kind} inside a list or map the adapter cannot bind")
 
 
-TOKEN_TEXT = {"~label": "T.label", "~id": "T.id", "~key": "T.key", "~value": "T.value", "~out": "Direction.OUT",
-              "~in": "Direction.IN", "~both": "Direction.BOTH", "~from": "Direction.from", "~to": "Direction.to"}  # fmt: skip
+TOKEN_TEXT = {"~label": "T.label", "~id": "T.id", "~key": "T.key", "~value": "T.value",
+              "~out": "Direction.OUT", "~in": "Direction.IN",
+              "~both": "Direction.BOTH", "~from": "Direction.from", "~to": "Direction.to"}  # fmt: skip
 
 
 def gremlin_literal(value: Value) -> str:
@@ -895,7 +915,11 @@ def hidden_key_literal(text: str, index: Index) -> str | None:
         return None
     keys = {key: json.dumps(key) if key.startswith("~") else f"({gremlin_literal(parse_value(key, index))})"
             for key in entries}  # fmt: skip
-    return "[" + ", ".join(f"{keys[key]}: {gremlin_literal(_map_value(item, index))}" for key, item in entries.items()) + "]"
+    return (
+        "["
+        + ", ".join(f"{keys[key]}: {gremlin_literal(_map_value(item, index))}" for key, item in entries.items())
+        + "]"
+    )
 
 
 def json_of(canonical: list[Any]) -> Any:
@@ -917,7 +941,7 @@ def load_graph(driver: Driver, name: str, edge_ids: bool = False, property_ids: 
             ids[next(vertices)[0]] = rows[0][0].payload
     if name != "crew" and not property_ids:
         return
-    # GraphSON keeps a vertex property's identity and metadata alongside each individual value.
+    # GraphSON keeps the identity and metadata of a vertex property alongside each individual value.
     for line in (DATA / GRAPHS[name]).read_text(encoding="utf-8").splitlines():
         vertex = graphson_value(json.loads(line))
         props = vertex.get("properties", {})
@@ -925,10 +949,15 @@ def load_graph(driver: Driver, name: str, edge_ids: bool = False, property_ids: 
         for key, entries in props.items():
             text = start
             for i, entry in enumerate(entries):
-                args = ["list" if i else "single", json.dumps(key), json.dumps(entry["value"]),
-                        "T.id", json.dumps(entry["id"])]
-                for field, value in entry.get("properties", {}).items():
-                    args.extend([json.dumps(field), json.dumps(value)])
+                args = [
+                    "list" if i else "single",
+                    json.dumps(key),
+                    json.dumps(entry["value"]),
+                    "T.id",
+                    json.dumps(entry["id"]),
+                ]
+                for name, value in entry.get("properties", {}).items():
+                    args.extend([json.dumps(name), json.dumps(value)])
                 text += f".property({', '.join(args)})"
             rows = driver.run(CN_LANG_GREMLIN, text + f".properties({json.dumps(key)})", {})
             for (identity,), entry in zip(rows, entries, strict=True):
@@ -956,8 +985,8 @@ def used_params(text: str, params: dict[str, Value]) -> dict[str, Value]:
 
 # The TinkerGraph services of the Call feature, registered as table procedures with the rows of the loaded graph. The
 # search rows hold every term of each property value, so a search term answers with the elements whose values contain
-# it; a regex has no rows. TinkerGraph yields the matching property and a host procedure cannot, so a row yields its
-# element, which element() keeps. The degree rows hold each vertex's edges in each direction.
+# it. A regex has no rows. TinkerGraph yields the matching property and a host procedure cannot, so a row yields its
+# element, which element() keeps. The degree rows hold the edges of each vertex in each direction.
 SERVICE_SEARCH = (
     "tinker.search(search = NULL :: STRING?, regex = NULL :: STRING?, type = NULL :: STRING?) :: (element :: ANY)"
 )
@@ -1038,8 +1067,12 @@ def register_service(driver: Driver, signature: str, rows: list[list[Any]], inde
 def run_scenario(driver: Driver, scenario: Scenario) -> list[str]:
     graph = Graph()
     if scenario.graph is not None:
-        load_graph(driver, scenario.graph, "@UserSuppliedEdgeIds" in scenario.tags,
-                   "@UserSuppliedVertexPropertyIds" in scenario.tags)
+        load_graph(
+            driver,
+            scenario.graph,
+            "@UserSuppliedEdgeIds" in scenario.tags,
+            "@UserSuppliedVertexPropertyIds" in scenario.tags,
+        )
         graph = load_graphson(DATA / GRAPHS[scenario.graph])
     if scenario.initializer:
         driver.run(CN_LANG_GREMLIN, scenario.initializer, {})
@@ -1050,7 +1083,7 @@ def run_scenario(driver: Driver, scenario: Scenario) -> list[str]:
     traversal = scenario.traversal
     if "@DisallowNullPropertyValues" in scenario.tags:
         traversal = re.sub(r"^g\.", 'g.with("gremlin.tinkergraph.allowNullPropertyValues",false).', traversal.lstrip())
-    # gremlin-python sets side effects on the source; here they are withSideEffect() with the value written inline.
+    # gremlin-python sets side effects on the source. Here they are withSideEffect() with the value written inline.
     for name, text in scenario.side_effects:
         literal = gremlin_literal(parse_value(text, index))
         traversal = re.sub(r"^g\.", lambda _: f'g.withSideEffect("{name}", {literal}).', traversal.lstrip())
@@ -1065,7 +1098,7 @@ def run_scenario(driver: Driver, scenario: Scenario) -> list[str]:
         if scenario.action == "next" and values and values[0].kind in ("list", "path"):
             values = list(values[0].payload)
         elif scenario.action == "next" and scenario.expect != "tree" and values and values[0].kind == "map":
-            # TinkerPop's test runner iterates a map result as its entries.
+            # TinkerPop's test runner iterates over a map result as its entries.
             values = [Value("map", (entry,)) for entry in values[0].payload]
         outcome: dict[str, Any] = {"status": "ok", "rows": values}
     except EngineError as error:
@@ -1119,7 +1152,7 @@ def run_child(path: Path, index: int, library: Path) -> list[str]:
         out = Path(work) / "problems.json"
         request = {"library": str(library), "feature": str(path), "index": index, "out": str(out)}
         try:
-            done = subprocess.run(  # noqa: S603 - argv is built here; no shell
+            done = subprocess.run(
                 argv, input=json.dumps(request), capture_output=True, encoding="utf-8", errors="replace",
                 check=False, timeout=CASE_TIMEOUT_S,
             )  # fmt: skip

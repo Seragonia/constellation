@@ -1,11 +1,23 @@
-/* io's private parts: checksums, the codec state, and the error helpers the codecs and readers share. */
+/* The private parts of io: checksums, the codec state, and the error helpers that the codecs and readers share. */
 #ifndef CN_IO_INTERNAL_H
 #define CN_IO_INTERNAL_H
 
 #include "io.h"
 #include "mem.h"
 
-/* CRC-32 (IEEE, the gzip and Parquet page checksum), continuing from crc: start with 0. */
+/* CN_ERR_CANCELLED once the statement is cancelled. */
+cn_status io_cancelled(const struct run_ctx *ctx);
+
+/* A point in time, nanos >= 0 after seconds, in units of which a second has per; false beyond an int64. */
+static inline bool io_ticks(int64_t seconds, int64_t nanos, int64_t per, int64_t *ticks)
+{
+    int64_t part = nanos / (1000000000 / per);
+    // From the second after a negative one, which cannot overflow unless the result does.
+    if (seconds < 0) seconds++, part -= per;
+    return !ckd_mul(ticks, seconds, per) && !ckd_add(ticks, *ticks, part);
+}
+
+/* CRC-32 (IEEE, the gzip and Parquet page checksum), continuing from crc; start with 0. */
 uint32_t io_crc32(uint32_t crc, const uint8_t *bytes, size_t n);
 
 struct io_xxh32 {
@@ -31,11 +43,16 @@ uint64_t io_xxh64_final(const struct io_xxh64 *state);
 
 struct io_hist_cache {
     struct run_ctx *ctx;
-    mem_slab pages[16];
-    uint64_t offsets[16];
+    mem_slab pages[64];
+    uint64_t offsets[64];
     uint32_t grown;
     bool full;
 };
+/* Random reads of a stream through whole slabs kept on extra grant, for a history or a dictionary read out of order;
+ * a null cache reads the stream itself. io_cache_close frees the slabs and empties the cache. */
+cn_status io_cache_read(struct io_hist_cache *cache, struct tmp_stream *stream, uint64_t pos, uint8_t *dst, uint32_t n,
+                        uint32_t *read);
+void io_cache_close(struct io_hist_cache *cache);
 
 /* The history's fields; io_hist holds them. */
 struct io_hist_state {
@@ -46,10 +63,10 @@ struct io_hist_state {
 };
 static_assert(sizeof(struct io_hist_state) <= IO_HIST_BYTES);
 
-/* Sets ctx->error to code with "<reason> at byte <offset>" and position offset; returns code. */
+/* Sets ctx->error to code with "<reason> at byte <offset>" and the position offset; returns code. */
 cn_status io_fail_at(struct run_ctx *ctx, cn_status code, uint64_t offset, const char *reason);
 
-/* The 4 KiB pieces a codec moves between the history and dst. */
+/* The 4 KiB pieces that a codec moves between the history and dst. */
 enum : uint32_t { IO_CANCEL_EVERY = 1u << 20 };
 
 struct io_snappy_dec {
@@ -71,7 +88,6 @@ struct io_snappy_enc {
     uint32_t out_len;
     uint32_t out_pos;
     bool preamble_done;
-    bool finished;
 };
 
 struct io_lz4_dec {
@@ -95,7 +111,7 @@ struct io_lz4_dec {
     bool any_frame;
 };
 
-/* The zlib port: inflate's state and window in one chunk slab, deflate's five pieces in five. */
+/* The zlib port: the state and window of inflate in one chunk slab, and the five pieces of deflate in five. */
 struct io_gzip_state {
     mem_chunk chunk;
     void *stream; /* z_stream, allocated in the chunk */
@@ -127,13 +143,13 @@ struct io_codec_state {
 };
 static_assert(sizeof(struct io_codec_state) <= IO_HANDLE_BYTES);
 
-/* A zstd decoder that keeps its whole output in its history stream instead of giving it to dst, so a reader holds
+/* A zstd decoder that keeps its whole output in its history stream instead of giving it to dst, so that a reader holds
  * the decompressed source in temp with no buffer of its own: run it with any cap, then take the stream. */
 cn_status io_codec_open_kept(struct io_codec *handle, struct run_ctx *ctx, uint8_t codec, uint64_t expect_len);
-/* After done: the sealed output, now the caller's to read with tmp_stream_read_at and drop. */
+/* After done, the sealed output, which now belongs to the caller, to read with tmp_stream_read_at and to drop. */
 cn_status io_codec_kept(struct io_codec *handle, struct tmp_stream *out);
 
-/* One step of a codec: same contract as io_codec_run, with the input and output counted by the caller. */
+/* One step of a codec: the same contract as io_codec_run, but the caller counts the input and output. */
 cn_status io_snappy_decode(struct io_codec_state *codec, cn_slice input, bool in_end, uint8_t *dst, uint32_t cap,
                            uint32_t *in_used, uint32_t *out_len, bool *done);
 cn_status io_snappy_encode_open(struct io_codec_state *codec);
@@ -154,7 +170,7 @@ cn_status io_zstd_decode(struct io_codec_state *codec, cn_slice input, bool in_e
                          uint32_t *in_used, uint32_t *out_len, bool *done);
 void io_zstd_close(struct io_codec_state *codec);
 
-/* Corrupt input at the codec's current input offset. */
+/* Reports corrupt input at the codec's current input offset. */
 static inline cn_status io_codec_corrupt(struct io_codec_state *codec, const char *reason)
 {
     return io_fail_at(codec->ctx, CN_ERR_IMPORT_CORRUPT, codec->consumed, reason);

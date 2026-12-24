@@ -1,5 +1,5 @@
 /* Read segment ordering, MultiwayExpand, UniqueRels placement, the Eager pass on the physical plan, the pass cap, key
- * equality per comparison mode, Limit over a streaming chain and histogram selectivity. */
+ * equality per comparison mode, Limit over a streaming chain, and histogram selectivity. */
 #include "opt_test.h"
 
 static plan_ref typed(struct plan_test *test, plan_ref expr, uint32_t tags)
@@ -57,7 +57,7 @@ static cn_status ot_long_write(struct val_sink *sink, const uint8_t *bytes, uint
     return CN_OK;
 }
 
-/* A constant integer, its encoding in the arena. */
+/* A constant integer, encoded in the arena. */
 static plan_ref constant(struct plan_test *test, int64_t value)
 {
     struct ot_buf buf = {.sink.write = ot_buf_write};
@@ -73,7 +73,7 @@ static void set_mode(struct plan_test *test, uint8_t mode)
     if (plan_sem_set(&test->arena, &sem) != CN_OK) CN_ASSERT(false);
 }
 
-/* An Expand with a types expression of its own. */
+/* An Expand with its own types expression. */
 static plan_ref expand_types(struct plan_test *test, plan_ref input, uint32_t from, uint32_t rel, uint32_t dest,
                              plan_ref types, uint8_t direction, uint8_t flags)
 {
@@ -105,7 +105,7 @@ static bool compile_rows(struct plan_test *test, plan_ref root, uint32_t flags, 
     return ot_compile(test, root, flags, out, nullptr) == CN_OK && ot_explain(test, *out, rows);
 }
 
-/* The nth node of kind op in preorder, or 0. */
+/* The nth node of kind in preorder, or 0. */
 static plan_ref find_op(struct plan_test *test, plan_ref root, uint16_t kind, uint32_t *nth)
 {
     plan_ref stack[256];
@@ -142,7 +142,7 @@ static void counts(void)
     ot_count(STAT_RELS, 5, 0, 10);
 }
 
-/* (a:1)-[:t_ab]->(b)-[:t_bc]->(c)-[:t_ca]->(a); the last edge's types and direction given whole. */
+/* (a:1)-[:t_ab]->(b)-[:t_bc]->(c)-[:t_ca]->(a); whole last edge's types and direction. */
 static plan_ref triangle(struct plan_test *test, plan_ref closing, uint8_t direction)
 {
     plan_ref node = ot_scan(test, ot_label(test, 1), 0);
@@ -160,7 +160,7 @@ static void multiway_body(void *arg, uint32_t, int *failed)
     // A typed triangle: the node bound last has two ranges.
     CN_CHECK(compile_rows(test, triangle(test, ot_label(test, 4), PLAN_DIR_OUT), 0, &rows, &out));
     CN_CHECK(count_op(&rows, PLAN_OP_MULTIWAY_EXPAND) == 1);
-    // A 4-clique: the third node has two ranges, the fourth three.
+    // A 4-clique: the third node has two ranges and the fourth has three.
     plan_ref node = ot_scan(test, ot_label(test, 1), 0);
     node = ot_expand_at(test, node, 0, 1, 2, 4, PLAN_DIR_OUT, 0);
     node = ot_expand_at(test, node, 0, 3, 4, 4, PLAN_DIR_OUT, 0);
@@ -170,7 +170,7 @@ static void multiway_body(void *arg, uint32_t, int *failed)
     node = ot_expand_at(test, node, 4, 9, 6, 4, PLAN_DIR_OUT, PLAN_PARAM_TO_BOUND);
     CN_CHECK(compile_rows(test, result(test, node), 0, &rows, &out));
     CN_CHECK(count_op(&rows, PLAN_OP_MULTIWAY_EXPAND) == 2);
-    // An untyped, an undirected or a two-type closing edge: Expand and ExpandInto.
+    // An untyped, an undirected or a two-type closing edge gives Expand and ExpandInto.
     plan_ref two = ot_expr(test, PLAN_EXPR_OR, 0, 0, 0, 2, ot_label(test, 4), ot_label(test, 5));
     const plan_ref closings[3] = {0, ot_label(test, 4), two};
     const uint8_t directions[3] = {PLAN_DIR_OUT, PLAN_DIR_BOTH, PLAN_DIR_OUT};
@@ -178,7 +178,7 @@ static void multiway_body(void *arg, uint32_t, int *failed)
         CN_CHECK(compile_rows(test, triangle(test, closings[i], directions[i]), 0, &rows, &out));
         CN_CHECK(count_op(&rows, PLAN_OP_MULTIWAY_EXPAND) == 0 && count_op(&rows, PLAN_OP_EXPAND_INTO) == 1);
     }
-    // A variable-length closing edge: a PathSearch to the bound node.
+    // A variable-length closing edge gives a PathSearch to the bound node.
     node = ot_scan(test, ot_label(test, 1), 0);
     node = ot_expand_at(test, node, 0, 1, 2, 4, PLAN_DIR_OUT, 0);
     node = ot_expand_at(test, node, 2, 3, 4, 4, PLAN_DIR_OUT, 0);
@@ -202,10 +202,10 @@ static void wide_body(void *arg, uint32_t, int *failed)
 {
     struct plan_test *test = arg;
     counts();
-    // Mean degrees 5, 4, 2, 3, 5, 6 for types 10 to 15 over 10,000 nodes.
+    // The mean degrees of types 10 to 15 over 10,000 nodes are 5, 4, 2, 3, 5, 6.
     static const int64_t rels[6] = {50000, 40000, 20000, 30000, 50000, 60000};
     for (uint32_t i = 0; i < 6; i++) ot_count(STAT_RELS, 10 + i, 0, rels[i]);
-    // b1..b6 joined by a near-empty type, then v from b1 and into v from b2..b6: v is bound last, from six ranges.
+    // b1..b6 joined by a nearly empty type, then v from b1 and into v from b2..b6: v is bound last, from six ranges.
     plan_ref node = ot_scan(test, ot_label(test, 2), 0);
     for (uint32_t i = 0; i < 5; i++) node = ot_expand_at(test, node, 2 * i, 2 * i + 1, 2 * i + 2, 5, PLAN_DIR_OUT, 0);
     node = ot_expand_at(test, node, 0, 11, 12, 10, PLAN_DIR_OUT, 0);
@@ -214,20 +214,23 @@ static void wide_body(void *arg, uint32_t, int *failed)
     static struct ot_rows rows;
     plan_ref out = 0;
     CN_CHECK(compile_rows(test, result(test, node), 0, &rows, &out));
-    // The four smallest degrees: 2, 3, 4, then 5 of type 14 over 5 of type 10, its edge being nearer the root (the
-    // smaller edge ordinal). The relationships of all six are bound by ExpandInto above it.
+    // The four smallest degrees: 2, 3, 4, then the 5 of type 14 rather than the 5 of type 10, because its edge is
+    // nearer the root (the smaller edge ordinal). ExpandInto above it binds the relationships of all six.
     struct plan_node multiway;
     struct plan_multiway_expand params;
     CN_CHECK(first_op(test, out, PLAN_OP_MULTIWAY_EXPAND, &multiway) != 0);
-    CN_CHECK(opt_read(&test->arena, multiway.params, &params, sizeof params) == CN_OK && params.n_ranges == 4);
+    CN_CHECK(plan_arena_read(&test->arena, multiway.params, &params, sizeof params) == CN_OK);
+    uint64_t n_ranges = 0;
+    CN_CHECK(plan_list_count(&test->arena, params.ranges, &n_ranges) == CN_OK && n_ranges == 4);
     uint32_t types = 0;
     for (uint32_t i = 0; i < 4; i++) {
         plan_ref ref = 0;
         struct plan_expand range;
         struct plan_expr type;
         CN_CHECK(plan_list_get(&test->arena, params.ranges, i, &ref) == CN_OK &&
-                 opt_read(&test->arena, ref, &range, sizeof range) == CN_OK);
-        CN_CHECK(opt_read(&test->arena, range.types, &type, sizeof type) == CN_OK && type.arg >= 10 && type.arg < 16);
+                 plan_arena_read(&test->arena, ref, &range, sizeof range) == CN_OK);
+        CN_CHECK(plan_arena_read(&test->arena, range.types, &type, sizeof type) == CN_OK && type.arg >= 10 &&
+                 type.arg < 16);
         types |= 1u << (type.arg - 10);
     }
     CN_CHECK(types == (1u << 1 | 1u << 2 | 1u << 3 | 1u << 4));
@@ -244,7 +247,8 @@ static void uniq_body(void *arg, uint32_t, int *failed)
 {
     struct plan_test *test = arg;
     counts();
-    // (a:1)-[r1]->(b)-[r2]->(c)-[r3]->(d) WHERE d:2, all relationships distinct, then a path from a in the same scope.
+    // (a:1)-[r1]->(b)-[r2]->(c)-[r3]->(d) WHERE d:2, with all relationships distinct, then a path from a in the same
+    // scope.
     plan_ref node = ot_scan(test, ot_label(test, 1), 0);
     for (uint32_t i = 0; i < 3; i++) node = ot_expand_at(test, node, 2 * i, 2 * i + 1, 2 * i + 2, 4, PLAN_DIR_OUT, 0);
     plan_ref has = ot_expr(test, PLAN_EXPR_HAS_LABELS, 0, 0, 0, 2, column(test, 6, 0), ot_label(test, 2));
@@ -260,13 +264,13 @@ static void uniq_body(void *arg, uint32_t, int *failed)
     static struct ot_rows rows;
     plan_ref out = 0;
     CN_CHECK(compile_rows(test, result(test, node), 0, &rows, &out));
-    // Ordered from d, the 10-node label: the Scan of d is the deepest operator.
+    // Ordered from d, the label with 10 nodes, so the Scan of d is the deepest operator.
     struct plan_node scan, uniq, below, path;
     struct plan_scan scan_params;
     struct plan_expr label;
     CN_CHECK(first_op(test, out, PLAN_OP_SCAN, &scan) != 0);
-    CN_CHECK(opt_read(&test->arena, scan.params, &scan_params, sizeof scan_params) == CN_OK);
-    CN_CHECK(opt_read(&test->arena, scan_params.labels, &label, sizeof label) == CN_OK && label.arg == 2);
+    CN_CHECK(plan_arena_read(&test->arena, scan.params, &scan_params, sizeof scan_params) == CN_OK);
+    CN_CHECK(plan_arena_read(&test->arena, scan_params.labels, &label, sizeof label) == CN_OK && label.arg == 2);
     // UniqueRels right above the Expand that binds r1, the last relationship; the PathSearch above it is told the
     // three.
     plan_ref child = 0;
@@ -274,11 +278,12 @@ static void uniq_body(void *arg, uint32_t, int *failed)
     CN_CHECK(plan_list_get(&test->arena, uniq.children, 0, &child) == CN_OK &&
              opt_node_read(&test->arena, child, &below) == CN_OK && below.op == PLAN_OP_EXPAND);
     struct plan_expand expand;
-    CN_CHECK(opt_read(&test->arena, below.params, &expand, sizeof expand) == CN_OK && expand.direction == PLAN_DIR_IN);
+    CN_CHECK(plan_arena_read(&test->arena, below.params, &expand, sizeof expand) == CN_OK &&
+             expand.direction == PLAN_DIR_IN);
     struct plan_path_search path_params;
     uint64_t bound = 0;
     CN_CHECK(first_op(test, out, PLAN_OP_PATH_SEARCH, &path) != 0);
-    CN_CHECK(opt_read(&test->arena, path.params, &path_params, sizeof path_params) == CN_OK &&
+    CN_CHECK(plan_arena_read(&test->arena, path.params, &path_params, sizeof path_params) == CN_OK &&
              plan_list_count(&test->arena, path_params.bound_rels, &bound) == CN_OK && bound == 3);
     plan_arena_unpin_all(&test->arena);
 }
@@ -288,9 +293,9 @@ CN_TEST(u_opt_uniquerels_reorder)
     CN_CHECK(ot_run(uniq_body));
 }
 
-/* (a:1)-[r:5]->(b:2), then a path from a filling its target, path and two bindings; one move whose row predicate
- * reads b and the move's target, a path predicate reading the first binding and r. */
-static plan_ref path_plan(struct plan_test *test, uint8_t direction)
+/* (a:1)-[r:5]->(b:2), so path from a filling target, path and two bindings, one move whose row predicate is b and the
+ * move's target, and path predicate is column read and r. */
+static plan_ref path_plan(struct plan_test *test, uint8_t direction, uint32_t read)
 {
     plan_ref node = ot_scan(test, ot_label(test, 1), 0);
     node = ot_expand_at(test, node, 0, 1, 2, 5, PLAN_DIR_OUT, 0);
@@ -314,7 +319,7 @@ static plan_ref path_plan(struct plan_test *test, uint8_t direction)
                                             .transitions = moves,
                                             .accepting = accepting,
                                             .bindings = bindings,
-                                            .predicate = equal(test, column(test, 5, 0), column(test, 1, 0))};
+                                            .predicate = equal(test, column(test, read, 0), column(test, 1, 0))};
     return result(test, ot_set(test, node, OT_PARAMS(test, params), 0, 0));
 }
 
@@ -324,8 +329,8 @@ static void path_body(void *arg, uint32_t, int *failed)
     counts();
     static struct ot_rows rows;
     plan_ref out = 0;
-    CN_CHECK(compile_rows(test, path_plan(test, PLAN_DIR_OUT), 0, &rows, &out));
-    // Ordered from b, the 10-node label; a comes from the Expand, and the path fills the next columns after it.
+    CN_CHECK(compile_rows(test, path_plan(test, PLAN_DIR_OUT, 5), 0, &rows, &out));
+    // Ordered from b, the label with 10 nodes. a comes from the Expand, and the path fills the next columns after it.
     struct plan_node scan, expand, path, below;
     struct plan_scan scan_params;
     struct plan_expand expand_params;
@@ -333,41 +338,47 @@ static void path_body(void *arg, uint32_t, int *failed)
     struct plan_path_transition move;
     CN_CHECK(first_op(test, out, PLAN_OP_SCAN, &scan) != 0 && first_op(test, out, PLAN_OP_EXPAND, &expand) != 0 &&
              first_op(test, out, PLAN_OP_PATH_SEARCH, &path) != 0);
-    CN_CHECK(opt_read(&test->arena, scan.params, &scan_params, sizeof scan_params) == CN_OK &&
-             opt_read(&test->arena, expand.params, &expand_params, sizeof expand_params) == CN_OK &&
-             opt_read(&test->arena, path.params, &params, sizeof params) == CN_OK);
+    CN_CHECK(plan_arena_read(&test->arena, scan.params, &scan_params, sizeof scan_params) == CN_OK &&
+             plan_arena_read(&test->arena, expand.params, &expand_params, sizeof expand_params) == CN_OK &&
+             plan_arena_read(&test->arena, path.params, &params, sizeof params) == CN_OK);
     CN_CHECK(expand_params.from_col == scan_params.out_col && params.from_col == expand_params.to_col);
     CN_CHECK(params.to_col == 3 && params.path_col == 4 && !(params.flags & PLAN_PARAM_TO_BOUND));
     uint64_t first = 0, second = 0;
     CN_CHECK(plan_list_get(&test->arena, params.bindings, 0, &first) == CN_OK &&
              plan_list_get(&test->arena, params.bindings, 1, &second) == CN_OK);
     CN_CHECK(first == 5 && second == (6 | PLAN_PATH_BIND_ONE));
-    // Predicates in the new columns; the move's own target stays.
+    // The predicates are in the new columns, and the move's own target stays.
     plan_ref ref = 0, lhs = 0, rhs = 0;
     struct plan_expr compare, left, right;
     CN_CHECK(plan_list_get(&test->arena, params.transitions, 0, &ref) == CN_OK &&
-             opt_read(&test->arena, ref, &move, sizeof move) == CN_OK &&
-             opt_read(&test->arena, move.row_predicate, &compare, sizeof compare) == CN_OK &&
+             plan_arena_read(&test->arena, ref, &move, sizeof move) == CN_OK &&
+             plan_arena_read(&test->arena, move.row_predicate, &compare, sizeof compare) == CN_OK &&
              plan_list_get(&test->arena, compare.children, 0, &lhs) == CN_OK &&
              plan_list_get(&test->arena, compare.children, 1, &rhs) == CN_OK &&
-             opt_read(&test->arena, lhs, &left, sizeof left) == CN_OK &&
-             opt_read(&test->arena, rhs, &right, sizeof right) == CN_OK);
+             plan_arena_read(&test->arena, lhs, &left, sizeof left) == CN_OK &&
+             plan_arena_read(&test->arena, rhs, &right, sizeof right) == CN_OK);
     CN_CHECK(left.arg == scan_params.out_col && right.arg == PLAN_PATH_COL_TO);
-    CN_CHECK(opt_read(&test->arena, params.predicate, &compare, sizeof compare) == CN_OK &&
+    CN_CHECK(plan_arena_read(&test->arena, params.predicate, &compare, sizeof compare) == CN_OK &&
              plan_list_get(&test->arena, compare.children, 0, &lhs) == CN_OK &&
              plan_list_get(&test->arena, compare.children, 1, &rhs) == CN_OK &&
-             opt_read(&test->arena, lhs, &left, sizeof left) == CN_OK &&
-             opt_read(&test->arena, rhs, &right, sizeof right) == CN_OK);
+             plan_arena_read(&test->arena, lhs, &left, sizeof left) == CN_OK &&
+             plan_arena_read(&test->arena, rhs, &right, sizeof right) == CN_OK);
     CN_CHECK(left.arg == 5 && right.arg == expand_params.rel_col);
-    // A move without a relationship is no hop: the path keeps its input's row count.
+    // A move without a relationship is not a hop, so the path keeps the row count of its input.
     struct plan_physical mine, input;
-    CN_CHECK(compile_rows(test, path_plan(test, 0), 0, &rows, &out) &&
+    CN_CHECK(compile_rows(test, path_plan(test, 0, 5), 0, &rows, &out) &&
              first_op(test, out, PLAN_OP_PATH_SEARCH, &path) != 0 &&
              plan_list_get(&test->arena, path.children, 0, &ref) == CN_OK &&
              opt_node_read(&test->arena, ref, &below) == CN_OK &&
-             opt_read(&test->arena, path.physical, &mine, sizeof mine) == CN_OK &&
-             opt_read(&test->arena, below.physical, &input, sizeof input) == CN_OK);
+             plan_arena_read(&test->arena, path.physical, &mine, sizeof mine) == CN_OK &&
+             plan_arena_read(&test->arena, below.physical, &input, sizeof input) == CN_OK);
     CN_CHECK(mine.card.est == input.card.est);
+    // The end and the input decide for all the paths to an end; the path and what it binds do not.
+    for (uint32_t read = 3; read <= 6; read++)
+        CN_CHECK(compile_rows(test, path_plan(test, PLAN_DIR_OUT, read), 0, &rows, &out) &&
+                 first_op(test, out, PLAN_OP_PATH_SEARCH, &path) != 0 &&
+                 plan_arena_read(&test->arena, path.params, &params, sizeof params) == CN_OK &&
+                 params.end_predicate == (read == 3));
     plan_arena_unpin_all(&test->arena);
 }
 
@@ -376,8 +387,8 @@ CN_TEST(u_opt_path_bindings)
     CN_CHECK(ot_run(path_body));
 }
 
-/* SET n.key over a filter on n.k9 = 5 over the nodes of label 3, the Eager pass already run on the logical plan: no
- * logical read meets the SET. */
+/* SET n.key over a filter on n.k9 = 5 over the nodes of label 3, with the Eager pass already run on the logical plan.
+ * No logical read meets the SET. */
 static plan_ref set_plan(struct plan_test *test, uint64_t key)
 {
     plan_ref node = ot_scan(test, ot_label(test, 3), 0);
@@ -412,17 +423,18 @@ static void eager_body(void *arg, uint32_t, int *failed)
     big_label();
     static struct ot_rows logical, rows;
     plan_ref out = 0;
-    // No index: the physical plan has the logical plan's Eagers and no other.
+    // Without an index, the physical plan has the Eagers of the logical plan and no other.
     plan_ref root = set_plan(test, 9);
     CN_CHECK(ot_explain(test, root, &logical) && compile_rows(test, root, 0, &rows, &out));
     CN_CHECK(count_op(&rows, PLAN_OP_SEEK) == 0 && count_op(&rows, PLAN_OP_EAGER) == count_op(&logical, PLAN_OP_EAGER));
-    // An index on k9: the Seek reads its KS_KEY entries, which the SET changes: one Eager more, between them.
+    // With an index on k9, the Seek reads its KS_KEY entries, which the SET changes, so there is one more Eager between
+    // them.
     index_on(3, 9);
     root = set_plan(test, 9);
     CN_CHECK(ot_explain(test, root, &logical) && compile_rows(test, root, 0, &rows, &out));
     CN_CHECK(count_op(&rows, PLAN_OP_SEEK) == 1 &&
              count_op(&rows, PLAN_OP_EAGER) == count_op(&logical, PLAN_OP_EAGER) + 1);
-    // A SET of a key no index covers leaves the Seek without a barrier; SET n += $m writes every key.
+    // A SET of a key that no index covers leaves the Seek without a barrier. SET n += $m writes every key.
     root = set_plan(test, 8);
     CN_CHECK(ot_explain(test, root, &logical) && compile_rows(test, root, 0, &rows, &out));
     CN_CHECK(count_op(&rows, PLAN_OP_SEEK) == 1 && count_op(&rows, PLAN_OP_EAGER) == count_op(&logical, PLAN_OP_EAGER));
@@ -430,7 +442,7 @@ static void eager_body(void *arg, uint32_t, int *failed)
     CN_CHECK(ot_explain(test, root, &logical) && compile_rows(test, root, 0, &rows, &out));
     CN_CHECK(count_op(&rows, PLAN_OP_SEEK) == 1 &&
              count_op(&rows, PLAN_OP_EAGER) == count_op(&logical, PLAN_OP_EAGER) + 1);
-    // A full-text index on k8 of label 3: a SET of k8 or of every key names it once for exec, a SET of k9 does not.
+    // A full-text index on k8 of label 3: a SET of k8 or of every key names it once for exec, and a SET of k9 does not.
     ot_store.indexes[ot_store.n_indexes++] = (struct cat_index){.id = 78,
                                                                 .graph = 7,
                                                                 .label = 3,
@@ -464,7 +476,7 @@ static void pass_cap_body(void *arg, uint32_t, int *failed)
 {
     struct plan_test *test = arg;
     counts();
-    // Ten Filters over a Scan: each pass moves the lowest into the Scan, and the eighth pass is the last.
+    // Ten Filters over a Scan: each pass moves the lowest one into the Scan, and the eighth pass is the last.
     static const uint16_t ops[] = {PLAN_OP_RESULT, PLAN_OP_FILTER, PLAN_OP_FILTER, PLAN_OP_SCAN};
     static struct ot_rows first, again;
     for (uint32_t run = 0; run < 3; run++) {
@@ -491,8 +503,8 @@ CN_TEST(u_opt_pass_cap)
     CN_CHECK(ot_run(pass_cap_body));
 }
 
-/* n.k9 = value over the nodes of label 3 of graph 5, in mode: true when the plan is a Filter over a Seek, whose
- * parameters out gets. */
+/* n.k9 = value over the nodes of label 3 of graph 5, in mode. True when the plan is a Filter over a Seek, whose
+ * parameters go to out. */
 static bool rechecked_seek(struct plan_test *test, uint8_t mode, plan_ref value, struct plan_seek *out)
 {
     set_mode(test, mode);
@@ -510,7 +522,7 @@ static bool rechecked_seek(struct plan_test *test, uint8_t mode, plan_ref value,
     for (uint32_t i = 0; i < 3; i++)
         if (rows.row[i].op != ops[i]) return false;
     return first_op(test, root, PLAN_OP_SEEK, &seek) != 0 &&
-           opt_read(&test->arena, seek.params, out, sizeof *out) == CN_OK;
+           plan_arena_read(&test->arena, seek.params, out, sizeof *out) == CN_OK;
 }
 
 /* A string constant of len bytes. */
@@ -528,7 +540,8 @@ static plan_ref long_string(struct plan_test *test, uint32_t len)
                  1u << FMT_TAG_STRING);
 }
 
-/* The nodes of labels 1 and 2 joined on two columns of the given tags, in mode: the Join keyed, and a Filter or not. */
+/* The nodes of labels 1 and 2 joined on two columns of the given tags, in mode: whether the Join is keyed, with a
+ * Filter or not. */
 static bool key_join(struct plan_test *test, uint8_t mode, uint32_t tags, bool residual)
 {
     set_mode(test, mode);
@@ -540,7 +553,7 @@ static bool key_join(struct plan_test *test, uint8_t mode, uint32_t tags, bool r
     struct plan_node join;
     struct plan_join params;
     if (!compile_rows(test, result(test, node), 0, &rows, &out) || first_op(test, out, PLAN_OP_JOIN, &join) == 0 ||
-        opt_read(&test->arena, join.params, &params, sizeof params) != CN_OK)
+        plan_arena_read(&test->arena, join.params, &params, sizeof params) != CN_OK)
         return false;
     return params.left_keys != 0 && join.join_kind == PLAN_JOIN_INNER &&
            count_op(&rows, PLAN_OP_FILTER) == (residual ? 1u : 0u);
@@ -554,13 +567,13 @@ static void key_modes_body(void *arg, uint32_t, int *failed)
     index_on(3, 9);
     // Gremlin: has('x', 1) also matches a stored 1.0, which has another key. openCypher: the same integer, and a
     // 500-byte string, whose key past 400 bytes is cut with a hash. Every Seek only finds candidates under the Filter,
-    // and names the index by catalog id and the Scan's graph.
+    // and names the index by its catalog id and the Scan's graph.
     struct plan_seek seek;
     CN_CHECK(rechecked_seek(test, VAL_CMP_GREMLIN, constant(test, 1), &seek));
     CN_CHECK(seek.index == 77 && seek.graph == 5 && seek.keyspace == FMT_KS_KEY);
     CN_CHECK(rechecked_seek(test, VAL_CMP_CYPHER, constant(test, 1), &seek) && seek.graph == 5);
     CN_CHECK(rechecked_seek(test, VAL_CMP_CYPHER, long_string(test, 500), &seek) && seek.index == 77);
-    // No index, a NOT NULL and a uniqueness constraint on k9: the Seek names the uniqueness constraint.
+    // No index, but a NOT NULL and a uniqueness constraint on k9: the Seek names the uniqueness constraint.
     ot_store.n_indexes = 0;
     const struct cat_constraint unique = {.id = 88,
                                           .graph = 7,
@@ -580,7 +593,7 @@ static void key_modes_body(void *arg, uint32_t, int *failed)
                                                                              .n_props = 1};
     ot_store.constraints[ot_store.n_constraints++] = unique;
     CN_CHECK(rechecked_seek(test, VAL_CMP_CYPHER, constant(test, 1), &seek) && seek.index == 88);
-    // SPARQL value equality pairs 1 with 1.0e0: a keyed Join and the equality again above it. openCypher floats: the
+    // SPARQL value equality pairs 1 with 1.0e0: a keyed Join, with the equality again above it. openCypher floats: the
     // key alone, which never pairs NaN with NaN.
     const uint32_t numbers = 1u << FMT_TAG_INTEGER | 1u << FMT_TAG_FLOAT;
     CN_CHECK(key_join(test, VAL_CMP_SPARQL_VALUE, numbers, true));
@@ -593,7 +606,7 @@ CN_TEST(u_opt_eq_key_modes)
     CN_CHECK(ot_run(key_modes_body));
 }
 
-/* Gives node n node columns, the first group ones. */
+/* Gives node n node columns. The first group columns are in group 0. */
 static plan_ref node_columns(struct plan_test *test, plan_ref node, uint32_t n, uint32_t group)
 {
     plan_ref columns = 0;
@@ -602,7 +615,7 @@ static plan_ref node_columns(struct plan_test *test, plan_ref node, uint32_t n, 
             .type = {.tags = 1u << FMT_TAG_NODE}, .group = col < group ? 0 : group, .kind = PLAN_COL_NODE};
         plan_ref ref = 0;
         if (plan_arena_alloc(&test->arena, sizeof column, &ref) != CN_OK ||
-            opt_write(&test->arena, ref, &column, sizeof column) != CN_OK ||
+            plan_arena_write(&test->arena, ref, &column, sizeof column) != CN_OK ||
             plan_list_append(&test->arena, &columns, ref) != CN_OK)
             return 0;
     }
@@ -613,7 +626,8 @@ static plan_ref node_columns(struct plan_test *test, plan_ref node, uint32_t n, 
     return node;
 }
 
-/* The column the PROP of a list's first key reads: a Sort key record when sort_key, else a Join key expression. */
+/* The column that the PROP of a list's first key reads: from a Sort key record when sort_key is set, else from a Join
+ * key expression. */
 static uint64_t key_column(struct plan_test *test, plan_ref keys, bool sort_key)
 {
     plan_ref ref = 0;
@@ -621,18 +635,18 @@ static uint64_t key_column(struct plan_test *test, plan_ref keys, bool sort_key)
     struct plan_expr expr, operand;
     plan_ref child = 0;
     if (plan_list_get(&test->arena, keys, 0, &ref) != CN_OK) return UINT64_MAX;
-    if (sort_key && (opt_read(&test->arena, ref, &key, sizeof key) != CN_OK || (ref = key.expr) == 0))
+    if (sort_key && (plan_arena_read(&test->arena, ref, &key, sizeof key) != CN_OK || (ref = key.expr) == 0))
         return UINT64_MAX;
-    if (opt_read(&test->arena, ref, &expr, sizeof expr) != CN_OK || expr.kind != PLAN_EXPR_PROP ||
+    if (plan_arena_read(&test->arena, ref, &expr, sizeof expr) != CN_OK || expr.kind != PLAN_EXPR_PROP ||
         plan_list_get(&test->arena, expr.children, 0, &child) != CN_OK ||
-        opt_read(&test->arena, child, &operand, sizeof operand) != CN_OK || operand.kind != PLAN_EXPR_COLUMN)
+        plan_arena_read(&test->arena, child, &operand, sizeof operand) != CN_OK || operand.kind != PLAN_EXPR_COLUMN)
         return UINT64_MAX;
     return operand.arg;
 }
 
-/* MATCH (a:1), (b:2) WHERE a.k = b.k AND a < b, as the front end lowers it (a Scan of b over a Scan of a): a keyed
- * inner Join run as a HashJoin, its right key over the pair row, the rest its predicate, and no Sort under it.
- * With rewrites off the nested Scans stay, under no Join. */
+/* MATCH (a:1), (b:2) WHERE a.k = b.k AND a < b, as the front end lowers it (a Scan of b over a Scan of a). It becomes a
+ * keyed inner Join run as a HashJoin, with its right key over the pair row, the rest as its predicate, and no Sort
+ * under it. With rewrites off, the nested Scans stay, under no Join. */
 static void equi_join_body(void *arg, uint32_t, int *failed)
 {
     struct plan_test *test = arg;
@@ -660,7 +674,7 @@ static void equi_join_body(void *arg, uint32_t, int *failed)
             continue;
         }
         CN_CHECK(first_op(test, out, PLAN_OP_HASH_JOIN, &join) != 0 && join.join_kind == PLAN_JOIN_INNER);
-        CN_CHECK(opt_read(&test->arena, join.params, &params, sizeof params) == CN_OK);
+        CN_CHECK(plan_arena_read(&test->arena, join.params, &params, sizeof params) == CN_OK);
         CN_CHECK(key_column(test, params.left_keys, false) == 0 && key_column(test, params.right_keys, false) == 1);
         CN_CHECK(count_op(&rows, PLAN_OP_JOIN) == 0 && count_op(&rows, PLAN_OP_SORT) == 0 &&
                  count_op(&rows, PLAN_OP_FILTER) == 0 && params.predicate != 0);
@@ -677,9 +691,9 @@ static void no_blocking_body(void *arg, uint32_t, int *failed)
 {
     struct plan_test *test = arg;
     counts();
-    // MATCH (n) OPTIONAL MATCH (n)-[:4]->(m) RETURN n, m LIMIT 46: the Apply and the Scan below the Limit stop early,
-    // each charged for the share of its rows the Limit takes: 46 of the Apply's 20,000, so 0.23 of the Scan's 100
-    // pages.
+    // MATCH (n) OPTIONAL MATCH (n)-[:4]->(m) RETURN n, m LIMIT 46: the Apply and Scan below the Limit are charged for
+    // their share of the rows the Limit takes: 46 of the 20,000 in the Apply, so 0.23 of the 100 pages in
+    // the Scan.
     plan_ref inner =
         ot_expand(test, plan_test_node(test, PLAN_OP_ARGUMENT, 0, 0), 4, PLAN_DIR_OUT, PLAN_PARAM_OPTIONAL);
     struct plan_apply apply_params = {.mark_col = PLAN_COL_NONE};
@@ -693,14 +707,15 @@ static void no_blocking_body(void *arg, uint32_t, int *failed)
     CN_CHECK(compile_rows(test, result(test, limit), 0, &rows, &out));
     struct plan_node node;
     struct plan_physical physical;
-    CN_CHECK(first_op(test, out, PLAN_OP_APPLY, &node) != 0 && (node.flags & PLAN_NODE_EARLY_STOP));
-    CN_CHECK(first_op(test, out, PLAN_OP_SCAN, &node) != 0 && (node.flags & PLAN_NODE_EARLY_STOP));
-    CN_CHECK(opt_read(&test->arena, node.physical, &physical, sizeof physical) == CN_OK &&
+    CN_CHECK(first_op(test, out, PLAN_OP_SCAN, &node) != 0);
+    CN_CHECK(plan_arena_read(&test->arena, node.physical, &physical, sizeof physical) == CN_OK &&
              ot_near(physical.pages, 100 * 46 / 20000.0));
-    // A Sort under the Limit reads everything: nothing below it stops early.
-    limit = ot_limit(test, ot_sort(test, ot_scan(test, 0, 0)), false, false);
+    // A Sort below the Limit reads all of its rows: the Scan is charged for all of its pages.
+    limit = ot_limit(test, ot_sort(test, ot_scan(test, 0, 0)), false);
     CN_CHECK(compile_rows(test, result(test, limit), OPT_REWRITES_OFF, &rows, &out));
-    CN_CHECK(first_op(test, out, PLAN_OP_SCAN, &node) != 0 && !(node.flags & PLAN_NODE_EARLY_STOP));
+    CN_CHECK(first_op(test, out, PLAN_OP_SCAN, &node) != 0);
+    CN_CHECK(plan_arena_read(&test->arena, node.physical, &physical, sizeof physical) == CN_OK &&
+             ot_near(physical.pages, 100));
     plan_arena_unpin_all(&test->arena);
 }
 
@@ -709,7 +724,7 @@ CN_TEST(u_opt_limit_no_blocking)
     CN_CHECK(ot_run(no_blocking_body));
 }
 
-/* A KS_HIST row of HIST_PROP for key 9, integers, on nodes, at bucket, holding bytes as a BYTES value. */
+/* A KS_HIST row of HIST_PROP for key 9, integers, on nodes, at bucket, which holds bytes as a BYTES value. */
 static void hist_put(uint32_t bucket, const uint8_t *bytes, uint32_t len)
 {
     struct ot_hist *row = &ot_store.hist[ot_store.n_hist++];
@@ -722,7 +737,7 @@ static void hist_put(uint32_t bucket, const uint8_t *bytes, uint32_t len)
     row->len = buf.len;
 }
 
-/* The key prefix of an integer, as the histogram's bounds hold it. */
+/* The key prefix of an integer, as the bounds of the histogram hold it. */
 static void prefix_of(int64_t value, uint8_t out[OPT_KEY_PREFIX])
 {
     struct ot_buf buf = {.sink.write = ot_buf_write};
@@ -774,7 +789,7 @@ static void hist_body(void *arg, uint32_t, int *failed)
     // k9 = 7, the common value: 200 of 1,000.
     card = hist_card(test, PLAN_CMP_EQ, 7, &stats);
     CN_CHECK(ot_near(card.est, 10000 * 0.2 * 0.8));
-    // k9 < 10: the 500 rows at or below the first bound; k9 > 10 the rest.
+    // k9 < 10 takes the 500 rows at or below the first bound, and k9 > 10 takes the rest.
     card = hist_card(test, PLAN_CMP_LT, 10, &stats);
     CN_CHECK(ot_near(card.est, 10000 * 0.5 * 0.8));
     card = hist_card(test, PLAN_CMP_GT, 10, &stats);
@@ -782,7 +797,7 @@ static void hist_body(void *arg, uint32_t, int *failed)
     // Past the last bound: no row.
     card = hist_card(test, PLAN_CMP_EQ, 1000, &stats);
     CN_CHECK(card.est == 0);
-    // A failing read is the compile's error, never a default.
+    // A read that fails is the error of the compile, never a default.
     plan_ref pred = equal(test, prop(test, 9, 0), constant(test, 5));
     plan_ref out = 0;
     ot_store.calls = 0;
@@ -820,7 +835,7 @@ static void cluster_put(uint64_t key, const uint8_t *bytes, uint32_t len)
 static void cluster_body(void *arg, uint32_t, int *failed)
 {
     struct plan_test *test = arg;
-    // 1,000 lookups into 100 leaves: 100 pages when every neighbour shares a leaf, one per key when none does.
+    // 1,000 lookups into 100 leaves: 100 pages when every neighbour shares a leaf, and one page per key when none does.
     CN_CHECK(opt_lookup_pages(1000, 100, 1) == 100 && opt_lookup_pages(1000, 100, 0) == 1000);
     CN_CHECK(opt_lookup_pages(1000, 100, 0.5) == 550 && opt_lookup_pages(50, 100, 0) == 50);
     static struct opt_state state;
@@ -828,12 +843,12 @@ static void cluster_body(void *arg, uint32_t, int *failed)
         .arena = &test->arena, .txn = (struct txn *)(void *)&ot_store, .run = &test->base.ctx, .graph = 7};
     double cluster = 0;
     CN_CHECK(opt_cluster(&state, FMT_KS_NPROP, 9, &cluster) == CN_OK && cluster == 1);
-    // 40 adjacent pairs, 10 of them on one leaf; another key has no row.
+    // 40 adjacent pairs, 10 of them on one leaf. Another key has no row.
     uint8_t bytes[16] = {40, [8] = 10};
     cluster_put(9, bytes, sizeof bytes);
     CN_CHECK(opt_cluster(&state, FMT_KS_NPROP, 9, &cluster) == CN_OK && cluster == 0.25);
     CN_CHECK(opt_cluster(&state, FMT_KS_NPROP, 8, &cluster) == CN_OK && cluster == 1);
-    // A row of another length, or more shared pairs than pairs, is corrupt.
+    // A row of another length is corrupt, and so is one with more shared pairs than pairs.
     ot_store.n_hist = 0;
     cluster_put(9, bytes, 15);
     CN_CHECK(opt_cluster(&state, FMT_KS_NPROP, 9, &cluster) == CN_ERR_CORRUPT_PAGE);
@@ -871,17 +886,17 @@ static void multiway_named_body(void *arg, uint32_t, int *failed)
     plan_ref knows = ot_expr(test, PLAN_EXPR_LABEL, 0, PLAN_ID_ANY, ot_name(test, FMT_NAME_RTYPE, "KNOWS"), 0);
     CN_CHECK(compile_rows(test, named_triangle(test, knows), 0, &rows, &out));
     CN_CHECK(count_op(&rows, PLAN_OP_MULTIWAY_EXPAND) == 1 && count_op(&rows, PLAN_OP_EXPAND_INTO) == 2);
-    // The range carries the id the name resolved to, which the executor reads.
+    // The range carries the id to which the name resolved, which the executor reads.
     struct plan_node multiway;
     struct plan_multiway_expand params;
     struct plan_expand range;
     struct plan_expr type;
     plan_ref range_ref = 0;
     CN_CHECK(first_op(test, out, PLAN_OP_MULTIWAY_EXPAND, &multiway) != 0);
-    CN_CHECK(opt_read(&test->arena, multiway.params, &params, sizeof params) == CN_OK);
+    CN_CHECK(plan_arena_read(&test->arena, multiway.params, &params, sizeof params) == CN_OK);
     CN_CHECK(plan_list_get(&test->arena, params.ranges, 0, &range_ref) == CN_OK);
-    CN_CHECK(opt_read(&test->arena, range_ref, &range, sizeof range) == CN_OK);
-    CN_CHECK(opt_read(&test->arena, range.types, &type, sizeof type) == CN_OK && type.arg == 99);
+    CN_CHECK(plan_arena_read(&test->arena, range_ref, &range, sizeof range) == CN_OK);
+    CN_CHECK(plan_arena_read(&test->arena, range.types, &type, sizeof type) == CN_OK && type.arg == 99);
     // A type name the dictionary lacks: no range, so Expand and ExpandInto as for an untyped edge.
     plan_ref follows = ot_expr(test, PLAN_EXPR_LABEL, 0, PLAN_ID_ANY, ot_name(test, FMT_NAME_RTYPE, "FOLLOWS"), 0);
     CN_CHECK(compile_rows(test, named_triangle(test, follows), 0, &rows, &out));

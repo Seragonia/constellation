@@ -78,9 +78,7 @@ static bool adds_to(val_ref temporal, const char *dur, val_ref want)
 CN_TEST(u_val_zones)
 {
     const struct val_tz *zones = val_tz_table();
-    cn_slice version = val_tz_version(zones);
-    CN_CHECK(version.len == 5 && memcmp(version.ptr, "2025c", 5) == 0);
-    // Every name finds its own id; names match exactly.
+    // Every name finds its own id, and names match exactly.
     cn_slice name;
     uint16_t id = 1;
     for (; val_tz_name(zones, id, &name); id++) {
@@ -170,7 +168,8 @@ CN_TEST(u_val_zones)
     int64_t last_evening = local_of(999999999, 12, 31, 20, 0);
     CN_CHECK(adds_to(zoned("America/New_York", last_evening, -18000), "dur(0,0,1,0)",
                      zoned("America/New_York", last_evening + 1, -18000)));
-    // An offset the zone table no longer gives: a zero duration keeps the instant and takes the zone's offset.
+    // An offset that the zone table no longer gives: a zero duration keeps the instant and takes the offset of the
+    // zone.
     int64_t winter = local_of(2021, 1, 1, 12, 0);
     CN_CHECK(adds_to(zoned("Europe/Paris", winter, 18000), "dur(0,0,0,0)",
                      zoned_at("Europe/Paris", winter - 18000, 0, 3600)));

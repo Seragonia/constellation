@@ -13,7 +13,7 @@ static bool block_header(struct log_test *test, uint32_t block, struct fmt_log_h
                                log_block_seed(log_db_seed(&test->root), test->root.log_epoch), hdr, nullptr) == CN_OK;
 }
 
-/* One transaction of exactly two block payloads of records, so the end record opens a third block. */
+/* One transaction whose records fill exactly two block payloads, so that the end record opens a third block. */
 static cn_status write_exact_txn(struct log *log, uint64_t csn)
 {
     enum : uint64_t { VALUE_LEN = 2 * LOG_PAYLOAD_BYTES - 46 - 14 };
@@ -56,8 +56,9 @@ static void round_trip_body(void *arg, uint32_t, int *failed)
     CN_CHECK(end.batch_seq == 9 && end.block_in_batch == 2 && end.blocks_in_batch == 3 && end.payload_len == 1);
 
     struct log_scan scan;
-    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE, nullptr) == CN_OK);
-    CN_CHECK(log_scan_seen(&scan) && scan.batches == 9);
+    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE,
+                            nullptr) == CN_OK);
+    CN_CHECK(scan.seen && scan.batches == 9);
     for (uint64_t txn = 0; txn < txn_number; txn++) CN_CHECK(log_test_read_txn(&scan, txn, 101 + txn));
     struct log_txn_view view;
     CN_CHECK(log_scan_next_txn(&scan, &view) == CN_OK && view.txn_id == 777 && view.n_changes == 1);
@@ -65,19 +66,21 @@ static void round_trip_body(void *arg, uint32_t, int *failed)
     CN_CHECK(log_scan_next_txn(&scan, &view) == CN_EOF);
     CN_CHECK(log_scan_next_txn(&scan, &view) == CN_EOF);
 
-    // A new epoch starts at block 0 and the scan of its root sees only its own batches.
+    // A new epoch starts at block 0, and the scan of its root sees only its own batches.
     log_restart(&test->log, 6);
     CN_CHECK(log_test_write_batch(&test->log, 50, 2, 500, 4096) == CN_OK);
     test->root.log_epoch = 6;
     test->root.ckpt_csn = 499;
-    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE, nullptr) == CN_OK);
+    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE,
+                            nullptr) == CN_OK);
     CN_CHECK(scan.batches == 1 && log_test_read_txn(&scan, 50, 500) && log_test_read_txn(&scan, 51, 501));
     CN_CHECK(log_scan_next_txn(&scan, &view) == CN_EOF);
 
     // A run that holds no block of the root's epoch is empty and unseen.
     test->root.log_epoch = 9;
-    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE, nullptr) == CN_OK);
-    CN_CHECK(!log_scan_seen(&scan) && log_scan_next_txn(&scan, &view) == CN_EOF);
+    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE,
+                            nullptr) == CN_OK);
+    CN_CHECK(!scan.seen && log_scan_next_txn(&scan, &view) == CN_EOF);
 
     // A torn first block leaves no complete batch, yet the epoch was seen in the block after it.
     log_restart(&test->log, 7);
@@ -85,8 +88,9 @@ static void round_trip_body(void *arg, uint32_t, int *failed)
     memset(test->scratch, 0, FMT_PAGE_SIZE);
     CN_CHECK(log_test_io(test, OS_IO_WRITE, log_block_offset(0), test->scratch) == CN_OK);
     test->root.log_epoch = 7;
-    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE, nullptr) == CN_OK);
-    CN_CHECK(log_scan_seen(&scan) && scan.batches == 0 && log_scan_next_txn(&scan, &view) == CN_EOF);
+    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE,
+                            nullptr) == CN_OK);
+    CN_CHECK(scan.seen && scan.batches == 0 && log_scan_next_txn(&scan, &view) == CN_EOF);
 }
 
 CN_TEST(u_log_batch_round_trip)
@@ -109,14 +113,14 @@ static void reserve_body(void *arg, uint32_t, int *failed)
     struct write_run *run = arg;
     struct log *log = &run->test.log;
     uint32_t tag = 1;
-    // The epoch's low 32 bits tag each reservation.
+    // The low 32 bits of the epoch tag each reservation.
     for (uint32_t i = 0; i < 4; i++) CN_CHECK(log_reserve(log, 256, &tag) == CN_OK && tag == 7);
     CN_CHECK(log_reserve(log, 1, &tag) == CN_ERR_LOG_FULL && tag == 0);
     log_unreserve(log, 256, 7);
     CN_CHECK(log_reserve(log, 200, &tag) == CN_OK);
     CN_CHECK(log_reserve(log, 57, &tag) == CN_ERR_LOG_FULL);
     CN_CHECK(log_reserve(log, 56, &tag) == CN_OK && claimed(log) == LOG_TEST_BLOCKS);
-    // A batch's blocks stay claimed; what was reserved beyond them goes back.
+    // The blocks of a batch stay claimed, and what was reserved beyond them goes back.
     log_unreserve(log, LOG_TEST_BLOCKS - 256, 7);
     CN_CHECK(log_test_write_batch(log, 0, 1, 1, 4096) == CN_OK);
     CN_CHECK(claimed(log) == 256 + log->next_block);
@@ -128,7 +132,7 @@ static void reserve_body(void *arg, uint32_t, int *failed)
     CN_CHECK(log_batch_begin(log, &batch, sizeof(bytes), 5) == CN_OK && claimed(log) == 2 && log->next_block == 2);
     CN_CHECK(log_batch_append(&batch, (cn_slice){bytes, sizeof(bytes)}) == CN_OK);
     CN_CHECK(log_batch_write_sync(&batch) == CN_OK && claimed(log) == 2);
-    // A restart drops the old epoch's reservations; a late give-back of them changes nothing.
+    // A restart drops the reservations of the old epoch, and giving them back late changes nothing.
     CN_CHECK(log_reserve(log, 10, &tag) == CN_OK);
     log_restart(log, (1ull << 32) + 8);
     CN_CHECK(claimed(log) == 0 && log->next_block == 0);
@@ -149,7 +153,7 @@ CN_TEST(u_log_reserve)
 
 enum : uint32_t { THREAD_RESERVERS = 7, THREAD_ROUNDS = 3000, THREAD_BATCHES = 300 };
 
-/* Task 0 writes batches and restarts the run when it is full; the others reserve and give back meanwhile. */
+/* Task 0 writes batches and restarts the run when it is full, while the others reserve blocks and give them back. */
 static void threads_body(void *arg, uint32_t index, int *failed)
 {
     struct write_run *run = arg;
@@ -157,7 +161,7 @@ static void threads_body(void *arg, uint32_t index, int *failed)
     if (index == 0) {
         for (uint32_t i = 0; i < THREAD_BATCHES; i++) {
             cn_status status = log_test_write_batch(log, i % 2, 1, 1, 4096);
-            // The reservers can hold the whole run for a moment: restart once it holds batches, then try again.
+            // The reservers can hold the whole run for a moment, so restart once it holds batches, then try again.
             for (uint32_t attempt = 0; status == CN_ERR_LOG_FULL && attempt < 1000000; attempt++) {
                 if (log->next_block > 0) log_restart(log, log->epoch + 1);
                 status = log_test_write_batch(log, i % 2, 1, 1, 4096);
@@ -178,7 +182,7 @@ CN_TEST(u_log_reserve_threads)
     CN_CHECK(log_test_start(&run.test, 4) == CN_OK);
     CN_CHECK(log_test_create(&run.test, "threads", log_test_root(1, 256, 0)) == CN_OK);
     CN_CHECK(log_test_run(&run.test, THREAD_RESERVERS + 1, threads_body, &run));
-    // Every reservation came back or ended with its epoch: only the written batches hold blocks.
+    // Every reservation came back or ended with its epoch, so only the written batches hold blocks.
     uint64_t word = atomic_load_explicit(&run.test.log.claim, memory_order_relaxed);
     CN_CHECK((uint32_t)word == run.test.log.next_block && (uint32_t)(word >> 32) == (uint32_t)run.test.log.epoch);
     CN_CHECK(run.test.log.epoch > 1);

@@ -18,12 +18,12 @@ static plan_ref null_v(void)
 }
 
 /* Values (1), (2), (3), then Unwind of list as column 1, then Filter when given. */
-static plan_ref plan(plan_ref list, uint8_t flags, plan_ref predicate)
+static plan_ref plan(plan_ref list, plan_ref predicate)
 {
     plan_ref root = exec_test_values(
         &fixture, 3, 1,
         (plan_ref[]){exec_test_int(&fixture, 1), exec_test_int(&fixture, 2), exec_test_int(&fixture, 3)}, int_tags);
-    struct plan_unwind unwind = {.list = list, .out_col = 1, .flags = flags};
+    struct plan_unwind unwind = {.list = list, .out_col = 1};
     root = exec_test_node(&fixture, PLAN_OP_UNWIND, root, &unwind, sizeof unwind, 2, int_tags);
     if (predicate != 0) {
         struct plan_filter filter = {.predicate = predicate};
@@ -51,13 +51,11 @@ static void unwind_body(void *, uint32_t, int *failed)
     const plan_ref col0 = exec_test_col(&fixture, 0);
     const plan_ref pair =
         list_of(2, (plan_ref[]){col0, binary(PLAN_EXPR_ARITH, PLAN_ARITH_MUL, col0, exec_test_int(&fixture, 10))});
-    CN_CHECK(rows_are(plan(pair, 0, 0), 40, "1,1;1,10;2,2;2,20;3,3;3,30;"));
-    /* null and [] give no row, or one null row when optional; any other value is its own one element */
-    CN_CHECK(rows_are(plan(null_v(), 0, 0), 40, ""));
-    CN_CHECK(rows_are(plan(list_of(0, nullptr), 0, 0), 40, ""));
-    CN_CHECK(rows_are(plan(null_v(), PLAN_PARAM_OPTIONAL, 0), 40, "1,-;2,-;3,-;"));
-    CN_CHECK(rows_are(plan(list_of(0, nullptr), PLAN_PARAM_OPTIONAL, 0), 40, "1,-;2,-;3,-;"));
-    CN_CHECK(rows_are(plan(exec_test_int(&fixture, 7), 0, 0), 40, "1,7;2,7;3,7;"));
+    CN_CHECK(rows_are(plan(pair, 0), 40, "1,1;1,10;2,2;2,20;3,3;3,30;"));
+    /* null and [] don't give a row. Any other value gives the one element value. */
+    CN_CHECK(rows_are(plan(null_v(), 0), 40, ""));
+    CN_CHECK(rows_are(plan(list_of(0, nullptr), 0), 40, ""));
+    CN_CHECK(rows_are(plan(exec_test_int(&fixture, 7), 0), 40, "1,7;2,7;3,7;"));
     /* range() gives a large list: 3,000 rows across many emits, of which the multiples of 100 are kept */
     const struct func_entry *range = nullptr;
     CN_CHECK(exec_func_find(fixture.ctx.funcs, 1, (cn_slice){(const uint8_t *)"range", 5}, 2, &range) == CN_OK &&
@@ -73,11 +71,11 @@ static void unwind_body(void *, uint32_t, int *failed)
         binary(PLAN_EXPR_COMPARE, PLAN_CMP_EQ,
                binary(PLAN_EXPR_ARITH, PLAN_ARITH_MOD, exec_test_col(&fixture, 1), exec_test_int(&fixture, 100)),
                exec_test_int(&fixture, 0));
-    CN_CHECK(rows_are(plan(big, 0, hundreds), 16,
+    CN_CHECK(rows_are(plan(big, hundreds), 16,
                       "1,100;1,200;1,300;1,400;1,500;1,600;1,700;1,800;1,900;1,1000;2,100;2,200;2,300;2,400;2,500;2,"
                       "600;2,700;2,800;2,900;2,1000;3,100;3,200;3,300;3,400;3,500;3,600;3,700;3,800;3,900;3,1000;"));
     CN_CHECK(exec_lobs_live(fixture.ctx.lobs) == 0);
-    /* a batch holds 1,024 rows: the element taken when the batch is full is the next batch's first row */
+    /* a batch holds 1,024 rows: the element taken when the batch is full is the first row of the next batch */
     const plan_ref to_3000 =
         exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, range != nullptr ? exec_func_id(fixture.ctx.funcs, range) : 0, 0, 2,
                        exec_test_int(&fixture, 1), exec_test_int(&fixture, 3000));
@@ -85,9 +83,10 @@ static void unwind_body(void *, uint32_t, int *failed)
     struct plan_unwind unwind = {.list = to_3000, .out_col = 1};
     root = exec_test_node(&fixture, PLAN_OP_UNWIND, root, &unwind, sizeof unwind, 2, int_tags);
     const plan_ref col1 = exec_test_col(&fixture, 1);
-    struct plan_filter window = {binary(PLAN_EXPR_AND, 0,
-                                        binary(PLAN_EXPR_COMPARE, PLAN_CMP_GT, col1, exec_test_int(&fixture, 1022)),
-                                        binary(PLAN_EXPR_COMPARE, PLAN_CMP_LT, col1, exec_test_int(&fixture, 1027)))};
+    struct plan_filter window = {
+        .predicate =
+            binary(PLAN_EXPR_AND, 0, binary(PLAN_EXPR_COMPARE, PLAN_CMP_GT, col1, exec_test_int(&fixture, 1022)),
+                   binary(PLAN_EXPR_COMPARE, PLAN_CMP_LT, col1, exec_test_int(&fixture, 1027)))};
     root = exec_test_node(&fixture, PLAN_OP_FILTER, root, &window, sizeof window, 2, int_tags);
     CN_CHECK(rows_are(exec_test_result(&fixture, root, 2, int_tags), 16, "0,1023;0,1024;0,1025;0,1026;"));
     CN_CHECK(exec_test_close(&fixture));

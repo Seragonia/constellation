@@ -1,8 +1,9 @@
 @echo off
 rem Usage: build\model.cmd frame_latch   Builds tests\models\frame_latch.c twice (correct and broken) under ASan+UBSan and runs both.
+rem The correct build must exit 0; the broken build must exit non-zero. It builds under out\models, apart from the asan preset.
 setlocal
 cd /d "%~dp0.."
-call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1 || exit /b 1
+call "%~dp0vcvars.cmd" || exit /b 1
 rem The sanitizer runtime DLLs live with the compiler.
 for /d %%d in ("tools\llvm\lib\clang\*") do set "PATH=%CD%\%%d\lib\windows;%PATH%"
 if not exist out\models mkdir out\models

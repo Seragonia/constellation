@@ -1,9 +1,9 @@
-/* The compile driver: opens the scanner, parser and binder for the statement's front end and runs its steps. */
+/* The compile driver: opens the scanner, the parser and the binder for the statement's front end and runs its steps. */
 #include "exec.h"
 #include "lang.h"
 
 cn_status lang_compile_open(struct lang_compile *comp, struct exec_ctx *ctx, cn_lang lang, const struct base_src *text,
-                            const struct lang_param_types *params, uint32_t flags)
+                            const struct lang_param_types *params)
 {
     memset(comp, 0, sizeof *comp);
     const struct lang_frontend *frontend = lang_frontend_find(lang);
@@ -13,8 +13,7 @@ cn_status lang_compile_open(struct lang_compile *comp, struct exec_ctx *ctx, cn_
     comp->ctx = ctx;
     comp->params = params;
     comp->text = *text;
-    comp->flags = flags;
-    // The seed is per statement, so the binder's hash order cannot be chosen by the query text.
+    // The seed is per statement, so the query text cannot choose the binder's hash order.
     uint8_t key[16];
     memcpy(key, &ctx->seed, sizeof ctx->seed);
     for (uint32_t i = 0; i < 8; i++) key[8 + i] = (uint8_t)(key[i] ^ 0x5c);
@@ -58,7 +57,6 @@ cn_status lang_compile_step(struct lang_compile *comp, bool *done)
     return CN_OK;
 }
 
-// cppcheck-suppress constParameterPointer ; lang.h fixes the signature
 plan_ref lang_compile_result(struct lang_compile *comp)
 {
     return comp->done ? comp->result : 0;
@@ -94,7 +92,6 @@ struct plan_arena *lang_compile_arena(struct lang_compile *comp)
     return comp->ctx->arena;
 }
 
-// cppcheck-suppress constParameterPointer ; the front end writes its state through the result
 void *lang_compile_state(struct lang_compile *comp)
 {
     return comp->state;
@@ -113,11 +110,6 @@ plan_ref lang_compile_params(const struct lang_compile *comp)
 void lang_compile_defer(struct lang_compile *comp)
 {
     comp->deferred = 1;
-}
-
-bool lang_compile_deferred(const struct lang_compile *comp)
-{
-    return comp->deferred != 0;
 }
 
 cn_status lang_compile_set_result(struct lang_compile *comp, plan_ref root, const struct plan_sem *sem)

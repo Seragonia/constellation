@@ -6,11 +6,13 @@
 #include "buf_test.h"
 #include "tmp_internal.h"
 
+#include <stdlib.h>
+
 enum : uint32_t { TMP_TEST_SLABS = 40 };
 
 struct tmp_test {
     struct buf_test base;
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     os_file *file;
     struct tmp_space *space;
     mem_account account;
@@ -19,7 +21,7 @@ struct tmp_test {
     struct run_ctx ctx;
 };
 
-/* temp_max_bytes as tmp_space_open takes it; the space and every test slab come from one account. */
+/* temp_max_bytes is as tmp_space_open takes it. The space and every test slab come from one account. */
 static inline cn_status tmp_test_start(struct tmp_test *test, uint32_t n_workers, uint64_t temp_max_bytes)
 {
     *test = (struct tmp_test){0};
@@ -30,11 +32,11 @@ static inline cn_status tmp_test_start(struct tmp_test *test, uint32_t n_workers
     test->scratch_slabs = started.used_slabs[MEM_ACC_FIRST_DYNAMIC];
     CN_TRY(mem_account_open(test->base.runtime, TMP_TEST_SLABS, TMP_TEST_SLABS, &test->account));
 #ifdef BUF_TEST_SIM
-    snprintf(test->path, MAX_PATH, "C:\\tmp.tmp");
+    snprintf(test->path, CN_TEST_PATH, "C:\\tmp.tmp");
 #else
-    char cwd[MAX_PATH];
-    GetCurrentDirectoryA(MAX_PATH, cwd);
-    snprintf(test->path, MAX_PATH, "%s\\tmp_%lu.tmp", cwd, GetCurrentProcessId());
+    char cwd[CN_TEST_PATH];
+    cn_test_cwd(cwd, sizeof cwd);
+    snprintf(test->path, CN_TEST_PATH, "%s/tmp_%lu.tmp", cwd, cn_test_pid());
 #endif
     CN_TRY(os_file_open(test->path, OS_READ | OS_WRITE | OS_TEMP | OS_DIRECT, &test->file, nullptr));
     CN_TRY(tmp_space_open(test->base.runtime, test->account, test->base.sch, test->base.pool, test->file,
@@ -44,7 +46,7 @@ static inline cn_status tmp_test_start(struct tmp_test *test, uint32_t n_workers
     return CN_OK;
 }
 
-/* Worker: closing the space may wait for the pool's writes of its pages. */
+/* Worker: closing the space may wait for the pool to write its pages. */
 static inline void tmp_test_close_body(void *arg, uint32_t, int *)
 {
     struct tmp_test *test = arg;
@@ -75,13 +77,13 @@ static inline bool tmp_test_balanced(const struct tmp_test *test, uint64_t used)
     return stats.extents_used == used && stats.extents_used + stats.extents_free == stats.file_extents;
 }
 
-/* After a call that must trap in a child: a child that gets here exits 0, which fails its parent. */
+/* Goes after a call that must trap in a child: a child that gets here exits 0, which fails its parent. */
 static inline void tmp_test_no_trap(void)
 {
-    ExitProcess(0);
+    _Exit(0);
 }
 
-/* Slabs held by the test's account: the space's one, and every tail, window and reader slab. */
+/* The slabs held by the account of the test: the one of the space, and every tail, window and reader slab. */
 static inline uint32_t tmp_test_slabs(const struct tmp_test *test)
 {
     struct mem_stats stats;
@@ -98,14 +100,14 @@ static inline uint64_t tmp_test_next(uint64_t *state)
     return mixed ^ (mixed >> 31);
 }
 
-/* The byte a test stream holds at offset, different for each stream key. */
+/* The byte that a test stream holds at offset, different for each stream key. */
 static inline uint8_t tmp_test_byte(uint64_t key, uint64_t offset)
 {
     uint64_t mixed = (offset + key * 0x9E3779B97F4A7C15ull) * 0xD6E8FEB86659FD93ull;
     return (uint8_t)(mixed >> 56);
 }
 
-/* Appends length bytes of the key's sequence, starting at the stream's length, in pieces of at most piece. */
+/* Appends length bytes of the sequence of the key, starting at the length of the stream, in pieces of at most piece. */
 static inline cn_status tmp_test_append(struct tmp_stream *stream, uint64_t key, uint64_t length, uint32_t piece,
                                         uint8_t *scratch)
 {
@@ -118,7 +120,7 @@ static inline cn_status tmp_test_append(struct tmp_stream *stream, uint64_t key,
     return CN_OK;
 }
 
-/* Whether n bytes read at offset are the key's sequence. */
+/* Whether n bytes read at offset are the sequence of the key. */
 static inline bool tmp_test_holds(const uint8_t *bytes, uint64_t key, uint64_t offset, uint32_t n)
 {
     for (uint32_t i = 0; i < n; i++)
@@ -126,7 +128,8 @@ static inline bool tmp_test_holds(const uint8_t *bytes, uint64_t key, uint64_t o
     return true;
 }
 
-/* Reads a whole stream through a new reader and checks every byte; the reader frees as it goes in TMP_FORWARD. */
+/* Reads a whole stream through a new reader and checks every byte. The reader frees extents as it goes in
+ * TMP_FORWARD. */
 static inline bool tmp_test_read_all(struct tmp_stream *stream, uint64_t key, uint32_t piece, uint8_t *scratch)
 {
     struct tmp_reader reader;

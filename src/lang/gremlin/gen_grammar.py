@@ -80,7 +80,7 @@ SAMPLES = {
     "withOptionsValues|ioOptionsValues|genericLiteral": "1",
 }
 
-# Inputs every alternative shares around its call, per family: (prefix, suffix).
+# The text that every alternative of a family shares around its call: (prefix, suffix).
 CONTEXT = {
     "GREMLIN_FAMILY_SOURCE": ("g.", ".V()"),
     "GREMLIN_FAMILY_SPAWN": ("g.", ""),
@@ -247,7 +247,7 @@ def signatures(alts):
     return lines
 
 
-# Modulators that TinkerPop rejects unless a repeat() follows them.
+# Modulators TinkerPop disallows unless repeat() follows.
 REPEAT_MODULATORS = {"K_EMIT", "K_UNTIL", "K_TIMES"}
 
 

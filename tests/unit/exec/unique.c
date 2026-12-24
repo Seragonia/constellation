@@ -57,7 +57,7 @@ static void unique_body(void *, uint32_t, int *failed)
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
     const val_ref null_value = {.tag = FMT_TAG_NULL};
     const plan_ref none = exec_test_const(&fixture, &null_value);
-    /* Row k: its number, then two relationships and a list of them; rows 2, 3 and 4 repeat one. */
+    /* Row k: its number, then two relationships and a list of them. Rows 2, 3 and 4 repeat one. */
     const plan_ref cells[ROWS * COLS] = {
         exec_test_int(&fixture, 1), rel(1, 1), rel(1, 2), rels(1, (plan_ref[]){rel(1, 3)}),
         exec_test_int(&fixture, 2), rel(1, 1), rel(1, 1), rels(0, nullptr),
@@ -75,8 +75,8 @@ static void unique_body(void *, uint32_t, int *failed)
     CN_CHECK(exec_test_rows(&fixture, exec_test_result(&fixture, root, 1, tags), 40, text, sizeof text, &batches) ==
              CN_OK);
     CN_CHECK(strcmp(text, "1;5;") == 0);
-    /* Three relationship columns, compared in place: row 2 repeats one, row 3 repeats across the first and the last,
-     * row 4 holds a null between two different ones, row 5 the same id in two graphs. */
+    /* Three relationship columns, compared in place: row 2 repeats one, row 3 repeats one across the first and the
+     * last, row 4 holds a null between two different ones, and row 5 holds the same id in two graphs. */
     const plan_ref typed[ROWS * COLS] = {
         exec_test_int(&fixture, 1), rel(1, 1), rel(1, 2), rel(1, 3),
         exec_test_int(&fixture, 2), rel(1, 1), rel(1, 1), rel(1, 3),

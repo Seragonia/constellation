@@ -1,5 +1,6 @@
 #include "cn_test.h"
 #include "exec_test.h"
+#include "refused.h"
 #include "store_double.h"
 
 #include <stdlib.h>
@@ -22,7 +23,7 @@ enum : uint32_t {
 static struct exec_test fixture;
 static uint8_t fake_txn;
 
-/* The graph as the oracle sees it; rel i has id REL_BASE + i, as in the store double. */
+/* The graph as the oracle sees it: rel i has id REL_BASE + i, as in the store double. */
 static struct {
     uint32_t n_nodes, n_rels;
     uint64_t src[64], dst[64], type[64];
@@ -47,8 +48,8 @@ static void rel(uint64_t src, uint64_t type, uint64_t dst)
     net.n_rels++;
 }
 
-/* An automaton: moves over a type (0: any) in a direction (0: no relationship), binding columns as 1 + the index in
- * the search's bindings (0: none). */
+/* An automaton: moves over a type (0: any) in a direction (0: no relationship), binding columns as 1 + the index in the
+ * search's bindings (0: none). */
 struct move {
     uint32_t from, to;
     uint8_t dir;
@@ -167,7 +168,8 @@ static void put_text(const char *text)
     }
 }
 
-/* A path body: count, first node, then per step the relationship, its direction and the node; as 1-500-2. */
+/* A path body: the count, the first node, then for each step the relationship, its direction and the node, as
+ * 1-500-2. */
 static void put_path(const uint8_t *ptr, const uint8_t *end)
 {
     base_cursor cursor = {ptr, end};
@@ -184,7 +186,7 @@ static void put_path(const uint8_t *ptr, const uint8_t *end)
     }
 }
 
-/* A list's items after its head; false for a broken head. */
+/* The items of a list after its head. false for a broken head. */
 static bool list_items(const val_ref *list, base_cursor *cursor, uint64_t *count)
 {
     uint64_t bytes = 0;
@@ -192,7 +194,7 @@ static bool list_items(const val_ref *list, base_cursor *cursor, uint64_t *count
     return base_rd_leb128(cursor, count) && base_rd_leb128(cursor, &bytes);
 }
 
-/* A list as [a|b], its items lists one level deep at most, as a path over quads holds. */
+/* A list as [a|b], whose items may be lists one level deep at most, as a path over quads holds. */
 static void put_scalar(const val_ref *val);
 static void put_list(const val_ref *val)
 {
@@ -264,7 +266,7 @@ static int row_cmp(const void *lhs, const void *rhs)
 static bool parking;
 static uint32_t parks;
 
-/* Runs root at grant slabs; the rows in got, sorted when sorted is set. */
+/* Runs root at grant slabs. The rows are in got, sorted when sorted is set. */
 static cn_status run(plan_ref root, uint32_t grant, bool sorted)
 {
     struct exec_stmt stmt;
@@ -273,8 +275,10 @@ static cn_status run(plan_ref root, uint32_t grant, bool sorted)
     parks = 0;
     cn_status status = exec_stmt_open(&stmt, &fixture.ctx, root, grant);
     while (status == CN_OK || status == CN_PENDING || status == CN_WAIT) {
+        const bool waits = exec_refusal.calls < exec_refusal.at;
         status = exec_stmt_turn(&stmt);
-        if (parking && (status == CN_OK || status == CN_WAIT || status == CN_PENDING)) {
+        const bool refused = waits && exec_refusal.calls >= exec_refusal.at; // called again as it is
+        if (parking && !refused && (status == CN_OK || status == CN_WAIT || status == CN_PENDING)) {
             uint32_t before = tmp_test_slabs(&fixture.base);
             cn_status parked = CN_OK;
             for (bool done = false; !done && parked == CN_OK;) parked = exec_stmt_park_step(&stmt, &done);
@@ -307,7 +311,7 @@ static cn_status run(plan_ref root, uint32_t grant, bool sorted)
 }
 
 /* The rows joined by ';' after sorting. */
-static bool rows_are(plan_ref root, const char *expect)
+static bool run_is(plan_ref root, const char *expect)
 {
     cn_status status = run(root, 40, true);
     static char text[8192];
@@ -316,11 +320,30 @@ static bool rows_are(plan_ref root, const char *expect)
     for (uint32_t i = 0; i < res.n && len < sizeof text - 1; i++)
         len += (size_t)snprintf(text + len, sizeof text - len, "%s;", res.text + res.at[i]);
     bool same = status == CN_OK && strcmp(text, expect) == 0;
+    // A statement refused at its open ends there.
+    if (status == CN_ERR_NO_FRAME && store_dbl.refuse_at == 0) return true;
     if (!same) printf("  status %d got %s\n  want %s\n", (int)status, text, expect);
     return same;
 }
 
-/* A search from each listed start to any end, its path in column 2. */
+/* The rows, and the same with each of the store's reads refused in turn. */
+static bool rows_are(plan_ref root, const char *expect)
+{
+    bool same = run_is(root, expect), refused = same;
+    for (uint32_t at = 1; same && refused; at++) {
+        store_dbl.refuse_at = at;
+        same = run_is(root, expect);
+        refused = store_dbl.refuse_at == 0;
+        store_dbl.refuse_at = 0;
+        if (!same) printf("  with read %u refused\n", at);
+    }
+    return same;
+}
+
+/* The end that a test of the end leaves out, 0 for none. */
+static uint64_t end_out;
+
+/* A search from each of the listed starts to any end but end_out: its path in column 2. */
 static plan_ref search(uint32_t n_starts, const uint64_t *starts, const struct automaton *aut, uint8_t mode,
                        uint8_t selector, uint64_t kth)
 {
@@ -329,6 +352,11 @@ static plan_ref search(uint32_t n_starts, const uint64_t *starts, const struct a
     for (uint32_t i = 0; i < n_starts; i++) cells[i] = node_const(starts[i]);
     struct plan_path_search params = {
         .from_col = 0, .to_col = 1, .path_col = 2, .mode = mode, .selector = selector, .k = kth};
+    if (end_out != 0) {
+        params.predicate = exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_NE, 0, 0, 2, exec_test_col(&fixture, 1),
+                                          node_const(end_out));
+        params.end_predicate = true;
+    }
     return path_plan(n_starts, 1, cells, tags, aut, params, 3, tags);
 }
 
@@ -383,6 +411,7 @@ static bool extends(const struct opath *path, uint8_t mode, uint32_t rid, uint64
 
 static void record(const struct opath *path)
 {
+    if (path->nodes[path->len] == end_out) return;
     if (want.n == WANT_MAX || WANT_TEXT - want.len < 512) {
         want.full = true;
         return;
@@ -398,7 +427,6 @@ static void record(const struct opath *path)
     want.text[want.len++] = 0;
 }
 
-// NOLINTNEXTLINE(misc-no-recursion): as deep as the longest path, at most HOPS_MAX moves
 static void brute(const struct automaton *aut, uint8_t mode, uint32_t max_len, uint32_t state, struct opath *path)
 {
     if ((aut->accepting >> state & 1) != 0) record(path);
@@ -486,7 +514,7 @@ static const uint32_t *want_find(const char *row, size_t n)
     return bsearch(row, want.at, want.n, sizeof want.at[0], find_cmp);
 }
 
-/* Whether got, per (start, end), is what selector keeps of want's paths; groups with a path past horizon hops, which
+/* Whether got, per (start, end), is what selector keeps of want's paths. Groups with a path past horizon hops, which
  * want may not hold, are left out. */
 static bool selected(uint8_t selector, uint64_t kth, uint32_t horizon)
 {
@@ -500,7 +528,7 @@ static bool selected(uint8_t selector, uint64_t kth, uint32_t horizon)
             ok = false;
         }
     }
-    /* Per group of want: the lengths it has, in order, and what got holds of it. */
+    /* Per group of want: the lengths that it has, in order, and what got holds of it. */
     for (uint32_t j = 0; j < want.n && ok; j++) {
         const char *key = want.text + want.at[j];
         size_t klen = group_len(key);
@@ -584,7 +612,7 @@ static void random_graph(uint64_t seed)
     for (uint32_t i = 0; i < 11; i++) rel(1 + rnd(6), rnd(3) == 0 ? T2 : T1, 1 + rnd(6));
 }
 
-/* Automata for the random graphs; the first two stay finite in WALK mode. */
+/* Automata for the random graphs. The first two stay finite in WALK mode. */
 static uint32_t automata(struct automaton *out)
 {
     out[0] = chain(1, 3, PLAN_DIR_OUT, T1);
@@ -601,7 +629,7 @@ static uint32_t automata(struct automaton *out)
                                           {.from = 1, .to = 0},
                                           {.from = 0, .to = 2},
                                           {.from = 2, .to = 3, .dir = PLAN_DIR_OUT, .type = T2}}};
-    /* Two state routes to one path: a T1 relationship takes either first move; then either of two moves without
+    /* Two state routes to one path: a T1 relationship takes either first move, then comes either of two moves without a
      * relationship. */
     out[6] = (struct automaton){.n_moves = 3,
                                 .accepting = 1u << 1,
@@ -618,7 +646,8 @@ static uint32_t automata(struct automaton *out)
     return 8;
 }
 
-/* Every selector in selectors, mode and automaton from every node of three random graphs, against brute force. */
+/* Every selector in selectors, every mode and every automaton, from every node of three random graphs, against brute
+ * force. */
 static void against_brute(int *failed, uint32_t n_selectors, const uint8_t *selectors)
 {
     const uint64_t starts[] = {1, 2, 3, 4, 5, 6};
@@ -634,7 +663,7 @@ static void against_brute(int *failed, uint32_t n_selectors, const uint8_t *sele
             for (uint32_t mi = 0; mi < 4; mi++)
                 for (uint32_t si = 0; si < n_selectors; si++) {
                     uint8_t mode = modes[mi], selector = selectors[si];
-                    // The two-route automata walk many state sequences per path: one graph covers them.
+                    // The two-route automata walk many state sequences per path, so one graph covers them.
                     if (ai >= 6 && seed > 1) continue;
                     bool finite = ai < 2 || mode != PLAN_PATH_WALK;
                     if (!finite && selector == PLAN_SELECT_ALL) continue;
@@ -674,7 +703,7 @@ static void parallel_and_loops(int *failed)
                       "n1,n1,1-500-2-500-1;n1,n1,1-500-2-501-1;n1,n1,1-501-2-500-1;n1,n1,1-501-2-501-1;"));
     CN_CHECK(rows_are(search_to(1, 1, &both, PLAN_PATH_ACYCLIC, PLAN_SELECT_ALL, 0, 0), ""));
 
-    /* r500 bound earlier in the scope: refused along the path. */
+    /* r500 is bound earlier in the scope, so it is refused along the path. */
     const uint32_t tags[] = {NODE_TAGS, REL_TAGS, NODE_TAGS, PATH_TAGS};
     const plan_ref cells[] = {node_const(1), rel_const(0)};
     struct plan_path_search params = {.from_col = 0,
@@ -700,7 +729,7 @@ static void parallel_and_loops(int *failed)
     CN_CHECK(rows_are(path_plan(1, 1, (const plan_ref[]){node_const(1)}, btags, &bound, bparams, 4, btags),
                       "n1,n2,[r500],n2;n1,n2,[r501],n2;n1,n3,[r500|r503],n3;n1,n3,[r501|r503],n3;"));
 
-    /* A row predicate over the move's target and a move predicate over its relationship. */
+    /* A row predicate over the target of the move and a move predicate over its relationship. */
     struct automaton filtered = loop(1, PLAN_DIR_OUT, T1);
     plan_ref not_three = exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_NE, 0, 0, 2,
                                         exec_test_col(&fixture, PLAN_PATH_COL_TO), node_const(3));
@@ -731,7 +760,7 @@ static void parallel_and_loops(int *failed)
     CN_CHECK(exec_test_close(&fixture));
 }
 
-/* Every match hash collides: only the kept keys tell matches apart, also across the set's growth at 512 keys. */
+/* Every match hash collides: only the kept keys tell matches apart, also across the growth of the set at 512 keys. */
 static void colliding_keys(int *failed)
 {
     enum : uint32_t { PARALLEL = 300 };
@@ -763,7 +792,7 @@ static void colliding_keys(int *failed)
     parking = false;
     CN_CHECK(exec_test_close(&fixture));
 
-    /* The node taken once, or twice through a move without relationship: two matches. */
+    /* The node taken once, or twice through a move without a relationship: two matches. */
     graph_reset(2);
     rel(1, T1, 2);
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
@@ -781,7 +810,7 @@ static void colliding_keys(int *failed)
     CN_CHECK(exec_test_close(&fixture));
 }
 
-/* A trail of 200 hops, its path value stored large. */
+/* Trail of 200 hops, path value large. */
 static void long_trail(int *failed)
 {
     graph_reset(201);
@@ -832,8 +861,8 @@ static void long_cycle(int *failed)
             CN_CHECK(hops_of(res.text + res.at[row]) == CYCLE);
     }
     CN_CHECK(exec_test_close(&fixture));
-    /* A line of 70 hops whose third is doubled: the two shortest trails share the first two relationships, which
-     * leave the backward walk's set when it turns to the second branch. */
+    /* A line of 70 hops whose third is doubled. The two shortest trails share the first two relationships, which leave
+     * the backward walk's set when it turns to the second branch. */
     graph_reset(CYCLE + 1);
     for (uint64_t i = 1; i <= CYCLE; i++) rel(i, T1, i + 1);
     rel(3, T1, 4);
@@ -864,7 +893,6 @@ static cn_status fn_bads(struct exec_ctx *, const val_ref *args, uint32_t, val_r
 static plan_ref bads_is(uint8_t cmp, int64_t n)
 {
     const struct func_entry bads = {.name = "bads",
-                                    // NOLINTNEXTLINE(performance-no-int-to-ptr): a function pointer by contract
                                     .impl = (const void *)(uintptr_t)fn_bads,
                                     .name_len = 4,
                                     .langs = 1u << 1,
@@ -874,7 +902,6 @@ static plan_ref bads_is(uint8_t cmp, int64_t n)
                                     .argc_max = 1,
                                     .kind = FUNC_SCALAR,
                                     .flags = FUNC_DETERMINISTIC};
-    // NOLINTNEXTLINE(performance-no-int-to-ptr): the context keeps the registry const; the test owns it
     struct exec_funcs *funcs = (struct exec_funcs *)(uintptr_t)fixture.ctx.funcs;
     const struct func_entry *entry = nullptr;
     if (exec_func_find(funcs, 1, (cn_slice){(const uint8_t *)"bads", 4}, 1, &entry) != CN_OK) {
@@ -921,8 +948,8 @@ static void selector_cases(int *failed)
                           "n1,n2,1-500-2;n1,n2,1-500-2-503-2;n1,n2,1-501-3-502-2;"));
     CN_CHECK(exec_test_close(&fixture));
 
-    /* A trail with a mandatory T2 suffix: the shorter prefix to u takes the suffix's relationship, the longer one does
-     * not. s=1 t=2 u=3 x=4 y=5. */
+    /* A trail with a mandatory T2 suffix: the shorter prefix to u takes the relationship of the suffix, the longer one
+     * does not. s=1 t=2 u=3 x=4 y=5. */
     graph_reset(5);
     rel(1, T1, 2);
     rel(3, T2, 2);
@@ -1026,13 +1053,49 @@ static void same_order(int *failed)
 
 static void selectors_body(void *, uint32_t, int *failed)
 {
-    same_order(failed);
     selector_cases(failed);
-    against_brute(failed, sizeof every_selector, every_selector);
+    for (end_out = 0; end_out <= 2; end_out += 2) {
+        same_order(failed);
+        against_brute(failed, sizeof every_selector, every_selector);
+    }
+    end_out = 0;
+}
+
+/* Parked after every turn, with each reload refused in turn: the same rows. */
+static void refused_body(void *, uint32_t, int *failed)
+{
+    static char kept[1u << 16];
+    uint64_t starts[64]; /* more rows than a batch holds */
+    for (uint32_t i = 0; i < 64; i++) starts[i] = 1 + i % 6;
+    random_graph(5ull * 7919);
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    fixture.ctx.txn = (struct txn *)(void *)&fake_txn;
+    struct automaton moves = loop(1, PLAN_DIR_BOTH, 0);
+    for (uint32_t i = 0; i < moves.n_moves; i++)
+        moves.moves[i].predicate =
+            exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_NE, 0, 0, 2, exec_test_col(&fixture, 0), rel_const(1));
+    parking = true;
+    for (end_out = 0; end_out <= 2; end_out += 2) {
+        plan_ref root = search(64, starts, &moves, PLAN_PATH_TRAIL,
+                               end_out == 0 ? PLAN_SELECT_SHORTEST_K : PLAN_SELECT_ALL_SHORTEST, 3);
+        CN_CHECK(run(root, 40, false) == CN_OK && parks > 1 && res.len <= sizeof kept);
+        const size_t len = res.len;
+        memcpy(kept, res.text, len);
+        for (uint32_t at = 0; exec_refuse_next(REFUSE_PATH, &at, UINT32_MAX);) {
+            cn_status status = run(root, 40, false);
+            // A statement refused at its open ends there.
+            CN_CHECK(status == CN_ERR_NO_FRAME ||
+                     (status == CN_OK && res.len == len && memcmp(kept, res.text, len) == 0));
+        }
+    }
+    end_out = 0;
+    parking = false;
+    CN_CHECK(exec_test_close(&fixture));
 }
 
 /* shortestPath *2..6 in TRAIL mode through a cluster of 60 nodes of out-degree 50: the walk search answers. Then a
- * closed pair whose shortest walks all take 1's only relationship twice falls back to trails, as brute force says. */
+ * closed pair whose shortest walks all take the only relationship of 1 twice falls back to trails, as brute force
+ * says. */
 static void trail_bfs_body(void *, uint32_t, int *failed)
 {
     graph_reset(64);
@@ -1066,7 +1129,7 @@ static void trail_bfs_body(void *, uint32_t, int *failed)
     for (uint32_t i = 0; i < 3; i++) {
         CN_CHECK(run(search_to(1, 1, &both, PLAN_PATH_TRAIL, selectors[i], 0, 0), 40, true) == CN_OK);
         oracle(1, (const uint64_t[]){1}, &both, PLAN_PATH_TRAIL, HOPS_MAX);
-        /* The oracle runs to every end; keep 1's group. */
+        /* The oracle runs to every end, so keep only the group of 1. */
         uint32_t n = 0;
         for (uint32_t j = 0; j < want.n; j++)
             if (strncmp(want.text + want.at[j], "n1,n1,", 6) == 0) {
@@ -1080,6 +1143,34 @@ static void trail_bfs_body(void *, uint32_t, int *failed)
     }
     CN_CHECK(rows_are(search_to(1, 1, &both, PLAN_PATH_TRAIL, PLAN_SELECT_ALL_SHORTEST, 0, 0),
                       "n1,n1,1-500-2-503-4-504-1;n1,n1,1-504-4-503-2-500-1;"));
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+/* A test of the end alone reads each node of a chain once, however far the end that passes. */
+static void end_test_body(void *, uint32_t, int *failed)
+{
+    enum : uint32_t { NODES = 300 };
+    graph_reset(NODES);
+    for (uint64_t src = 1; src < NODES; src++) rel(src, T1, src + 1);
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    fixture.ctx.txn = (struct txn *)(void *)&fake_txn;
+    struct automaton aut = loop(1, PLAN_DIR_OUT, T1);
+    const uint32_t tags[] = {NODE_TAGS, NODE_TAGS};
+    for (uint64_t end = 2; end <= NODES; end += NODES - 2) {
+        const struct plan_path_search params = {.to_col = 1,
+                                                .path_col = PLAN_COL_NONE,
+                                                .mode = PLAN_PATH_TRAIL,
+                                                .selector = PLAN_SELECT_ANY_SHORTEST,
+                                                .end_predicate = true,
+                                                .predicate =
+                                                    exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_EQ, 0, 0, 2,
+                                                                   exec_test_col(&fixture, 1), node_const(end))};
+        const uint32_t before = store_dbl.iter_ranges;
+        CN_CHECK(run(path_plan(1, 1, (const plan_ref[]){node_const(1)}, tags, &aut, params, 2, tags), 40, true) ==
+                 CN_OK);
+        CN_CHECK(res.n == 1 && strcmp(res.text, end == 2 ? "n1,n2" : "n1,n300") == 0);
+        CN_CHECK(store_dbl.iter_ranges - before <= NODES);
+    }
     CN_CHECK(exec_test_close(&fixture));
 }
 
@@ -1121,7 +1212,7 @@ static void spill_body(void *, uint32_t, int *failed)
     CN_CHECK(exec_test_close(&fixture));
 }
 
-/* What quad_search plans past its defaults (out, WALK, REACHABLE, no path); with a path, the shortest. */
+/* What quad_search plans past its defaults (out, WALK, REACHABLE, no path). With a path, the shortest. */
 static struct quad_opts {
     uint8_t dir, mode, selector;
     bool path;
@@ -1159,8 +1250,8 @@ static plan_ref quad_search(const char *start, plan_ref types, plan_ref graph_ex
     return exec_test_result(&fixture, root, n_cols, tags);
 }
 
-/* Quads around a cycle of 70 terms and to a leaf off its start, whose quad shares (s, p) with the cycle's first:
- * trails past 64 quads, each quad told apart by all four ids. */
+/* Quads around a cycle of 70 terms and to a leaf off its start, whose quad shares (s, p) with the first quad of the
+ * cycle: trails past 64 quads, with each quad told apart by all four ids. */
 static void quad_cycle(int *failed)
 {
     enum : uint32_t { CYCLE = 70 };
@@ -1226,7 +1317,7 @@ static void run_test(buf_test_body *body, int *failed)
     CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
     bool ok = exec_test_run(&fixture, body);
     exec_test_stop(&fixture);
-    // The store double is shared by every test of the binary: later ones expect it empty.
+    // The store double is shared by every test of the binary, and later ones expect it empty.
     sd_reset();
     CN_CHECK(ok);
 }
@@ -1239,6 +1330,16 @@ CN_TEST(u_path_modes)
 CN_TEST(u_path_selectors)
 {
     run_test(selectors_body, failed);
+}
+
+CN_TEST(u_path_refused)
+{
+    run_test(refused_body, failed);
+}
+
+CN_TEST(u_path_end_test)
+{
+    run_test(end_test_body, failed);
 }
 
 CN_TEST(u_path_trail_shortest_bfs)

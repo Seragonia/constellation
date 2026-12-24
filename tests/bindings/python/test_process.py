@@ -12,9 +12,7 @@ import pytest
 
 def run(code):
     """Runs code in a fresh interpreter that finds the package through PYTHONPATH."""
-    return subprocess.run(  # noqa: S603 - our own interpreter and code
-        [sys.executable, "-c", textwrap.dedent(code)], capture_output=True, text=True, timeout=60, check=False
-    )
+    return subprocess.run([sys.executable, "-c", textwrap.dedent(code)], capture_output=True, text=True, check=False)
 
 
 def test_exit_with_open_handles():
@@ -43,7 +41,8 @@ def test_exit_while_a_thread_queries():
         conn = cn.open().connect()
         LONG = "UNWIND range(1, 1000000000) AS i RETURN count(i)"
         threading.Thread(target=lambda: conn.execute(LONG).fetchall(), daemon=True).start()
-        time.sleep(0.3)
+        while conn.progress()["state"] == 0:
+            time.sleep(0)
         sys.exit(0)
         """
     )
@@ -78,6 +77,44 @@ def test_spawned_children_open_their_own_database():
             results = pool.map(echo_in_child, ["a", "b"])
         assert [value for value, _ in results] == ["a", "b"]
         assert all(pid != os.getpid() for _, pid in results)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="no fork")
+def test_a_forked_child_opens_its_own_and_drops_the_parents():
+    # CN_TEST(u_py_fork)
+    done = run(
+        """
+        import gc, os
+        import constellation as cn
+
+        def one(conn):
+            return conn.execute("RETURN $a", {"a": 1}).fetchall()[0][0]
+
+        child = os.fork()
+        if child == 0:
+            with cn.open() as db, db.connect() as conn:
+                own = one(conn)
+            os._exit(0 if own == 1 else 1)
+        assert os.waitpid(child, 0)[1] == 0
+        db = cn.open()
+        conn = db.connect()
+        result = conn.execute("UNWIND range(1, 3000) AS i RETURN i")
+        stream = result.__arrow_c_stream__()
+        child = os.fork()
+        if child == 0:
+            try:
+                db.connect()
+            except cn.Error as error:
+                refused = error.code == cn.ERR_FORKED
+            del stream, result, conn, db
+            gc.collect()
+            os._exit(0 if refused else 1)
+        assert os.waitpid(child, 0)[1] == 0
+        del stream
+        print(one(conn))
+        """
+    )
+    assert (done.returncode, done.stdout.strip()) == (0, "1"), done.stderr
 
 
 def test_sub_interpreter_import_refused():
@@ -146,3 +183,71 @@ def test_import_starts_nothing():
         """
     )
     assert done.returncode == 0, done.stdout + done.stderr
+
+
+JAVA_WRITER = """
+import io.constellation.Batch;
+import io.constellation.Connection;
+import io.constellation.Database;
+import io.constellation.Result;
+
+public class Writer {
+    public static void main(String[] args) throws Exception {
+        Database.Options o = new Database.Options().flags(Database.OPEN_MUST_EXIST | Database.OPEN_ALLOW_UNVERIFIED_FS);
+        try (Database db = Database.open(args[0], o); Connection c = db.connect()) {
+            try (Result r = c.execute("MATCH (p:Person) RETURN p.by"); Batch b = r.next()) {
+                System.out.println(b.getObject(0, 0));
+            }
+            c.execute("CREATE (:Person {by: 'java'})").close();
+        }
+    }
+}
+"""
+
+
+@pytest.mark.skipif(os.environ.get("CN_BINDINGS_STUB") == "1", reason="the test stub keeps no file")
+def test_the_packages_write_to_the_file(tmp_path):
+    # CN_TEST(u_py_release_engine): the package and the jar the build emits link the engine, not the test stub.
+    path = tmp_path / "shared.cndb"
+    done = run(
+        f"""
+        import constellation as cn
+        with cn.open({str(path)!r}, create=True, flags=cn.OPEN_ALLOW_UNVERIFIED_FS) as db, db.connect() as c:
+            c.execute("CREATE (:Person {{by: 'python'}})").close()
+        """
+    )
+    assert (done.returncode, done.stderr) == (0, "")
+    expected = ["python"]
+    if os.environ.get("CN_JAR"):
+        (tmp_path / "Writer.java").write_text(JAVA_WRITER, encoding="utf-8")
+        done = subprocess.run(
+            [
+                os.environ["CN_JAVA"],
+                "-cp",
+                os.environ["CN_JAR"],
+                f"-Dconstellation.cache.dir={tmp_path / 'cache'}",
+                str(tmp_path / "Writer.java"),
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert (done.returncode, done.stdout.strip(), done.stderr) == (0, "python", "")
+        expected = ["java", "python"]
+    done = subprocess.run(
+        [
+            os.environ["CN_CLI"],
+            "--memory-scope",
+            "engine",
+            "--must-exist",
+            "--format",
+            "csv",
+            str(path),
+            "MATCH (p:Person) RETURN p.by ORDER BY p.by",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert (done.returncode, done.stdout.split()[1:], done.stderr) == (0, expected, "")

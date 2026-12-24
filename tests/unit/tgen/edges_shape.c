@@ -1,4 +1,5 @@
-/* Power-law endpoints halve per doubling of id; uniform endpoints split evenly; bad node counts are refused. */
+/* Power-law endpoints halve with every doubling of the id, uniform endpoints split evenly, and bad node counts are
+ * refused. */
 #include "cn_test.h"
 
 #include "tgen.h"
@@ -21,7 +22,7 @@ CN_TEST(u_tgen_degree_shape)
     }
     CN_CHECK(produced == SHAPE_EDGES);
     for (uint32_t k = 0; k + 1 < 9; k++) {
-        // Expected ratio is 1/2; a generator that is not power-law of exponent 2 misses this band.
+        // The expected ratio is 1/2. A generator that is not power-law with exponent 2 misses this band.
         CN_CHECK(bins[k + 1] * 100 >= bins[k] * 42);
         CN_CHECK(bins[k + 1] * 100 <= bins[k] * 58);
     }

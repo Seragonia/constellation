@@ -1,5 +1,5 @@
-/* ANALYZE through exec over a real delta, transaction manager and store: the rows it writes to KS_HIST, and a second
- * run that deletes and puts the same keys in one statement. */
+/* ANALYZE through exec over a real delta, transaction manager and store: the rows that it writes to KS_HIST, and a
+ * second run that deletes and puts the same keys in one statement. */
 #include <string.h>
 
 #include "exec_internal.h"
@@ -30,7 +30,7 @@ static cn_status an_commit(struct ckpt *ckpt, struct txn *txn, struct sch_wait_d
 /* A body runs in one turn, so it waits for a task on another worker by spinning. */
 static void spin(const struct sch_wait_desc *wait)
 {
-    while (atomic_load_explicit(wait->word, memory_order_acquire) == wait->value) SwitchToThread();
+    while (atomic_load_explicit(wait->word, memory_order_acquire) == wait->value) cn_test_yield();
 }
 
 static struct txn *begin_stmt(struct an_test *test)
@@ -102,7 +102,7 @@ static bool prop(struct txn *txn, uint64_t owner, uint64_t key, int64_t value)
 enum : uint32_t { BIG_LEN = 5000 };
 static uint8_t big[BIG_LEN];
 
-/* The key of a string of len bytes of big, by the 40-byte prefix the histogram keeps. */
+/* The key of a string of the first len bytes of big, by the 40-byte prefix that the histogram keeps. */
 struct prefix_sink {
     struct val_sink base;
     uint8_t bytes[OPT_KEY_PREFIX];
@@ -162,7 +162,7 @@ static cn_status const_write(struct val_sink *sink, const uint8_t *bytes, uint32
     return CN_OK;
 }
 
-/* Result over Analyze of G over one row of the integer 1, run to its end in its own statement and committed. */
+/* A Result over an Analyze of G over one row of the integer 1, run to its end in its own statement and committed. */
 static cn_status analyze(struct an_test *test)
 {
     struct txn *txn = begin_stmt(test);
@@ -203,7 +203,7 @@ static cn_status analyze(struct an_test *test)
     return end_commit(test, txn) ? CN_OK : CN_ERR_INTERNAL;
 }
 
-/* Every KS_HIST row of G, the commit number of each header zeroed: keys and values one after the other. */
+/* Every KS_HIST row of G, with the commit number of each header zeroed: keys and values, one after the other. */
 struct hist_rows {
     uint32_t n, len;
     uint32_t off[1024], size[1024];
@@ -250,7 +250,7 @@ static cn_status hist_read(struct an_test *test, struct hist_rows *out)
     return end_commit(test, txn) ? CN_OK : CN_ERR_INTERNAL;
 }
 
-/* The header of one subject, found in rows. */
+/* The header of one subject (found in rows). */
 static bool head_of(const struct hist_rows *rows, uint8_t stat, const uint64_t subject[3], struct opt_hist_head *out)
 {
     uint8_t key[OPT_HIST_KEY_BYTES];
@@ -298,7 +298,7 @@ static void analyze_body(void *arg, uint32_t, int *failed)
     while ((status = store_graph_replace(txn, &wst, &wait, &gsrc, G)) == CN_WAIT) spin(&wait);
     CN_CHECK(status == CN_OK && end_commit(test, txn));
 
-    // Labels A and B on sources (one node has both), X on targets, one type, one integer property.
+    // Labels A and B on the sources (one node has both), X on the targets, one type and one integer property.
     txn = begin_stmt(test);
     CN_CHECK(txn != nullptr);
     const uint64_t label_a = name_id(txn, FMT_NAME_LABEL, "A"), label_b = name_id(txn, FMT_NAME_LABEL, "B");
@@ -315,7 +315,7 @@ static void analyze_body(void *arg, uint32_t, int *failed)
     CN_CHECK(rel(txn, b, type, x[2]) && rel(txn, ab, type, x[0]) && rel(txn, ab, type, x[1]));
     CN_CHECK(rel(txn, ab, type, a[2]));
     CN_CHECK(prop(txn, a[0], key, 1) && prop(txn, a[1], key, 2) && prop(txn, a[2], key, 2) && prop(txn, x[0], key, 3));
-    // A 5,000-byte string is stored as a large value; a short one beside it.
+    // A 5,000-byte string is stored as a large value, with a short one beside it.
     memset(big, 'm', sizeof big);
     struct val_builder builder = {0};
     val_ref large;
@@ -332,7 +332,7 @@ static void analyze_body(void *arg, uint32_t, int *failed)
 
     CN_CHECK(analyze(test) == CN_OK);
     CN_CHECK(hist_read(test, &first) == CN_OK);
-    // Every relationship sampled: the exact count of each (source label, type, target label).
+    // Every relationship is sampled, so the count of each (source label, type, target label) is exact.
     struct opt_hist_head head;
     const uint64_t triples[4][4] = {{label_a, type, label_x, 5},
                                     {label_b, type, label_x, 3},
@@ -343,7 +343,7 @@ static void analyze_body(void *arg, uint32_t, int *failed)
         CN_CHECK(head.sampled == triples[i][3] && head.rows == triples[i][3]);
     }
     CN_CHECK(!head_of(&first, HIST_TRIPLE, (const uint64_t[]){label_x, type, label_a}, &head));
-    // Out-degrees of the 5 A nodes are 2, 1, 0, 0, 3; in-degrees of the X nodes 3, 2, 1.
+    // The out-degrees of the 5 A nodes are 2, 1, 0, 0, 3, and the in-degrees of the X nodes are 3, 2, 1.
     CN_CHECK(head_of(&first, HIST_DEGREE, (const uint64_t[]){label_a, type, 1}, &head));
     CN_CHECK(head.rows == 5 && head.nulls == 2 && be64(head.max) == 3);
     CN_CHECK(head_of(&first, HIST_DEGREE, (const uint64_t[]){label_x, type, 2}, &head));
@@ -356,12 +356,13 @@ static void analyze_body(void *arg, uint32_t, int *failed)
                      &twin.base) == CN_OK);
     CN_CHECK(head_of(&first, HIST_PROP, (const uint64_t[]){text, opt_type_class(FMT_TAG_STRING), 1}, &head));
     CN_CHECK(head.sampled == 2 && head.distinct == 2 && memcmp(head.max, twin.bytes, OPT_KEY_PREFIX) == 0);
-    // Every row is still in the delta, which names no leaf: no clustering factor yet.
+    // Every row is still in the delta, which names no leaf, so there is no clustering factor yet.
     uint32_t clusters = 0;
     for (uint32_t row = 0; row < first.n; row++) clusters += first.bytes[first.off[row] + 10] == HIST_CLUSTER;
     CN_CHECK(clusters == 0);
 
-    // A second run deletes those rows and puts the same keys in one statement: the same rows, the commit aside.
+    // A second run deletes those rows and puts the same keys in one statement. The rows are the same, apart from the
+    // commit.
     CN_CHECK(analyze(test) == CN_OK);
     CN_CHECK(hist_read(test, &again) == CN_OK);
     CN_CHECK(again.n == first.n && again.len == first.len && memcmp(again.bytes, first.bytes, first.len) == 0);

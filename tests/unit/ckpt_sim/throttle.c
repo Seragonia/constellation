@@ -17,7 +17,7 @@ static bool ck_gated(struct ck_test *tst)
     return (atomic_load(&ckpt_txn_mgr(tst->ckp)->gate_bits) & TXN_GATE_CKPT) != 0;
 }
 
-/* Host thread: until the checkpoint of ticket sets the throttle, false when it ended first. */
+/* Host thread: waits until the checkpoint of ticket sets the throttle. false when it ended first. */
 static bool ck_await_gate(struct ck_test *tst, uint32_t ticket)
 {
     struct txn_mgr *mgr = ckpt_txn_mgr(tst->ckp);
@@ -60,14 +60,8 @@ CN_TEST(u_ckpt_c1_throttle)
     _Atomic uint32_t cancel = 1;
     txn = nullptr;
     CN_CHECK(txn_begin(mgr, 0, &cancel, 0, &txn) == CN_ERR_CANCELLED && txn == nullptr);
-    // os_sim expires a timed park only once every thread waits, so while C1 cleans the begin times out or the gate
-    // opens first; unit_txn's begin test times out on a gate that stays.
-    cn_status got = txn_begin(mgr, 0, nullptr, 1, &txn);
-    CN_CHECK(got == CN_ERR_BUSY ? txn == nullptr : got == CN_OK && !ck_gated(tst));
-    if (got == CN_OK) txn_rollback(txn);
-    txn = nullptr;
-    // A begin waits until C1 ends, with at most CKPT_DIRTY_MAX pages dirty.
-    CN_CHECK(txn_begin(mgr, 0, nullptr, UINT32_MAX, &txn) == CN_OK && !ck_gated(tst));
+    // A begin waits until C1 ends, with at most CKPT_DIRTY_MAX pages dirty, however short its busy timeout.
+    CN_CHECK(txn_begin(mgr, 0, nullptr, 1, &txn) == CN_OK && !ck_gated(tst));
     struct buf_file_stats file;
     buf_file_stats(tst->base.pool, tst->slot, &file);
     uint64_t written = file.written, syncs = os_sim_calls(OS_SIM_CALL_SYNC);
@@ -93,7 +87,7 @@ struct ck_writer {
     cn_status status;
 };
 
-/* Statements of 100 values, rewriting those ck_dirty stored, until told to stop; a put that waits resumes. */
+/* Statements of 100 values that rewrite those ck_dirty stored, until told to stop. A put that waits resumes. */
 static enum sch_turn_result writer_turn(void *state, struct sch_wait_desc *wait, cn_status *status)
 {
     struct ck_writer *writer = state;

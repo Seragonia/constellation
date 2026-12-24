@@ -5,27 +5,42 @@
 cn_status store_pmeta_next(struct txn *txn, const struct store_owner *owner, struct store_pmeta *row)
 {
     struct store_key low, found;
-    store_key_tag(&low, FMT_KS_PMETA);
-    store_key_u64(&low, owner->graph);
-    store_key_u8(&low, owner->kind);
-    store_key_u64(&low, owner->kind == FMT_TAG_NODE ? owner->node : owner->rel_id);
+    store_key_pmeta(&low, owner);
     struct store_key high = low;
-    while (high.b[high.len - 1] == 0xff) high.len--;
-    high.b[high.len - 1]++;
+    store_key_after(&high);
     const uint16_t prefix = low.len;
     store_key_u64(&low, row->prop);
     store_key_u64(&low, row->ordinal);
     store_key_u64(&low, row->meta);
     if (row->after) store_key_u8(&low, 0);
     bool more = false;
-    CN_TRY(store_first_row(txn, FMT_KS_PMETA, owner->graph, 0, store_key_slice(&low), store_key_slice(&high),
-                           &found, row->bytes, &row->len, &row->lob, &more));
+    CN_TRY(store_first_row(txn, FMT_KS_PMETA, owner->graph, 0, store_key_slice(&low), store_key_slice(&high), &found,
+                           row->bytes, &row->len, &row->lob, &more));
     if (!more) return CN_EOF;
     if (found.len != prefix + 24) return CN_ERR_CORRUPT_PAGE;
-    base_cursor cur = {found.b + prefix, found.b + found.len};
-    if (!base_rd_u64be(&cur, &row->prop) || !base_rd_u64be(&cur, &row->ordinal) || !base_rd_u64be(&cur, &row->meta))
-        return CN_ERR_CORRUPT_PAGE;
+    row->prop = base_be64(found.b + prefix);
+    row->ordinal = base_be64(found.b + prefix + 8);
+    row->meta = base_be64(found.b + prefix + 16);
     row->after = true;
+    return CN_OK;
+}
+
+/* The KS_NAMEID value of a name: inline in val or, with *lob, its large value bound in loc. */
+static cn_status nameid_read(struct txn *txn, uint8_t kind, uint64_t id, uint8_t val[STORE_DVAL_MAX], uint32_t *len,
+                             bool *lob, lob_loc *loc, bool *found)
+{
+    struct store_key key;
+    store_key_kind(&key, FMT_KS_NAMEID, kind, id);
+    CN_TRY(store_point_read(txn, FMT_KS_NAMEID, 0, 0, store_key_slice(&key), val, len, lob, found));
+    return *found && *lob ? store_row_lob(txn, (cn_slice){val, *len}, loc) : CN_OK;
+}
+
+cn_status store_lob_read(buf_pool *pool, struct sm *map, const lob_loc *loc, uint64_t off, uint8_t *dst, uint32_t n)
+{
+    for (uint32_t got = 0, part = 0; got < n; got += part) {
+        CN_TRY(lob_read(pool, map, loc, off + got, dst + got, n - got, &part));
+        if (part == 0) return CN_ERR_CORRUPT_PAGE;
+    }
     return CN_OK;
 }
 
@@ -33,30 +48,22 @@ cn_status store_set_open(struct txn *txn, uint8_t kind, uint64_t set_id, struct 
 {
     *set = (struct store_set){0};
     if (set_id == 0) return CN_OK;
-    struct store_key key;
-    store_key_tag(&key, FMT_KS_NAMEID);
-    store_key_u8(&key, kind);
-    store_key_u64(&key, set_id);
     uint8_t val[STORE_DVAL_MAX];
     uint32_t len = 0;
     bool found = false;
-    CN_TRY(store_point_read(txn, FMT_KS_NAMEID, 0, 0, store_key_slice(&key), val, &len, &set->lob, &found));
+    CN_TRY(nameid_read(txn, kind, set_id, val, &len, &set->lob, &set->loc, &found));
     // A set id in a record always has its committed dictionary entry.
     if (!found) return CN_ERR_CORRUPT_PAGE;
     base_cursor cur = {val, val + len};
     uint64_t total = len;
     if (set->lob) {
-        // A large value's content is its encoding after the tag: here, the list's count and length, then the items.
-        if (!fmt_lob_decode(&cur, &set->loc.lob) || cur.p != cur.end || set->loc.lob.inner_tag != FMT_TAG_LIST)
-            return CN_ERR_CORRUPT_PAGE;
+        // The content of a large value is its encoding after the tag: here, the count and length of the list, then the
+        // items.
+        if (set->loc.lob.inner_tag != FMT_TAG_LIST) return CN_ERR_CORRUPT_PAGE;
         const struct txn_env *env = txn_env(txn);
-        set->loc = lob_loc_of(env->pool, env->sm, &set->loc.lob);
         total = set->loc.lob.len;
         len = total < 20U ? (uint32_t)total : 20U;
-        for (uint32_t got = 0, part = 0; got < len; got += part) {
-            CN_TRY(lob_read(env->pool, env->sm, &set->loc, got, val + got, len - got, &part));
-            if (part == 0) return CN_ERR_CORRUPT_PAGE;
-        }
+        CN_TRY(store_lob_read(env->pool, env->sm, &set->loc, 0, val, len));
         cur = (base_cursor){val, val + len};
     } else {
         uint8_t tag = 0;
@@ -77,16 +84,12 @@ cn_status store_set_at(const struct txn *txn, const struct store_set *set, uint6
     const uint64_t off = set->base + 9 * pos;
     if (set->lob) {
         const struct txn_env *env = txn_env(txn);
-        for (uint32_t got = 0, part = 0; got < sizeof item; got += part) {
-            CN_TRY(lob_read(env->pool, env->sm, &set->loc, off + got, item + got, (uint32_t)sizeof item - got, &part));
-            if (part == 0) return CN_ERR_CORRUPT_PAGE;
-        }
+        CN_TRY(store_lob_read(env->pool, env->sm, &set->loc, off, item, sizeof item));
     } else {
         memcpy(item, set->items + off, sizeof item);
     }
-    base_cursor cur = {item + 1, item + sizeof item};
-    if (item[0] != FMT_TAG_INTEGER || !base_rd_u64le(&cur, id) || *id > INT64_MAX) return CN_ERR_CORRUPT_PAGE;
-    return CN_OK;
+    *id = base_le64(item + 1);
+    return item[0] == FMT_TAG_INTEGER && *id <= INT64_MAX ? CN_OK : CN_ERR_CORRUPT_PAGE;
 }
 
 cn_status store_set_find(const struct txn *txn, const struct store_set *set, uint64_t id, uint64_t *pos, bool *has)
@@ -118,36 +121,13 @@ cn_status store_src_read(const struct base_src *src, uint64_t off, uint8_t *dst,
     return CN_OK;
 }
 
-/* The KS_NAMEID value of a name: inline in val, or with *lob its large value bound in loc. */
-static cn_status nameid_read(struct txn *txn, uint8_t kind, uint64_t id, uint8_t val[STORE_DVAL_MAX], uint32_t *len,
-                             bool *lob, lob_loc *loc, bool *found)
-{
-    struct store_key key;
-    store_key_tag(&key, FMT_KS_NAMEID);
-    store_key_u8(&key, kind);
-    store_key_u64(&key, id);
-    CN_TRY(store_point_read(txn, FMT_KS_NAMEID, 0, 0, store_key_slice(&key), val, len, lob, found));
-    if (!*found || !*lob) return CN_OK;
-    const struct txn_env *env = txn_env(txn);
-    *loc = (lob_loc){0};
-    base_cursor cur = {val, val + *len};
-    if (!fmt_lob_decode(&cur, &loc->lob) || cur.p != cur.end) return CN_ERR_CORRUPT_PAGE;
-    *loc = lob_loc_of(env->pool, env->sm, &loc->lob);
-    return CN_OK;
-}
-
-/* Up to cap bytes of a large name's value from its start: its tag, then its encoding. */
+/* Up to cap bytes of the value of a large name, from its start: its tag, then its encoding. */
 static cn_status lob_head(const struct txn *txn, const lob_loc *loc, uint8_t *dst, uint32_t cap, uint32_t *n)
 {
     const uint64_t want = loc->lob.len < cap - 1 ? loc->lob.len : cap - 1;
     dst[0] = loc->lob.inner_tag;
-    for (*n = 1; *n < 1 + want;) {
-        uint32_t got = 0;
-        CN_TRY(lob_read(txn_env(txn)->pool, nullptr, loc, *n - 1, dst + *n, (uint32_t)(1 + want - *n), &got));
-        if (got == 0) return CN_ERR_CORRUPT_PAGE;
-        *n += got;
-    }
-    return CN_OK;
+    *n = (uint32_t)(1 + want);
+    return store_lob_read(txn_env(txn)->pool, nullptr, loc, 0, dst + 1, (uint32_t)want);
 }
 
 cn_status store_name_prefix(struct txn *txn, uint8_t kind, uint64_t id, uint8_t *dst, uint32_t cap, uint32_t *n,
@@ -170,7 +150,7 @@ cn_status store_name_prefix(struct txn *txn, uint8_t kind, uint64_t id, uint8_t 
     base_cursor cur = {bytes, bytes + val_len};
     struct fmt_value_head head;
     if (!fmt_value_head_decode(&cur, &head) || head.tag != FMT_TAG_STRING) return CN_ERR_CORRUPT_PAGE;
-    // A name's text runs to the end of its value, which store_name_head leaves out of the head.
+    // The text of a name runs to the end of its value; store_name_head leaves it out of the head.
     const size_t have = base_cursor_remaining(&cur);
     *len = lob ? total - (uint64_t)(cur.p - bytes) : have;
     *n = (uint32_t)(have < cap ? have : cap);
@@ -235,11 +215,13 @@ void store_scan_emit(struct store_scan *scan, const uint8_t *bytes, uint32_t n)
         memcpy(scan->head + scan->len, bytes, n < room ? n : room);
     }
     scan->len += n;
+    if (scan->hash_key == nullptr) return;
     uint8_t unused[FMT_KEY_HASH_BYTES];
     fmt_key_hash(scan->hash_key, &scan->hash, (cn_slice){bytes, n}, false, unused);
 }
 
-/* The component: a name's bytes with 0x00 as 0x00 0xFF, then 0x00 0x00; a set's ids as 0x01 and u64 BE, then 0x00. */
+/* The component. For a name, it is its bytes with 0x00 as 0x00 0xFF, then 0x00 0x00. For a set, it is each id as 0x01
+ * and u64 BE, then 0x00. */
 static cn_status name_scan(const struct store_name *name, struct store_scan *scan, uint8_t hash[FMT_KEY_HASH_BYTES])
 {
     const bool set = store_name_is_set(name->kind);
@@ -255,17 +237,17 @@ static cn_status name_scan(const struct store_name *name, struct store_scan *sca
         uint32_t len = 0;
         if (set) {
             for (uint32_t i = 0; i < have; i += 9) {
-                uint64_t id = 0;
-                for (uint32_t at = 0; at < 8; at++) id |= (uint64_t)buf[i + 1 + at] << (8 * at);
+                const uint64_t id = base_le64(buf + i + 1);
                 if (buf[i] != FMT_TAG_INTEGER || id > INT64_MAX || (off - have + i > 0 && id <= prev))
                     return CN_ERR_ARGUMENT;
                 prev = id;
                 out[len++] = 1;
-                for (uint32_t at = 0; at < 8; at++) out[len++] = (uint8_t)(id >> (56 - 8 * at));
+                base_put_be64(out + len, id);
+                len += 8;
             }
         } else {
             const uint32_t valid = (uint32_t)base_utf8_check(buf, have);
-            // A character cut by the chunk's end is checked again with the next chunk.
+            // A character cut by the end of the chunk is checked again with the next chunk.
             if (valid < have && (off == name->body.len || have - valid >= 4)) return CN_ERR_ARGUMENT;
             for (uint32_t i = 0; i < valid; i++) {
                 out[len++] = buf[i];
@@ -288,40 +270,25 @@ static cn_status name_is(struct txn *txn, const void *ctx, uint64_t id, const st
     const struct store_name *name = ctx;
     *same = false;
     const struct txn_env *env = txn_env(txn);
-    struct store_key key;
-    store_key_tag(&key, FMT_KS_NAMEID);
-    store_key_u8(&key, name->kind);
-    store_key_u64(&key, id);
     uint8_t val[STORE_DVAL_MAX];
     uint32_t len = 0;
     bool lob = false, found = false;
-    CN_TRY(store_point_read(txn, FMT_KS_NAMEID, 0, 0, store_key_slice(&key), val, &len, &lob, &found));
+    lob_loc loc;
+    CN_TRY(nameid_read(txn, name->kind, id, val, &len, &lob, &loc, &found));
     if (!found) return CN_ERR_CORRUPT_PAGE;
     uint8_t head[STORE_NAME_HEAD];
     const uint32_t head_len = store_name_head(name, head);
     const uint64_t total = head_len + name->body.len;
-    lob_loc loc = {0};
-    if (lob) {
-        base_cursor cur = {val, val + len};
-        if (!fmt_lob_decode(&cur, &loc.lob) || cur.p != cur.end) return CN_ERR_CORRUPT_PAGE;
-        // A large value's content is its encoding after the tag.
-        if (loc.lob.inner_tag != head[0] || loc.lob.len != total - 1) return CN_OK;
-        loc = lob_loc_of(env->pool, env->sm, &loc.lob);
-    } else if (len != total) {
-        return CN_OK;
-    }
+    // The content of a large value is its encoding after the tag.
+    if (lob ? loc.lob.inner_tag != head[0] || loc.lob.len != total - 1 : len != total) return CN_OK;
     uint8_t want[512], have[512];
     for (uint64_t off = lob ? 1 : 0; off < total;) {
         const uint32_t n = (uint32_t)(total - off < sizeof want ? total - off : sizeof want);
         CN_TRY(store_name_bytes(name, head, head_len, off, want, n));
-        if (lob) {
-            for (uint32_t got = 0, part = 0; got < n; got += part) {
-                CN_TRY(lob_read(env->pool, env->sm, &loc, off - 1 + got, have + got, n - got, &part));
-                if (part == 0) return CN_ERR_CORRUPT_PAGE;
-            }
-        } else {
+        if (lob)
+            CN_TRY(store_lob_read(env->pool, env->sm, &loc, off - 1, have, n));
+        else
             memcpy(have, val + off, n);
-        }
         if (memcmp(want, have, n) != 0) return CN_OK;
         off += n;
     }
@@ -329,7 +296,7 @@ static cn_status name_is(struct txn *txn, const void *ctx, uint64_t id, const st
     return CN_OK;
 }
 
-/* A dictionary value: its id, then the rest; only a cut KS_FT_TERM entry is ever large, as a bytes value holding its
+/* A dictionary value: its id, then the rest. Only a cut KS_FT_TERM entry is ever large, as a bytes value that holds its
  * inline form. */
 static cn_status dict_value(const struct txn *txn, uint16_t tag, const uint8_t *val, uint32_t len, bool lob,
                             uint64_t *id, struct store_vsrc *tail)
@@ -351,7 +318,7 @@ static cn_status dict_value(const struct txn *txn, uint16_t tag, const uint8_t *
     if (!fmt_value_head_decode(&cur, &vhead) || vhead.count != tail->src.len - (uint64_t)(cur.p - head) ||
         !base_rd_u64le(&cur, id))
         return CN_ERR_CORRUPT_PAGE;
-    // The content skips the tag the tagged source adds.
+    // The content skips the tag that the tagged source adds.
     return store_vsrc_open(env, val, len, true, false, (uint64_t)(cur.p - head) - 1, tail);
 }
 
@@ -373,7 +340,7 @@ cn_status store_dict_found(struct txn *txn, uint16_t tag, uint64_t graph, uint64
         if (lob || !base_rd_u64le(&cur, id) || cur.p != cur.end) return CN_ERR_CORRUPT_PAGE;
         return CN_OK;
     }
-    // A cut key names its 400 bytes and hash; the candidates differ by disambiguator, the full value decides.
+    // A cut key names its 400 bytes and hash. The candidates differ by disambiguator, and the full value decides.
     uint32_t cut = 0;
     CN_TRY(fmt_key_cut((cn_slice){scan->head, FMT_KEY_CUT_PREFIX}, hash, true, 0, key->b + key->len,
                        sizeof key->b - key->len, &cut));
@@ -390,9 +357,7 @@ cn_status store_dict_found(struct txn *txn, uint16_t tag, uint64_t graph, uint64
         CN_TRY(dict_value(txn, tag, val, vlen, lob, &cand, &tail));
         bool same = false;
         CN_TRY(same_fn(txn, ctx, cand, &tail.src, &same));
-        const uint32_t dis = (uint32_t)got.b[stem] << 24 | (uint32_t)got.b[stem + 1] << 16 |
-                             (uint32_t)got.b[stem + 2] << 8 | got.b[stem + 3];
-        *disamb = dis + 1;
+        *disamb = base_be32(got.b + stem) + 1;
         if (same) {
             *key = got;
             *id = cand;
@@ -403,10 +368,7 @@ cn_status store_dict_found(struct txn *txn, uint16_t tag, uint64_t graph, uint64
         from.b[from.len++] = 0;
     }
     // A new entry takes the next disambiguator.
-    key->b[stem] = (uint8_t)(*disamb >> 24);
-    key->b[stem + 1] = (uint8_t)(*disamb >> 16);
-    key->b[stem + 2] = (uint8_t)(*disamb >> 8);
-    key->b[stem + 3] = (uint8_t)*disamb;
+    base_put_be32(key->b + stem, *disamb);
     return CN_OK;
 }
 
@@ -431,7 +393,16 @@ cn_status store_name_find(struct txn *txn, uint8_t kind, const struct base_src *
     const struct store_name sname = {.kind = kind, .body = *name};
     struct store_key key;
     uint32_t disamb = 0;
-    return store_name_key(txn, &sname, false, &key, &disamb, found, id);
+    CN_TRY(store_name_key(txn, &sname, false, &key, &disamb, found, id));
+    // A name found never changes. One that is missing may be interned later, by this transaction too.
+    if (!*found) txn_read_all(txn);
+    return CN_OK;
+}
+
+cn_status store_graph_desc_get(struct txn *txn, uint64_t catalog_id, struct cat_entry *entry)
+{
+    CN_TRY(store_catalog_get(txn, CAT_GRAPH, catalog_id, entry));
+    return entry->len < STORE_GRAPH_DESC_BYTES || base_le64(entry->body + 16) != 0 ? CN_ERR_CORRUPT_PAGE : CN_OK;
 }
 
 cn_status store_graph_resolve(struct txn *txn, const struct base_src *name, uint64_t *graph)
@@ -441,10 +412,8 @@ cn_status store_graph_resolve(struct txn *txn, const struct base_src *name, uint
     CN_TRY(store_name_find(txn, FMT_NAME_GRAPH, name, &found, &id));
     if (!found) return CN_ERR_ENTITY_NOT_FOUND;
     struct cat_entry entry;
-    CN_TRY(store_catalog_get(txn, CAT_GRAPH, id, &entry));
-    if (entry.len < STORE_GRAPH_DESC_BYTES) return CN_ERR_CORRUPT_PAGE;
-    *graph = 0;
-    *graph |= base_le64(entry.body + 8);
+    CN_TRY(store_graph_desc_get(txn, id, &entry));
+    *graph = base_le64(entry.body + 8);
     return CN_OK;
 }
 
@@ -475,8 +444,7 @@ cn_status store_node_row(struct txn *txn, uint64_t graph, uint64_t node, bool *f
 cn_status store_rel_props(struct txn *txn, const struct store_owner *owner, bool *found, uint64_t *prop_set)
 {
     struct store_key key;
-    store_key_ids(&key, FMT_KS_OUT,
-                  (const uint64_t[]){owner->graph, owner->node, owner->type, owner->dst, owner->rel_id}, 5);
+    store_key_owner(&key, owner);
     uint8_t val[STORE_DVAL_MAX];
     uint32_t len = 0;
     bool lob = false;
@@ -487,21 +455,27 @@ cn_status store_rel_props(struct txn *txn, const struct store_owner *owner, bool
     return CN_OK;
 }
 
+cn_status store_owner_sets(struct txn *txn, const struct store_owner *owner, uint64_t *props, uint64_t *labels)
+{
+    bool found = false;
+    struct fmt_node_row row = {0};
+    if (owner->kind == FMT_TAG_RELATIONSHIP)
+        CN_TRY(store_rel_props(txn, owner, &found, &row.prop_set));
+    else
+        CN_TRY(store_node_row(txn, owner->graph, owner->node, &found, &row));
+    *props = row.prop_set;
+    *labels = row.label_set;
+    return found ? CN_OK : CN_ERR_ENTITY_NOT_FOUND;
+}
+
 cn_status store_element_labels(struct txn *txn, const struct store_owner *owner,
                                cn_status (*label)(void *ctx, uint64_t label), void *ctx)
 {
-    bool found = false;
-    if (owner->kind == FMT_TAG_RELATIONSHIP) {
-        uint64_t props = 0;
-        CN_TRY(store_rel_props(txn, owner, &found, &props));
-        if (!found) return CN_ERR_ENTITY_NOT_FOUND;
-        return label(ctx, owner->type);
-    }
-    struct fmt_node_row row;
-    CN_TRY(store_node_row(txn, owner->graph, owner->node, &found, &row));
-    if (!found) return CN_ERR_ENTITY_NOT_FOUND;
+    uint64_t props = 0, labels = 0;
+    CN_TRY(store_owner_sets(txn, owner, &props, &labels));
+    if (owner->kind == FMT_TAG_RELATIONSHIP) return label(ctx, owner->type);
     struct store_set set;
-    CN_TRY(store_set_open(txn, FMT_NAME_LABEL_SET, row.label_set, &set));
+    CN_TRY(store_set_open(txn, FMT_NAME_LABEL_SET, labels, &set));
     for (uint64_t i = 0; i < set.n; i++) {
         uint64_t id = 0;
         CN_TRY(store_set_at(txn, &set, i, &id));
@@ -527,25 +501,15 @@ cn_status store_node_has_label(struct txn *txn, uint64_t graph, uint64_t node, u
 cn_status store_element_props(struct txn *txn, const struct store_owner *owner,
                               cn_status (*prop)(void *ctx, uint64_t prop, cn_slice value_enc, bool is_lob), void *ctx)
 {
-    const bool rel = owner->kind == FMT_TAG_RELATIONSHIP;
-    bool found = false;
-    uint64_t set = 0;
-    if (rel) {
-        CN_TRY(store_rel_props(txn, owner, &found, &set));
-    } else {
-        struct fmt_node_row row = {0};
-        CN_TRY(store_node_row(txn, owner->graph, owner->node, &found, &row));
-        set = row.prop_set;
-    }
-    if (!found) return CN_ERR_ENTITY_NOT_FOUND;
+    uint64_t set = 0, labels = 0;
+    CN_TRY(store_owner_sets(txn, owner, &set, &labels));
     struct store_set keys;
     CN_TRY(store_set_open(txn, FMT_NAME_PROP_SET, set, &keys));
-    const uint16_t tag = rel ? FMT_KS_EPROP : FMT_KS_NPROP;
     for (uint64_t i = 0; i < keys.n; i++) {
         uint64_t id = 0;
         CN_TRY(store_set_at(txn, &keys, i, &id));
         struct store_key key;
-        store_key_ids(&key, tag, (const uint64_t[]){owner->graph, id, rel ? owner->rel_id : owner->node}, 3);
+        const uint16_t tag = store_key_prop(&key, owner, id);
         uint8_t val[STORE_DVAL_MAX];
         uint32_t len = 0;
         bool lob = false, has = false;
@@ -560,22 +524,14 @@ cn_status store_element_props(struct txn *txn, const struct store_owner *owner,
 cn_status store_element_prop(struct txn *txn, const struct store_owner *owner, uint64_t prop, uint8_t *val,
                              uint32_t *len, bool *is_lob, bool *found)
 {
-    const bool rel = owner->kind == FMT_TAG_RELATIONSHIP;
-    const uint16_t tag = rel ? FMT_KS_EPROP : FMT_KS_NPROP;
     struct store_key key;
-    store_key_ids(&key, tag, (const uint64_t[]){owner->graph, prop, rel ? owner->rel_id : owner->node}, 3);
+    const uint16_t tag = store_key_prop(&key, owner, prop);
     CN_TRY(store_point_read(txn, tag, owner->graph, 0, store_key_slice(&key), val, len, is_lob, found));
     if (*found) return CN_OK;
-    // Invariant 2 gives a visible element every value of its set, so a value read proves the element; none does not.
-    bool exists = false;
-    if (rel) {
-        uint64_t set = 0;
-        CN_TRY(store_rel_props(txn, owner, &exists, &set));
-    } else {
-        struct fmt_node_row row = {0};
-        CN_TRY(store_node_row(txn, owner->graph, owner->node, &exists, &row));
-    }
-    return exists ? CN_OK : CN_ERR_ENTITY_NOT_FOUND;
+    // Invariant 2 gives a visible element every value of its set, so reading a value proves that the element exists;
+    // finding none does not.
+    uint64_t set = 0, labels = 0;
+    return store_owner_sets(txn, owner, &set, &labels);
 }
 
 /* graph u64, label u64, key_index u64, kind u8, element u8, flags u8, n_props u8, props u64 x n, spec_len u16, spec. */
@@ -604,6 +560,16 @@ cn_status store_cat_props(const struct cat_entry *entry, uint64_t props[CAT_PROP
     uint8_t kind = 0, element = 0, flags = 0;
     cn_slice spec;
     return cat_desc(entry, head, &kind, &element, &flags, props, n, &spec);
+}
+
+cn_status store_cat_key_index(const struct cat_entry *entry, uint64_t *key_index)
+{
+    uint64_t head[3], props[CAT_PROPS_MAX];
+    uint8_t kind = 0, element = 0, flags = 0, n = 0;
+    cn_slice spec;
+    CN_TRY(cat_desc(entry, head, &kind, &element, &flags, props, &n, &spec));
+    *key_index = head[2];
+    return CN_OK;
 }
 
 cn_status store_cat_index_decode(const struct cat_entry *entry, struct cat_index *out)

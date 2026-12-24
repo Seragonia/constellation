@@ -56,16 +56,36 @@ final class Values {
     static Object large(int type, byte[] b) {
         if (type == CnType.STRING) return utf8(b);
         if (type == CnType.BYTES) return b;
-        if (type == CnType.DECIMAL) return new BigDecimal(new String(b, StandardCharsets.US_ASCII));
+        if (type == CnType.DECIMAL) return decimal(new String(b, StandardCharsets.US_ASCII));
         throw unrepresentable("large value of type " + type + " has no Java object; use openStream()");
+    }
+
+    private static BigDecimal decimal(String text) {
+        int start = text.startsWith("-") ? 1 : 0, point = text.indexOf('.');
+        String digits = point < 0 ? text.substring(start) : text.substring(start, point) + text.substring(point + 1);
+        BigInteger unscaled = integer(digits, 0, digits.length());
+        return new BigDecimal(start == 1 ? unscaled.negate() : unscaled, point < 0 ? 0 : text.length() - point - 1);
+    }
+
+    /** The JDK parses digits in quadratic time, a minute for a million; two halves and a product are not. */
+    private static BigInteger integer(String digits, int from, int to) {
+        if (to - from <= 1000) return new BigInteger(digits.substring(from, to));
+        int low = (to - from) / 2;
+        return integer(digits, from, to - low).multiply(BigInteger.TEN.pow(low)).add(integer(digits, to - low, to));
     }
 
     static int type(byte[] rec) {
         return ByteBuffer.wrap(rec, 4, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
     }
 
+    private static boolean isContainer(int type) {
+        return type == CnType.LIST || type == CnType.SET || type == CnType.MAP || type == CnType.PATH
+                || type == CnType.RDF_TRIPLE;
+    }
+
+    /** A large scalar or key; a large container is read by its own events. */
     static boolean isLarge(byte[] rec) {
-        return ByteBuffer.wrap(rec, 8, 4).order(ByteOrder.LITTLE_ENDIAN).getInt() != 0;
+        return ByteBuffer.wrap(rec, 8, 4).order(ByteOrder.LITTLE_ENDIAN).getInt() != 0 && !isContainer(type(rec));
     }
 
     private static byte[] take(ByteBuffer b, long n) {
@@ -79,9 +99,7 @@ final class Values {
     static Object decode(byte[] rec) {
         ByteBuffer b = ByteBuffer.wrap(rec, 4, rec.length - 4).order(ByteOrder.LITTLE_ENDIAN);
         int type = b.getInt();
-        boolean container = type == CnType.LIST || type == CnType.SET || type == CnType.MAP || type == CnType.PATH
-                || type == CnType.RDF_TRIPLE;
-        if (b.getInt() != 0) return container ? CONTAINER : LARGE;
+        if (b.getInt() != 0) return isContainer(type) ? CONTAINER : LARGE;
         try {
             switch (type) {
                 case CnType.NULL:
@@ -151,8 +169,11 @@ final class Values {
                 return LocalDateTime.of(LocalDate.ofEpochDay(days), LocalTime.ofNanoOfDay(nanos));
             default: {
                 LocalDateTime local = LocalDateTime.of(LocalDate.ofEpochDay(days), LocalTime.ofNanoOfDay(nanos));
-                return zone.isEmpty() ? OffsetDateTime.of(local, offset)
-                        : ZonedDateTime.ofLocal(local, ZoneId.of(zone), offset);
+                if (zone.isEmpty()) return OffsetDateTime.of(local, offset);
+                ZonedDateTime zoned = ZonedDateTime.ofLocal(local, ZoneId.of(zone), offset);
+                if (!zoned.getOffset().equals(offset) || !zoned.toLocalDateTime().equals(local))
+                    throw unrepresentable("java.time has no offset " + offset + " in " + zone + " at " + local);
+                return zoned;
             }
         }
     }
@@ -197,13 +218,24 @@ final class Values {
         }
         if (v instanceof ZonedDateTime) {
             ZonedDateTime t = (ZonedDateTime) v;
-            String zone = t.getZone() instanceof ZoneOffset ? "" : t.getZone().getId();
+            // A fixed-offset id such as GMT+02:00 names no zone of the time zone database.
+            ZoneId id = t.getZone();
+            boolean offsetOnly = id instanceof ZoneOffset
+                    || id.normalized() instanceof ZoneOffset && id.getId().matches("(GMT|UTC|UT)[+-].*");
+            String zone = offsetOnly ? "" : id.getId();
             return r.head(CnType.DATETIME).time(t.toLocalDate().toEpochDay(), t.toLocalTime().toNanoOfDay(),
                     t.getOffset().getTotalSeconds(), zone).done();
         }
         if (v instanceof CnDuration) {
             CnDuration d = (CnDuration) v;
-            return r.head(CnType.DURATION).i64(d.months()).i64(d.days()).i64(d.seconds()).i32(d.nanos()).done();
+            // The engine keeps nanos in [0, 1e9); the carry into seconds keeps the value.
+            long seconds = Math.addExact(d.seconds(), Math.floorDiv(d.nanos(), 1_000_000_000));
+            return r.head(CnType.DURATION).i64(d.months()).i64(d.days()).i64(seconds)
+                    .i32(Math.floorMod(d.nanos(), 1_000_000_000)).done();
+        }
+        if (v instanceof java.time.Duration) {
+            java.time.Duration d = (java.time.Duration) v;
+            return r.head(CnType.DURATION).i64(0).i64(0).i64(d.getSeconds()).i32(d.getNano()).done();
         }
         if (v instanceof UUID) {
             UUID u = (UUID) v;

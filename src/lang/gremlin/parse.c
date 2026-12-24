@@ -1,5 +1,5 @@
-/* Gremlin parser: queries, method chains, arguments and literals into lang_ast nodes, as a loop over an arena stack of
- * open containers, so nesting depth costs arena pages and never C stack. */
+/* Gremlin parser: turns queries, method chains, arguments and literals into lang_ast nodes, in a loop over an arena
+ * stack of open containers, so nesting depth costs arena pages and never C stack. */
 #include "gremlin_internal.h"
 
 static cn_status frame_get(struct plan_arena *arena, plan_ref ref, struct gremlin_frame *out)
@@ -23,7 +23,7 @@ static cn_status frame_push(struct lang_parser *parser, struct gremlin_state *st
     return CN_OK;
 }
 
-/* Appends child to the top frame's node and counts it. */
+/* Appends child to the node of the top frame and counts it. */
 static cn_status frame_add(struct lang_parser *parser, struct gremlin_state *state, plan_ref child)
 {
     struct gremlin_frame frame;
@@ -194,7 +194,7 @@ static cn_status parse_after_name(struct lang_parser *parser, struct gremlin_sta
     return CN_OK;
 }
 
-/* After a finished call: a dot continues the chain with the call as receiver. */
+/* After a finished call, a dot continues the chain with the call as receiver. */
 static cn_status parse_after_call(struct lang_parser *parser, struct gremlin_state *state)
 {
     const struct lang_token *token = nullptr;

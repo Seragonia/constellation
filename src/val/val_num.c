@@ -1,10 +1,11 @@
-/* Integers, floats, decimals and duration lengths as one kind of number: fmt's base-100 key digits, read in place. */
+/* Integers, floats, decimals and duration lengths as one kind of number: the base-100 key digits of fmt, read in
+ * place. */
 #include "val_internal.h"
 
 static const uint32_t pow10[10] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000};
 
-/* A large decimal's limbs come through its cache, centred on the missed index as digits are read either way. A read
- * error gives 0 and stays in the large value's status. */
+/* The limbs of a large decimal come through its cache, which is centred on the missed index because digits are read in
+ * either direction. A read error gives 0 and stays in the status of the large value. */
 uint32_t val_large_limb(const struct val_num *num, uint64_t index)
 {
     struct val_large *large = num->large;
@@ -33,7 +34,7 @@ static uint32_t digit_count(uint32_t limb)
     return count;
 }
 
-/* Decimal digit at index from the most significant, 0 past the significant digits or before them. */
+/* The decimal digit at index, counted from the most significant. 0 past the significant digits or before them. */
 static uint32_t decimal_digit(const struct val_num *num, int64_t index)
 {
     if (index < 0 || (uint64_t)index >= num->n_digits) return 0;
@@ -72,7 +73,7 @@ static void num_finish(struct val_num *num, bool negative, int64_t exp10)
     while (low + 1 < num->n_limbs && limb_at(num, low) == 0) low++, trailing += 9;
     for (uint32_t limb = limb_at(num, low); limb % 10 == 0; limb /= 10) trailing++;
     num->n_digits = full_digits - trailing;
-    // 0.D x 10^(digits + exp10) with exp10 = 2q + r; an odd decimal exponent takes one leading zero digit.
+    // 0.D x 10^(digits + exp10) with exp10 = 2q + r. An odd decimal exponent takes one leading zero digit.
     uint64_t parity = (uint64_t)exp10 & 1;
     int64_t half = (exp10 - (int64_t)parity) / 2;
     num->shift = (uint32_t)((full_digits + parity) & 1);
@@ -102,7 +103,8 @@ static void own_multiply(struct val_num *num, uint32_t factor)
     }
 }
 
-/* A double is m x 2^e exactly: m x 2^e for e >= 0, and m x 5^-e x 10^e below, at most 767 digits. */
+/* A double is exactly m x 2^e. This is m x 2^e for e >= 0 and m x 5^-e x 10^e for e below 0, with at most 767
+ * digits. */
 static void num_from_float(double value, struct val_num *num)
 {
     uint64_t bits = 0;
@@ -118,7 +120,7 @@ static void num_from_float(double value, struct val_num *num)
     int64_t exp2 = (int64_t)(exp_field != 0 ? exp_field : 1) - 1075;
     for (; mantissa != 0 && (mantissa & 1) == 0; mantissa >>= 1) exp2++;
     own_from_u64(num, mantissa);
-    // Factors stay below 2^31 so a limb times a factor fits 64 bits.
+    // The factors stay below 2^31, so a limb times a factor fits in 64 bits.
     static const uint32_t pow5[14] = {1,     5,      25,      125,     625,      3125,      15625,
                                       78125, 390625, 1953125, 9765625, 48828125, 244140625, 1220703125};
     for (int64_t rest = exp2; rest > 0; rest -= 30) own_multiply(num, 1u << (rest < 30 ? rest : 30));
@@ -148,7 +150,8 @@ bool val_num_from_ref(const val_ref *value, struct val_num *num)
     }
 }
 
-/* The head as inline: sign, scale and limb count, here read from the large value; limbs stay there. */
+/* The head is the same as inline (sign, scale and limb count), but is read here from the large value. The limbs stay
+ * there. */
 bool val_num_from_span(const struct val_span *body, struct val_num *num)
 {
     uint8_t head[19];
@@ -179,12 +182,13 @@ cn_status val_dec_double(struct buf_pool *pool, const val_ref *value, double *ou
         if (large.loc.lob.inner_tag != FMT_TAG_DECIMAL) return CN_ERR_TYPE;
         struct val_span body = {.large = &large, .len = large.loc.lob.len};
         if (!val_num_from_span(&body, &num)) return large.status;
-    } else if (!val_num_from_ref(value, &num)) return CN_ERR_TYPE;
+    } else if (!val_num_from_ref(value, &num))
+        return CN_ERR_TYPE;
     *out = val_num_to_double(&num);
     return num.large ? large.status : CN_OK;
 }
 
-/* 128-bit two's complement as two words, enough for months x 2,629,746 x 10^9 plus the rest. */
+/* 128-bit two's complement as two words, sufficient for months * 2,629,746 * 10^9 plus the rest. */
 struct wide {
     uint64_t high;
     uint64_t low;
@@ -219,7 +223,7 @@ void val_num_from_duration(const uint8_t *fixed, struct val_num *num)
     total = wide_add(total, wide_times((int32_t)val_rd_u32(fixed + 24), 1));
     bool negative = total.high >> 63 != 0;
     if (negative) total = wide_add((struct wide){~total.high, ~total.low}, (struct wide){0, 1});
-    // Long division of four 32-bit words by 10^9, the remainder of each pass a limb.
+    // Long division of four 32-bit words by 10^9. The remainder of each pass is a limb.
     uint32_t words[4] = {(uint32_t)(total.high >> 32), (uint32_t)total.high, (uint32_t)(total.low >> 32),
                          (uint32_t)total.low};
     while ((words[0] | words[1] | words[2] | words[3]) != 0) {

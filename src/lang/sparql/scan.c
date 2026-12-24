@@ -25,7 +25,8 @@ cn_status sparql_syntax_error(struct lang_scanner *scanner, uint32_t detail, uin
     return sparql_error(scanner, CN_ERR_SYNTAX, detail, CN_DIAG_SYNTAX, pos, message);
 }
 
-cn_status sparql_read_cp(struct sparql_reader *reader, uint64_t pos, uint32_t *code_point, uint32_t *n)
+/* The code point at pos and its *n bytes; *n is 0 past the end. Ill-formed UTF-8 is a syntax error. */
+static cn_status sparql_read_cp(struct sparql_reader *reader, uint64_t pos, uint32_t *code_point, uint32_t *n)
 {
     *code_point = 0;
     *n = 0;
@@ -42,17 +43,7 @@ cn_status sparql_read_cp(struct sparql_reader *reader, uint64_t pos, uint32_t *c
     return CN_OK;
 }
 
-bool sparql_is_pn_chars_base(uint32_t code_point)
-{
-    if (code_point < 0x80) return (code_point >= 'A' && code_point <= 'Z') || (code_point >= 'a' && code_point <= 'z');
-    return (code_point >= 0xC0 && code_point <= 0xD6) || (code_point >= 0xD8 && code_point <= 0xF6) ||
-           (code_point >= 0xF8 && code_point <= 0x2FF) || (code_point >= 0x370 && code_point <= 0x37D) ||
-           (code_point >= 0x37F && code_point <= 0x1FFF) || (code_point >= 0x200C && code_point <= 0x200D) ||
-           (code_point >= 0x2070 && code_point <= 0x218F) || (code_point >= 0x2C00 && code_point <= 0x2FEF) ||
-           (code_point >= 0x3001 && code_point <= 0xD7FF) || (code_point >= 0xF900 && code_point <= 0xFDCF) ||
-           (code_point >= 0xFDF0 && code_point <= 0xFFFD) || (code_point >= 0x10000 && code_point <= 0xEFFFF);
-}
-
+/* Character classes of the SPARQL 1.1 grammar (19.8 [164] to [166]). */
 static bool is_digit(uint32_t code_point)
 {
     return code_point >= '0' && code_point <= '9';
@@ -60,10 +51,10 @@ static bool is_digit(uint32_t code_point)
 
 static bool is_pn_chars_u(uint32_t code_point)
 {
-    return code_point == '_' || sparql_is_pn_chars_base(code_point);
+    return code_point == '_' || lang_is_pn_base(code_point);
 }
 
-bool sparql_is_pn_chars(uint32_t code_point)
+static bool sparql_is_pn_chars(uint32_t code_point)
 {
     return is_pn_chars_u(code_point) || code_point == '-' || is_digit(code_point) || code_point == 0xB7 ||
            (code_point >= 0x300 && code_point <= 0x36F) || code_point == 0x203F || code_point == 0x2040;
@@ -79,7 +70,7 @@ static bool is_alpha(uint32_t code_point)
     return (code_point >= 'A' && code_point <= 'Z') || (code_point >= 'a' && code_point <= 'z');
 }
 
-/* PN_LOCAL_ESC: the characters a backslash may escape in a local name. */
+/* PN_LOCAL_ESC: the characters that a backslash may escape in a local name. */
 static bool is_local_escape(uint32_t code_point)
 {
     return code_point < 0x80 && code_point != 0 && strchr("_~.-!$&'()*+,;=/?#@%", (int)code_point) != nullptr;
@@ -87,7 +78,7 @@ static bool is_local_escape(uint32_t code_point)
 
 enum : uint64_t { SCAN_CANCEL_BYTES = 1u << 20 };
 
-/* Scans the code points of one term; checks cancellation every MiB of a long one. */
+/* Scans the code points of one term, and checks for cancellation every MiB of a long one. */
 struct term_scan {
     struct sparql_parse *parse;
     uint64_t pos;
@@ -120,8 +111,8 @@ static cn_status sparql12_refuse(struct sparql_parse *parse, uint64_t pos, const
                         message);
 }
 
-/* (PN_CHARS | '.')* PN_CHARS after the first character: the end leaves trailing dots out. With local, also ':', the
- * percent escapes and the backslash escapes of PN_LOCAL. */
+/* (PN_CHARS | '.')* PN_CHARS after the first character; the end leaves out trailing dots. With local, also ':', and the
+ * percent escapes and backslash escapes of PN_LOCAL. */
 static cn_status scan_name_tail(struct term_scan *scan, bool local, uint64_t *end)
 {
     *end = scan->pos;
@@ -211,7 +202,8 @@ static cn_status word_kind(struct sparql_parse *parse, uint64_t start, uint64_t 
     return sparql_syntax_error(parse->scanner, LANG_DETAIL_UNEXPECTED_SYNTAX, start, "unknown word: not a keyword");
 }
 
-/* SPARQL 1.2 syntax: triple terms '<<', annotations '{|', reifiers '~'. A '<<' that is '<' then an IRI stays 1.1. */
+/* SPARQL 1.2 syntax: triple terms '<<', annotations '{|' and reifiers '~'. A '<<' that is '<' followed by an IRI stays
+ * 1.1. */
 static cn_status sparql12_check(struct term_scan *scan, uint64_t start)
 {
     uint32_t first = scan->code_point;
@@ -234,8 +226,8 @@ static cn_status sparql12_check(struct term_scan *scan, uint64_t start)
     return sparql12_refuse(scan->parse, start, "SPARQL 1.2 triple terms '<<' are not supported");
 }
 
-/* INTEGER, DECIMAL or DOUBLE from t->pos; sign is 0, 1 for '+' or 2 for '-' already taken. *kind is 0 when no number
- * starts here. */
+/* INTEGER, DECIMAL or DOUBLE from t->pos. sign is 0, or 1 for a '+' or 2 for a '-' that is already taken. *kind is 0
+ * when no number starts here. */
 static cn_status scan_number(struct term_scan *scan, uint32_t sign, uint16_t *kind, uint64_t *end)
 {
     static const uint16_t kinds[3][3] = {
@@ -268,7 +260,7 @@ static cn_status scan_number(struct term_scan *scan, uint32_t sign, uint16_t *ki
             *end = scan->pos;
             return CN_OK;
         }
-        // No exponent digits: the number ends before the 'e', which then starts a word.
+        // There are no exponent digits, so the number ends before the 'e', which then starts a word.
         *end = fraction != 0 ? exponent_at : dot;
         *kind = fraction != 0 ? kinds[sign][1] : (whole != 0 ? kinds[sign][0] : 0);
         return CN_OK;
@@ -299,7 +291,7 @@ cn_status sparql_scan_next(struct sparql_parse *parse, struct lang_token *out)
     uint64_t end = start;
     uint16_t kind = 0;
     if (scan.n == 0) return lang_scan_next(parse->scanner, out);
-    if (first == '_' || first == ':' || sparql_is_pn_chars_base(first)) {
+    if (first == ':' || is_pn_chars_u(first)) {
         if (first == '_') {
             CN_TRY(term_take(&scan));
             if (scan.code_point != ':')

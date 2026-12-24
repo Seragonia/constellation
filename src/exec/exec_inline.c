@@ -1,10 +1,11 @@
 #include "exec_internal.h"
 
 /* Inline sub-plans: a SUBQUERY inside a comprehension, quantifier or reduce runs its sub-plan at each evaluation. A
- * sub-plan only runs through CN_CALL from its holder, so the holder evaluates the row again from the start after each
- * call. Every replay starts from the row's rand() state, so it makes the same calls with the same arguments: the memo
- * keeps each call's result in evaluation order, the k-th SUBQUERY step of a replay takes the k-th, and a missing one
- * writes the Argument row and calls the sub-plan. A memo entry: the result's tag, a 4-byte length and its bytes. */
+ * sub-plan runs only through CN_CALL from its holder, so the holder evaluates the row again from the start after each
+ * call. Every replay starts from the row's rand() state, so it makes the same calls with the same arguments. The memo
+ * keeps the result of each call in evaluation order: the k-th SUBQUERY step of a replay takes the k-th result, and when
+ * it is missing, the step writes the Argument row and calls the sub-plan. A memo entry holds the result's tag, a 4-byte
+ * length and its bytes. */
 
 struct exec_inline {
     exec_op *oper;
@@ -77,7 +78,7 @@ static cn_status value_put(struct exec_inline *inl, const val_ref *value)
         body = value->u.s.ptr;
         len = (uint32_t)value->u.s.len;
     }
-    for (uint32_t i = 0; i < 4; i++) head[1 + i] = (uint8_t)(len >> (8 * i));
+    base_put_le32(head + 1, len);
     CN_TRY(memo_put(inl, head, sizeof head));
     return len > 0 ? memo_put(inl, body, len) : CN_OK;
 }
@@ -95,12 +96,12 @@ static cn_status memo_read(struct exec_inline *inl, void *dst, uint32_t n)
     return CN_OK;
 }
 
-/* The next value of the entry, its bytes in the running evaluation's. */
+/* The next value of the entry, with its bytes in those of the running evaluation. */
 static cn_status value_get(struct exec_inline *inl, val_ref *value)
 {
     uint8_t head[VALUE_HEAD];
     CN_TRY(memo_read(inl, head, sizeof head));
-    uint32_t len = (uint32_t)head[1] | (uint32_t)head[2] << 8 | (uint32_t)head[3] << 16 | (uint32_t)head[4] << 24;
+    uint32_t len = base_le32(head + 1);
     *value = (val_ref){.tag = head[0]};
     if (exec_tag_body(value->tag) != EXEC_BODY_BYTES) {
         if (len != sizeof value->u.raw) return CN_ERR_CORRUPT_TEMP;
@@ -112,7 +113,7 @@ static cn_status value_get(struct exec_inline *inl, val_ref *value)
     return len > 0 ? memo_read(inl, bytes, len) : CN_OK;
 }
 
-/* The Argument row: the holder's input columns below n_input, then the arguments. */
+/* The Argument row: the holder's input columns below n_input, followed by the arguments. */
 static cn_status arg_write(struct exec_inline *inl, const struct exec_batch *batch, uint32_t row, uint32_t n_input,
                            const val_ref *args, uint32_t argc)
 {
@@ -166,8 +167,9 @@ cn_status exec_inline_value(struct exec_ctx *ctx, uint64_t child, uint64_t n_inp
     return exec_subplan_call(inl->oper, (uint32_t)child, &inl->arg, &inl->out);
 }
 
-/* The call's result from the sub-plan's rows, added to its memo entry: EXISTS whether there is a row; COUNT, COLLECT
- * and VALUE the first row's value, which the sub-plan's Aggregate gives, else 0, [] and null. */
+/* Takes the result of the call from the sub-plan's rows and adds it to its memo entry. EXISTS gives whether there is a
+ * row; COUNT, COLLECT and VALUE give the value of the first row, which comes from the sub-plan's Aggregate, or else 0,
+ * [] and null. */
 static cn_status result_add(struct exec_inline *inl)
 {
     struct exec_ctx *ctx = exec_op_ctx(inl->oper);

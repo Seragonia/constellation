@@ -1,11 +1,11 @@
-/* The arena: runtime init and teardown, the minimum limit, the free-slab stack, slab get and put, statistics. */
+/* The arena: runtime init and teardown, the minimum limit, the free-slab stack, slab get and put, and statistics. */
 #include "mem_internal.h"
 
 enum : uint32_t {
     MEM_PAGE_BYTES = 4096,
     MEM_OS_SLACK = 262144,
-    /* What the OS keeps for a thread beside its stack (thread block, thread-local storage, C runtime data): 19 KiB a
-     * worker observed on Windows 11, doubled and rounded up to 64 KiB as OS_SLACK is. */
+    /* What the OS keeps for a thread besides its stack (thread block, thread-local storage, C runtime data): 19 KiB per
+     * worker observed on Windows 11, doubled and rounded up to 64 KiB, as for OS_SLACK. */
     MEM_OS_THREAD_BYTES = 65536,
     MEM_FRAME_TABLE_BYTES = 72, /* frame header and page-table entry per frame */
     MEM_SLAB_TABLE_BYTES = 7,   /* state byte, owning account and free-stack link per slab */
@@ -21,7 +21,7 @@ enum : uint32_t {
     MEM_MAP_PARTIAL_BYTES = 4 * MEM_PAGE_BYTES,
 };
 
-static const uint32_t mem_reserve_grants[MEM_ACC_PLANCACHE] = {
+static const uint32_t mem_reserve_grants[MEM_ACC_FIRST_DYNAMIC] = {
     [MEM_ACC_RES_COMMIT] = 3, [MEM_ACC_RES_CKPT] = 2,   [MEM_ACC_RES_CLEAN] = 1,
     [MEM_ACC_RES_ERROR] = 1,  [MEM_ACC_RES_SYSTXN] = 1,
 };
@@ -31,7 +31,7 @@ static uint64_t mem_slabs_for(uint64_t bytes)
     return bytes / MEM_SLAB_BYTES + (bytes % MEM_SLAB_BYTES != 0);
 }
 
-/* T: the caller's fixed tables at this arena plus the account table for statements_max. */
+/* T: the caller's fixed tables for this arena, plus the account table for statements_max. */
 static uint64_t mem_table_slabs(const struct mem_terms *terms, uint32_t n_workers, uint32_t slab_count,
                                 uint32_t statements_max)
 {
@@ -40,7 +40,7 @@ static uint64_t mem_table_slabs(const struct mem_terms *terms, uint32_t n_worker
     return ckd_add(&bytes, bytes, accounts) ? UINT64_MAX / MEM_SLAB_BYTES : mem_slabs_for(bytes);
 }
 
-/* O: frame headers, page-table entries, slab state and free-stack link of every slab. */
+/* O: the frame headers, page-table entries, slab state and free-stack link of every slab. */
 static uint64_t mem_overhead_slabs(uint64_t slab_count)
 {
     return mem_slabs_for(slab_count * (MEM_SLAB_BYTES / MEM_PAGE_BYTES * MEM_FRAME_TABLE_BYTES + MEM_SLAB_TABLE_BYTES));
@@ -51,8 +51,8 @@ static uint32_t mem_cache_floor(uint32_t n_workers)
     return (uint32_t)mem_slabs_for((96ull + 16ull * n_workers) * MEM_PAGE_BYTES);
 }
 
-/* Slabs held besides T and O: reserves, cache floor, worker scratch, the admission and transaction floors, the CLI and
- * the accounts of one open database. */
+/* The slabs held besides T and O: the reserves, the cache floor, worker scratch, the admission and transaction floors,
+ * the CLI, and the accounts of one open database. */
 static uint64_t mem_floor_slabs(const struct mem_terms *terms, uint32_t n_workers)
 {
     return (uint64_t)MEM_RESERVE_SLABS + mem_cache_floor(n_workers) + 2ull * n_workers + MEM_ADMISSION_FLOOR_SLABS +
@@ -116,7 +116,7 @@ static void mem_free_push(mem_runtime *runtime, uint32_t index)
                                                     memory_order_relaxed));
 }
 
-// The tag in the high half changes on every pop and push, so a head that was popped and pushed back fails the CAS.
+// The tag in the high half changes on every pop and push, so the CAS fails for a head that was popped and pushed back.
 static bool mem_free_pop(mem_runtime *runtime, uint32_t *index)
 {
     uint64_t head = atomic_load_explicit(&runtime->free_head, memory_order_acquire);
@@ -163,15 +163,15 @@ cn_status mem_slab_take(mem_runtime *runtime, mem_account account, uint8_t state
     } while (!atomic_compare_exchange_weak_explicit(&entry->grant_used, &word, word + 1, memory_order_seq_cst,
                                                     memory_order_relaxed));
     uint32_t used = mem_word_used(word) + 1;
-    // Grants never exceed the arena and a slab is pushed before its use is dropped, so one is free or above the
-    // high-water mark; a pusher still in flight is waited out by retrying.
+    // Grants never exceed the arena, and a slab is pushed before its use is dropped, so there is always a slab that is
+    // free or above the high-water mark. Retrying waits out a pusher that is still in flight.
     uint32_t index = 0;
     for (;;) {
         if (mem_free_pop(runtime, &index)) break;
         cn_status status = mem_commit_next(runtime, &index);
         if (status == CN_OK) break;
         if (status != CN_EOF) {
-            // Gives the use back like a put, so a shrink request it was holding up is met.
+            // Gives the use back as a put does, so that a shrink request it was holding up is met.
             atomic_fetch_sub_explicit(&entry->grant_used, 1, memory_order_seq_cst);
             if (atomic_load_explicit(&entry->shrink_wanted, memory_order_seq_cst) != 0)
                 mem_grant_reclaim(runtime, account);
@@ -201,7 +201,7 @@ void mem_slab_give(mem_runtime *runtime, mem_account account, void *ptr, uint8_t
     mem_free_push(runtime, index);
     uint64_t word = atomic_fetch_sub_explicit(&entry->grant_used, 1, memory_order_seq_cst);
     CN_ASSERT(mem_word_used(word) != 0);
-    // Pairs with the shrink request's store and reclaim: one of the two sides sees the other.
+    // Pairs with the store and reclaim of the shrink request: one of the two sides sees the other.
     if (atomic_load_explicit(&entry->shrink_wanted, memory_order_seq_cst) != 0) mem_grant_reclaim(runtime, account);
 }
 
@@ -213,9 +213,18 @@ static uint8_t mem_slab_state_of(mem_account account)
 #ifdef MEM_TEST_FAULTS
 static _Atomic uint64_t calls, fail_at;
 
-void mem_test_fail_nth(uint64_t nth) { atomic_store(&fail_at, nth); }
-uint64_t mem_test_calls(void) { return atomic_load(&calls); }
-bool mem_test_fail(void) { return atomic_fetch_add(&calls, 1) + 1 == atomic_load(&fail_at); }
+void mem_test_fail_nth(uint64_t nth)
+{
+    atomic_store(&fail_at, nth);
+}
+uint64_t mem_test_calls(void)
+{
+    return atomic_load(&calls);
+}
+bool mem_test_fail(void)
+{
+    return atomic_fetch_add(&calls, 1) + 1 == atomic_load(&fail_at);
+}
 #endif
 
 cn_status mem_slab_get(mem_runtime *runtime, mem_account account, mem_slab *out)
@@ -298,7 +307,7 @@ cn_status mem_runtime_init(uint64_t limit, uint32_t n_workers, uint32_t scope, c
         return base_error_set(err, CN_ERR_ARGUMENT, 0, "the fixed tables fit no arena");
     if (limit < minimum) return mem_limit_error(err, minimum);
     uint64_t usable = limit - fixed_part;
-    // Under the cap the arena and its mapping together fill what is left.
+    // Under the cap, the arena and its mapping together fill what is left.
     if (scope == MEM_SCOPE_PROCESS && ckd_mul(&usable, usable, (uint64_t)MEM_MAP_RANGE))
         return base_error_set(err, CN_ERR_ARGUMENT, 0, "memory limit above the largest arena");
     if (scope == MEM_SCOPE_PROCESS) usable /= MEM_MAP_RANGE + MEM_MAP_COST;
@@ -307,7 +316,7 @@ cn_status mem_runtime_init(uint64_t limit, uint32_t n_workers, uint32_t scope, c
         return base_error_set(err, CN_ERR_ARGUMENT, 0, "memory limit above the largest arena");
     uint64_t arena_bytes = (uint64_t)slab_count * MEM_SLAB_BYTES;
 
-    // T needs statements_max and statements_max needs T: the second pass never raises the first's count.
+    // T needs statements_max and statements_max needs T. The second pass never raises the count of the first.
     uint32_t first_statements = mem_statements_for(terms, n_workers, slab_count,
                                                    mem_table_slabs(terms, n_workers, slab_count, MEM_STATEMENTS_FLOOR));
     uint32_t statements_max = mem_statements_for(terms, n_workers, slab_count,
@@ -342,7 +351,6 @@ cn_status mem_runtime_init(uint64_t limit, uint32_t n_workers, uint32_t scope, c
         runtime->db_fixed_slabs =
             (uint32_t)mem_slabs_for(terms->db_fixed_bytes(slab_count, n_workers, statements_max, terms->ctx));
     runtime->cache_floor = mem_cache_floor(n_workers);
-    runtime->plancache_max = slab_count / 64;
     for (uint32_t i = 0; i < header_slabs; i++) runtime->slab_state[i] = MEM_SLAB_OWNED;
     atomic_init(&runtime->fresh_slabs, committed_slabs);
     // Pushed from the top, so the lowest addresses come out first.
@@ -352,9 +360,8 @@ cn_status mem_runtime_init(uint64_t limit, uint32_t n_workers, uint32_t scope, c
     mem_fixed_account_init(runtime, MEM_ACC_FIXED, (uint32_t)fixed_slabs, header_slabs, MEM_ACCOUNT_FIXED);
     mem_fixed_account_init(runtime, MEM_ACC_CACHE, runtime->cache_floor, 0, MEM_ACCOUNT_GROWABLE);
     runtime->accounts[MEM_ACC_CACHE].floor = runtime->cache_floor;
-    for (mem_account id = MEM_ACC_RES_COMMIT; id < MEM_ACC_PLANCACHE; id++)
+    for (mem_account id = MEM_ACC_RES_COMMIT; id < MEM_ACC_FIRST_DYNAMIC; id++)
         mem_fixed_account_init(runtime, id, mem_reserve_grants[id], 0, MEM_ACCOUNT_FIXED);
-    mem_fixed_account_init(runtime, MEM_ACC_PLANCACHE, 0, 0, MEM_ACCOUNT_GROWABLE);
     runtime->admit_ceiling = slab_count - runtime->granted_total;
     CN_ASSERT(runtime->granted_total <= slab_count);
     *out = runtime;
@@ -381,10 +388,13 @@ void mem_runtime_deinit(mem_runtime *runtime)
 
 void mem_stats_read(mem_runtime *runtime, struct mem_stats *out)
 {
-    *out = (struct mem_stats){.limit = runtime->limit, .arena_bytes = runtime->arena_bytes, .scope = runtime->scope};
+    *out = (struct mem_stats){.limit = runtime->limit,
+                              .arena_bytes = runtime->arena_bytes,
+                              .image_bytes = CN_IMAGE_BYTES,
+                              .scope = runtime->scope};
     os_mutex_lock(&runtime->budget_lock);
     out->arena_committed = (uint64_t)atomic_load_explicit(&runtime->fresh_slabs, memory_order_relaxed) * MEM_SLAB_BYTES;
-    // Commits never shrink before close, so the high-water mark is the peak.
+    // Commits never shrink before the close, so the high-water mark is the peak.
     out->engine_peak = runtime->engine_fixed_bytes + out->arena_committed;
     out->commit_failures = atomic_load_explicit(&runtime->commit_failures, memory_order_relaxed);
     for (uint32_t id = 0; id < runtime->account_high; id++) {

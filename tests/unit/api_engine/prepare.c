@@ -1,13 +1,13 @@
-/* Statements and template names added in pieces: a 3 MiB statement run, the syntax error's position across every piece
- * size, the documented refusals, the mixing of the two kinds of builder, and the abort of an abandoned builder. Files
- * live under out/api_scratch and are deleted. */
+/* Statements and template names added in pieces: a 3 MiB statement is run, and the position of a syntax error is
+ * checked across every piece size. Also the documented refusals, the mixing of the two kinds of builder, and the abort
+ * of an abandoned builder. Files live under out/api_scratch and are deleted. */
 #include "engine_test.h"
 
 #include <stdlib.h>
 
 enum : uint64_t { PREPARE_TEXT = 3u << 20, PREPARE_NAME = 40000 };
 
-/* Appends text in pieces of sizes that cycle, the last one cut short. */
+/* Appends text in pieces whose sizes cycle, with the last one cut short. */
 static cn_status append_odd(cn_stmt_builder builder, const char *text, uint64_t len)
 {
     static const uint64_t sizes[] = {1, 7, 4099, 65537, 70001};
@@ -26,7 +26,7 @@ CN_TEST(u_api_prepare_pieces)
     static const char tail[] = "' AS s";
     const uint64_t total = PREPARE_TEXT;
     const uint64_t body = total - (sizeof head - 1) - (sizeof tail - 1);
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt_builder builder;
@@ -62,7 +62,7 @@ CN_TEST(u_api_prepare_pieces)
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
     free(text);
 }
 
@@ -71,7 +71,7 @@ CN_TEST(u_api_prepare_error_position)
 {
     static const char text[] = "MATCH (n) RETRUN n";
     const uint64_t len = sizeof text - 1;
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     scratch_path(path, sizeof path, "prepare_position");
@@ -91,13 +91,13 @@ CN_TEST(u_api_prepare_error_position)
     }
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
 /* Each documented refusal leaves the other handles as they were. */
 CN_TEST(u_api_prepare_refusals)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database, none = {0};
     cn_conn conn, no_conn = {0};
     cn_stmt_builder builder, closed = {0}, other;
@@ -129,13 +129,13 @@ CN_TEST(u_api_prepare_refusals)
     CN_CHECK(cn_prepare_begin(conn, CN_LANG_OPENCYPHER, 0, &builder, nullptr) == CN_ERR_HANDLE_CLOSED);
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(cn_template_add_begin(none, "x", 1, CN_LANG_OPENCYPHER, &builder, nullptr) == CN_ERR_HANDLE_CLOSED);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
 /* A template builder and a statement builder refuse each other's ends and appends, and each then completes. */
 CN_TEST(u_api_prepare_mixing)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt_builder tmpl, prep;
@@ -167,14 +167,14 @@ CN_TEST(u_api_prepare_mixing)
     CN_CHECK(cn_stmt_close(from_template) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* An abandoned builder holds its connection and database until it is aborted: the abort frees it, the count shows
- * it, and the database then closes with nothing left open. */
+/* An abandoned builder holds its connection and database until it is aborted. The abort frees it, as the count shows,
+ * and the database then closes with nothing left open. */
 CN_TEST(u_api_prepare_abort)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt_builder builder, second;
@@ -192,13 +192,13 @@ CN_TEST(u_api_prepare_abort)
     CN_CHECK(cn_stmt_builder_abort(builder) == CN_OK);
     CN_CHECK(cn_stmt_builder_abort(builder) == CN_OK);
     CN_CHECK(cn_stmt_builder_abort(second) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* A name of 40,000 bytes added in pieces is found by its whole name, and a second builder of it is refused. */
+/* A name of 40,000 bytes that was added in pieces is found by its whole name, and a second builder of it is refused. */
 CN_TEST(u_api_prepare_long_name)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     char *name = malloc(PREPARE_NAME);
     cn_db database;
     cn_conn conn;
@@ -230,6 +230,6 @@ CN_TEST(u_api_prepare_long_name)
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
     free(name);
 }

@@ -52,8 +52,9 @@ static void shapes_body(void *arg, uint32_t, int *failed)
         {"ASK { ?s <p> ?o }", "0Result 1Project 2Aggregate 3Limit 4Scan"},
         {"CONSTRUCT { ?s <q> ?o } WHERE { ?s <p> ?o }", "0Result 1Distinct 2ConstructGraph 3Scan"},
         {"CONSTRUCT WHERE { ?s <p> ?o }", "0Result 1Distinct 2ConstructGraph 3Scan"},
-        {"DESCRIBE <a>", "0Result 1Distinct 2ConstructGraph 3Project 4Join 5PathSearch 6Distinct 7Project 8Project 9Values "
-                         "5Scan"},
+        {"DESCRIBE <a>",
+         "0Result 1Distinct 2ConstructGraph 3Project 4Join 5PathSearch 6Distinct 7Project 8Project 9Values "
+         "5Scan"},
         {"INSERT DATA { <a> <b> <c> }", "0Result 1UpdateQuads 2Values"},
         {"DELETE DATA { <a> <b> <c> }", "0Result 1UpdateQuads 2Values"},
         {"DELETE WHERE { ?s <p> ?o }", "0Result 1UpdateQuads 2Eager3 3Scan"},
@@ -72,7 +73,8 @@ static void shapes_body(void *arg, uint32_t, int *failed)
         {"SELECT ?o { GRAPH <g> { <a> <p>* ?o } }",
          "0Result 1Project 2Project 3Join 4PathSearch 5Values 4Distinct 5Project 6Scan"},
         {"SELECT ?s FROM <g> { ?s <p>* ?o }", "0Result 1Project 2PathSearch 3Distinct 4Union 5Scan 5Scan"},
-        {"SELECT ?s FROM NAMED <g> { GRAPH <g> { ?s <p>* ?o } }", "0Result 1Project 2PathSearch 3Distinct 4Union 5Scan 5Scan"},
+        {"SELECT ?s FROM NAMED <g> { GRAPH <g> { ?s <p>* ?o } }",
+         "0Result 1Project 2PathSearch 3Distinct 4Union 5Scan 5Scan"},
         {"COPY <a> TO <a>", "0Result 1Values"},
         {"SELECT * { ?s <p> \"x\"@EN , \"x\"^^<http://e/t> }", "0Result 1Project 2Project 3Join 4Scan 4Scan"},
     };
@@ -155,7 +157,8 @@ static void refusals_body(void *arg, uint32_t, int *failed)
     CN_CHECK(status == CN_OK || strstr(test->base.error.message, "SPARQL 1.2") == nullptr);
 }
 
-/* Whether an expression of a Project under root is a constant of tag; fixed stacks, enough for test statements. */
+/* Whether an expression of a Project under root is a constant of tag. The fixed stacks are large enough for test
+ * statements. */
 static bool has_const_tag(struct plan_test *test, plan_ref root, uint8_t tag)
 {
     enum { STACK = 256 };
@@ -208,7 +211,7 @@ static void big_integer_body(void *arg, uint32_t, int *failed)
     size_t n = (size_t)snprintf(digits, sizeof digits, "SELECT (");
     for (uint32_t i = 0; i < 10000; i++) digits[n++] = (char)('1' + i % 9);
     (void)snprintf(digits + n, sizeof digits - n, " AS ?n) WHERE {}");
-    // Leading zeros keep the token as its lexical form, past one text buffer too.
+    // Leading zeros keep the token as its lexical form, even past one text buffer.
     n = (size_t)snprintf(zeros, sizeof zeros, "SELECT (-");
     for (uint32_t i = 0; i < 2000; i++) zeros[n++] = '0';
     (void)snprintf(zeros + n, sizeof zeros - n, "42 AS ?n) WHERE {}");
@@ -232,7 +235,7 @@ static void escape_body(void *arg, uint32_t, int *failed)
     plan_ref root = 0;
     const char *escaped = "SELECT ?\\u0061 { <http://e/\\u0061> ?p ?\\u0061 }";
     CN_CHECK(sparql_test_compile(test, nullptr, escaped, strlen(escaped), &root, nullptr) == CN_OK);
-    // The stray '}' is reported at its offset in the text as written, past an escape the view shortens.
+    // The stray '}' is reported at its offset in the text as written, past an escape that the view shortens.
     const char *bad = "SELECT * { <http://e/\\u0061> ?p ?o } } ";
     CN_CHECK(sparql_test_compile(test, nullptr, bad, strlen(bad), &root, nullptr) == CN_ERR_SYNTAX);
     CN_CHECK(test->base.error.position == (uint64_t)(strrchr(bad, '}') - bad));
@@ -258,7 +261,7 @@ static void lang_case_body(void *arg, uint32_t, int *failed)
     exec_funcs_close(funcs);
 }
 
-/* The first node of op under root, breadth first, and a copy of its params; 0 when there is none. */
+/* The first node of oper under root, breadth first, and a copy of its params. 0 when there is none. */
 static plan_ref find_node(struct plan_test *test, plan_ref root, uint16_t oper, struct plan_node *out)
 {
     enum { QUEUE = 256 };
@@ -296,8 +299,8 @@ static uint8_t expr_kind(struct plan_test *test, plan_ref ref)
     return kind;
 }
 
-/* Closures keep to their graph (GRAPH, FROM, WITH), an OPTIONAL filter with EXISTS is a left Apply, and ADD checks
- * its source graph first. */
+/* Closures keep to their graph (GRAPH, FROM, WITH), an OPTIONAL filter with EXISTS is a left Apply, and ADD checks its
+ * source graph first. */
 static void graph_scope_body(void *arg, uint32_t, int *failed)
 {
     struct plan_test *test = arg;
@@ -348,7 +351,7 @@ static void graph_scope_body(void *arg, uint32_t, int *failed)
     exec_funcs_close(funcs);
 }
 
-/* The default graph's instance, what a statement with no store to ask runs in. */
+/* The instance of the default graph, in which a statement with no store to ask runs. */
 enum : uint64_t { BOUND_GRAPH = 1 };
 
 /* The Scan, PathSearch and UpdateQuads of three statements carry the statement's bound graph. */
@@ -398,7 +401,7 @@ static bool first_call(struct plan_test *test, plan_ref ref, struct plan_expr *o
     return false;
 }
 
-/* The first call under ref's projected items, searching the Projects below ref; copied into out. */
+/* The first call under the projected items of ref, searching the Projects below ref, copied into out. */
 static bool call_under(struct plan_test *test, plan_ref ref, struct plan_expr *out, uint32_t depth)
 {
     struct plan_node *node = nullptr;
@@ -408,7 +411,7 @@ static bool call_under(struct plan_test *test, plan_ref ref, struct plan_expr *o
     if (copy.op == PLAN_OP_PROJECT) {
         struct plan_project project;
         if (!read_params(test, &copy, &project, sizeof project)) return false;
-        for (uint64_t i = 0; ; i++) {
+        for (uint64_t i = 0;; i++) {
             plan_ref item = 0;
             if (plan_list_get(&test->arena, project.items, i, &item) != CN_OK) break;
             if (first_call(test, item, out)) return true;
@@ -422,7 +425,7 @@ static bool call_under(struct plan_test *test, plan_ref ref, struct plan_expr *o
     return false;
 }
 
-/* Whether the call's second argument is the IRI constant want. */
+/* Whether the second argument of the call is the IRI constant want. */
 static bool second_arg_iri(struct plan_test *test, const struct plan_expr *call, const char *want)
 {
     plan_ref ref = 0;
@@ -442,7 +445,8 @@ static bool second_arg_iri(struct plan_test *test, const struct plan_expr *call,
            memcmp(value.u.s.ptr, want, strlen(want)) == 0;
 }
 
-/* IRI(x) and URI(x) take the BASE IRI as a second argument when the query declares one, and one argument without. */
+/* IRI(x) and URI(x) take the BASE IRI as a second argument when the query declares one, and have only one argument
+ * otherwise. */
 static void iri_base_body(void *arg, uint32_t, int *failed)
 {
     struct plan_test *test = arg;
@@ -659,7 +663,7 @@ static char *expand(const char *pattern, struct name_bytes a, struct name_bytes 
     return text;
 }
 
-/* The Result's column count and the length of its longest name; false when the plan has no Result. */
+/* The column count of the Result and the length of its longest name. False when the plan has no Result. */
 static bool result_names(struct plan_test *test, plan_ref root, uint64_t *count, uint64_t *longest)
 {
     struct plan_node node;
@@ -760,7 +764,7 @@ static uint32_t linear_n;
 static uint8_t linear_form;
 static uint64_t linear_peak;
 
-/* Compiles linear_n repeats of one triple pattern (form 0) or one update operation (form 1), keeping the peak temp
+/* Compiles linear_n repeats of one triple pattern (form 0) or one update operation (form 1), and keeps the peak temp
  * extents in linear_peak. */
 static void linear_body(void *arg, uint32_t, int *failed)
 {
@@ -780,7 +784,7 @@ static void linear_body(void *arg, uint32_t, int *failed)
 }
 
 /* Four times the repeats of a right-recursive rule ('.' in a basic graph pattern, ';' between updates) take at most
- * about four times the temp: no level copies the items of the levels inside it. */
+ * about four times the temp, because no level copies the items of the levels inside it. */
 CN_TEST(u_sparql_temp_linear)
 {
     for (linear_form = 0; linear_form < 2; linear_form++) {

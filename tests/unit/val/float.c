@@ -1,4 +1,4 @@
-/* Float text to bits and bits to text against Python's correctly rounded conversions. */
+/* Float text to bits and bits to text, against Python's correctly rounded conversions. */
 #include <stdio.h>
 #include <string.h>
 
@@ -93,7 +93,7 @@ CN_TEST(u_val_float_text)
     CN_CHECK(parse(halfway, &tie) == CN_OK && tie == 0x3FF0000000000000ull);
     memcpy(halfway + 900, "10", 3);
     CN_CHECK(parse(halfway, &tie) == CN_OK && tie == 0x3FF0000000000001ull);
-    // A text of a million digits is read in pieces; huge exponents saturate.
+    // A text of a million digits is read in pieces, and huge exponents saturate.
     struct base_src source = {.len = 2 + 1000000 + 9, .read_at = long_read};
     double value = 0;
     CN_CHECK(val_float_parse(&source, &value) == CN_OK && value == 0.1);

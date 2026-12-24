@@ -1,22 +1,22 @@
-/* GQL tables: punctuation, the runtime error table and GQLSTATUS. Keywords and operators are openCypher's: GQL's own
- * words are names the parser recognizes in place. */
+/* GQL tables: punctuation, the runtime error table and GQLSTATUS. Keywords and operators are openCypher's; GQL's own
+ * words are names that the parser recognizes in place. */
 #include "gq_internal.h"
 
 #include "exec.h"
 
 /* || is concatenation, which the + of strings and lists already is. */
 const struct lang_punct gq_puncts[] = {
-    {"..", CY_P_RANGE},    {"<>", CY_P_NE},      {"<=", CY_P_LE},       {">=", CY_P_GE},      {"=~", CY_P_REGEX},
-    {"+=", CY_P_PLUS_EQ},  {"||", CY_P_PLUS},    {"(", CY_P_LPAREN},    {")", CY_P_RPAREN},   {"[", CY_P_LBRACKET},
-    {"]", CY_P_RBRACKET},  {"{", CY_P_LBRACE},   {"}", CY_P_RBRACE},    {",", CY_P_COMMA},    {".", CY_P_DOT},
-    {":", CY_P_COLON},     {";", CY_P_SEMICOLON}, {"|", CY_P_BAR},      {"=", CY_P_EQ},       {"<", CY_P_LT},
-    {">", CY_P_GT},        {"+", CY_P_PLUS},     {"-", CY_P_MINUS},     {"*", CY_P_STAR},     {"/", CY_P_SLASH},
-    {"%", CY_P_PERCENT},   {"^", CY_P_CARET},    {"&", CY_P_AMP},       {"!", CY_P_BANG},     {"~", CY_P_TILDE},
+    {"..", CY_P_RANGE},   {"<>", CY_P_NE},       {"<=", CY_P_LE},    {">=", CY_P_GE},    {"=~", CY_P_REGEX},
+    {"+=", CY_P_PLUS_EQ}, {"||", CY_P_PLUS},     {"(", CY_P_LPAREN}, {")", CY_P_RPAREN}, {"[", CY_P_LBRACKET},
+    {"]", CY_P_RBRACKET}, {"{", CY_P_LBRACE},    {"}", CY_P_RBRACE}, {",", CY_P_COMMA},  {".", CY_P_DOT},
+    {":", CY_P_COLON},    {";", CY_P_SEMICOLON}, {"|", CY_P_BAR},    {"=", CY_P_EQ},     {"<", CY_P_LT},
+    {">", CY_P_GT},       {"+", CY_P_PLUS},      {"-", CY_P_MINUS},  {"*", CY_P_STAR},   {"/", CY_P_SLASH},
+    {"%", CY_P_PERCENT},  {"^", CY_P_CARET},     {"&", CY_P_AMP},    {"!", CY_P_BANG},   {"~", CY_P_TILDE},
     {"?", CY_P_QUESTION},
 };
 static_assert(sizeof gq_puncts / sizeof gq_puncts[0] == GQ_PUNCT_COUNT);
 
-/* Runtime details as GQLSTATUS, sorted by detail: 22 is a data exception, G1 a dependent object, G2 a graph type
+/* Runtime details as GQLSTATUS, sorted by detail: 22 is a data exception, G1 a dependent object, and G2 a graph type
  * violation. */
 const struct lang_error_map gq_errors[] = {
     {EXEC_DETAIL_INT_OVERFLOW, CN_ERR_ARGUMENT, "", "22003", nullptr},
@@ -55,6 +55,7 @@ const char *gq_status_code(cn_status code)
     case CN_ERR_ARGUMENT:
     case CN_ERR_UNKNOWN_ZONE: return "22000";
     case CN_ERR_CONSTRAINT: return "G2000";
+    case CN_COMMIT_UNKNOWN: return "40003";
     default: return code >= CN_ERR_CONFLICT && code <= CN_ERR_FOREIGN_TOKEN ? "40000" : "XX000";
     }
 }

@@ -41,7 +41,7 @@ static constexpr uint64_t leaf_pages = FMT_SM_LEAF_PAGES;
 /* A large value of 5,000 bytes: root page 1, depth 1, string content. */
 static const uint8_t lob_5000[32] = {1, 0, 0, 0,    0,    0, 0, 0, 0, 0, 0, 0, 0,
                                      0, 0, 0, 0x88, 0x13, 0, 0, 0, 0, 0, 0, 1, FMT_TAG_STRING};
-/* The summary of a slotted tree's child, and one of an unknown kind as long as a summary may be. */
+/* The summary of a slotted tree's child, and a summary of an unknown kind that is as long as a summary may be. */
 static const uint8_t no_summary[1] = {FMT_SUMMARY_NONE};
 static const uint8_t wide_summary[FMT_INNER_SUMMARY_MAX] = {FMT_SUMMARY_SIGNATURE + 1};
 
@@ -144,7 +144,7 @@ CN_TEST(u_fmt_truncation)
             base_wcursor out = {first, first + BUFFER_BYTES};
             CN_CHECK(codecs[i].encode(j, &out));
             size_t len = (size_t)(out.p - first);
-            // A whole-value decoder reads any input of at least its fixed tail as some value.
+            // A whole-value decoder reads any input at least as long as its fixed tail as some value.
             size_t cut_end = codecs[i].whole_value ? sizeof(uint64_t) : len;
             for (size_t cut = 0; cut < cut_end; cut++) {
                 base_cursor input = {first, first + cut};
@@ -244,7 +244,7 @@ CN_TEST(u_fmt_codec_layout)
     out = (base_wcursor){bytes, bytes + sizeof bytes};
     CN_CHECK(fmt_vec_cent_tail_encode(&tail, &out) && out.p == bytes + FMT_VEC_CENT_TAIL_BYTES);
 
-    // The drain row's range end is every byte before the trailing horizon.
+    // The range end of the drain row is every byte before the trailing horizon.
     static const uint8_t drain[11] = {0xAA, 0xBB, 0xCC, 1, 0, 0, 0, 0, 0, 0, 0};
     base_cursor input = {drain, drain + sizeof drain};
     struct fmt_drain_row row;
@@ -252,7 +252,7 @@ CN_TEST(u_fmt_codec_layout)
     CN_CHECK(row.horizon == 1 && input.p == input.end);
 }
 
-/* Decoding bytes that break a rule fails with the cursor unchanged. */
+/* Decoding bytes that break a rule fails and leaves the cursor unchanged. */
 static bool decode_fails(bool (*decode)(base_cursor *input, void *out), const uint8_t *bytes, size_t len)
 {
     uint64_t value[16];
@@ -425,7 +425,7 @@ CN_TEST(u_fmt_field_rules)
         CN_CHECK(fmt_freed_row_encode(&row, &out) == freed_lobs[i].valid);
         CN_CHECK(decode_fails(freed_row_decode, raw, sizeof raw) != freed_lobs[i].valid);
     }
-    // Every other large value keeps the exact depth.
+    // Every other large value: exact depth.
     CN_CHECK(lob_refused(&(struct fmt_lob){{1, 0}, 3000, 1, FMT_TAG_BYTES, {0}}));
     // Tree reference pad bytes are 0.
     uint8_t tree_bytes[40];
@@ -435,8 +435,8 @@ CN_TEST(u_fmt_field_rules)
     CN_CHECK(!decode_fails(tree_ref_decode, tree_bytes, sizeof tree_bytes));
     tree_bytes[23] = 1;
     CN_CHECK(decode_fails(tree_ref_decode, tree_bytes, sizeof tree_bytes));
-    // A tree reference names no tree and is all zero, or a slotted or packed tree of height 1 to 35 with no flag set;
-    // a slotted tree has no columns, a packed one 1 <= key_cols <= arity.
+    // A tree reference either names no tree and is all zero, or names a slotted or packed tree of height 1 to 35 with
+    // no flag set. A slotted tree has no columns, and a packed one has 1 <= key_cols <= arity.
     static const struct fmt_tree_ref bad_refs[] = {
         {{3, 4}, 2, FMT_PAGE_INNER, 0, 0, 0, {0}, 5, 6},
         {{3, 4}, 2, FMT_PAGE_INNER, 2, 0, 1, {0}, 5, 6},
@@ -459,7 +459,7 @@ CN_TEST(u_fmt_field_rules)
     CN_CHECK(!tree_ref_refused(&(struct fmt_tree_ref){{3, 4}, 1, FMT_PAGE_LEAF_SLOTTED, 0, 0, 0, {0}, 0, 0}));
     CN_CHECK(!tree_ref_refused(&(struct fmt_tree_ref){0}));
 
-    // A large-value cell holds 32 bytes, 33 with the delta flag byte.
+    // A large-value cell holds 32 bytes, or 33 with the delta flag byte.
     uint8_t lob_cell[40] = {0, 0, 31, 0x80};
     CN_CHECK(decode_fails(leaf_cell_decode, lob_cell, sizeof lob_cell));
     lob_cell[2] = 34;
@@ -469,7 +469,7 @@ CN_TEST(u_fmt_field_rules)
     struct fmt_leaf_cell short_lob = {{pattern, 0}, {pattern, 31}, true};
     CN_CHECK(!fmt_leaf_cell_encode(&short_lob, &out) && out.p == written);
 
-    // A decimal's sign is 0 or 1 and its scale is never INT64_MIN.
+    // The sign of a decimal is 0 or 1, and its scale is never INT64_MIN.
     uint8_t decimal[16] = {FMT_TAG_DECIMAL, 2};
     CN_CHECK(decode_fails(value_head_decode, decimal, sizeof decimal));
     decimal[1] = 0;
@@ -480,7 +480,7 @@ CN_TEST(u_fmt_field_rules)
     decimal[9] = 0x7F;
     CN_CHECK(fmt_value_head_encode(&head, &out));
 
-    // Sequence ids 1 to 11; keys of at least the 2-byte keyspace tag; a PUT value no larger than a batch.
+    // Sequence ids are 1 to 11, keys are at least the 2-byte keyspace tag, and a PUT value is no larger than a batch.
     static const uint8_t seq_zero[FMT_SEQ_RECORD_BYTES] = {FMT_REC_SEQ, 0};
     static const uint8_t seq_twelve[FMT_SEQ_RECORD_BYTES] = {FMT_REC_SEQ, 12};
     CN_CHECK(record_refused(&(struct fmt_log_record){.type = FMT_REC_SEQ}, seq_zero, sizeof seq_zero));
@@ -489,7 +489,8 @@ CN_TEST(u_fmt_field_rules)
     static const uint8_t short_key[4] = {FMT_REC_DEL, 1, 0x01};
     CN_CHECK(record_refused(&(struct fmt_log_record){.type = FMT_REC_PUT, .key = {pattern, 0}}, empty_key, 4));
     CN_CHECK(record_refused(&(struct fmt_log_record){.type = FMT_REC_DEL, .key = {pattern, 1}}, short_key, 4));
-    // A whole PUT record fits a batch: with a 2-byte key, value_len 1,038,314 (LEB128 EA AF 3F) is one byte too many.
+    // A whole PUT record fits in a batch. With a 2-byte key, a value_len of 1,038,314 (LEB128 EA AF 3F) is one byte too
+    // many.
     static const uint8_t big_put[8] = {FMT_REC_PUT, 2, 1, 1, 0xEA, 0xAF, 0x3F};
     struct fmt_log_record big_value = {
         .type = FMT_REC_PUT, .key = {pattern, 2}, .value_len = FMT_BATCH_PAYLOAD_MAX - 6};
@@ -514,7 +515,7 @@ CN_TEST(u_fmt_field_rules)
     CN_CHECK(!fmt_graphs_row_encode(&graphs_row, &out) && !fmt_status_row_encode(&status_row, &out) &&
              out.p == written);
 
-    // Summary type_mask bits 12 to 15 name no class, in the min/max kinds and the prefix kind.
+    // Bits 12 to 15 of a summary's type_mask name no class, in the min/max kinds and in the prefix kind.
     for (uint8_t kind = FMT_SUMMARY_INT; kind <= FMT_SUMMARY_PREFIX; kind++) {
         uint8_t summary[FMT_SUMMARY_FLOAT_BYTES] = {kind, 0x00, 0x10};
         CN_CHECK(decode_fails(summary_decode, summary, sizeof summary));
@@ -525,7 +526,8 @@ CN_TEST(u_fmt_field_rules)
         CN_CHECK(!fmt_summary_encode(&wide, &out) && out.p == written);
     }
 
-    // A freed run holds at least one page and lies inside one SM_LEAF, after the root area and below the largest file.
+    // A freed run holds at least one page and lies inside one SM_LEAF, after the root area and below the size of the
+    // largest file.
     const uint64_t first_page = FMT_LOG_RUN_OFFSET / FMT_PAGE_SIZE;
     CN_CHECK(freed_run_refused(leaf_pages, 0) && freed_run_refused(leaf_pages - 1, 2) &&
              freed_run_refused(leaf_pages, leaf_pages + 1));
@@ -534,7 +536,7 @@ CN_TEST(u_fmt_field_rules)
     CN_CHECK(freed_run_refused(FMT_SM_PAGES_MAX, 1) && freed_run_refused(UINT64_MAX - 15, 16) &&
              !freed_run_refused(FMT_SM_PAGES_MAX - 1, 1));
 
-    // A KS_DRAIN range end is a key of at most 524 bytes, before the 8-byte horizon.
+    // The range end of a KS_DRAIN row is a key of at most 524 bytes, before the 8-byte horizon.
     static uint8_t drain[FMT_LEAF_KEY_MAX + 1 + sizeof(uint64_t)];
     struct fmt_drain_row drain_row = {{pattern, FMT_LEAF_KEY_MAX}, 7};
     base_wcursor drain_out = {drain, drain + sizeof drain};
@@ -554,7 +556,8 @@ CN_TEST(u_fmt_field_rules)
     out = (base_wcursor){written, written + sizeof written};
     CN_CHECK(!fmt_vec_cent_tail_encode(&(struct fmt_vec_cent_tail){1, 2}, &out) && out.p == written);
 
-    // A large-value reference head holds a structurally valid fmt_lob; a temp one may be short or start at page 0.
+    // The head of a large-value reference holds a structurally valid fmt_lob. A temp one may be short or start at page
+    // 0.
     uint8_t lob_head[33] = {FMT_TAG_LOB_REF};
     memcpy(lob_head + 1, lob_5000, 32);
     CN_CHECK(!decode_fails(value_head_decode, lob_head, sizeof lob_head));
@@ -571,7 +574,8 @@ CN_TEST(u_fmt_field_rules)
     lob_head[18] = 0;
     CN_CHECK(decode_fails(value_head_decode, lob_head, sizeof lob_head));
 
-    // An inner cell's summary is exactly one summary: kind 0 alone for none, never 0 bytes, nothing after a known kind.
+    // The summary of an inner cell is exactly one summary: kind 0 alone for none, never 0 bytes, and nothing after a
+    // known kind.
     static const struct {
         uint8_t summary[24];
         uint8_t len;
@@ -618,7 +622,7 @@ CN_TEST(u_fmt_codec_rules)
     ref[20] = 3;
     CN_CHECK(decode_fails(tree_ref_decode, ref, sizeof ref));
 
-    // Inner cell key_len 525 with a kind-0 summary, then a 41-byte summary of an unknown kind, every byte present.
+    // Inner cell key_len 525 with a kind-0 summary, then a 41-byte summary of an unknown kind, with every byte present.
     static uint8_t inner[4 + 16 + 8 + FMT_INNER_KEY_MAX + 1 + 1] = {0x0D, 0x02, 1};
     CN_CHECK(decode_fails(inner_cell_decode, inner, sizeof inner));
     inner[0] = 0x0C;
@@ -642,7 +646,7 @@ CN_TEST(u_fmt_codec_rules)
     struct fmt_leaf_cell long_leaf_key = {.key = {pattern, FMT_LEAF_KEY_MAX + 1}, .value = {pattern, 0}};
     CN_CHECK(!fmt_leaf_cell_encode(&long_leaf_key, &out) && out.p == bytes);
 
-    // Leaf value of 1,002 bytes, with and without the large-value flag.
+    // A leaf value of 1,002 bytes, with and without the large-value flag.
     static uint8_t leaf[1100] = {0, 0, 0xEA, 0x03};
     CN_CHECK(decode_fails(leaf_cell_decode, leaf, sizeof leaf));
     leaf[3] = 0x83;
@@ -653,14 +657,14 @@ CN_TEST(u_fmt_codec_rules)
     uint8_t float_summary[FMT_SUMMARY_FLOAT_BYTES] = {FMT_SUMMARY_FLOAT};
     float_summary[19] = 2;
     CN_CHECK(decode_fails(summary_decode, float_summary, sizeof float_summary));
-    // An unknown kind is read as the kind alone and never written.
+    // Unknown kind, read as kind, never written.
     uint8_t unknown_kind[4] = {9, 1, 2, 3};
     base_cursor input = {unknown_kind, unknown_kind + sizeof unknown_kind};
     struct fmt_summary summary;
     CN_CHECK(fmt_summary_decode(&input, &summary) && summary.kind == 9 && input.p == unknown_kind + 1);
     CN_CHECK(!fmt_summary_encode(&summary, &out) && out.p == bytes);
 
-    // Log records: key of 513 bytes, then unknown types.
+    // Log records: a key of 513 bytes, then unknown types.
     static uint8_t long_key_record[600] = {FMT_REC_DEL, 0x81, 0x04};
     CN_CHECK(decode_fails(log_record_decode, long_key_record, sizeof long_key_record));
     uint8_t unknown_record[8] = {0x07};
@@ -670,7 +674,7 @@ CN_TEST(u_fmt_codec_rules)
     struct fmt_log_record long_put = {.key = {pattern, FMT_KEY_MAX + 1}, .type = FMT_REC_PUT};
     CN_CHECK(!fmt_log_record_encode(&long_put, &out) && out.p == bytes);
 
-    // Value heads: the RDF triple term, tags past the table, vector element types 0 and 5, a wrong fixed length.
+    // Value heads: the RDF triple term, tags past the table, vector element types 0 and 5, and a wrong fixed length.
     uint8_t head[16] = {FMT_TAG_RDF_TRIPLE};
     CN_CHECK(decode_fails(value_head_decode, head, sizeof head));
     head[0] = FMT_TAG_OBJECT_PATH + 1;

@@ -25,7 +25,7 @@ FAR_ODDS = 0.05
 
 def plain(size, seed):
     """Words with repeats near and far, so matches reach across temp extents."""
-    rng = random.Random(seed)  # noqa: S311 - reproducible test data, not secrets
+    rng = random.Random(seed)
     words = [bytes(rng.choice(b"abcdefghij") for _ in range(rng.randint(1, 9))) for _ in range(400)]
     out = bytearray()
     while len(out) < size:
@@ -79,7 +79,7 @@ LONG = 1500  # a string past the 1,000 bytes of an inline value
 
 
 def pq_table():
-    rng = random.Random(7)  # noqa: S311 - reproducible test data, not secrets
+    rng = random.Random(7)
     n = PQ_ROWS
 
     def maybe(i, value, every):
@@ -141,7 +141,7 @@ def float_bits(value):
     return f"f{struct.unpack('<Q', struct.pack('<d', float(value)))[0]:016x}"
 
 
-def render(value, arrow_type, raw, adjusted):  # noqa: PLR0911 - one return per type
+def render(value, arrow_type, raw, adjusted):
     """One cell as the C test renders it."""
     if value is None:
         return "-"
@@ -171,7 +171,7 @@ def render(value, arrow_type, raw, adjusted):  # noqa: PLR0911 - one return per 
         unscaled = int(value.scaleb(arrow_type.scale))
         return f"D{'-' if unscaled < 0 else '+'}{arrow_type.scale}:{limbs(abs(unscaled))}"
     if isinstance(arrow_type, pa.UuidType):
-        # pyarrow writes the extension as plain 16 bytes, with no UUID logical type in the file
+        # pyarrow writes the extension as 16 plain bytes, with no UUID logical type in the file
         return "b" + value.bytes.hex()
     raise SystemExit(f"no rendering for {arrow_type}")
 
@@ -201,7 +201,7 @@ def varint(value):
     return bytes(out)
 
 
-def thrift(fields):  # noqa: PLR0912 - one branch per kind
+def thrift(fields):
     """A Thrift compact struct from (id, kind, value), kind one of bool, i32, i64, str, list_i32, list_str,
     list_struct, struct; ids rising."""
     out = bytearray()
@@ -210,7 +210,7 @@ def thrift(fields):  # noqa: PLR0912 - one branch per kind
         codes = {"i32": 5, "i64": 6, "str": 8, "list_i32": 9, "list_str": 9, "list_struct": 9, "struct": 12}
         code = (1 if value else 2) if kind == "bool" else codes[kind]
         delta = field_id - last
-        if 0 < delta < 16:  # noqa: PLR2004 - the compact header's delta nibble
+        if 0 < delta < 16:
             out.append(delta << 4 | code)
         else:
             out.append(code)
@@ -224,7 +224,7 @@ def thrift(fields):  # noqa: PLR0912 - one branch per kind
             out += value
         elif kind != "bool":
             element = {"list_i32": 5, "list_str": 8, "list_struct": 12}[kind]
-            if len(value) < 15:  # noqa: PLR2004 - the compact list header's size nibble
+            if len(value) < 15:
                 out.append(len(value) << 4 | element)
             else:
                 out += bytes([0xF0 | element]) + varint(len(value))
@@ -293,7 +293,12 @@ def edge_files():
     wkb = byte_array_page(WKB_POINTS)
     want = "".join(f"b{value.hex()}\n" for value in WKB_POINTS).encode()
     for name, union_id in (("pq_geometry", 17), ("pq_logical_new", 40)):
-        leaf = [(1, "i32", 6), (3, "i32", 0), (4, "str", b"v"), (10, "struct", thrift([(union_id, "struct", thrift([]))]))]
+        leaf = [
+            (1, "i32", 6),
+            (3, "i32", 0),
+            (4, "str", b"v"),
+            (10, "struct", thrift([(union_id, "struct", thrift([]))])),
+        ]
         one_page_file(f"{name}.parquet", leaf, len(WKB_POINTS), wkb, (0, wkb))
         (DATA / f"{name}.expect").write_bytes(want)
     if pq.read_table(DATA / "pq_geometry.parquet").column(0).to_pylist() != WKB_POINTS:
@@ -320,12 +325,10 @@ def edge_files():
     one_page_file("pq_ts_edge.parquet", leaf, len(millis), page, (0, page))
     if pq.read_table(DATA / "pq_ts_edge.parquet").column(0).cast(pa.int64()).to_pylist() != millis:
         raise SystemExit("pq_ts_edge.parquet reads back differently")
-    (DATA / "pq_ts_edge.expect").write_bytes(
-        "".join(f"L{m // 1000}.{m % 1000 * 10**6}\n" for m in millis).encode()
-    )
+    (DATA / "pq_ts_edge.expect").write_bytes("".join(f"L{m // 1000}.{m % 1000 * 10**6}\n" for m in millis).encode())
 
 
-def one_page_file(name, leaf, count, plain_page, page, *, repeat=False):  # noqa: PLR0913 - the file's parts
+def one_page_file(name, leaf, count, plain_page, page, *, repeat=False):
     """A file of one required column (leaf: its SchemaElement fields) in one PLAIN data page v1; page: (codec, body);
     repeat: the footer lists its schema a second time, after the row groups."""
     codec, body = page
@@ -369,7 +372,9 @@ def wide_flat_file(name, cols, flags):
         if c == 699:
             values = pa.array([f"q,{r}" for r in range(WIDE_ROWS)], pa.string())
         elif flags:
-            values = pa.array([None if (r == 7 and c == 599) else (r + c) % 3 == 0 for r in range(WIDE_ROWS)], pa.bool_())
+            values = pa.array(
+                [None if (r == 7 and c == 599) else (r + c) % 3 == 0 for r in range(WIDE_ROWS)], pa.bool_()
+            )
         else:
             values = pa.array([None if (r == 7 and c == 599) else r * 10000 + c for r in range(WIDE_ROWS)], pa.int32())
         columns[f"c{c + 1}"] = values
@@ -481,7 +486,7 @@ def parquet_files():
             raise SystemExit(f"{name} reads back differently")
         expect = rendered
     (DATA / "pq.expect").write_bytes(expect)
-    # Refused by name: a codec left out, column data in another file.
+    # Refused by name: a codec that is left out, and column data in another file.
     small = pa.table({"k": pa.array([1, 2, 3], pa.int64())})
     pq.write_table(small, DATA / "pq_brotli.parquet", compression="brotli")
     pq.write_table(small, DATA / "pq_small.parquet")
@@ -491,8 +496,27 @@ def parquet_files():
     (DATA / "pq_small.parquet").unlink()
 
 
+def dict_shuffled_file():
+    """20,000 distinct int64 values, then the same values shuffled, in one dictionary-encoded column chunk: the second
+    half looks the dictionary up out of order, across its temp extents."""
+    rng = random.Random(11)
+    values = [i * 7919 for i in range(20000)]
+    shuffled = values[:]
+    rng.shuffle(shuffled)
+    table = pa.table({"v": pa.array(values + shuffled, pa.int64())})
+    pq.write_table(
+        table,
+        DATA / "pq_dict_shuffled.parquet",
+        use_dictionary=True,
+        compression="zstd",
+        row_group_size=40000,
+        dictionary_pagesize_limit=1 << 20,
+    )
+
+
 def main():
     DATA.mkdir(exist_ok=True)
+    dict_shuffled_file()
     parquet_files()
     wide_flat_file("pq_flat_2.parquet", 2, False)
     wide_flat_file("pq_flat_wide.parquet", 2000, False)
@@ -519,7 +543,7 @@ def main():
         (DATA / f"{name}.lz4hadoop").write_bytes(hadoop(data))
         half = len(data) // 2
         (DATA / f"{name}.gz").write_bytes(gzip.compress(data[:half], mtime=0) + gzip.compress(data[half:], mtime=0))
-        # What our gzip writer must give byte for byte: zlib level 6, 14 window bits, memory level 7.
+        # What the gzip writer must give byte for byte: zlib level 6, 14 window bits, memory level 7.
         deflater = zlib.compressobj(6, zlib.DEFLATED, 16 + 14, 7)
         written = deflater.compress(data) + deflater.flush()
         if gzip.decompress(written) != data:

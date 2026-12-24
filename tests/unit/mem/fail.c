@@ -1,7 +1,7 @@
-/* Commit failures: a scenario rerun with each commit failing, once and from then on. */
+/* Commit failures: a scenario is rerun with each commit failing, once and from then on. */
 #include "mem_test.h"
 
-/* The commit hook's plan. Tests in one binary run one at a time. */
+/* The plan of the commit hook. Tests in one binary run one at a time. */
 static struct mem_test_commit_plan {
     uint32_t calls, fail_at, failures;
     bool fail_after;
@@ -30,7 +30,7 @@ static bool mem_test_status_ok(cn_status status)
     return status == CN_OK || status == CN_ERR_OS_COMMIT;
 }
 
-/* Slabs, a chunk and a pool on one account; every result is OK or CN_ERR_OS_COMMIT and everything goes back. */
+/* Slabs, a chunk and a pool on one account. Every result is OK or CN_ERR_OS_COMMIT, and everything goes back. */
 static void mem_test_scenario(mem_runtime *runtime, int *failed)
 {
     mem_account account = 0;
@@ -61,7 +61,7 @@ static void mem_test_scenario(mem_runtime *runtime, int *failed)
     mem_account_close(runtime, account);
 }
 
-/* Lets a statement ask for the slab the holder's get is committing, as if it came in between. */
+/* Lets a statement ask for the slab that the holder's get is committing, as if it came in between. */
 static cn_status mem_test_commit_asked(void *addr, uint64_t bytes)
 {
     (void)addr;
@@ -117,7 +117,7 @@ CN_TEST(f_mem_alloc_fail)
     runtime->commit = mem_test_commit_asked;
     mem_slab last;
     CN_CHECK(mem_slab_get(runtime, holder, &last) == CN_ERR_OS_COMMIT && mem_test_commits.failures == 1);
-    // The slab never handed out does not count in the peak.
+    // The slab that was never handed out does not count in the peak.
     CN_CHECK(atomic_load_explicit(&runtime->accounts[holder].peak, memory_order_relaxed) == available - 1);
     CN_CHECK(mem_grant_shrink_request(runtime, holder) == 0 && mem_test_granted(runtime, holder) == available - 1);
     CN_CHECK(atomic_load_explicit(queue.word, memory_order_acquire) != queue.value);

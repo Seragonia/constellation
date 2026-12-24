@@ -193,7 +193,8 @@ static void collection_body(void *, uint32_t, int *failed)
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
     const val_ref null = {.tag = FMT_TAG_NULL};
     val_ref a_b[2] = {fn_s("a"), fn_s("b")}, ints[2] = {fn_i(1), fn_i(2)};
-    val_ref list_ab = gr_list(a_b, 2), list_ints = gr_list(ints, 2), none = gr_list(nullptr, 0), list_one = gr_list(ints, 1);
+    val_ref list_ab = gr_list(a_b, 2), list_ints = gr_list(ints, 2), none = gr_list(nullptr, 0),
+            list_one = gr_list(ints, 1);
     CN_CHECK(gr_gives("index", &list_ab, 1, "[['a', 0], ['b', 1]]"));
     CN_CHECK(gr_gives("index", &none, 1, "[]"));
     CN_CHECK(gr_gives("index", &null, 1, "null"));
@@ -261,7 +262,8 @@ static void set_ops_body(void *, uint32_t, int *failed)
     CN_CHECK(gr_gives("merge", (val_ref[]){list_three, list_three_f, fn_i(0)}, 3, "[3]"));
     CN_CHECK(gr_gives("merge", (val_ref[]){none, none, fn_i(0)}, 3, "[]"));
     CN_CHECK(gr_fails("intersect", (val_ref[]){list_ab, fn_s("a"), fn_i(0)}, 3, CN_ERR_TYPE));
-    CN_CHECK(gr_gives("product", (val_ref[]){list_ab, list_ints, fn_i(0)}, 3, "[['a', 1], ['a', 2], ['b', 1], ['b', 2]]"));
+    CN_CHECK(
+        gr_gives("product", (val_ref[]){list_ab, list_ints, fn_i(0)}, 3, "[['a', 1], ['a', 2], ['b', 1], ['b', 2]]"));
     CN_CHECK(gr_gives("product", (val_ref[]){list_ab, none, fn_i(0)}, 3, "[]"));
     CN_CHECK(exec_test_close(&fixture));
 }
@@ -485,7 +487,7 @@ static void group_body(void *, uint32_t, int *failed)
     val_ref one[2] = {fn_s("a"), fn_i(1)};
     CN_CHECK(gr_agg_gives("group", 2, one, 1, "{a: 1}"));
     CN_CHECK(gr_agg_gives("group", 2, counts, 0, "{}"));
-    /* 40 distinct keys: the map has 40 entries */
+    /* 40 distinct keys: there are 40 entries in the map */
     for (uint32_t i = 0; i < 40; i++) {
         (void)snprintf(gr_keys[i], sizeof gr_keys[i], "k%03u", i);
         gr_pairs[2 * i] = (val_ref){.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)gr_keys[i], 4}};
@@ -692,7 +694,7 @@ static void merge_map_body(void *, uint32_t, int *failed)
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
     val_ref left = gr_map2("a", fn_i(1), "b", fn_i(2)), right = gr_map2("b", fn_i(3), "c", fn_i(4));
     val_ref pair[3] = {left, right, fn_i(0)};
-    /* merge over maps: the second map's value wins a key both have; the keys come in key order */
+    /* merge over maps: the value of the second map wins for a key that both have, and the keys come in key order */
     CN_CHECK(gr_gives("merge", pair, 3, "{a: 1, b: 3, c: 4}"));
     val_ref empty[3] = {gr_map2("x", fn_i(0), "y", fn_i(0)), gr_map2("x", fn_i(5), "y", fn_i(6)), fn_i(0)};
     CN_CHECK(gr_gives("merge", empty, 3, "{x: 5, y: 6}"));
@@ -710,7 +712,7 @@ static void local_forms_body(void *, uint32_t, int *failed)
     val_ref spaced[1] = {fn_s("  x ")}, list_spaced = gr_list(spaced, 1);
     val_ref hi[2] = {fn_s("ab"), null}, list_hi = gr_list(hi, 2);
     val_ref zeros[2] = {fn_i(0), fn_s("true")}, list_bools = gr_list(zeros, 2);
-    /* each :local form applies the scalar to every item, a null item staying null */
+    /* each :local form applies the scalar to every item, and a null item stays null */
     CN_CHECK(gr_fails("asString:local", &list_nums, 1, CN_ERR_ARGUMENT));
     CN_CHECK(gr_gives("substring:local", (val_ref[]){list_texts, fn_i(1), fn_i(3)}, 3, "['es', 'el']"));
     CN_CHECK(gr_gives("length:local", &list_texts, 1, "[4, 5]"));
@@ -809,7 +811,8 @@ static void math_body(void *, uint32_t, int *failed)
     val_ref bad = gr_map2("a", fn_s("x"), "_", fn_i(1));
     val_ref pi_var = gr_map2("pi", fn_i(7), "_", fn_i(1));
     double value = 0;
-    /* the operators, their precedence and associativity: ^ binds tighter than a sign, * and % alike, ^ right-assoc */
+    /* the operators, their precedence and associativity: ^ binds tighter than a sign and is right-associative, and *
+     * and % bind alike */
     CN_CHECK(gr_math("1 + 2 * 3", &vars, "7.0"));
     CN_CHECK(gr_math("(1 + 2) * 3", &vars, "9.0"));
     CN_CHECK(gr_math("7 - 2 - 1", &vars, "4.0"));
@@ -856,10 +859,10 @@ static void math_body(void *, uint32_t, int *failed)
     CN_CHECK(gr_math("pow(2, 3 ^ 2)", &vars, "512.0"));
     CN_CHECK(gr_math("pow(2, 3) ^ 2", &vars, "64.0"));
     CN_CHECK(gr_math("pow(_, 2) - abs(-1)", &vars, "899.0"));
-    /* IEEE results of the functions; only / and % by zero are errors */
+    /* IEEE results of the functions: only / and % by zero are errors */
     CN_CHECK(gr_math_value("log(0)", &vars, &value) && isinf(value) && value < 0);
     CN_CHECK(gr_math_value("sqrt(-1)", &vars, &value) && isnan(value));
-    /* a builtin without parentheses takes the operand after it, unary level and up */
+    /* a builtin without parentheses takes the operand after it, at unary level and up */
     CN_CHECK(gr_math("abs -_ * 2", &vars, "60.0"));
     CN_CHECK(gr_math("sqrt 16 * 2", &vars, "8.0"));
     CN_CHECK(gr_math("sqrt 16 ^ 0.5", &vars, "2.0"));
@@ -894,7 +897,7 @@ static void math_body(void *, uint32_t, int *failed)
     val_ref long_args[2] = {long_sum, vars};
     CN_CHECK(gr_gives("math", long_args, 2, "1000.0"));
     fn_drop(&long_sum);
-    /* nesting limited by memory only: 100,000 parentheses and 100,000 unary minuses */
+    /* nesting is limited only by memory: 100,000 parentheses and 100,000 unary minuses */
     val_ref nest = math_text_value(&(struct math_text){'(', 100000, "1", ')', 100000, ""});
     val_ref nest_args[2] = {nest, vars};
     CN_CHECK(gr_gives("math", nest_args, 2, "1.0"));
@@ -903,7 +906,7 @@ static void math_body(void *, uint32_t, int *failed)
     val_ref minus_args[2] = {minus, vars};
     CN_CHECK(gr_gives("math", minus_args, 2, "-1.0"));
     fn_drop(&minus);
-    /* number literals of any length: 5,000 integer digits overflow to infinity, 5,000 fraction digits round to 1 */
+    /* number literals of any length: 5,000 integer digits overflow to infinity, and 5,000 fraction digits round to 1 */
     val_ref digits = math_text_value(&(struct math_text){'1', 5000, "", ' ', 0, ""});
     val_ref digit_args[2] = {digits, vars}, out;
     CN_CHECK(fn_call_in(GREMLIN, "math", digit_args, 2, &out) == CN_OK && out.tag == FMT_TAG_FLOAT && isinf(out.u.f));
@@ -917,7 +920,7 @@ static void math_body(void *, uint32_t, int *failed)
     CN_CHECK(gr_math_fails("0 / 0", &vars));
     CN_CHECK(gr_math_fails("1 % 0", &vars));
     CN_CHECK(gr_math_fails("1 / (2 - 2)", &vars));
-    /* syntax, arities, unknown names and a non-numeric variable */
+    /* syntax, arities, unknown names, and a non-numeric variable. */
     CN_CHECK(gr_math_fails("", &vars));
     CN_CHECK(gr_math_fails("()", &vars));
     CN_CHECK(gr_math_fails("1 +", &vars));

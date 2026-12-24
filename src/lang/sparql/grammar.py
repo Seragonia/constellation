@@ -115,7 +115,7 @@ class Grammar:
         def primary():
             token = tokens[pos[0]]
             pos[0] += 1
-            if token == "(":  # noqa: S105 - a grammar token, not a secret
+            if token == "(":
                 alts = alternatives()
                 if pos[0] >= len(tokens) or tokens[pos[0]] != ")":
                     fail(f"{lhs}: missing )")
@@ -155,7 +155,7 @@ class Grammar:
     def is_terminal(self, symbol):
         return symbol in self.terminals or symbol == "END"
 
-    def analyse(self):  # noqa: PLR0912, PLR0915 - the LL(1) FIRST, FOLLOW and table passes in order
+    def analyse(self):
         first = {n: set() for n in self.nonterminals}
         nullable = set()
         changed = True
@@ -227,7 +227,7 @@ def c_string(text):
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def main():  # noqa: PLR0915 - writes the generated files in order
+def main():
     rules = read_rules()
     grammar = Grammar(rules)
     table = grammar.analyse()
@@ -336,9 +336,7 @@ def main():  # noqa: PLR0915 - writes the generated files in order
         "extern const struct sparql_rule sparql_rules[];",
         "extern const uint16_t sparql_rhs[];",
         "extern const struct lang_keyword sparql_keywords[];",
-        "extern const uint32_t sparql_keyword_count;",
         "extern const struct lang_punct sparql_puncts[];",
-        "extern const uint32_t sparql_punct_count;",
         "extern const struct lang_production sparql_grammar[];",
         "/* The text of a terminal for messages: its spelling, or the scanner token's name. */",
         "const char *sparql_terminal_name(uint16_t kind);",
@@ -380,14 +378,12 @@ def main():  # noqa: PLR0915 - writes the generated files in order
     c += [f"    {{{c_string(w)}, SPARQL_T_{ident(w)}, 1, 0}}," for w in keywords]
     c += [
         "};",
-        f"const uint32_t sparql_keyword_count = {len(keywords)};",
         "",
         "const struct lang_punct sparql_puncts[] = {",
     ]
     c += [f"    {{{c_string(p)}, SPARQL_T_{punct_names[p]}}}," for p in puncts]
     c += [
         "};",
-        f"const uint32_t sparql_punct_count = {len(puncts)};",
         "",
         "const struct lang_production sparql_grammar[] = {",
     ]

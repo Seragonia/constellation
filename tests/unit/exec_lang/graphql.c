@@ -1,5 +1,5 @@
-/* u_exec_lang_graphql_*: GraphQL operations compiled by lang, planned by opt and run by exec over the store double; the
- * people graph is loaded by openCypher and the schema is sent as a GraphQL SDL statement. */
+/* u_exec_lang_graphql_*: GraphQL operations compiled by lang, planned by opt and run by exec over the store double. The
+ * people graph is loaded by openCypher, and the schema is sent as a GraphQL SDL statement. */
 #include "cn_test.h"
 #include "exec_test.h"
 #include "lang.h"
@@ -27,7 +27,7 @@ static cn_status plan_row(void *, const struct plan_explain_row *row)
     return CN_OK;
 }
 
-/* Compiles text in lang, plans it and runs it; the rows as text in out. */
+/* Compiles text in lang, plans it and runs it, with the rows as text in out. */
 static cn_status query(cn_lang lang, const char *text, char *out, size_t cap)
 {
     static struct lang_compile compile; // larger than a test frame may be
@@ -35,7 +35,7 @@ static cn_status query(cn_lang lang, const char *text, char *out, size_t cap)
     struct base_src src = base_src_slice(&bytes);
     bool done = false;
     out[0] = 0;
-    cn_status status = lang_compile_open(&compile, &fixture.ctx, lang, &src, nullptr, 0);
+    cn_status status = lang_compile_open(&compile, &fixture.ctx, lang, &src, nullptr);
     while (status == CN_OK && !done) {
         status = lang_compile_step(&compile, &done);
         plan_arena_unpin_all(&fixture.arena);
@@ -59,28 +59,36 @@ static cn_status query(cn_lang lang, const char *text, char *out, size_t cap)
     return exec_test_rows(&fixture, physical, 40, out, cap, &batches);
 }
 
-/* Parameters and variables by order of first appearance: 26, 'Ann', true. */
+/* Parameters and variables (in the order of their first appearance): 26, 'Ann', true, '100', null. */
 static cn_status param_value(void *, uint32_t index, val_ref *out)
 {
-    if (index > 2) return CN_ERR_ARGUMENT;
+    if (index > 4) return CN_ERR_ARGUMENT;
     if (index == 0)
         *out = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = 26};
     else if (index == 1)
         *out = (val_ref){.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)"Ann", 3}};
-    else
+    else if (index == 2)
         *out = (val_ref){.tag = FMT_TAG_TRUE};
+    else if (index == 3)
+        *out = (val_ref){.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)"100", 3}};
+    else
+        *out = (val_ref){.tag = FMT_TAG_NULL};
     return CN_OK;
 }
 
-/* Ann 30 and Bob 25, both P; Cid 35, P and Q; Dan, Q, without an age. Ann knows Bob (w 1), Bob knows Cid (w 2), Ann
- * likes Cid. Nodes get ids from 100, relationships from 500. */
+/* Ann 30 and Bob 25 are both P, Cid 35 is P and Q, and Dan is Q and has no age. Ann knows Bob (w 1), Bob knows Cid (w
+ * 2), and Ann likes Cid. Nodes get ids from 100 and relationships from 500. */
 static const char people[] = "CREATE (a:P {name: 'Ann', age: 30}), (b:P {name: 'Bob', age: 25}), "
                              "(c:P:Q {name: 'Cid', age: 35}), (d:Q {name: 'Dan'}), "
                              "(a)-[:K {w: 1}]->(b), (b)-[:K {w: 2}]->(c), (a)-[:L]->(c)";
 
-/* The schema of the people graph: P and Q nodes, K and L relationships; the id field is the node id. */
-static const char sdl[] = "type P @node(label: \"P\") { id: ID! @id name: String age: Int "
-                          "knows: [P] @relationship(type: \"K\") likes: [Q] @relationship(type: \"L\") } "
+/* The schema of the people graph: P, Q nodes; K, L relationships; id field is node id. No node is an R. */
+static const char sdl[] = "interface N { name: String knows: [P] @relationship(type: \"K\") } union Any = P | Q | R "
+                          "type P implements N @node(label: \"P\") { id: ID! @id name: String age: Int "
+                          "knows: [P] @relationship(type: \"K\") likes: [Q] @relationship(type: \"L\") "
+                          "kin: [N] @relationship(type: \"K\") near: [Any] @relationship(type: \"L\") } "
+                          "type R implements N @node(label: \"R\") { name: String "
+                          "knows: [P] @relationship(type: \"K\") } "
                           "type Q @node(label: \"Q\") { id: ID! @id name: String old: String @deprecated(reason: "
                           "\"use name\") } scalar Url @specifiedBy(url: \"https://u\")";
 
@@ -156,9 +164,51 @@ CN_TEST(u_exec_lang_graphql_nested)
     RUN(list);
 }
 
+/* Ann knows Bob (25), Bob knows Cid (35), Cid nobody. Ann likes Cid, whose old is null. */
+CN_TEST(u_exec_lang_graphql_filters)
+{
+    static const struct statement list[] = {
+        S("{ p(where: {knows: {every: {}}}, orderBy: {name: ASC}) { name } }",
+          "{\"data\":{\"p\":[{\"name\":\"Ann\"},{\"name\":\"Bob\"},{\"name\":\"Cid\"}]}};"),
+        S("{ p(where: {knows: {every: {age: {gt: 30}}}}, orderBy: {name: ASC}) { name } }",
+          "{\"data\":{\"p\":[{\"name\":\"Bob\"},{\"name\":\"Cid\"}]}};"),
+        S("{ p(where: {likes: {every: {old: {eq: \"x\"}}}}, orderBy: {name: ASC}) { name } }",
+          "{\"data\":{\"p\":[{\"name\":\"Bob\"},{\"name\":\"Cid\"}]}};"),
+        S("{ p(where: {or: [{}, {name: {eq: \"Ann\"}}]}, orderBy: {name: ASC}) { name } }",
+          "{\"data\":{\"p\":[{\"name\":\"Ann\"},{\"name\":\"Bob\"},{\"name\":\"Cid\"}]}};"),
+        S("{ p(where: {not: {}}) { name } }", "{\"data\":{\"p\":[]}};"),
+    };
+    RUN(list);
+}
+
+/* A selection under a type condition is read on the nodes of that type only, and merged with the others of its key. */
+CN_TEST(u_exec_lang_graphql_type_conditions)
+{
+    static const struct statement list[] = {
+        S("{ p(where: {name: {eq: \"Ann\"}}) { kin { ... on P { name } name } } }",
+          "{\"data\":{\"p\":[{\"kin\":[{\"name\":\"Bob\"}]}]}};"),
+        S("{ p(where: {name: {eq: \"Ann\"}}) { kin { ... on P { knows { name } } knows { age } } } }",
+          "{\"data\":{\"p\":[{\"kin\":[{\"knows\":[{\"name\":\"Cid\",\"age\":35}]}]}]}};"),
+        S("{ p(where: {name: {eq: \"Ann\"}}) { kin { knows { name } ... on R { knows { age } } name } } }",
+          "{\"data\":{\"p\":[{\"kin\":[{\"knows\":[{\"name\":\"Cid\"}],\"name\":\"Bob\"}]}]}};"),
+        S("{ p(where: {name: {eq: \"Ann\"}}) { near { ... on R { ... on N { name } } } } }",
+          "{\"data\":{\"p\":[{\"near\":[{}]}]}};"),
+        S("{ p(where: {name: {eq: \"Ann\"}}) { near { ... on R { __typename } } } }",
+          "{\"data\":{\"p\":[{\"near\":[{}]}]}};"),
+        /* Cid is a P and a Q: the first member type is its type. */
+        S("{ p(where: {name: {eq: \"Ann\"}}) { near { __typename ... on Q { name } ... on P { age } } } }",
+          "{\"data\":{\"p\":[{\"near\":[{\"__typename\":\"P\",\"age\":35}]}]}};"),
+    };
+    RUN(list);
+}
+
 CN_TEST(u_exec_lang_graphql_pagination)
 {
     static const struct statement list[] = {
+        S("{ p(orderBy: {name: ASC}, first: 2, after: null) { name } }",
+          "{\"data\":{\"p\":[{\"name\":\"Ann\"},{\"name\":\"Bob\"}]}};"),
+        S("{ p(where: null, orderBy: {name: ASC}, first: null) { name } }",
+          "{\"data\":{\"p\":[{\"name\":\"Ann\"},{\"name\":\"Bob\"},{\"name\":\"Cid\"}]}};"),
         S("{ p(orderBy: {name: ASC}, first: 2) { name } }",
           "{\"data\":{\"p\":[{\"name\":\"Ann\"},{\"name\":\"Bob\"}]}};"),
         S("{ p(orderBy: {name: ASC}, first: 0) { name } }", "{\"data\":{\"p\":[]}};"),
@@ -172,6 +222,10 @@ CN_TEST(u_exec_lang_graphql_variables)
         S("query($min: Int!, $who: String!) { p(where: {age: {gt: $min}, name: {ne: $who}}, orderBy: {name: ASC}) "
           "{ name } }",
           "{\"data\":{\"p\":[{\"name\":\"Cid\"}]}};"),
+        S("query($min: Int!, $who: String!, $v: Boolean!, $id: ID!, $after: String) { pById(id: $id) { name age } "
+          "p(where: {or: [{id: {in: [$id]}}, {age: {gt: $min}, name: {ne: $who}}]}, orderBy: {name: ASC}, "
+          "after: $after) { name @include(if: $v) } }",
+          "{\"data\":{\"pById\":{\"name\":\"Ann\",\"age\":30},\"p\":[{\"name\":\"Ann\"},{\"name\":\"Cid\"}]}};"),
     };
     RUN(list);
 }

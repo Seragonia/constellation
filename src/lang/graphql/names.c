@@ -1,4 +1,4 @@
-/* GraphQL names and strings of any length: a name record holds its bytes inline up to the inline limit and a temp
+/* GraphQL names and strings of any length: a name record holds its bytes inline up to the inline limit and in a temp
  * large value above it, and every read or compare goes through sources in pieces. */
 #include "gql_internal.h"
 
@@ -29,9 +29,9 @@ struct gql_source gql_source_text(const char *text)
 cn_status gql_source_of(struct gql_names *names, plan_ref record, struct gql_source *out)
 {
     struct plan_name name;
-    CN_TRY(gql_rec_get(names->arena, record, &name, sizeof name));
+    CN_TRY(plan_arena_read(names->arena, record, &name, sizeof name));
     *out = (struct gql_source){.len = name.len, .bytes = name.bytes, .is_lob = name.is_lob != 0};
-    if (out->is_lob) CN_TRY(gql_rec_get(names->arena, name.bytes, &out->loc, sizeof out->loc));
+    if (out->is_lob) CN_TRY(plan_arena_read(names->arena, name.bytes, &out->loc, sizeof out->loc));
     return CN_OK;
 }
 
@@ -120,7 +120,7 @@ static cn_status read_base(struct gql_names *names, const struct gql_source *src
         uint64_t head = base_leb128_size(src->len);
         lob_loc loc = src->loc;
         uint32_t got = 0;
-        if (src->lob_in_arena) CN_TRY(gql_rec_get(names->arena, src->bytes, &loc, sizeof loc));
+        if (src->lob_in_arena) CN_TRY(plan_arena_read(names->arena, src->bytes, &loc, sizeof loc));
         for (uint32_t done = 0; done < *n; done += got) {
             cn_status status =
                 lob_read(names->run->pool, nullptr, &loc, head + off + done, dst + done, *n - done, &got);
@@ -141,7 +141,7 @@ static cn_status source_to_lob(struct gql_names *names, const struct gql_source 
 {
     if (src->is_lob && src->head == nullptr && src->tail == nullptr) {
         *loc = src->loc;
-        return src->lob_in_arena ? gql_rec_get(names->arena, src->bytes, loc, sizeof *loc) : CN_OK;
+        return src->lob_in_arena ? plan_arena_read(names->arena, src->bytes, loc, sizeof *loc) : CN_OK;
     }
     struct lob_writer writer;
     struct lob_target target = {.ctx = names->run};
@@ -176,8 +176,8 @@ cn_status gql_name_from(struct gql_names *names, const struct gql_source *src, u
         lob_loc loc;
         CN_TRY(source_to_lob(names, src, FMT_TAG_STRING, &loc));
         name.is_lob = 1;
-        CN_TRY(gql_rec_new(arena, &loc, sizeof loc, &name.bytes));
-        return gql_rec_new(arena, &name, sizeof name, out);
+        CN_TRY(plan_arena_new(arena, &loc, sizeof loc, &name.bytes));
+        return plan_arena_new(arena, &name, sizeof name, out);
     }
     uint8_t piece[PIECE];
     CN_TRY(plan_arena_alloc(arena, src->len == 0 ? 1 : (uint32_t)src->len, &name.bytes));
@@ -190,7 +190,7 @@ cn_status gql_name_from(struct gql_names *names, const struct gql_source *src, u
         plan_arena_unpin(arena, name.bytes);
         off += n;
     }
-    return gql_rec_new(arena, &name, sizeof name, out);
+    return plan_arena_new(arena, &name, sizeof name, out);
 }
 
 cn_status gql_name_span(struct gql_names *names, struct lang_scanner *scanner, struct gql_span span, uint8_t kind,
@@ -287,9 +287,9 @@ static cn_status const_bytes(struct plan_arena *arena, const uint8_t *bytes, uin
 {
     plan_ref data = 0;
     CN_TRY(plan_arena_alloc(arena, len, &data));
-    CN_TRY(gql_rec_put(arena, data, bytes, len));
+    CN_TRY(plan_arena_write(arena, data, bytes, len));
     struct plan_expr expr = {.kind = PLAN_EXPR_CONST, .type = {.tags = 1u << tag}, .arg = data, .aux = len};
-    return gql_rec_new(arena, &expr, sizeof expr, out);
+    return plan_arena_new(arena, &expr, sizeof expr, out);
 }
 
 cn_status gql_const_expr(struct plan_arena *arena, const val_ref *value, plan_ref *out)
@@ -312,16 +312,16 @@ cn_status gql_string_const(struct gql_names *names, const struct gql_source *src
     lob_loc loc;
     plan_ref loc_ref = 0;
     CN_TRY(source_to_lob(names, src, FMT_TAG_STRING, &loc));
-    CN_TRY(gql_rec_new(names->arena, &loc, sizeof loc, &loc_ref));
+    CN_TRY(plan_arena_new(names->arena, &loc, sizeof loc, &loc_ref));
     struct plan_expr expr = {.kind = PLAN_EXPR_CONST,
                              .flags = PLAN_EXPR_CONST_LOB,
                              .type = {.tags = 1u << FMT_TAG_STRING},
                              .arg = loc_ref,
                              .aux = src->len};
-    return gql_rec_new(names->arena, &expr, sizeof expr, out);
+    return plan_arena_new(names->arena, &expr, sizeof expr, out);
 }
 
-/* The first bytes of a source for a message, with "..." when cut. */
+/* The first bytes of a source for a message, with "..." when it is cut. */
 static cn_status source_text(struct gql_names *names, const struct gql_source *src, char *out, size_t cap)
 {
     uint32_t n = 0;

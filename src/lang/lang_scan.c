@@ -1,17 +1,19 @@
 /* The scanner core: a window over the text, UTF-8, white space and comments, names, keywords, numbers, strings,
- * parameters, the parenthesis scan-ahead and the SPARQL escape prepass, driven by one language's table. */
+ * parameters, the scan ahead over parentheses, and the SPARQL escape prepass. The table of one language drives all of
+ * it. */
 #include "lang.h"
 
 enum : uint32_t { SCAN_CANCEL_BYTES = 1u << 20, SCAN_KEYWORD_MAX = 64, SCAN_AHEAD_TOKENS = 2 };
 
-/* One escape the prepass replaced: where it was, where its code point is in the view, and that code point's bytes. */
+/* One escape that the prepass replaced: where it was, where its code point is in the view, and the bytes of that code
+ * point. */
 struct scan_span {
     uint64_t raw_off;
     uint64_t view_off;
     uint8_t raw_len;
     uint8_t view_len;
     uint8_t utf8[4];
-    uint8_t pad[2]; // cppcheck-suppress unusedStructMember ; keeps the span's size fixed
+    uint8_t pad[2];
 };
 
 static cn_status prepass(struct lang_scanner *scan);
@@ -71,7 +73,8 @@ static cn_status scan_need(struct lang_scanner *scan, uint64_t pos, uint32_t nee
         scan->window_len = 0;
         while (scan->window_len < LANG_WINDOW_BYTES && pos + scan->window_len < scan->text.len) {
             uint32_t n = 0;
-            // A read error of the text is the statement's error, never a syntax error or the end of the text.
+            // A read error of the text is reported as the statement's error, never as a syntax error or the end of the
+            // text.
             CN_TRY(scan->text.read_at(&scan->text, pos + scan->window_len, scan->window + scan->window_len,
                                       LANG_WINDOW_BYTES - scan->window_len, &n));
             if (n == 0) return base_error_set(scan->ctx->error, CN_ERR_IO, 0, "statement text ended early");
@@ -82,7 +85,7 @@ static cn_status scan_need(struct lang_scanner *scan, uint64_t pos, uint32_t nee
     return CN_OK;
 }
 
-/* The byte at pos, or -1 past the end. */
+/* The byte at pos; -1 past end. */
 static cn_status scan_at(struct lang_scanner *scan, uint64_t pos, int32_t *out)
 {
     const uint8_t *bytes = nullptr;
@@ -92,7 +95,8 @@ static cn_status scan_at(struct lang_scanner *scan, uint64_t pos, int32_t *out)
     return CN_OK;
 }
 
-/* The code point at pos and its length; length 0 at the end; invalid UTF-8 is a syntax error at its first byte. */
+/* The code point at pos and its length, which is 0 at the end of the text. Invalid UTF-8 is a syntax error at its first
+ * byte. */
 static cn_status scan_cp_at(struct lang_scanner *scan, uint64_t pos, uint32_t *code_point, uint32_t *len)
 {
     const uint8_t *bytes = nullptr;
@@ -138,37 +142,12 @@ static uint32_t hex_value(int32_t chr)
     return (uint32_t)(chr <= '9' ? chr - '0' : (chr | 0x20) - 'a' + 10);
 }
 
-static uint32_t utf8_encode(uint32_t code_point, uint8_t out[4])
-{
-    if (code_point < 0x80) {
-        out[0] = (uint8_t)code_point;
-        return 1;
-    }
-    if (code_point < 0x800) {
-        out[0] = (uint8_t)(0xC0 | code_point >> 6);
-        out[1] = (uint8_t)(0x80 | (code_point & 0x3F));
-        return 2;
-    }
-    if (code_point < 0x10000) {
-        out[0] = (uint8_t)(0xE0 | code_point >> 12);
-        out[1] = (uint8_t)(0x80 | ((code_point >> 6) & 0x3F));
-        out[2] = (uint8_t)(0x80 | (code_point & 0x3F));
-        return 3;
-    }
-    out[0] = (uint8_t)(0xF0 | code_point >> 18);
-    out[1] = (uint8_t)(0x80 | ((code_point >> 12) & 0x3F));
-    out[2] = (uint8_t)(0x80 | ((code_point >> 6) & 0x3F));
-    out[3] = (uint8_t)(0x80 | (code_point & 0x3F));
-    return 4;
-}
-
 static bool valid_scalar(uint32_t code_point)
 {
     return code_point <= 0x10FFFF && (code_point < 0xD800 || code_point > 0xDFFF);
 }
 
-/* SPARQL PN_CHARS_BASE. */
-static bool is_pn_base(uint32_t chr)
+bool lang_is_pn_base(uint32_t chr)
 {
     return is_ascii_alpha(chr) || (chr >= 0xC0 && chr <= 0xD6) || (chr >= 0xD8 && chr <= 0xF6) ||
            (chr >= 0xF8 && chr <= 0x2FF) || (chr >= 0x370 && chr <= 0x37D) || (chr >= 0x37F && chr <= 0x1FFF) ||
@@ -186,7 +165,7 @@ static bool is_pn_extra(uint32_t chr)
 static bool name_start(const struct lang_scanner *scan, uint32_t chr)
 {
     switch (scan->table->ident_class) {
-    case LANG_IDENT_SPARQL_PN: return chr == '_' || is_pn_base(chr);
+    case LANG_IDENT_SPARQL_PN: return chr == '_' || lang_is_pn_base(chr);
     case LANG_IDENT_ASCII: return chr == '_' || is_ascii_alpha(chr);
     case LANG_IDENT_GREMLIN:
         return chr == '_' || chr == '$' || is_ascii_alpha(chr) || (chr >= 0x80 && base_ucd_is_xid_start(chr));
@@ -197,7 +176,7 @@ static bool name_start(const struct lang_scanner *scan, uint32_t chr)
 static bool name_part(const struct lang_scanner *scan, uint32_t chr)
 {
     switch (scan->table->ident_class) {
-    case LANG_IDENT_SPARQL_PN: return chr == '_' || chr == '-' || is_pn_base(chr) || is_pn_extra(chr);
+    case LANG_IDENT_SPARQL_PN: return chr == '_' || chr == '-' || lang_is_pn_base(chr) || is_pn_extra(chr);
     case LANG_IDENT_ASCII: return chr == '_' || is_ascii_alpha(chr) || (chr >= '0' && chr <= '9');
     case LANG_IDENT_GREMLIN:
         return chr == '_' || chr == '$' || is_ascii_alpha(chr) || (chr >= '0' && chr <= '9') ||
@@ -225,7 +204,7 @@ static cn_status skip_to_line_end(struct lang_scanner *scan)
     }
 }
 
-/* White space and comments; *blank when a blank line ended the run under LANG_SCAN_BLANK_LINE_END. */
+/* White space and comments; *blank is set when a blank line ended the run under LANG_SCAN_BLANK_LINE_END. */
 static cn_status scan_skip(struct lang_scanner *scan, bool *blank)
 {
     *blank = false;
@@ -280,7 +259,7 @@ static cn_status scan_name_rest(struct lang_scanner *scan)
     }
 }
 
-/* \u followed by exactly digits hex digits at pos; *value or false. */
+/* \u followed at pos by exactly as many hex digits as digits says; *value or false. */
 static cn_status hex_run(struct lang_scanner *scan, uint64_t pos, uint32_t digits, uint32_t *value, uint32_t *count)
 {
     *value = 0;
@@ -335,8 +314,8 @@ static cn_status escape_u(struct lang_scanner *scan, uint64_t pos, uint32_t *spa
     return CN_OK;
 }
 
-/* One escape at `pos` (the backslash): the bytes it spans, and the code point it stands for or -1 for none (a Java
- * line join). Shared by the scan and lang_token_text so both agree on every escape. */
+/* One escape at `pos` (the backslash): the bytes it spans, and the code point it stands for, or -1 when there is none
+ * (a Java line join). The scan and lang_token_text share this, so both agree on every escape. */
 static cn_status scan_escape(struct lang_scanner *scan, uint64_t pos, uint32_t *span, int64_t *code_point)
 {
     int32_t next = 0;
@@ -378,14 +357,14 @@ static cn_status scan_escape(struct lang_scanner *scan, uint64_t pos, uint32_t *
     uint32_t digits = next == 'u' ? 4 : next == 'U' && !java && !graphql ? (gql ? 6 : 8) : 0;
     if (digits == 0) return scan_error(scan, LANG_DETAIL_UNEXPECTED_SYNTAX, pos, "invalid escape sequence");
     uint64_t first = pos + 2;
-    // Java allows any number of u before the four digits.
+    // Java permits any number of u's before the four digits.
     for (int32_t u_chr = 0; java; first++) {
         CN_TRY(scan_at(scan, first, &u_chr));
         if (u_chr != 'u') break;
     }
     uint32_t value = 0, count = 0;
     CN_TRY(hex_run(scan, first, digits, &value, &count));
-    // \U takes 8 hex digits, or 6 when fewer follow.
+    // \U takes 8 hex digits, or 6 when fewer than 8 follow.
     if (digits == 8 && count >= 6 && count < 8) {
         value >>= 4 * (count - 6);
         count = 6;
@@ -396,7 +375,7 @@ static cn_status scan_escape(struct lang_scanner *scan, uint64_t pos, uint32_t *
     return CN_OK;
 }
 
-/* The quote run that opens at pos: 1, or 3 for a triple quote under LANG_SCAN_QUOTE_TRIPLE. */
+/* The width of the quote run that opens at pos: 1, or 3 for a triple quote under LANG_SCAN_QUOTE_TRIPLE. */
 static cn_status quote_width(struct lang_scanner *scan, uint64_t pos, int32_t quote, uint32_t *width)
 {
     int32_t chr1 = 0, chr2 = 0;
@@ -406,7 +385,7 @@ static cn_status quote_width(struct lang_scanner *scan, uint64_t pos, int32_t qu
     return CN_OK;
 }
 
-/* A GraphQL block string escapes only \""" (4 bytes). */
+/* The only escape in a GraphQL block string is \""" (4 bytes). */
 static cn_status block_escape(struct lang_scanner *scan, uint64_t pos, bool *is_escape)
 {
     int32_t chr1 = 0, chr2 = 0, chr3 = 0;
@@ -417,7 +396,7 @@ static cn_status block_escape(struct lang_scanner *scan, uint64_t pos, bool *is_
     return CN_OK;
 }
 
-/* A quoted name or string from pos to its closing quote. */
+/* A quoted name or string, from pos through its closing quote. */
 static cn_status scan_quoted(struct lang_scanner *scan, int32_t quote, uint64_t start)
 {
     bool escapes = quote != '`';
@@ -495,7 +474,7 @@ static bool is_float_suffix(int32_t chr)
     return chr > 0 && strchr("fFdDmM", chr) != nullptr;
 }
 
-/* Integer and float forms with no range check; the binder reads the digits again. */
+/* Integer and float forms, without a range check; the binder reads the digits again. */
 static cn_status scan_number(struct lang_scanner *scan, struct lang_token *token)
 {
     uint64_t start = scan->pos;
@@ -565,7 +544,8 @@ static cn_status scan_number(struct lang_scanner *scan, struct lang_token *token
     return CN_OK;
 }
 
-/* Appends [pos, pos + len) of the text at dst, upper-cased when keywords fold; *fits false for non-ASCII or no room. */
+/* Appends [pos, pos + len) of the text at dst, in upper case when keywords fold; *fits is false when there is no room
+ * or a byte is not ASCII. */
 static cn_status keyword_text(struct lang_scanner *scan, uint64_t pos, uint64_t len, char *dst, uint32_t cap,
                               bool *fits)
 {
@@ -598,7 +578,7 @@ static uint32_t keyword_lower_bound(const struct lang_scan_table *table, const c
     return low;
 }
 
-/* After a name: the longest keyword it starts, its words joined across white space and comments. */
+/* After a name: the longest keyword that begins with it, its words joined across white space and comments. */
 static cn_status scan_keyword(struct lang_scanner *scan, uint64_t start, struct lang_token *out)
 {
     const struct lang_scan_table *table = scan->table;
@@ -615,7 +595,7 @@ static cn_status scan_keyword(struct lang_scanner *scan, uint64_t start, struct 
             out->flags = table->keywords[i].reserved ? LANG_TOKF_RESERVED : 0;
             out->len = scan->pos - start;
         }
-        // Another word is read only while some keyword continues this text with a space.
+        // Another word is read only as long as some keyword continues the current text with a space.
         if (used + 2 >= sizeof text) break;
         text[used] = ' ';
         text[used + 1] = 0;
@@ -636,8 +616,8 @@ static cn_status scan_keyword(struct lang_scanner *scan, uint64_t start, struct 
     return CN_OK;
 }
 
-/* An IRI <...> under LANG_SCAN_IRI_MODE; *found false leaves pos at the '<'. With the prepass, \u and \U escapes are
- * part of the IRI. */
+/* An IRI <...> under LANG_SCAN_IRI_MODE; when *found is false, pos stays at the '<'. With the prepass, \u and \U
+ * escapes are part of the IRI. */
 static cn_status scan_iri(struct lang_scanner *scan, bool *found)
 {
     *found = false;
@@ -683,10 +663,10 @@ static cn_status scan_punct(struct lang_scanner *scan, struct lang_token *out, c
 
 static bool is_var_char(uint32_t chr)
 {
-    return chr == '_' || is_pn_base(chr) || is_pn_extra(chr);
+    return chr == '_' || lang_is_pn_base(chr) || is_pn_extra(chr);
 }
 
-/* One token with no parenthesis decision; *punct names the punctuation text matched. */
+/* One token, without the parenthesis decision; *punct names the punctuation text that matched. */
 static cn_status scan_token(struct lang_scanner *scan, struct lang_token *out, const char **punct)
 {
     *out = (struct lang_token){0};
@@ -774,7 +754,7 @@ static bool punct_in(const char *punct, const char *const *set)
     return false;
 }
 
-/* After a ')' a pattern continues with an edge or a juxtaposed path group starting with '(('. */
+/* After a ')', a pattern continues with an edge or with a juxtaposed path group that starts with '(('. */
 static cn_status paren_decision(struct lang_scanner *scan, uint8_t *decision)
 {
     static const char *const dash[] = {"-", "~", nullptr};
@@ -794,7 +774,27 @@ static cn_status paren_decision(struct lang_scanner *scan, uint8_t *decision)
     return CN_OK;
 }
 
-/* Decides every '(' from the one just scanned to its matching ')' in one pass; one never closed is an expression. */
+/* Whether the text after a '(' can only start an expression: a number, a string or a sign, or a name followed by an
+ * operator, a property, a call or an index, none of which a node pattern holds. So `(n.x) < -3` compares. */
+static cn_status paren_content_expression(struct lang_scanner *scan, bool *expression)
+{
+    static const char *const after_name[] = {".", "+",  "-",  "*",  "/", "%", "^",    "<",
+                                             ">", "<=", ">=", "<>", "(", "[", nullptr};
+    uint64_t saved = scan->pos, work = scan->work;
+    const char *punct[2] = {nullptr, nullptr};
+    struct lang_token first, second;
+    CN_TRY(scan_token(scan, &first, &punct[0]));
+    CN_TRY(scan_token(scan, &second, &punct[1]));
+    scan->pos = saved;
+    scan->work = work;
+    *expression = first.kind == LANG_TOK_INTEGER || first.kind == LANG_TOK_FLOAT || first.kind == LANG_TOK_STRING ||
+                  punct_is(punct[0], "-") || punct_is(punct[0], "+") ||
+                  (first.kind == LANG_TOK_NAME && punct_in(punct[1], after_name));
+    return CN_OK;
+}
+
+/* Decides every '(' between the one just scanned and its matching ')' in one pass; one is never closed, so it is an
+ * expression. A stack entry is the ordinal of an open '(', its top bit set when its content is an expression. */
 static cn_status paren_scan_ahead(struct lang_scanner *scan, uint64_t first)
 {
     if (!scan->parens_open) {
@@ -803,21 +803,28 @@ static cn_status paren_scan_ahead(struct lang_scanner *scan, uint64_t first)
     }
     struct pc_stack open = {0};
     CN_TRY(pc_stack_open(&open, scan->ctx, sizeof(uint64_t)));
-    uint64_t saved = scan->pos, work = scan->work, ordinal = first + 1;
-    cn_status status = pc_stack_push(&open, &first);
+    const uint64_t expression_bit = 1ull << 63;
+    uint64_t saved = scan->pos, work = scan->work, ordinal = first + 1, entry = first;
+    bool expression = false;
+    cn_status status = paren_content_expression(scan, &expression);
+    if (expression) entry |= expression_bit;
+    if (status == CN_OK) status = pc_stack_push(&open, &entry);
     while (status == CN_OK) {
         struct lang_token token;
         const char *punct = nullptr;
         status = scan_token(scan, &token, &punct);
         if (status != CN_OK || token.kind == LANG_TOK_END) break;
         if (punct_is(punct, "(")) {
-            status = pc_stack_push(&open, &ordinal);
-            ordinal++;
+            entry = ordinal++;
+            status = paren_content_expression(scan, &expression);
+            if (expression) entry |= expression_bit;
+            if (status == CN_OK) status = pc_stack_push(&open, &entry);
         } else if (punct_is(punct, ")")) {
             uint64_t closed = 0;
-            uint8_t decision = 0;
+            uint8_t decision = LANG_PAREN_EXPRESSION;
             status = pc_stack_pop(&open, &closed);
-            if (status == CN_OK) status = paren_decision(scan, &decision);
+            if (status == CN_OK && !(closed & expression_bit)) status = paren_decision(scan, &decision);
+            closed &= ~expression_bit;
             if (status == CN_OK) status = pc_array_set(&scan->parens, closed, &decision);
             if (status == CN_OK && closed == first) break;
         }
@@ -875,17 +882,13 @@ cn_status lang_scan_read(struct lang_scanner *scan, uint64_t pos, uint8_t *dst, 
     return CN_OK;
 }
 
-/* The prepass. Spans are arena objects listed in text order; the view reads raw bytes between them. */
+/* The prepass. The spans are arena objects, listed in the order of text; the view reads the raw bytes between spans. */
 
 static cn_status span_get(struct lang_scanner *scan, uint64_t index, struct scan_span *out)
 {
     plan_ref ref = 0;
-    void *ptr = nullptr;
     CN_TRY(plan_list_get(scan->arena, scan->spans, index, &ref));
-    CN_TRY(plan_arena_pin(scan->arena, ref, &ptr));
-    memcpy(out, ptr, sizeof *out);
-    plan_arena_unpin(scan->arena, ref);
-    return CN_OK;
+    return plan_arena_read(scan->arena, ref, out, sizeof *out);
 }
 
 /* The number of spans whose view offset is at most pos. */
@@ -928,7 +931,7 @@ static cn_status view_read_at(const struct base_src *src, uint64_t off, uint8_t 
     CN_TRY(span_rank(scan, off, &rank));
     struct scan_span span = {0};
     if (rank > 0) CN_TRY(span_get(scan, rank - 1, &span));
-    // Inside a replaced code point: its remaining bytes first.
+    // Within a replaced code point, its remaining bytes first.
     while (rank > 0 && off + *n < span.view_off + span.view_len && *n < cap) {
         dst[*n] = span.utf8[off + *n - span.view_off];
         (*n)++;
@@ -955,8 +958,8 @@ static cn_status view_read_at(const struct base_src *src, uint64_t off, uint8_t 
     return CN_OK;
 }
 
-/* One pass over the raw text: \u and \U escapes outside strings, IRIs and comments become spans. A malformed one stays
- * as it is and the scanner rejects its backslash. */
+/* One pass over the raw text: \u and \U escapes outside strings, IRIs and comments become spans. A malformed escape
+ * stays as it is, and the scanner rejects its backslash. */
 static cn_status prepass(struct lang_scanner *scan)
 {
     CN_ASSERT(scan->arena != nullptr);
@@ -1022,7 +1025,7 @@ static cn_status prepass(struct lang_scanner *scan)
             continue;
         }
         struct scan_span span = {.raw_off = pos, .view_off = pos - shrink, .raw_len = (uint8_t)(2 + digits)};
-        span.view_len = (uint8_t)utf8_encode(value, span.utf8);
+        span.view_len = (uint8_t)base_utf8_put(value, span.utf8);
         plan_ref ref = 0;
         void *ptr = nullptr;
         CN_TRY(plan_arena_alloc(scan->arena, sizeof span, &ref));
@@ -1041,7 +1044,7 @@ static cn_status prepass(struct lang_scanner *scan)
     return CN_OK;
 }
 
-/* Decoded bytes go to dst from byte skip on; full once cap of them are written, when stop is set. */
+/* Decoded bytes go to dst from byte skip onward. It is full once cap of them are written, if stop is set. */
 struct text_out {
     uint8_t *dst;
     uint32_t cap;
@@ -1059,7 +1062,7 @@ static void out_byte(struct text_out *out, uint8_t byte)
 static void out_cp(struct text_out *out, uint32_t code_point)
 {
     uint8_t bytes[4];
-    uint32_t n = utf8_encode(code_point, bytes);
+    uint32_t n = base_utf8_put(code_point, bytes);
     for (uint32_t i = 0; i < n; i++) out_byte(out, bytes[i]);
 }
 
@@ -1068,9 +1071,9 @@ static bool out_full(const struct text_out *out)
     return out->stop && out->len >= out->skip + out->cap;
 }
 
-/* A GraphQL block string's value: common indentation of every line but the first removed, blank first and last lines
- * dropped, lines joined with \n, \""" read as """. The first pass finds the indent and the kept lines; the second
- * writes, from state when it holds a later point of that pass. */
+/* The value of a GraphQL block string: the common indentation is removed from every line but the first, blank first and
+ * last lines are dropped, lines are joined with \n, and \""" is read as """. The first pass finds the indentation and
+ * the lines to keep. The second pass writes, starting from state when it holds a later point of that pass. */
 static cn_status block_text(struct lang_scanner *scan, uint64_t pos, uint64_t end, struct text_out *out,
                             struct lang_text_resume *state)
 {
@@ -1144,7 +1147,7 @@ static cn_status block_text(struct lang_scanner *scan, uint64_t pos, uint64_t en
     return CN_OK;
 }
 
-/* Decodes the token's content into out, from state when it holds a later point of the same token. */
+/* Decodes the content of the token into out, starting from state when it holds a later point of the same token. */
 static cn_status token_decode(struct lang_scanner *scan, const struct lang_token *token, struct text_out *out,
                               struct lang_text_resume *state)
 {
@@ -1174,7 +1177,7 @@ static cn_status token_decode(struct lang_scanner *scan, const struct lang_token
         uint64_t unit_pos = pos, unit_out = out->len;
         CN_TRY(scan_at(scan, pos, &chr));
         if (chr == quote && width == 1) {
-            // Inside the token a quote is always the first of a doubled pair.
+            // Inside the token, a quote is always the first of a doubled pair.
             out_byte(out, (uint8_t)chr);
             pos += 2;
         } else if (chr == '\\' && escapes) {
@@ -1196,7 +1199,7 @@ static cn_status token_decode(struct lang_scanner *scan, const struct lang_token
             }
             pos += n;
         }
-        // A unit that crossed the end of the piece is where the next piece starts.
+        // The next piece starts at the unit that crossed the end of this one.
         state->pos = out_full(out) ? unit_pos : pos;
         state->out = out_full(out) ? unit_out : out->len;
     }
@@ -1226,4 +1229,30 @@ cn_status lang_token_text_at(struct lang_scanner *scan, const struct lang_token 
     state->token = token->offset + 1;
     if (out.len > off) *n = (uint32_t)(out.len - off < cap ? out.len - off : cap);
     return CN_OK;
+}
+
+static cn_status token_src_read(const struct base_src *src, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
+{
+    const struct lang_token_source *text = src->ctx;
+    if (!text->raw) return lang_token_text_at(text->scanner, &text->token, off, dst, cap, n);
+    const uint32_t want = src->len - off < cap ? (uint32_t)(src->len - off) : cap;
+    return lang_scan_read(text->scanner, text->token.offset + off, dst, want, n);
+}
+
+cn_status lang_token_src(struct lang_token_source *text, struct base_src *out)
+{
+    *out = (struct base_src){.len = text->token.len, .read_at = token_src_read, .ctx = text};
+    return text->raw ? CN_OK : lang_token_text(text->scanner, &text->token, nullptr, 0, &out->len);
+}
+
+bool lang_token_is(struct lang_scanner *scan, const struct lang_token *token, const char *word)
+{
+    const size_t n = strlen(word);
+    uint8_t text[32];
+    uint64_t len = 0;
+    if ((token->kind != LANG_TOK_NAME && token->kind < LANG_TOK_KEYWORD) || n > sizeof text) return false;
+    if (lang_token_text(scan, token, text, sizeof text, &len) != CN_OK || len != n) return false;
+    for (size_t i = 0; i < n; i++)
+        if ((text[i] | 0x20) != (word[i] | 0x20)) return false;
+    return true;
 }

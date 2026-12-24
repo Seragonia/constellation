@@ -1,4 +1,4 @@
-/* val_mode_eq_is_key against val_equal and val_key over every tag pair of a corpus, in every mode. */
+/* val_mode_eq_is_key against val_equal and val_key over all tag pairs of a corpus, in all modes. */
 #include <stdio.h>
 #include <string.h>
 
@@ -83,7 +83,7 @@ enum { N_TEXTS = sizeof texts / sizeof texts[0], N_TAGS = 32, N_MODES = VAL_CMP_
 
 static struct val_ctx ctx;
 
-/* "S[...]" is a set: the list's encoding with the set tag, its items already in key order. */
+/* "S[...]" is a set: the encoding of the list with the set tag, and its items already in key order. */
 static val_ref value_of(const char *text, uint8_t *bytes)
 {
     uint32_t len = 0;
@@ -137,7 +137,7 @@ CN_TEST(u_val_mode_eq_is_key)
                 CN_CHECK(!claimed);
             }
         }
-        // Every pair of the corpus's tags the call refuses has values that tell equality from keys.
+        // Every pair of tags of the corpus that the call refuses has values that tell equality from keys.
         for (uint32_t left = 0; left < N_TAGS; left++) {
             for (uint32_t right = 0; right < N_TAGS; right++) {
                 bool refused = present[left] && present[right] && !val_mode_eq_is_key(mode, 1u << left, 1u << right);
@@ -146,7 +146,7 @@ CN_TEST(u_val_mode_eq_is_key)
             }
         }
     }
-    // Sets of tags: one refused pair refuses the sets; an empty set has nothing to refuse.
+    // Sets of tags: one refused pair refuses the sets, and an empty set has nothing to refuse.
     uint32_t number = 1u << FMT_TAG_INTEGER | 1u << FMT_TAG_FLOAT;
     CN_CHECK(!val_mode_eq_is_key(VAL_CMP_GREMLIN, number, number) &&
              val_mode_eq_is_key(VAL_CMP_CYPHER, number, number));

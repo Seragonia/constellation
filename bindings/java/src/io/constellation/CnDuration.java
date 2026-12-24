@@ -28,5 +28,8 @@ public final class CnDuration {
     public int hashCode() { return java.util.Objects.hash(months, days, seconds, nanos); }
 
     @Override
-    public String toString() { return "P" + months + "M" + days + "DT" + seconds + "." + nanos + "S"; }
+    public String toString() {
+        java.math.BigDecimal s = java.math.BigDecimal.valueOf(seconds).add(java.math.BigDecimal.valueOf(nanos, 9));
+        return "P" + months + "M" + days + "DT" + s.stripTrailingZeros().toPlainString() + "S";
+    }
 }

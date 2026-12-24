@@ -16,7 +16,7 @@ endif()
 # ANALYZE end to end: exec and the real store, delta and transaction manager.
 file(GLOB OPT_STORE_TESTS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/unit/opt_store/*.c)
 if(OPT_STORE_TESTS AND TARGET txn AND TARGET unit_opt)
-  add_executable(unit_opt_store ${OPT_STORE_TESTS} ${CMAKE_SOURCE_DIR}/tests/unit/cn_test.c)
+  add_executable(unit_opt_store ${OPT_STORE_TESTS} ${CN_TEST_MAIN})
   target_include_directories(unit_opt_store PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit ${CMAKE_SOURCE_DIR}/tests/unit/buf
                                                    ${CMAKE_SOURCE_DIR}/tests/unit/sm ${CMAKE_SOURCE_DIR}/tests/unit/bt
                                                    ${CMAKE_SOURCE_DIR}/tests/unit/txn ${CMAKE_SOURCE_DIR}/src/buf

@@ -17,9 +17,9 @@ static const struct lang_error_map gql_errors[] = {
 
 enum gql_stage : uint8_t { GQL_STAGE_OPEN, GQL_STAGE_PARSE, GQL_STAGE_CLASSIFY, GQL_STAGE_SCHEMA, GQL_STAGE_LOWER };
 
-/* The stored schema is the default LPG graph's, whose catalog id is 0. */
+/* The stored schema is that of the default LPG graph, whose catalog id is 0. */
 
-/* The query's tree stays in the arena while the scanner reads the stored SDL, then the scanner returns to the query. */
+/* The query's tree stays in the arena while the scanner reads the stored SDL; then the scanner returns to the query. */
 struct gql_state {
     uint8_t stage;
     uint8_t pad[7];
@@ -59,25 +59,6 @@ static struct gql_names names_of(struct lang_compile *compile)
         .arena = lang_compile_arena(compile), .run = lang_compile_scanner(compile)->ctx, .lobs = compile->ctx->lobs};
 }
 
-/* The operation's variables are the statement's parameters, in definition order, so a host binds them by name. */
-static cn_status variable_names(struct lang_compile *compile, struct gql_state *state)
-{
-    struct plan_arena *arena = lang_compile_arena(compile);
-    struct gql_names names = names_of(compile);
-    struct gql_node op_node, def;
-    plan_ref list = 0;
-    CN_TRY(gql_node_get(arena, state->operation, &op_node));
-    for (plan_ref ref = op_node.first; ref != 0; ref = def.next) {
-        plan_ref name = 0;
-        CN_TRY(gql_node_get(arena, ref, &def));
-        if (def.kind != GQL_VARIABLE_DEFINITION) continue;
-        CN_TRY(gql_name_span(&names, lang_compile_scanner(compile), def.name, 0, &name));
-        CN_TRY(plan_list_append(arena, &list, name));
-    }
-    lang_compile_set_params(compile, list);
-    return CN_OK;
-}
-
 static cn_status read_schema(struct lang_compile *compile, struct gql_state *state)
 {
     struct run_ctx *run = lang_compile_scanner(compile)->ctx;
@@ -96,7 +77,7 @@ static cn_status read_schema(struct lang_compile *compile, struct gql_state *sta
     base_cursor input = {state->encoded, state->encoded + len};
     val_ref sdl;
     if (is_lob) {
-        // A large schema is a large row, its value the reference: read in place from the database file.
+        // A large schema is a large row, whose value is the reference: it is read in place from the database file.
         const struct txn_env *env = txn_env(compile->ctx->txn);
         state->lob = (struct gql_lob_src){.pool = env->pool, .map = env->sm};
         if (store_row_lob(compile->ctx->txn, (cn_slice){state->encoded, len}, &state->lob.loc) != CN_OK ||
@@ -134,15 +115,25 @@ static cn_status gql_step(struct lang_compile *compile, bool *done)
             plan_ref root = 0;
             struct gql_names names = names_of(compile);
             CN_TRY(gql_model_build(&names, &state->parser, &model));
+            CN_TRY(gql_model_check(&names, &state->parser, &model));
             CN_TRY(gql_schema_write(arena, lang_compile_scanner(compile)->ctx, compile->ctx->lobs,
                                     &lang_compile_scanner(compile)->text, &root));
             CN_TRY(lang_compile_set_result(compile, root, &lang_graphql_frontend.sem));
             *done = true;
             return CN_OK;
         }
-        cn_slice name = compile->graphql_operation;
-        CN_TRY(gql_operation_select(&state->parser, name.ptr, name.len, &state->operation));
-        CN_TRY(variable_names(compile, state));
+        struct gql_names names = names_of(compile);
+        CN_TRY(gql_operation_select(&names, &state->parser, &compile->graphql_operation, &state->operation));
+        // The parameters are the variables of every operation, so a host can bind them before it names the one to run.
+        lang_compile_set_params(compile, state->parser.variables);
+        if (state->operation == 0) {
+            if (compile->ctx->param != nullptr)
+                return gql_error(lang_compile_scanner(compile)->ctx, CN_ERR_SEMANTIC, CN_DIAG_OTHER, 0,
+                                 "the document has several operations: name the one to run");
+            lang_compile_defer(compile);
+            *done = true;
+            return CN_OK;
+        }
         CN_TRY(read_schema(compile, state));
         state->stage = GQL_STAGE_SCHEMA;
         return LANG_YIELD;
@@ -186,7 +177,7 @@ static bool is_name_byte(uint8_t byte, bool first)
            (!first && byte >= '0' && byte <= '9');
 }
 
-/* GraphQL has no quoted names: a name is written as it is, and one that is not a GraphQL name cannot be. */
+/* GraphQL has no quoted names: a name is written as it is, and one that is not a GraphQL name cannot be written. */
 static cn_status gql_quote_name(const struct base_src *name, struct val_sink *out)
 {
     uint8_t piece[256];
@@ -212,17 +203,9 @@ const struct lang_frontend lang_graphql_frontend = {
         {
             .cmp_mode = VAL_CMP_CYPHER,
             .result_kind = PLAN_RESULT_TREE,
-            .path_mode = PLAN_PATH_NONE,
             .missing = PLAN_MISSING_NULL,
-            .bad_type_rule = PLAN_BAD_TYPE_COMPILE,
-            .null_order = PLAN_NULLS_LAST,
             .int_overflow = PLAN_OVERFLOW_ERROR,
             .div_zero = PLAN_DIV_ERROR,
-            .clock = PLAN_CLOCK_STATEMENT,
-            .write_visibility = PLAN_VIS_FIELD_ORDER,
-            .error_scope = PLAN_ERRORS_FIELD,
-            .union_columns = PLAN_UNION_NONE,
-            .empty_agg = CN_LANG_GRAPHQL,
         },
     .step = gql_step,
     .quote_name = gql_quote_name,

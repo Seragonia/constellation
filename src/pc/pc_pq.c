@@ -1,6 +1,6 @@
 /* The priority queue: a heap in one workspace slab, sorted runs as TMP_FORWARD streams with one reader slab each, and a
  * merge of every open run into one when the grant has no slab for another run. Park writes the heap and the runs to an
- * image and gives the slab back; unpark reads the image, drops it, and reopens the runs at their positions. */
+ * image and gives the slab back. Unpark reads the image, drops it, and reopens the runs at their positions. */
 #include "pc.h"
 
 #include <string.h>
@@ -10,7 +10,7 @@ enum : uint32_t {
     PQ_RUNS_MAX = 32,
     PQ_HEAD_STRIDE = PC_ELEM_MAX,
     PQ_IMG_HEAD = 16,
-    PQ_IMG_RUN = TMP_SAVED_BYTES + 8 + 8 + 8,
+    PQ_IMG_RUN = TMP_SAVED_BYTES + 8 + 8,
 };
 
 struct pc_pq_work {
@@ -19,7 +19,6 @@ struct pc_pq_work {
     uint8_t saved[PQ_RUNS_MAX][TMP_SAVED_BYTES];
     uint64_t remaining[PQ_RUNS_MAX];
     uint64_t pos[PQ_RUNS_MAX];
-    bool has_head[PQ_RUNS_MAX];
     struct tmp_stream runs[PQ_RUNS_MAX];
     struct tmp_reader readers[PQ_RUNS_MAX];
 };
@@ -48,7 +47,7 @@ static struct pc_pq_work *pq_work(const struct pc_pq_state *pqs)
     return (struct pc_pq_work *)pqs->work.ptr;
 }
 
-static uint8_t *pq_head(struct pc_pq_work *work, uint32_t run) /* cppcheck-suppress constParameterPointer */
+static uint8_t *pq_head(struct pc_pq_work *work, uint32_t run)
 {
     return work->heads + (size_t)run * PQ_HEAD_STRIDE;
 }
@@ -80,7 +79,7 @@ static void pq_heap_insert(struct pc_pq_state *pqs, const uint8_t *elem)
     }
 }
 
-/* Moves the heap's minimum into dst; the heap must not be empty. */
+/* Moves the minimum of the heap into dst; the heap must not be empty. */
 static void pq_heap_pop(struct pc_pq_state *pqs, uint8_t *dst)
 {
     uint8_t *heap = pq_work(pqs)->heap;
@@ -101,16 +100,14 @@ static void pq_heap_pop(struct pc_pq_state *pqs, uint8_t *dst)
     }
 }
 
-/* Reads exactly n bytes; a stream that ends early is corrupt. Errors go to ctx's error object. */
-static cn_status pq_read_bytes(struct run_ctx *ctx, struct tmp_reader *reader, uint8_t *dst, uint64_t n)
+/* Reads exactly n bytes; a stream that ends early is corrupt. Errors go to the error object of ctx. */
+static cn_status pq_read_bytes(struct run_ctx *ctx, struct tmp_reader *reader, uint8_t *dst, uint32_t n)
 {
-    uint64_t got = 0;
+    uint32_t got = 0;
     while (got < n) {
         uint32_t key_x = 0;
-        uint64_t left = n - got;
-        uint32_t cap = left < UINT32_MAX ? (uint32_t)left : UINT32_MAX;
-        cn_status status = tmp_stream_read(reader, dst + got, cap, &key_x);
-        if (status == CN_EOF || (status == CN_OK && key_x == 0)) {
+        cn_status status = tmp_stream_read(reader, dst + got, n - got, &key_x);
+        if (status == CN_EOF) {
             base_error_set(ctx->error, CN_ERR_CORRUPT_TEMP, 0, "priority queue run ends early");
             return CN_ERR_CORRUPT_TEMP;
         }
@@ -120,7 +117,7 @@ static cn_status pq_read_bytes(struct run_ctx *ctx, struct tmp_reader *reader, u
     return CN_OK;
 }
 
-/* Moves run src into slot dst with its reader: the reader points at the stream in its own slot. */
+/* Moves run src into slot dst together with its reader, because the reader points at the stream in its own slot. */
 static void pq_move_run(struct pc_pq_work *work, uint32_t dst, uint32_t src)
 {
     if (dst == src) return;
@@ -129,22 +126,18 @@ static void pq_move_run(struct pc_pq_work *work, uint32_t dst, uint32_t src)
     work->readers[dst].stream = &work->runs[dst];
     memcpy(pq_head(work, dst), pq_head(work, src), PQ_HEAD_STRIDE);
     work->remaining[dst] = work->remaining[src];
-    work->has_head[dst] = work->has_head[src];
 }
 
-/* Closes run r, drops its stream, and fills its slot from the last run. */
+/* Closes the run, drops its stream, and fills its slot from the last run. */
 static void pq_retire_run(struct pc_pq_state *pqs, uint32_t run)
 {
     struct pc_pq_work *work = pq_work(pqs);
     tmp_reader_close(&work->readers[run]);
     tmp_stream_drop(&work->runs[run]);
-    uint32_t last = pqs->run_count - 1;
-    pq_move_run(work, run, last);
-    work->has_head[last] = false;
-    pqs->run_count--;
+    pq_move_run(work, run, --pqs->run_count);
 }
 
-/* Moves run r on to its next element, or retires it when none is left. */
+/* Moves the run on to its next element, or retires it when none is left. */
 static cn_status pq_advance(struct pc_pq_state *pqs, uint32_t run)
 {
     struct pc_pq_work *work = pq_work(pqs);
@@ -156,7 +149,7 @@ static cn_status pq_advance(struct pc_pq_state *pqs, uint32_t run)
     return pq_read_bytes(pqs->ctx, &work->readers[run], pq_head(work, run), pqs->elem);
 }
 
-/* Opens run r's reader at byte pos, skipping what the head already took, and sets its state. */
+/* Opens the reader of the run at byte pos, skipping what the head has already taken, and sets its state. */
 static cn_status pq_reopen(struct pc_pq_state *pqs, uint32_t run)
 {
     struct pc_pq_work *work = pq_work(pqs);
@@ -180,15 +173,9 @@ static cn_status pq_open_run(struct pc_pq_state *pqs, uint32_t run, uint64_t rec
     struct pc_pq_work *work = pq_work(pqs);
     CN_TRY(tmp_reader_open(&work->runs[run], &work->readers[run]));
     work->remaining[run] = records;
-    work->has_head[run] = true;
     cn_status status = pq_read_bytes(pqs->ctx, &work->readers[run], pq_head(work, run), pqs->elem);
-    if (status != CN_OK) {
-        tmp_reader_close(&work->readers[run]);
-        work->has_head[run] = false;
-        return status;
-    }
-    work->pos[run] = work->readers[run].pos;
-    return CN_OK;
+    if (status != CN_OK) tmp_reader_close(&work->readers[run]);
+    return status;
 }
 
 /* Writes the heap, in order, as the newest run. A failed write drops the stream, so none stays counted as used. */
@@ -216,7 +203,7 @@ static cn_status pq_write_run(struct pc_pq_state *pqs)
     return CN_OK;
 }
 
-/* Merges every open run into one: the output stream's tail is the one slab the merge adds. */
+/* Merges every open run into one. The tail of the output stream is the one slab that the merge adds. */
 static cn_status pq_merge_all(struct pc_pq_state *pqs)
 {
     struct pc_pq_work *work = pq_work(pqs);
@@ -277,7 +264,7 @@ cn_status pc_pq_push(struct pc_pq *pqs, const void *elem)
     return CN_OK;
 }
 
-/* The least head or heap top; the heap wins ties, so equal elements leave the heap first. */
+/* Takes the least of the run heads and the heap top. The heap wins ties, so equal elements leave the heap first. */
 cn_status pc_pq_pop_min(struct pc_pq *pqs, void *elem)
 {
     struct pc_pq_state *state = pq_of(pqs);
@@ -286,7 +273,6 @@ cn_status pc_pq_pop_min(struct pc_pq *pqs, void *elem)
     bool in_heap = state->heap_count > 0;
     int64_t best = -1;
     for (uint32_t run = 0; run < state->run_count; run++) {
-        if (!work->has_head[run]) continue;
         if (best < 0) {
             if (!in_heap || pq_compare(state, pq_head(work, run), work->heap) < 0) best = run;
         } else if (pq_compare(state, pq_head(work, run), pq_head(work, (uint32_t)best)) < 0) {
@@ -302,19 +288,15 @@ cn_status pc_pq_pop_min(struct pc_pq *pqs, void *elem)
     return pq_advance(state, (uint32_t)best);
 }
 
-/* Reads the image's records into the workspace: its counts, the heap, and each run's saved form, position, remaining
- * count and head. The caller decides what to do with the streams. */
-static cn_status pq_image_read(const struct pc_pq_state *pqs, struct tmp_reader *reader, struct run_ctx *ctx,
-                               uint32_t *heap_n, uint32_t *run_n)
+/* Reads the records of the image into the workspace: its counts, the heap, and the saved form, position, remaining
+ * count and head of each run. The caller decides what to do with the streams. */
+static cn_status pq_image_read(struct pc_pq_state *pqs, struct tmp_reader *reader)
 {
+    struct run_ctx *ctx = pqs->ctx;
     struct pc_pq_work *work = pq_work(pqs);
     uint8_t head[PQ_IMG_HEAD];
     CN_TRY(pq_read_bytes(ctx, reader, head, PQ_IMG_HEAD));
-    uint64_t heaps = 0, runs = 0;
-    for (uint32_t idx = 0; idx < 8; idx++) {
-        heaps |= (uint64_t)head[idx] << (8 * idx);
-        runs |= (uint64_t)head[8 + idx] << (8 * idx);
-    }
+    const uint64_t heaps = base_le64(head), runs = base_le64(head + 8);
     if (heaps > pqs->heap_cap || runs > pqs->max_runs) {
         base_error_set(ctx->error, CN_ERR_CORRUPT_TEMP, 0, "priority queue image does not decode");
         return CN_ERR_CORRUPT_TEMP;
@@ -323,32 +305,26 @@ static cn_status pq_image_read(const struct pc_pq_state *pqs, struct tmp_reader 
         uint8_t rec[PQ_IMG_RUN];
         CN_TRY(pq_read_bytes(ctx, reader, rec, PQ_IMG_RUN));
         memcpy(work->saved[run], rec, TMP_SAVED_BYTES);
-        uint64_t remaining = 0, pos = 0;
-        for (uint32_t idx = 0; idx < 8; idx++) {
-            remaining |= (uint64_t)rec[TMP_SAVED_BYTES + idx] << (8 * idx);
-            pos |= (uint64_t)rec[TMP_SAVED_BYTES + 8 + idx] << (8 * idx);
-        }
-        work->remaining[run] = remaining;
-        work->pos[run] = pos;
-        work->has_head[run] = rec[TMP_SAVED_BYTES + 16] == 1;
+        work->remaining[run] = base_le64(rec + TMP_SAVED_BYTES);
+        work->pos[run] = base_le64(rec + TMP_SAVED_BYTES + 8);
         CN_TRY(pq_read_bytes(ctx, reader, pq_head(work, run), pqs->elem));
     }
-    CN_TRY(pq_read_bytes(ctx, reader, work->heap, heaps * pqs->elem));
-    *heap_n = (uint32_t)heaps;
-    *run_n = (uint32_t)runs;
+    CN_TRY(pq_read_bytes(ctx, reader, work->heap, (uint32_t)heaps * pqs->elem));
+    pqs->heap_count = (uint32_t)heaps;
+    pqs->run_count = (uint32_t)runs;
     return CN_OK;
 }
 
-/* Gives the handle's runs back from their saved forms: each stream loads, and each reader reopens at its position. */
-static cn_status pq_runs_load(struct pc_pq_state *pqs, uint32_t n)
+/* Restores the handle's runs from their saved forms: each stream is loaded, and each reader reopens at its position. */
+static cn_status pq_runs_load(struct pc_pq_state *pqs)
 {
     struct pc_pq_work *work = pq_work(pqs);
-    for (uint32_t run = 0; run < n; run++) {
+    for (uint32_t run = 0; run < pqs->run_count; run++) {
         cn_status status = tmp_stream_load(pqs->ctx, work->saved[run], &work->runs[run]);
-        if (status == CN_OK && work->has_head[run]) status = pq_reopen(pqs, run);
+        if (status == CN_OK) status = pq_reopen(pqs, run);
         if (status != CN_OK) {
             for (uint32_t kx = 0; kx < run; kx++) {
-                if (work->has_head[kx]) tmp_reader_close(&work->readers[kx]);
+                tmp_reader_close(&work->readers[kx]);
                 tmp_stream_drop(&work->runs[kx]);
             }
             return status;
@@ -369,20 +345,15 @@ cn_status pc_pq_park(struct pc_pq *pqs)
     }
     struct tmp_stream image;
     cn_status status = tmp_stream_create(state->ctx, TMP_FORWARD, &image);
-    uint8_t head[PQ_IMG_HEAD] = {0};
-    for (uint32_t idx = 0; idx < 8; idx++) {
-        head[idx] = (uint8_t)((uint64_t)state->heap_count >> (8 * idx));
-        head[8 + idx] = (uint8_t)((uint64_t)state->run_count >> (8 * idx));
-    }
+    uint8_t head[PQ_IMG_HEAD];
+    base_put_le64(head, state->heap_count);
+    base_put_le64(head + 8, state->run_count);
     if (status == CN_OK) status = tmp_stream_append(&image, (cn_slice){head, PQ_IMG_HEAD});
     for (uint32_t run = 0; run < state->run_count && status == CN_OK; run++) {
-        uint8_t rec[PQ_IMG_RUN] = {0};
+        uint8_t rec[PQ_IMG_RUN];
         memcpy(rec, work->saved[run], TMP_SAVED_BYTES);
-        for (uint32_t idx = 0; idx < 8; idx++) {
-            rec[TMP_SAVED_BYTES + idx] = (uint8_t)(work->remaining[run] >> (8 * idx));
-            rec[TMP_SAVED_BYTES + 8 + idx] = (uint8_t)(work->pos[run] >> (8 * idx));
-        }
-        rec[TMP_SAVED_BYTES + 16] = work->has_head[run];
+        base_put_le64(rec + TMP_SAVED_BYTES, work->remaining[run]);
+        base_put_le64(rec + TMP_SAVED_BYTES + 8, work->pos[run]);
         status = tmp_stream_append(&image, (cn_slice){rec, PQ_IMG_RUN});
         if (status == CN_OK) status = tmp_stream_append(&image, (cn_slice){pq_head(work, run), state->elem});
     }
@@ -392,7 +363,7 @@ cn_status pc_pq_park(struct pc_pq *pqs)
     if (status != CN_OK) {
         tmp_stream_drop(&image);
         /* The runs come back from their saved forms, so the queue still holds them. */
-        cn_status restored = pq_runs_load(state, state->run_count);
+        cn_status restored = pq_runs_load(state);
         return restored == CN_OK ? status : restored;
     }
     tmp_stream_save(&image, state->park_saved);
@@ -415,9 +386,8 @@ cn_status pc_pq_unpark(struct pc_pq *pqs, uint32_t slabs)
     status = tmp_stream_load(state->ctx, state->park_saved, &image);
     struct tmp_reader reader;
     if (status == CN_OK) status = tmp_reader_open(&image, &reader);
-    uint32_t heap_n = 0, run_n = 0;
     if (status == CN_OK) {
-        status = pq_image_read(state, &reader, state->ctx, &heap_n, &run_n);
+        status = pq_image_read(state, &reader);
         tmp_reader_close(&reader);
     }
     if (status != CN_OK) {
@@ -426,20 +396,16 @@ cn_status pc_pq_unpark(struct pc_pq *pqs, uint32_t slabs)
         return status;
     }
     tmp_stream_drop(&image);
-    state->heap_count = heap_n;
-    state->run_count = run_n;
-    status = pq_runs_load(state, run_n);
+    state->parked = false;
+    status = pq_runs_load(state);
     if (status != CN_OK) {
-        /* The image is gone and the runs it named are no longer held: the statement fails with the error. */
+        /* The image is gone and the runs that it named are no longer held, so the statement fails with the error. */
         mem_slab_put(state->ctx->runtime, state->ctx->account, state->work);
         state->work = (mem_slab){nullptr};
         state->heap_count = 0;
         state->run_count = 0;
-        state->parked = false;
-        return status;
     }
-    state->parked = false;
-    return CN_OK;
+    return status;
 }
 
 void pc_pq_close(struct pc_pq *pqs)
@@ -448,33 +414,25 @@ void pc_pq_close(struct pc_pq *pqs)
     if (state->ctx == nullptr) return;
     struct run_ctx quiet = *state->ctx;
     quiet.error = nullptr;
+    state->ctx = &quiet;
     if (state->parked) {
-        /* Cleanup reads the image through a slab, and drops the image and every run it names. */
-        if (state->work.ptr == nullptr && mem_slab_get(state->ctx->runtime, state->ctx->account, &state->work) == CN_OK)
+        /* Cleanup reads the image through a slab, and drops the image and every run that it names. */
+        if (mem_slab_get(quiet.runtime, quiet.account, &state->work) == CN_OK)
             memset(state->work.ptr, 0, MEM_SLAB_BYTES);
-        if (state->work.ptr != nullptr) {
-            struct tmp_stream image;
-            struct run_ctx *saved_ctx = state->ctx;
-            state->ctx = &quiet;
-            if (tmp_stream_load(&quiet, state->park_saved, &image) == CN_OK) {
+        struct tmp_stream image;
+        if (tmp_stream_load(&quiet, state->park_saved, &image) == CN_OK) {
+            bool read = false;
+            if (state->work.ptr != nullptr) {
                 struct tmp_reader reader;
-                uint32_t heap_n = 0, run_n = 0;
-                bool read = tmp_reader_open(&image, &reader) == CN_OK &&
-                            pq_image_read(state, &reader, &quiet, &heap_n, &run_n) == CN_OK;
+                read = tmp_reader_open(&image, &reader) == CN_OK && pq_image_read(state, &reader) == CN_OK;
                 tmp_reader_close(&reader);
-                tmp_stream_drop(&image);
-                if (read) {
-                    struct pc_pq_work *work = pq_work(state);
-                    for (uint32_t run = 0; run < run_n; run++) {
-                        if (tmp_stream_load(&quiet, work->saved[run], &work->runs[run]) == CN_OK)
-                            tmp_stream_drop(&work->runs[run]);
-                    }
-                }
             }
-            state->ctx = saved_ctx;
-        } else {
-            struct tmp_stream image;
-            if (tmp_stream_load(&quiet, state->park_saved, &image) == CN_OK) tmp_stream_drop(&image);
+            tmp_stream_drop(&image);
+            for (uint32_t run = 0; read && run < state->run_count; run++) {
+                struct pc_pq_work *work = pq_work(state);
+                if (tmp_stream_load(&quiet, work->saved[run], &work->runs[run]) == CN_OK)
+                    tmp_stream_drop(&work->runs[run]);
+            }
         }
     } else if (state->work.ptr != nullptr) {
         struct pc_pq_work *work = pq_work(state);

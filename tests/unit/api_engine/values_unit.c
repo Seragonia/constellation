@@ -1,5 +1,6 @@
-/* Value calls over the real engine: large values under a one-batch credit, batch lease, parameters that look like JSON,
- * value text, text binding, the credit cap, Arrow COPY refusals, a busy element read and an Arrow source bound once. */
+/* Value calls over the real engine: large values under a one-batch credit, batch lease, parameters that look like
+ * JSON, value text, text binding, the credit cap, Arrow COPY refusals, a busy element read, and an Arrow source
+ * bound once. */
 #include "engine_test.h"
 
 #include "cn_arrow_abi.h"
@@ -18,6 +19,7 @@ CN_TEST(u_api_snapshot_expiry)
     cn_result result;
     cn_batch batch;
     const cn_open_options options = {.struct_size = sizeof options,
+                                     .busy_timeout_ms = UINT32_MAX,
                                      .threads = 2,
                                      .memory_limit = 64ull << 20,
                                      .max_snapshot_age_ms = 1,
@@ -139,7 +141,7 @@ static bool text_is(const cn_value *value, uint32_t style, const char *want, siz
            memcmp(buf, want, len) == 0;
 }
 
-/* A type, the text bound as it, and the plain and JSON text the cell reads back. */
+/* A type, the text bound as that type, and the plain and JSON text that the cell reads back. */
 struct bound_text {
     uint32_t type;
     const char *text;
@@ -166,16 +168,16 @@ static const struct bound_text BOUND[] = {
 
 static const uint8_t BYTES_RAW[] = {0x0a, 0xff};
 static const cn_value BYTES_VALUE = {.type = CN_TYPE_BYTES, .u.bytes = {BYTES_RAW, sizeof BYTES_RAW}};
-static const cn_value UUID_VALUE = {.type = CN_TYPE_UUID,
-                                    .u.uuid = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b,
-                                               0x0c, 0x0d, 0x0e, 0x0f}};
+static const cn_value UUID_VALUE = {
+    .type = CN_TYPE_UUID,
+    .u.uuid = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f}};
 static const cn_value FAR_SMALL = {.type = CN_TYPE_DECIMAL,
                                    .u.decimal = {.digits = "1", .digits_len = 1, .scale = INT64_C(1) << 62}};
 static const cn_value FAR_BIG = {
     .type = CN_TYPE_DECIMAL,
     .u.decimal = {.digits = "25", .digits_len = 2, .scale = -(INT64_C(1) << 62), .negative = 1}};
 
-/* Binds $v from text as type, or from value when given, and checks the cell's plain and JSON text. */
+/* Binds $v from text as type, or from value when given, and checks the plain and JSON text of the cell. */
 static bool check_bound(cn_conn conn, uint32_t type, const char *text, const cn_value *value, const char *plain,
                         const char *json)
 {
@@ -198,8 +200,8 @@ static bool check_bound(cn_conn conn, uint32_t type, const char *text, const cn_
     return ok;
 }
 
-/* A 3,000-digit decimal is a large value; its lob reads its text, and every offset is read in pieces of 1, 7 and 4096
- * bytes. */
+/* A 3,000-digit decimal is a large value. Its lob reads as its text, and every offset is read in pieces of 1, 7 and
+ * 4096 bytes. */
 enum { LARGE_DIGITS = 3000, LARGE_SCALE = 2 };
 
 static bool large_decimal_text(cn_conn conn)
@@ -279,7 +281,7 @@ static const struct {
     {CN_TYPE_JSON, "1"},
 };
 
-/* A JSON list or map nested depth deep around the integer 1. */
+/* A JSON list or map nested depth levels deep around the integer 1. */
 static void nest_json(char *out, size_t cap, uint32_t depth, bool map)
 {
     size_t len = 0;
@@ -288,7 +290,7 @@ static void nest_json(char *out, size_t cap, uint32_t depth, bool map)
     for (uint32_t i = 0; i < depth; i++) len += (size_t)snprintf(out + len, cap - len, map ? "}" : "]");
 }
 
-/* RETURN $j then depth subscripts that reach the integer. */
+/* RETURN $j, then depth subscripts that reach the integer. */
 static void subscript_query(char *out, size_t cap, uint32_t depth, bool map)
 {
     size_t len = (size_t)snprintf(out, cap, "RETURN $j");
@@ -296,7 +298,7 @@ static void subscript_query(char *out, size_t cap, uint32_t depth, bool map)
     snprintf(out + len, cap - len, " AS v");
 }
 
-/* The JSON bound to $j, read by query, is the int64 1. */
+/* The JSON bound to $j read by query is the int64 1. */
 static bool json_reads_one(cn_conn conn, const char *json, const char *query)
 {
     cn_stmt stmt = {0};
@@ -365,7 +367,7 @@ static int64_t int_of(cn_conn conn, const char *text)
     return got;
 }
 
-/* Executes stmt and reads its result to the end: the first failing status, CN_EOF counting as success. */
+/* Executes stmt and reads its result to the end. Returns the first failing status, with CN_EOF counting as success. */
 static cn_status run_statement(cn_stmt stmt)
 {
     cn_result result = {0};
@@ -378,7 +380,7 @@ static cn_status run_statement(cn_stmt stmt)
     return status;
 }
 
-/* One batch of a stream the test keeps: a schema and one array, handed to the statement and released with it. */
+/* One batch of a stream that the test keeps: a schema and one array, handed to the statement and released with it. */
 struct replay {
     struct ArrowSchema schema;
     struct ArrowArray array;
@@ -459,14 +461,15 @@ static cn_status copy_status(cn_conn conn, const char *text, struct ArrowArraySt
     return status;
 }
 
-/* A source that stops at its first read until the test lets it go, so a call runs on the connection meanwhile. */
+/* A source that stops at its first read until the test lets it go, so that a call can run on the connection
+ * meanwhile. */
 struct gate {
     const char *text;
     uint32_t len;
     uint32_t pos;
     bool armed;
-    HANDLE started;
-    HANDLE go;
+    cn_test_event *started;
+    cn_test_event *go;
 };
 
 static cn_status gate_read(void *ctx, uint8_t *dst, uint32_t cap, uint32_t *n)
@@ -474,8 +477,8 @@ static cn_status gate_read(void *ctx, uint8_t *dst, uint32_t cap, uint32_t *n)
     struct gate *g = ctx;
     if (!g->armed) {
         g->armed = true;
-        SetEvent(g->started);
-        WaitForSingleObject(g->go, INFINITE);
+        cn_test_event_set(g->started);
+        cn_test_event_wait(g->go, UINT32_MAX);
     }
     uint32_t take = g->len - g->pos;
     if (take > cap) take = cap;
@@ -490,21 +493,21 @@ struct copy_job {
     cn_status status;
 };
 
-static DWORD WINAPI copy_job_run(void *arg)
+static int copy_job_run(void *arg)
 {
     struct copy_job *job = arg;
     job->status = run_statement(job->stmt);
     return 0;
 }
 
-/* A stored 2 MiB string is 16 digits repeated; a wrong offset in any read is caught. */
+/* A stored 2 MiB string is 16 digits repeated, so a wrong offset in any read is caught. */
 enum : uint64_t { STORED_BYTES = 2ull << 20, NESTED_BYTES = 3ull << 20 };
 
-/* A list holding a 3 MiB string, at a result credit of one batch. The size only has to pass one slab. */
+/* A list that holds a 3 MiB string, at a result credit of one batch. The size only has to exceed one slab. */
 CN_TEST(u_api_nested_lob_credit)
 {
     static const char text[] = "RETURN [$s] AS l";
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -538,7 +541,7 @@ CN_TEST(u_api_nested_lob_credit)
     CN_CHECK(cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
     free(big);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
 /* A stored large string read through a batch that outlives its autocommit statement, and through a batch of a
@@ -547,7 +550,7 @@ CN_TEST(u_api_batch_lease)
 {
     static const char store[] = "CREATE (:Big {s: reduce(acc = '0123456789abcdef', i IN range(1, 17) | acc + acc)})";
     static const char select_stored[] = "MATCH (b:Big) RETURN b.s AS s";
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -579,7 +582,7 @@ CN_TEST(u_api_batch_lease)
 
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
     free(want);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
 /* Strings that look like JSON, numbers or dates are bound as strings and come back as strings. */
@@ -587,7 +590,7 @@ CN_TEST(u_api_param_no_guess)
 {
     static const char *const values[] = {"[1,2]", "{\"a\":1}", "42", "1e3", "2024-01-02"};
     static const char text[] = "RETURN $p0 AS p0, $p1 AS p1, $p2 AS p2, $p3 AS p3, $p4 AS p4";
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -599,26 +602,25 @@ CN_TEST(u_api_param_no_guess)
     for (uint32_t i = 0; i < 5; i++) {
         char name[] = "p0";
         name[1] = (char)('0' + i);
-        const cn_value param = {.type = CN_TYPE_STRING,
-                                .u.bytes = {(const uint8_t *)values[i], strlen(values[i])}};
+        const cn_value param = {.type = CN_TYPE_STRING, .u.bytes = {(const uint8_t *)values[i], strlen(values[i])}};
         CN_CHECK(cn_bind_value(stmt, name, 2, &param) == CN_OK);
     }
     CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK && cn_result_next(result, &batch, nullptr) == CN_OK);
     for (uint32_t i = 0; i < 5; i++) {
         cn_value cell = {0};
         CN_CHECK(cn_batch_value(batch, i, 0, &cell) == CN_OK && cell.type == CN_TYPE_STRING);
-        CN_CHECK(cell.u.bytes.len == strlen(values[i]) &&
-                 memcmp(cell.u.bytes.ptr, values[i], strlen(values[i])) == 0);
+        CN_CHECK(cell.u.bytes.len == strlen(values[i]) && memcmp(cell.u.bytes.ptr, values[i], strlen(values[i])) == 0);
     }
     CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* The plain and JSON text of every scalar type, the decimals at scale ±2^62, and a 3,000-digit decimal read in pieces. */
+/* The plain and JSON text of every scalar type, the decimals at scale ±2^62, and a 3,000-digit decimal read in
+ * pieces. */
 CN_TEST(u_api_value_text)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     scratch_path(path, sizeof path, "value_text");
@@ -634,11 +636,11 @@ CN_TEST(u_api_value_text)
     CN_CHECK(check_bound(conn, 0, nullptr, &FAR_BIG, "-2.5E+4611686018427387905", "-2.5E+4611686018427387905"));
     CN_CHECK(large_decimal_text(conn));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* Text binds as each type the API lists, JSON lists and maps nest five deep, refusals are CN_ERR_ARGUMENT, and every
- * scalar read from a query binds back as a parameter. */
+/* Text binds as each type that the API lists, and JSON lists and maps nest five deep. Refusals are CN_ERR_ARGUMENT.
+ * Every scalar read from a query binds back as a parameter. */
 CN_TEST(u_api_bind_text)
 {
     enum { COLS = 17, TEXTS = 13 };
@@ -646,7 +648,7 @@ CN_TEST(u_api_bind_text)
     static const cn_value leading_zero = {.type = CN_TYPE_DECIMAL,
                                           .u.decimal = {.digits = "012", .digits_len = 3, .scale = 0}};
     cn_value padded = {.type = CN_TYPE_DECIMAL, .u.decimal = {.digits = "12", .digits_len = 2, .scale = 0}};
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt = {0};
@@ -693,11 +695,11 @@ CN_TEST(u_api_bind_text)
     CN_CHECK(bind_value_status(conn, &leading_zero) == CN_ERR_ARGUMENT);
     CN_CHECK(bind_value_status(conn, &padded) == CN_ERR_ARGUMENT);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* Sixteen batches held at once, each with a value reader on a large string and the lob that reader opens, fit the
- * credit of sixteen batches. */
+/* Sixteen batches held at once, each with a value reader on a large string and the lob that this reader opens, fit in
+ * the credit of sixteen batches. */
 CN_TEST(u_api_credit_cap)
 {
     static const char text[] = "UNWIND range(1, 40000) AS x RETURN x AS x, $s AS s";
@@ -705,7 +707,7 @@ CN_TEST(u_api_credit_cap)
     uint8_t big[LARGE];
     memset(big, 'q', sizeof big);
     const cn_value param = {.type = CN_TYPE_STRING, .u.bytes = {big, LARGE}};
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -732,17 +734,17 @@ CN_TEST(u_api_credit_cap)
                  cn_batch_release(batches[i]) == CN_OK);
     CN_CHECK(cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* COPY from an Arrow column holding an RDF blank node or literal fails with CN_ERR_TYPE_UNREPRESENTABLE, loads nothing
- * and takes the stream. */
+/* COPY from an Arrow column that holds an RDF blank node or literal fails with CN_ERR_TYPE_UNREPRESENTABLE, loads
+ * nothing and takes the stream. */
 CN_TEST(u_api_engine_copy_term_refused)
 {
     static const char query[] = "RETURN 1 AS id, $t AS t";
     static const char copy[] = "COPY P FROM $rows {format: 'arrow_c', key: 'id'}";
-    static const cn_value blank = {.type = CN_TYPE_RDF_TERM,
-                                   .u.term = {.lexical = (const uint8_t *)"b1", .lexical_len = 2, .kind = CN_RDF_BLANK}};
+    static const cn_value blank = {
+        .type = CN_TYPE_RDF_TERM, .u.term = {.lexical = (const uint8_t *)"b1", .lexical_len = 2, .kind = CN_RDF_BLANK}};
     static const cn_value literal = {.type = CN_TYPE_RDF_TERM,
                                      .u.term = {.lexical = (const uint8_t *)"x",
                                                 .lexical_len = 1,
@@ -750,7 +752,7 @@ CN_TEST(u_api_engine_copy_term_refused)
                                                 .datatype_len = 10,
                                                 .kind = CN_RDF_LITERAL}};
     const cn_value *terms[] = {&blank, &literal};
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     struct replay replay;
@@ -764,16 +766,16 @@ CN_TEST(u_api_engine_copy_term_refused)
     }
     CN_CHECK(int_of(conn, "MATCH (n) RETURN count(n)") == 0);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* A read of a batch of a read-write transaction, while a COPY runs on its connection, is CN_ERR_BUSY_CONNECTION. */
+/* Reading a batch of a read-write transaction while a COPY runs on its connection is CN_ERR_BUSY_CONNECTION. */
 CN_TEST(u_api_engine_element_busy)
 {
     static const char copy[] = "COPY Q FROM $people {key: 'id', header: true}";
     static const char select_nodes[] = "MATCH (n:E) RETURN n";
     static const char csv[] = "id\n1\n";
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt = {0};
@@ -782,10 +784,7 @@ CN_TEST(u_api_engine_element_busy)
     cn_batch batch = {0};
     cn_value node = {0};
     cn_value_reader reader = {0};
-    struct gate gate = {.text = csv,
-                        .len = sizeof csv - 1,
-                        .started = CreateEventA(nullptr, FALSE, FALSE, nullptr),
-                        .go = CreateEventA(nullptr, FALSE, FALSE, nullptr)};
+    struct gate gate = {.text = csv, .len = sizeof csv - 1, .started = cn_test_event_new(), .go = cn_test_event_new()};
     cn_source source = {.struct_size = sizeof source, .read = gate_read, .ctx = &gate};
     CN_CHECK(gate.started != nullptr && gate.go != nullptr);
     scratch_path(path, sizeof path, "element_busy");
@@ -801,14 +800,13 @@ CN_TEST(u_api_engine_element_busy)
     CN_CHECK(cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
 
     struct copy_job job = {.stmt = copy_stmt, .status = CN_OK};
-    HANDLE thread = CreateThread(nullptr, 0, copy_job_run, &job, 0, nullptr);
+    cn_test_thread *thread = cn_test_thread_start(copy_job_run, &job);
     CN_CHECK(thread != nullptr);
-    const bool started = WaitForSingleObject(gate.started, 30000) == WAIT_OBJECT_0;
+    const bool started = cn_test_event_wait(gate.started, UINT32_MAX);
     const bool busy = started && cn_element_open(batch, &node, CN_PART_LABELS, nullptr, 0, &reader, nullptr) ==
                                      CN_ERR_BUSY_CONNECTION;
-    SetEvent(gate.go);
-    const bool joined = WaitForSingleObject(thread, 30000) == WAIT_OBJECT_0;
-    CloseHandle(thread);
+    cn_test_event_set(gate.go);
+    const bool joined = cn_test_thread_wait(thread, UINT32_MAX, nullptr);
     CN_CHECK(started && busy && joined && job.status == CN_OK);
 
     CN_CHECK(cn_element_open(batch, &node, CN_PART_LABELS, nullptr, 0, &reader, nullptr) == CN_OK);
@@ -816,17 +814,17 @@ CN_TEST(u_api_engine_element_busy)
     CN_CHECK(cn_commit(conn, nullptr, nullptr) == CN_OK);
     CN_CHECK(cn_stmt_close(copy_stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CloseHandle(gate.started);
-    CloseHandle(gate.go);
-    CN_CHECK(DeleteFileA(path));
+    cn_test_event_free(gate.started);
+    cn_test_event_free(gate.go);
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* An Arrow source bound once is read by one execution; a second execution without a new bind is CN_ERR_ARGUMENT. */
+/* An Arrow source bound once is read by one execution. A second execution without a new bind is CN_ERR_ARGUMENT. */
 CN_TEST(u_api_engine_arrow_source_rebind)
 {
     static const char query[] = "UNWIND range(1, 3) AS id RETURN id";
     static const char copy[] = "COPY A FROM $rows {format: 'arrow_c', key: 'id'}";
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -842,10 +840,10 @@ CN_TEST(u_api_engine_arrow_source_rebind)
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(int_of(conn, "MATCH (a:A) RETURN count(a)") == 3);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* A decimal text column whose cell passes an inline value is read whole by COPY. */
+/* COPY reads the whole of a decimal text column whose cell is longer than an inline value. */
 CN_TEST(u_api_engine_arrow_copy_long_decimal)
 {
     enum { DIGITS = 3000 };
@@ -854,7 +852,7 @@ CN_TEST(u_api_engine_arrow_copy_long_decimal)
     static char text[DIGITS + 2];
     static char digits[DIGITS];
     const cn_value small = {.type = CN_TYPE_DECIMAL, .u.decimal = {.digits = "5", .digits_len = 1}};
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     struct replay replay;
@@ -868,7 +866,7 @@ CN_TEST(u_api_engine_arrow_copy_long_decimal)
     scratch_path(path, sizeof path, "arrow_copy_long_decimal");
     CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
     CN_CHECK(export_one(conn, query, "d", &small, &replay));
-    // The exported text of 5 is replaced by the long one, its offsets as wide as the column's format says.
+    // The exported text of 5 is replaced by the long one, with offsets as wide as the format of the column says.
     struct ArrowArray *column = replay.array.children[1];
     const bool wide = strcmp(replay.schema.children[1]->format, "U") == 0;
     CN_CHECK(wide || strcmp(replay.schema.children[1]->format, "u") == 0);
@@ -891,5 +889,5 @@ CN_TEST(u_api_engine_arrow_copy_long_decimal)
     CN_CHECK(cn_batch_value(batch, 0, 0, &cell) == CN_OK && cell.type == CN_TYPE_BOOL && cell.u.boolean);
     CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }

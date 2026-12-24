@@ -1,6 +1,6 @@
-/* io_conv_rdfxml: the W3C RDF 1.1 XML suite read to the expected N-Triples graph (blank nodes by isomorphism) with its
- * negative cases refused; a generated document of a 5 MB literal, a 2 MB relative IRI, 100,000 nested node elements
- * and 1,000,000 property elements, its output compared byte by byte with the N-Quads it must produce; and documents
+/* io_conv_rdfxml: the W3C RDF 1.1 XML suite, read to the expected N-Triples graph (blank nodes by isomorphism) with its
+ * negative cases refused. A generated document of a 5 MB literal, a 2 MB relative IRI, 100,000 nested node elements and
+ * 1,000,000 property elements, whose output is compared byte by byte with the N-Quads it must produce. Documents
  * refused with their reason and offset. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,21 +17,21 @@
         }                                                                                                              \
     } while (0)
 
-#define RDF_NS "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+#define RDF_NS          "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
 #define W3C_RDFXML_BASE "https://w3c.github.io/rdf-tests/rdf/rdf11/rdf-xml/"
-#define CHUNK 65536u
-#define RX_FILE (1u << 20)
-#define RX_OUT (4u << 20)
-#define RX_ARENA (2u << 20)
-#define RX_TRIPLES 16384u
-#define RX_SCRATCH (64u << 10)
-#define RX_STEPS 5000000u
+#define CHUNK           65536u
+#define RX_FILE         (1u << 20)
+#define RX_OUT          (4u << 20)
+#define RX_ARENA        (2u << 20)
+#define RX_TRIPLES      16384u
+#define RX_SCRATCH      (64u << 10)
+#define RX_STEPS        5000000u
 
-#define LONG_LEN (5ull << 20)
-#define REL_LEN (2ull << 20)
+#define LONG_LEN    (5ull << 20)
+#define REL_LEN     (2ull << 20)
 #define NEST_LEVELS 100000ull
-#define FLAT_COUNT 1000000ull
-#define GEN_BASE "http://example.org/base/"
+#define FLAT_COUNT  1000000ull
+#define GEN_BASE    "http://example.org/base/"
 
 struct mem_src {
     const uint8_t *p;
@@ -62,24 +62,24 @@ static cn_status convert(struct io_test *test, const uint8_t *doc, uint64_t len,
     return io_conv_rdfxml(&test->base.ctx, &options, &in, out, err);
 }
 
-/* ---- the generated document and the N-Quads it must produce, produced in pieces ---- */
+/* ---- the generated document and the N-Quads it must produce, both made in pieces ---- */
 
-#define HEAD_DOC "<?xml version=\"1.0\"?><rdf:RDF xmlns:rdf=\"" RDF_NS "\" xmlns:ex=\"http://example.org/\">\n"
-#define LONG_DOC_OPEN "<rdf:Description rdf:about=\"http://example.org/long\"><ex:text>"
-#define LONG_EXP_OPEN "<http://example.org/long> <http://example.org/text> \""
+#define HEAD_DOC       "<?xml version=\"1.0\"?><rdf:RDF xmlns:rdf=\"" RDF_NS "\" xmlns:ex=\"http://example.org/\">\n"
+#define LONG_DOC_OPEN  "<rdf:Description rdf:about=\"http://example.org/long\"><ex:text>"
+#define LONG_EXP_OPEN  "<http://example.org/long> <http://example.org/text> \""
 #define LONG_DOC_CLOSE "</ex:text></rdf:Description>\n"
 #define LONG_EXP_CLOSE "\" .\n"
-#define REL_DOC_OPEN "<rdf:Description rdf:about=\""
-#define REL_EXP_OPEN "<http://example.org/base/"
-#define REL_DOC_CLOSE "\"><ex:p>1</ex:p></rdf:Description>\n"
-#define REL_EXP_CLOSE "> <http://example.org/p> \"1\" .\n"
-#define NEST_DOC "<rdf:Description rdf:about=\"http://example.org/n%llu\"><ex:child>"
-#define NEST_EXP "<http://example.org/n%llu> <http://example.org/child> <http://example.org/n%llu> .\n"
-#define LEAF_DOC "<rdf:Description rdf:about=\"http://example.org/n%llu\"/>"
-#define UNNEST_DOC "</ex:child></rdf:Description>"
-#define FLAT_DOC "<rdf:Description rdf:about=\"http://example.org/t%llu\"><ex:p>%llu</ex:p></rdf:Description>\n"
-#define FLAT_EXP "<http://example.org/t%llu> <http://example.org/p> \"%llu\" .\n"
-#define FOOT_DOC "</rdf:RDF>\n"
+#define REL_DOC_OPEN   "<rdf:Description rdf:about=\""
+#define REL_EXP_OPEN   "<http://example.org/base/"
+#define REL_DOC_CLOSE  "\"><ex:p>1</ex:p></rdf:Description>\n"
+#define REL_EXP_CLOSE  "> <http://example.org/p> \"1\" .\n"
+#define NEST_DOC       "<rdf:Description rdf:about=\"http://example.org/n%llu\"><ex:child>"
+#define NEST_EXP       "<http://example.org/n%llu> <http://example.org/child> <http://example.org/n%llu> .\n"
+#define LEAF_DOC       "<rdf:Description rdf:about=\"http://example.org/n%llu\"/>"
+#define UNNEST_DOC     "</ex:child></rdf:Description>"
+#define FLAT_DOC       "<rdf:Description rdf:about=\"http://example.org/t%llu\"><ex:p>%llu</ex:p></rdf:Description>\n"
+#define FLAT_EXP       "<http://example.org/t%llu> <http://example.org/p> \"%llu\" .\n"
+#define FOOT_DOC       "</rdf:RDF>\n"
 
 enum gen_phase : uint8_t {
     G_HEAD,
@@ -208,8 +208,7 @@ static bool gen_next(struct gen *g)
             g->phase = G_DONE;
             set_text(g, g->doc ? FOOT_DOC : "");
             return true;
-        default:
-            return false;
+        default: return false;
         }
     }
 }
@@ -254,7 +253,7 @@ static cn_status feed_read(void *ctx, uint8_t *dst, uint32_t cap, uint32_t *got)
     return CN_OK;
 }
 
-/* The sealed output compared chunk by chunk with the expected bytes: the same length and the same bytes. */
+/* Compares the sealed output chunk by chunk with the expected bytes: the same length and the same bytes. */
 static cn_status compare_out(struct tmp_stream *out, struct gen *want, int *failed)
 {
     static uint8_t got[CHUNK], exp[CHUNK];
@@ -328,8 +327,8 @@ CN_TEST(u_io_rdfxml_long)
 
 /* ---- refused documents ---- */
 
-#define ERR_BASE "http://example.org/doc"
-#define DOC_OPEN "<rdf:RDF xmlns:rdf=\"" RDF_NS "\" xmlns:ex=\"http://example.org/\">"
+#define ERR_BASE  "http://example.org/doc"
+#define DOC_OPEN  "<rdf:RDF xmlns:rdf=\"" RDF_NS "\" xmlns:ex=\"http://example.org/\">"
 #define DOC_CLOSE "</rdf:RDF>"
 
 struct bad_doc {
@@ -371,8 +370,8 @@ static const struct bad_doc g_bad[] = {
     {DOC_OPEN "<rdf:Description rdf:about=\"http://example.org/a\">" DOC_CLOSE, ERR_BASE, "a mismatched end tag", 146},
     {DOC_OPEN "<rdf:Description rdf:about=\"http://example.org/a\"><zz:p>x</zz:p></rdf:Description>" DOC_CLOSE,
      ERR_BASE, "an unbound prefix", 146},
-    {DOC_OPEN "<rdf:Description rdf:about=\"http://example.org/a\"><ex:p rdf:ID=\"2b\">x</ex:p></rdf:Description>"
-              DOC_CLOSE,
+    {DOC_OPEN
+     "<rdf:Description rdf:about=\"http://example.org/a\"><ex:p rdf:ID=\"2b\">x</ex:p></rdf:Description>" DOC_CLOSE,
      ERR_BASE, "rdf:ID that is not an XML name", 146},
     {DOC_OPEN "<rdf:Description rdf:about=\"http://example.org/a\" rdf:nodeID=\"b\"/>" DOC_CLOSE, ERR_BASE,
      "rdf:ID, rdf:about and rdf:nodeID given together", 96},
@@ -404,6 +403,36 @@ CN_TEST(u_io_rdfxml_errors)
     static struct io_test test;
     CN_CHECK(io_test_start(&test, 64ull << 20) == CN_OK);
     CN_CHECK(buf_test_run(&test.base.base, 1, errors_body, &test));
+    io_test_stop(&test);
+}
+
+/* rdf:type names a class as an attribute of a property element too. */
+static void type_attribute_body(void *arg, uint32_t, int *failed)
+{
+    struct io_test *test = arg;
+    static const char doc[] = DOC_OPEN "<rdf:Description rdf:about=\"http://example.org/a\">"
+                                       "<ex:p rdf:type=\"C\" ex:q=\"v\"/><ex:p rdf:resource=\"r\" rdf:type=\"D\"/>"
+                                       "</rdf:Description>" DOC_CLOSE;
+    static const char want[] = "<http://example.org/a> <http://example.org/p> _:x0 .\n"
+                               "_:x0 <" RDF_NS "type> <http://example.org/C> .\n"
+                               "_:x0 <http://example.org/q> \"v\" .\n"
+                               "<http://example.org/a> <http://example.org/p> <http://example.org/r> .\n"
+                               "<http://example.org/r> <" RDF_NS "type> <http://example.org/D> .\n";
+    struct tmp_stream out = {0};
+    struct io_conv_error err = {0};
+    uint8_t got[sizeof want] = {0};
+    CN_CHECK(convert(test, (const uint8_t *)doc, sizeof doc - 1, ERR_BASE, &out, &err) == CN_OK);
+    CN_CHECK(out.length == sizeof want - 1 && tmp_stream_seal(&out) == CN_OK);
+    CN_CHECK(tmp_stream_read_exact(&out, 0, got, sizeof want - 1) == CN_OK && memcmp(got, want, sizeof want) == 0);
+    tmp_stream_drop(&out);
+    EXPECT(tmp_test_balanced(&test->base, 0));
+}
+
+CN_TEST(u_io_rdfxml_type_attribute)
+{
+    static struct io_test test;
+    CN_CHECK(io_test_start(&test, 64ull << 20) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, type_attribute_body, &test));
     io_test_stop(&test);
 }
 
@@ -657,7 +686,7 @@ static bool isomorphic(struct gtri *a, uint32_t na, struct gtri *b, uint32_t nb)
     return na == nb && iso_step(z, 0);
 }
 
-/* The sealed output read whole into g_out; its length in *len. */
+/* Reads the sealed output whole into g_out, with its length in *len. */
 static cn_status read_out(struct tmp_stream *out, uint64_t *len)
 {
     CN_TRY(tmp_stream_seal(out));
@@ -693,8 +722,8 @@ static bool read_file(const char *path, uint8_t *dst, uint64_t cap, uint64_t *le
     return whole;
 }
 
-/* One W3C case: kind '-' is refused, the others read to the expected graph. The base IRI is the suite's base plus
- * the case's own directory and file name, as the manifest reads it. */
+/* One W3C case: kind '-' is refused, and the others read to the expected graph. The base IRI is the base of the suite
+ * plus the case's own directory and file name, as the manifest reads it. */
 static bool w3c_case(struct io_test *test, const char *input, const char *expected, char kind, const char *name)
 {
     uint64_t in_len = 0;

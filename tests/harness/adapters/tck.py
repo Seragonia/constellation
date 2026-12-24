@@ -38,8 +38,20 @@ CN_TYPE_NODE, CN_TYPE_JSON = 16, 25
 JAVA_ZERO_SECONDS = re.compile(r"((?:^|T)\d{2}:\d{2}):00(?![.\d])")
 CN_VALUE_LARGE, CN_TEXT_PLAIN = 1, 1
 CN_PART_LABELS, CN_PART_PROPERTIES = 1, 2
-(CN_VE_SCALAR, CN_VE_LARGE_SCALAR, CN_VE_LIST_BEGIN, CN_VE_LIST_END, CN_VE_MAP_BEGIN, CN_VE_MAP_KEY, CN_VE_MAP_END,
- CN_VE_PATH_BEGIN, CN_VE_PATH_NODE, CN_VE_PATH_REL, CN_VE_PATH_END, CN_VE_END) = range(1, 13)
+(
+    CN_VE_SCALAR,
+    CN_VE_LARGE_SCALAR,
+    CN_VE_LIST_BEGIN,
+    CN_VE_LIST_END,
+    CN_VE_MAP_BEGIN,
+    CN_VE_MAP_KEY,
+    CN_VE_MAP_END,
+    CN_VE_PATH_BEGIN,
+    CN_VE_PATH_NODE,
+    CN_VE_PATH_REL,
+    CN_VE_PATH_END,
+    CN_VE_END,
+) = range(1, 13)
 PHASES = {1: "compile time", 2: "runtime"}
 SIDE_EFFECTS = (
     "+nodes",
@@ -52,7 +64,7 @@ SIDE_EFFECTS = (
     "-properties",
 )
 # SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX: a missing DLL or a crash never opens a
-# dialog; the error mode is inherited by every process the child starts.
+# dialog. Every process that the child starts inherits the error mode.
 WINDOWS_ERROR_MODE = 0x0001 | 0x0002 | 0x8000
 STEP = re.compile(r"(Given|When|Then|And|But) (.*)")
 ERROR_STEP = re.compile(r"an? (\w+) should be raised at (compile time|runtime|any time): (\S+)")
@@ -528,7 +540,7 @@ def _strip_ids(value: Value) -> Value:
         case "map":
             return Value("map", tuple((key, _strip_ids(item)) for key, item in value.payload))
         case "path":
-            # The child gives each path relationship id +1 or -1 for its direction already.
+            # The child already gives each relationship id in a path +1 or -1 for its direction.
             return Value("path", tuple(_strip_ids(item) if item.kind == "node" else item for item in value.payload))
         case _:
             return value
@@ -659,12 +671,25 @@ class Driver:
             "cn_prepare": (handle, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint32, out, error),
             "cn_stmt_close": (handle,),
             "cn_bind_value": (handle, ctypes.c_char_p, ctypes.c_uint64, ctypes.POINTER(CnValue)),
-            "cn_bind_text": (handle, ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_char_p,
-                             ctypes.c_uint64, error),
+            "cn_bind_text": (
+                handle,
+                ctypes.c_char_p,
+                ctypes.c_uint64,
+                ctypes.c_uint32,
+                ctypes.c_char_p,
+                ctypes.c_uint64,
+                error,
+            ),
             "cn_execute": (handle, out, error),
             "cn_result_column_count": (handle, ctypes.POINTER(ctypes.c_uint32)),
-            "cn_result_column_name": (handle, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_char_p, ctypes.c_uint32,
-                                      ctypes.POINTER(ctypes.c_uint32)),
+            "cn_result_column_name": (
+                handle,
+                ctypes.c_uint32,
+                ctypes.c_uint64,
+                ctypes.c_char_p,
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_uint32),
+            ),
             "cn_result_next": (handle, out, error),
             "cn_result_close": (handle,),
             "cn_batch_rows": (handle, ctypes.POINTER(ctypes.c_uint32)),
@@ -673,14 +698,34 @@ class Driver:
             "cn_value_reader_next": (handle, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(CnValue), error),
             "cn_value_reader_lob": (handle, out),
             "cn_value_reader_close": (handle,),
-            "cn_element_open": (handle, ctypes.POINTER(CnValue), ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint64,
-                                out, error),
+            "cn_element_open": (
+                handle,
+                ctypes.POINTER(CnValue),
+                ctypes.c_uint32,
+                ctypes.c_char_p,
+                ctypes.c_uint64,
+                out,
+                error,
+            ),
             "cn_lob_size": (handle, out),
-            "cn_lob_read": (handle, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint32,
-                            ctypes.POINTER(ctypes.c_uint32), error),
+            "cn_lob_read": (
+                handle,
+                ctypes.c_uint64,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_uint32),
+                error,
+            ),
             "cn_lob_close": (handle,),
-            "cn_value_text": (ctypes.POINTER(CnValue), ctypes.c_uint32, ctypes.c_uint64, ctypes.c_char_p,
-                              ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint8)),
+            "cn_value_text": (
+                ctypes.POINTER(CnValue),
+                ctypes.c_uint32,
+                ctypes.c_uint64,
+                ctypes.c_char_p,
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint8),
+            ),
             "cn_register_table_procedure": (handle, ctypes.POINTER(CnTableProcedureDef), error),
             "cn_error_phase": (error,),
             "cn_error_code": (error,),
@@ -836,8 +881,9 @@ class Driver:
             buf = ctypes.create_string_buffer(max(int(size.value), 1))
             got, at = ctypes.c_uint32(0), 0
             while at < size.value:
-                status = self.lib.cn_lob_read(lob, at, ctypes.byref(buf, at), int(size.value) - at, ctypes.byref(got),
-                                              error)
+                status = self.lib.cn_lob_read(
+                    lob, at, ctypes.byref(buf, at), int(size.value) - at, ctypes.byref(got), error
+                )
                 if status != CN_OK or got.value == 0:
                     raise CaseError("value reader: a large value ended early")
                 at += got.value
@@ -851,8 +897,12 @@ class Driver:
         buf = ctypes.create_string_buffer(256)
         got, done = ctypes.c_uint32(0), ctypes.c_uint8(0)
         while not done.value:
-            if self.lib.cn_value_text(ctypes.byref(cell), CN_TEXT_PLAIN, at, buf, len(buf), ctypes.byref(got),
-                                      ctypes.byref(done)) != CN_OK:
+            if (
+                self.lib.cn_value_text(
+                    ctypes.byref(cell), CN_TEXT_PLAIN, at, buf, len(buf), ctypes.byref(got), ctypes.byref(done)
+                )
+                != CN_OK
+            ):
                 raise CaseError(f"cn_value_text failed on type {cell.type}")
             parts.append(buf.raw[: got.value])
             at += got.value
@@ -883,8 +933,11 @@ class Driver:
             case 6 | 7:
                 ptr, size = struct.unpack_from("<QQ", raw)
                 data = ctypes.string_at(ptr, size) if size else b""
-                return data.decode("utf-8", "replace") if cell.type == CN_TYPE_STRING else {"t": "bytes",
-                                                                                           "value": data.hex()}
+                return (
+                    data.decode("utf-8", "replace")
+                    if cell.type == CN_TYPE_STRING
+                    else {"t": "bytes", "value": data.hex()}
+                )
             case 5:
                 return {"t": "decimal", "value": self._text(cell)}
             case 16 | 17:
@@ -898,7 +951,7 @@ class Driver:
                 rel_type = names[0] if names else ""
                 return {"t": "rel", "id": ident, "type": rel_type, "props": entries, "start": start}
             case _:
-                # Temporal values, durations and UUIDs compare by their text as the TCK writes it, which leaves out
+                # Temporal values, durations and UUIDs compare by their text as the TCK writes it. That text leaves out
                 # zero seconds as Java's java.time does: 12:00, not 12:00:00.
                 return JAVA_ZERO_SECONDS.sub(r"\1", self._text(cell))
 
@@ -918,7 +971,7 @@ class Driver:
         def fields(pairs: list[list[str]]) -> str:
             return ", ".join(f"{name} :: {kind}" for name, kind in pairs)
 
-        signature = f"{proc['name']}({fields(proc['inputs'])}) :: ({fields(proc['outputs'])})".encode("utf-8")
+        signature = f"{proc['name']}({fields(proc['inputs'])}) :: ({fields(proc['outputs'])})".encode()
         order = [name for name, _ in proc["inputs"]] + [name for name, _ in proc["outputs"]]
         where = {name: index for index, name in enumerate(proc["columns"])}
         cells = (CnValue * max(len(proc["rows"]) * len(order), 1))()
@@ -928,8 +981,14 @@ class Driver:
                 value, held = scalar_value(plain_json(row[where[name]]))
                 cells[row_index * len(order) + col_index] = value
                 keep.append(held)
-        definition = CnTableProcedureDef(ctypes.sizeof(CnTableProcedureDef), 0, signature, len(signature),
-                                         ctypes.cast(cells, ctypes.POINTER(CnValue)), len(proc["rows"]))
+        definition = CnTableProcedureDef(
+            ctypes.sizeof(CnTableProcedureDef),
+            0,
+            signature,
+            len(signature),
+            ctypes.cast(cells, ctypes.POINTER(CnValue)),
+            len(proc["rows"]),
+        )
         error = (ctypes.c_uint64 * 99)()
         status = self.lib.cn_register_table_procedure(self.db, ctypes.byref(definition), error)
         if status != CN_OK:
@@ -1001,8 +1060,9 @@ def path_json(path: dict[str, Any]) -> dict[str, Any]:
     items, previous = [], None
     for step in path["items"]:
         if step.get("t") == "rel":
-            items.append({"t": "rel", "id": 1 if step["start"] == previous else -1, "type": step["type"],
-                          "props": step["props"]})
+            items.append(
+                {"t": "rel", "id": 1 if step["start"] == previous else -1, "type": step["type"], "props": step["props"]}
+            )
         else:
             previous = step["id"]
             items.append(step)
@@ -1020,8 +1080,8 @@ def child_main() -> int:
     try:
         report = Driver(lib).run_case(request)
     except OSError as error:
-        # On Windows ctypes turns a trap or access violation inside the library into OSError; the process state is
-        # no longer trusted, so the case ends as a crash.
+        # On Windows ctypes converts a trap or access violation in the library into OSError. In this case the state of
+        # the process is no longer trusted, and the case terminates as a crash.
         print(f"crash in the library: {error}", file=sys.stderr)
         return EXIT_CRASH
     except CaseError as failure:
@@ -1053,7 +1113,8 @@ def find_library() -> Path | None:
     explicit = os.environ.get("CN_LIBRARY")
     if explicit:
         return Path(explicit)
-    found = sorted((ROOT / "out").rglob("constellation.dll")) + sorted((ROOT / "out").rglob("libconstellation.so"))
+    names = ("constellation.dll", "libconstellation.so", "libconstellation.dylib")
+    found = [path for name in names for path in sorted((ROOT / "out").rglob(name))]
     return found[0] if found else None
 
 
@@ -1074,7 +1135,7 @@ def run_case(case: Case, library: Path, command: Sequence[str] | None = None) ->
             "language": CN_LANG_OPENCYPHER,
         }
         try:
-            done = subprocess.run(  # noqa: S603 - argv is built here; no shell
+            done = subprocess.run(
                 argv,
                 input=json.dumps(request),
                 capture_output=True,
@@ -1109,7 +1170,7 @@ def run_feature(path: Path, library: Path | None) -> int:
     return EXIT_FAILED if failed else EXIT_OK
 
 
-# Compile-time details a parser alone must raise; the other compile-time errors may come from the binder.
+# Compile-time details that only a parser must raise. The other compile-time errors may come from the binder.
 SYNTAX_DETAILS = frozenset(
     {"UnexpectedSyntax", "InvalidUnicodeLiteral", "InvalidUnicodeCharacter", "InvalidNumberLiteral"}
 )

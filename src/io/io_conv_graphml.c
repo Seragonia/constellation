@@ -11,7 +11,7 @@
 #define GML_NS "http://graphml.graphdrawing.org/xmlns"
 
 enum : uint32_t { BUCKETS = 1024, OBUF_BYTES = MEM_SLAB_BYTES, SCRATCH = 512 };
-enum : uint8_t { K_NODE = 1, K_EDGE = 2, K_GRAPH = 4, K_ALL = 7 };
+enum : uint8_t { K_NODE = 1, K_EDGE = 2, K_GRAPH = 4, K_ALL = 7, K_SKIPPED = 8 };
 enum : uint8_t { T_STRING, T_BOOL, T_INT, T_FLOAT };
 enum : uint8_t {
     EL_OTHER,
@@ -40,13 +40,13 @@ enum : uint16_t {
     OP_CELLS = 256
 };
 
-/* A span of the vals stream: every id, name, default and value the converter keeps. */
+/* A span of the vals stream, which holds every id, name, default and value that the converter keeps. */
 struct vspan {
     uint64_t off;
     uint64_t len;
 };
 
-/* The value one declared key got on the object numbered serial, held until the object is written. */
+/* The value that one declared key got on the object numbered serial, held until the object is written. */
 struct gcell {
     struct vspan text;
     uint64_t off;
@@ -76,7 +76,6 @@ struct gframe {
     bool first;       /* NODE, EDGE: no member written yet */
     bool has_child;   /* DATA: an element inside it */
     bool nonws;       /* DATA: text other than white space */
-    bool has_id;      /* KEY */
     bool has_name;    /* KEY */
     bool has_def;     /* KEY */
     bool nested;      /* GRAPH inside a node */
@@ -109,12 +108,14 @@ struct gx {
 static_assert(sizeof(struct gframe) <= PC_ELEM_MAX);
 static_assert(sizeof(struct gx) <= MEM_SLAB_BYTES);
 
-/* A view of the bytes of src from pos, len long; io_nt_at reads it through its own buffer. */
+/* A view of the len bytes of src from pos; io_nt_at reads it through its own buffer. */
 static struct io_nt_line view(const struct io_nt_line *src, uint64_t pos, uint64_t len)
 {
     struct io_nt_line v = *src;
-    if (v.mem != nullptr) v.mem += pos;
-    else v.off += pos;
+    if (v.mem != nullptr)
+        v.mem += pos;
+    else
+        v.off += pos;
     v.len = len;
     v.buf_pos = 0;
     v.buf_len = 0;
@@ -143,7 +144,7 @@ static bool is_space(int c)
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
 
-/* Whether the bytes of v are lit; fold compares ASCII letters without case. */
+/* Whether the bytes of v are lit; with fold, ASCII letters compare without case. */
 static bool bytes_is(struct io_nt_line *v, const char *lit, bool fold)
 {
     if (v->len != strlen(lit)) return false;
@@ -182,13 +183,13 @@ static cn_status hash_of(struct io_nt_line *v, uint64_t *h)
 
 static cn_status fail(struct gx *g, uint64_t off, const char *why)
 {
-    *g->err = (struct io_conv_error){off, why};
+    *g->err = (struct io_conv_error){.offset = off, .reason = why};
     return CN_ERR_IMPORT_CORRUPT;
 }
 
 static cn_status fail_as(struct gx *g, cn_status code, uint64_t off, const char *why)
 {
-    *g->err = (struct io_conv_error){off, why};
+    *g->err = (struct io_conv_error){.offset = off, .reason = why};
     return code;
 }
 
@@ -226,7 +227,7 @@ static cn_status sep(struct gx *g, bool *first)
     return CN_OK;
 }
 
-/* The bytes of v as the inside of a JSON string. */
+/* Writes the bytes of v as the inside of a JSON string. */
 static cn_status put_escaped(struct gx *g, struct io_nt_line *v)
 {
     static const char hex[] = "0123456789abcdef";
@@ -289,7 +290,8 @@ static cn_status put_bool(struct gx *g, struct io_nt_line *w, const char **why)
     return CN_ERR_IMPORT_CORRUPT;
 }
 
-/* An optional sign and digits, out of the 64-bit range refused; written in decimal without leading zeros. */
+/* An optional sign and digits, written in decimal without leading zeros; a value outside the 64-bit range is
+ * refused. */
 static cn_status put_int(struct gx *g, struct io_nt_line *w, const char **why)
 {
     static const char not_int[] = "a GraphML int or long that is not an integer";
@@ -334,9 +336,9 @@ static cn_status put_int(struct gx *g, struct io_nt_line *w, const char **why)
     return CN_OK;
 }
 
-/* A decimal float as a JSON number: the digits kept, a leading zero written where the integer part is empty, a
- * point only before a fraction digit, the exponent as written. NaN and INF have no JSON form, nor a value past the
- * double range. */
+/* A decimal float as a JSON number: the digits are kept, a leading zero is written where the integer part is empty, a
+ * point is written only before a fraction digit, and the exponent stays as written. NaN, INF and values past the double
+ * range have no JSON form. */
 static cn_status put_float(struct gx *g, struct io_nt_line *w, const char **why)
 {
     static const char not_decimal[] = "a GraphML float that is not a decimal number";
@@ -372,8 +374,10 @@ static cn_status put_float(struct gx *g, struct io_nt_line *w, const char **why)
                 CN_TRY(put(g, (uint8_t)c));
             } else if (st == S_FRAC) {
                 nfrac++;
-                if (c != '0') any_nz = true;
-                else if (!any_nz) lead0++;
+                if (c != '0')
+                    any_nz = true;
+                else if (!any_nz)
+                    lead0++;
                 if (!dot) {
                     CN_TRY(put(g, '.'));
                     dot = true;
@@ -416,6 +420,8 @@ static cn_status put_float(struct gx *g, struct io_nt_line *w, const char **why)
         return CN_ERR_IMPORT_CORRUPT;
     }
     if (st == S_INT && !wrote) CN_TRY(put(g, '0'));
+    // A JSON number without a fraction or exponent is an integer.
+    if (st != S_EXP && !dot) CN_TRY(put_lit(g, ".0"));
     if (any_nz) {
         const int64_t e_int = int_nz > 0 ? (int64_t)int_nz - 1 : -(int64_t)lead0 - 1;
         const int64_t e = exp_neg ? -(int64_t)exp : (int64_t)exp;
@@ -427,8 +433,8 @@ static cn_status put_float(struct gx *g, struct io_nt_line *w, const char **why)
     return CN_OK;
 }
 
-/* A value of type into the output: a string quoted and escaped, the others as their JSON form. Surrounding white space
- * is not part of a number or a boolean. A value that does not fit its type is CN_ERR_IMPORT_CORRUPT with *why. */
+/* into the output: a quoted escaped string, the others in JSON form. White space around is not part of number or
+ * boolean. A value not fitting its type: CN_ERR_IMPORT_CORRUPT with *why. */
 static cn_status put_value(struct gx *g, struct io_nt_line *v, uint8_t type, const char **why)
 {
     if (type == T_STRING) {
@@ -466,14 +472,14 @@ static cn_status member_null(struct gx *g, bool *first, struct io_nt_line *name)
     return put_lit(g, "\":null");
 }
 
-/* Output of a node object is suppressed when edges are read, and of an edge object when nodes are. */
+/* The output of a node object is suppressed when edges are read, and that of an edge object when nodes are read. */
 static bool muted(const struct gx *g, uint8_t kind)
 {
     return (kind == F_NODE) == g->edges;
 }
 
-/* Every key declared for the object's kind, in declaration order: the value it was given, else its default, else null.
- * The first object therefore names every column. Then the closing brace and the line end. */
+/* Writes every key declared for the object's kind, in declaration order: the value it was given, else its default, else
+ * null. The first object therefore names every column. Then come the closing brace and the line end. */
 static cn_status object_end(struct gx *g, struct gframe *f)
 {
     const uint8_t obj = (uint8_t)(f->kind == F_NODE ? K_NODE : K_EDGE);
@@ -501,7 +507,7 @@ static cn_status object_end(struct gx *g, struct gframe *f)
     return CN_OK;
 }
 
-/* Text of the document appended to the vals stream; nonws tells whether any of it is not white space. */
+/* Appends text of the document to the vals stream; nonws tells whether any of it is not white space. */
 static cn_status append_view(struct gx *g, struct io_nt_line *v, bool *nonws)
 {
     uint8_t buf[SCRATCH];
@@ -588,7 +594,7 @@ static cn_status find_attr(struct gx *g, const struct io_xml_event *ev, const ch
     return CN_OK;
 }
 
-/* The start tag's value of the attribute name, as a line of the document's text. */
+/* The value of the attribute name in the start tag, as a line of the document's text. */
 static cn_status attr_line(struct gx *g, const struct io_xml_event *ev, const char *name, bool *found,
                            struct io_nt_line *out)
 {
@@ -608,9 +614,8 @@ static uint8_t element_kind(struct gx *g, const struct io_xml_event *ev)
         const char *name;
         uint8_t kind;
     } names[] = {
-        {"graphml", EL_GRAPHML}, {"key", EL_KEY},     {"graph", EL_GRAPH}, {"node", EL_NODE},
-        {"edge", EL_EDGE},       {"hyperedge", EL_HYPER}, {"data", EL_DATA}, {"default", EL_DEFAULT},
-        {"desc", EL_DESC},       {"port", EL_PORT},
+        {"graphml", EL_GRAPHML}, {"key", EL_KEY},   {"graph", EL_GRAPH},     {"node", EL_NODE}, {"edge", EL_EDGE},
+        {"hyperedge", EL_HYPER}, {"data", EL_DATA}, {"default", EL_DEFAULT}, {"desc", EL_DESC}, {"port", EL_PORT},
     };
     for (uint32_t i = 0; i < sizeof names / sizeof names[0]; i++)
         if (bytes_is(&local, names[i].name, false)) return names[i].kind;
@@ -623,16 +628,25 @@ static uint8_t kind_of(struct io_nt_line *v)
     if (bytes_is(v, "edge", false)) return K_EDGE;
     if (bytes_is(v, "graph", false)) return K_GRAPH;
     if (bytes_is(v, "all", false)) return K_ALL;
+    // The data of these is in elements that are not read.
+    static const char *const skipped[] = {"graphml", "port", "hyperedge", "endpoint"};
+    for (uint32_t i = 0; i < sizeof skipped / sizeof skipped[0]; i++)
+        if (bytes_is(v, skipped[i], false)) return K_SKIPPED;
     return 0;
 }
 
 static bool type_of(struct io_nt_line *v, uint8_t *type)
 {
-    if (bytes_is(v, "string", false)) *type = T_STRING;
-    else if (bytes_is(v, "boolean", false)) *type = T_BOOL;
-    else if (bytes_is(v, "int", false) || bytes_is(v, "long", false)) *type = T_INT;
-    else if (bytes_is(v, "float", false) || bytes_is(v, "double", false)) *type = T_FLOAT;
-    else return false;
+    if (bytes_is(v, "string", false))
+        *type = T_STRING;
+    else if (bytes_is(v, "boolean", false))
+        *type = T_BOOL;
+    else if (bytes_is(v, "int", false) || bytes_is(v, "long", false))
+        *type = T_INT;
+    else if (bytes_is(v, "float", false) || bytes_is(v, "double", false))
+        *type = T_FLOAT;
+    else
+        return false;
     return true;
 }
 
@@ -660,7 +674,6 @@ static cn_status start_key(struct gx *g, const struct io_xml_event *ev)
     CN_TRY(attr_line(g, ev, "id", &has, &v));
     if (!has) return fail(g, ev->offset, "a key without an id");
     CN_TRY(keep(g, &v, &f.id));
-    f.has_id = true;
     CN_TRY(attr_line(g, ev, "for", &has, &v));
     if (has) {
         f.for_kind = kind_of(&v);
@@ -693,7 +706,7 @@ static cn_status start_top_graph(struct gx *g, const struct io_xml_event *ev)
     return push(g, &f);
 }
 
-/* A graph inside a node: its segment is written apart, so the node's object can be written before it. */
+/* A graph inside a node: its segment is written apart, so that the node's object can be written before it. */
 static cn_status start_nested(struct gx *g, const struct io_xml_event *ev)
 {
     CN_TRY(check_edgedefault(g, ev));
@@ -806,7 +819,8 @@ static cn_status on_start(struct gx *g, const struct io_xml_event *ev)
         switch (el) {
         case EL_NODE: return start_node(g, ev);
         case EL_EDGE: return start_edge(g, ev);
-        case EL_HYPER: return fail_as(g, CN_ERR_UNSUPPORTED, ev->offset, "a GraphML hyperedge has no relationship form");
+        case EL_HYPER:
+            return fail_as(g, CN_ERR_UNSUPPORTED, ev->offset, "a GraphML hyperedge has no relationship form");
         case EL_DATA: return start_data(g, ev, F_GRAPH);
         case EL_DESC:
         case EL_OTHER: return push_skip(g, ev);
@@ -890,7 +904,8 @@ static cn_status end_key(struct gx *g, struct gframe *f)
     if (found) return fail(g, f->off, "a key id declared twice");
     const struct vspan name = f->has_name ? f->name : f->id;
     struct io_nt_line nm = vals_line(g, name);
-    if ((f->for_kind & K_NODE) && bytes_is(&nm, "id", false)) return fail(g, f->off, "a key named id collides with the node id");
+    if ((f->for_kind & K_NODE) && bytes_is(&nm, "id", false))
+        return fail(g, f->off, "a key named id collides with the node id");
     if (f->for_kind & K_EDGE) {
         static const char *const reserved[] = {"id", "source", "target", "directed", "sourceport", "targetport"};
         for (uint32_t i = 0; i < 6; i++)
@@ -915,8 +930,14 @@ static cn_status end_key(struct gx *g, struct gframe *f)
         CN_TRY(s);
     }
     const uint64_t bucket = h & (BUCKETS - 1);
-    struct gkey k = {.id = f->id, .name = name, .def = f->text, .hash = h, .def_off = f->def_off,
-                     .kind = f->for_kind, .type = f->type, .has_def = f->has_def};
+    struct gkey k = {.id = f->id,
+                     .name = name,
+                     .def = f->text,
+                     .hash = h,
+                     .def_off = f->def_off,
+                     .kind = f->for_kind,
+                     .type = f->type,
+                     .has_def = f->has_def};
     CN_TRY(pc_array_get(&g->heads, bucket, &k.next));
     const uint64_t slot = g->n_keys + 1;
     CN_TRY(pc_array_set(&g->keys, g->n_keys, &k));
@@ -925,7 +946,7 @@ static cn_status end_key(struct gx *g, struct gframe *f)
     return CN_OK;
 }
 
-/* Copies a closed nested segment into the sink; obuf is the copy's buffer, flushed before. */
+/* Copies a closed nested segment into the sink; obuf is the buffer of the copy, and is flushed before it. */
 static cn_status copy_saved(struct gx *g, const uint8_t blob[TMP_SAVED_BYTES])
 {
     struct tmp_stream s = {0};
@@ -947,7 +968,7 @@ static cn_status copy_saved(struct gx *g, const uint8_t blob[TMP_SAVED_BYTES])
     return st;
 }
 
-/* The segments a node's nested graphs left, in document order, after the node's object. */
+/* Writes the segments that a node's nested graphs left, in document order, after the node's object. */
 static cn_status drain_pend(struct gx *g, uint64_t from)
 {
     CN_TRY(flush(g));

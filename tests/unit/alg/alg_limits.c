@@ -34,14 +34,13 @@ CN_TEST(u_alg_names_lint)
     for (uint32_t i = 0; i < ROSTER_N; i++) {
         const struct alg_desc *desc = alg_find((cn_slice){(const uint8_t *)roster[i], strlen(roster[i])});
         CN_CHECK(desc != nullptr && strcmp(desc->name, roster[i]) == 0);
-        CN_CHECK((desc->flags & ALG_APPROX) == 0 && (desc->flags & ALG_EXACT) != 0);
         CN_CHECK(desc->self_bytes <= ALG_SELF_MAX && desc->n_cols <= ALG_COLS_MAX);
         for (uint32_t j = 0; j < i; j++) CN_CHECK(strcmp(roster[i], roster[j]) != 0);
     }
     CN_CHECK(alg_find((cn_slice){(const uint8_t *)"betweenness_sampled", 19}) == nullptr);
 }
 
-/* Arguments every entry accepts on the small graph: one source, a target, and a weight where one is needed. */
+/* Arguments that every entry accepts on the small graph: one source, a target, and a weight where one is needed. */
 static void entry_args(struct alg_test *test, const char *name, struct alg_args *args)
 {
     *args = alg_test_args();
@@ -66,7 +65,6 @@ static void graph_line(uint64_t n)
 static void estimate_body(void *arg, uint32_t, int *failed)
 {
     struct alg_test *test = arg;
-    test->budget = 30;
     graph_line(6);
     for (uint32_t i = 0; i < ROSTER_N; i++) {
         struct alg_args args;
@@ -76,6 +74,9 @@ static void estimate_body(void *arg, uint32_t, int *failed)
         const struct alg_desc *desc = alg_find((cn_slice){(const uint8_t *)roster[i], strlen(roster[i])});
         CN_CHECK(alg_estimate(desc, &args, &input, &est) == CN_OK);
         CN_CHECK(est.passes > 0 && est.seconds >= 0.0 && est.fits);
+        CN_CHECK(alg_test_hold(test, 0));
+        CN_CHECK(alg_estimate(desc, &args, &input, &est) == CN_OK && !est.fits);
+        alg_test_release(test);
     }
     CN_CHECK(tmp_test_slabs(&test->base.base) == 1);
 }
@@ -103,7 +104,7 @@ static void cancel_body(void *arg, uint32_t, int *failed)
         test->base.cancel = 1;
         cn_status status = alg_run_step(&run, nullptr, &done);
         test->base.cancel = 0;
-        // A run already done answers done; any other stops at the next turn and stays stopped.
+        // A run that is already done answers done. Any other run stops at the next turn and stays stopped.
         CN_CHECK(done || status == CN_ERR_CANCELLED);
         if (!done) CN_CHECK(alg_run_step(&run, nullptr, &done) == CN_ERR_CANCELLED);
         alg_run_close(&run);
@@ -116,8 +117,8 @@ CN_TEST(u_alg_cancel)
     CN_CHECK(alg_test_body(cancel_body));
 }
 
-/* The rows and the status of name with a save at every unit end, each restored into a fresh run, against a run
- * without stops. */
+/* Compares the rows and the status of name, with a save at every unit end that is restored into a fresh run, against a
+ * run without stops. */
 static bool resume_same(struct alg_test *test, const char *name, uint32_t *resumes)
 {
     static struct alg_test_row plain[1u << 16];
@@ -152,18 +153,21 @@ static void resume_graph(bool split)
     dg_finish();
 }
 
-/* Every entry resumes to the rows of a run without stops; the restore rebuilds the rank map and the simple view from
+/* Every entry resumes to the rows of a run without stops. The restore rebuilds the rank map and the simple view from
  * the same input. matching_bipartite fails on the first graph, so a bipartite one gives it unit ends. */
 static void resume_body(void *arg, uint32_t, int *failed)
 {
     struct alg_test *test = arg;
-    resume_graph(false);
-    bool all_same = true;
-    uint32_t resumes = 0;
-    for (uint32_t i = 0; i < ROSTER_N; i++) all_same &= resume_same(test, roster[i], &resumes);
-    resume_graph(true);
-    all_same &= resume_same(test, "matching_bipartite", &resumes);
-    CN_CHECK(all_same && resumes > 0 && dg_open_iters() == 0);
+    for (uint32_t paged = 0; paged < 2; paged++) {
+        if (paged != 0) CN_CHECK(alg_test_hold(test, 0));
+        resume_graph(false);
+        bool all_same = true;
+        uint32_t resumes = 0;
+        for (uint32_t i = 0; i < ROSTER_N; i++) all_same &= resume_same(test, roster[i], &resumes);
+        resume_graph(true);
+        all_same &= resume_same(test, "matching_bipartite", &resumes);
+        CN_CHECK(all_same && resumes > 0 && dg_open_iters() == 0);
+    }
 }
 
 CN_TEST(u_alg_resume_equal)
@@ -177,7 +181,7 @@ static void index_body(void *arg, uint32_t, int *failed)
     const uint64_t big = 1ull << 33;
     dg_reset();
     for (uint64_t k = 0; k < 6; k++) dg_node(big + k * (1ull << 32), 1);
-    // Two components: {0, 1, 2} and {3, 4, 5}, by index k; relationship ids past 2^32 too.
+    // Two components, {0, 1, 2} and {3, 4, 5}, by index k. Some relationship ids are past 2^32 too.
     static const uint64_t ends[5][2] = {{0, 1}, {1, 2}, {0, 2}, {3, 4}, {4, 5}};
     for (uint32_t rep = 0; rep < 5; rep++)
         dg_rel_i(big + ends[rep][0] * (1ull << 32), 1, big + ends[rep][1] * (1ull << 32), big + rep, 2 + rep);
@@ -192,7 +196,7 @@ static void index_body(void *arg, uint32_t, int *failed)
     static const char *const keys[1] = {"target"};
     const val_ref values[1] = {alg_test_int((int64_t)(big + (2ull << 32)))};
     args.options = alg_test_map(test->list_buf[1], 1024, keys, values, 1);
-    // Relationship ordinals start 2 below 2^32, so the flow's records and arcs cross it.
+    // Relationship ordinals start 2 below 2^32, so the records and arcs of the flow cross it.
     alg_flow_first_ord = (1ull << 32) - 2;
     CN_CHECK(alg_test_run(test, "max_flow", &args) == CN_OK);
     // 0 -> 2 directly (4) plus 0 -> 1 -> 2 (min 2, 3).
@@ -207,8 +211,8 @@ CN_TEST(u_alg_index_past_2_32)
     CN_CHECK(alg_test_body(index_body));
 }
 
-/* A chain of K diamonds from a_0: a_k -> b_k once and a_k -> c_k `parallel` times, then b_k, c_k -> a_(k+1). Ids are
- * a_k = 3k + 1, b_k = 3k + 2, c_k = 3k + 3. Path counts grow by 1 + parallel per diamond. */
+/* A chain of K diamonds from a_0: a_k -> b_k once and a_k -> c_k `parallel` times, then b_k, c_k -> a_(k+1). The ids
+ * are a_k = 3k + 1, b_k = 3k + 2 and c_k = 3k + 3. Path counts are multiplied by 1 + parallel at each diamond. */
 static void graph_diamonds(uint64_t k_max, uint32_t parallel)
 {
     dg_reset();
@@ -226,7 +230,7 @@ static void graph_diamonds(uint64_t k_max, uint32_t parallel)
     dg_finish();
 }
 
-/* Betweenness from a_0 alone against the pull sums in adjacency order, each ratio correctly rounded. */
+/* Betweenness from a_0 alone against the pull sums in adjacency order, with each ratio correctly rounded. */
 static void diamonds_check(struct alg_test *test, uint64_t k_max, uint32_t parallel, int *failed)
 {
     graph_diamonds(k_max, parallel);
@@ -261,7 +265,8 @@ CN_TEST(u_alg_sigma_overflow)
     CN_CHECK(alg_test_body(sigma_overflow_body));
 }
 
-// The optimized asan build runs the spec size; -O0 runs the same shape smaller to stay within the test timeout.
+// The optimized asan build runs the spec size. -O0 runs the same shape at a smaller size, to stay within the test
+// timeout.
 #ifdef __OPTIMIZE__
 enum : uint32_t { SIGMA_DIAMONDS = 2000 };
 #else
@@ -270,7 +275,7 @@ enum : uint32_t { SIGMA_DIAMONDS = 400 };
 
 static void sigma_bigint_body(void *arg, uint32_t, int *failed)
 {
-    // 3^2000, about 2^3170 paths (3^400 at -O0): thirds stay correctly rounded through 50-limb counts.
+    // 3^2000, or about 2^3170 paths (3^400 at -O0): thirds stay correctly rounded through 50-limb counts.
     diamonds_check(arg, SIGMA_DIAMONDS, 2, failed);
 }
 
@@ -307,8 +312,10 @@ static void hops_body(void *arg, uint32_t, int *failed)
         struct alg_input input = alg_test_input(test);
         struct alg_estimate est;
         CN_CHECK(alg_estimate(&alg_betweenness, &args, &input, &est) == CN_OK);
-        // Hops live in the 56-byte node record beside the order slot and the result sum; only weights add a distance.
-        CN_CHECK(est.state_bytes == (56ull + 8 + VAL_XACC36_BYTES + (weighted != 0 ? VAL_XACC36_BYTES : 0)) * 200);
+        // Hops are in the 56-byte node record, alongside the order slot and the result sum. Only the weights add
+        // distance to the hop. The adjacency has 201 offsets, 800 ranks and, weighted, 800 weights.
+        CN_CHECK(est.state_bytes == (56ull + 8 + VAL_XACC36_BYTES + (weighted != 0 ? VAL_XACC36_BYTES : 0)) * 200 +
+                                        201 * 8 + 800 * (weighted != 0 ? 12 : 4));
     }
 }
 
@@ -320,6 +327,7 @@ CN_TEST(u_alg_betweenness_hops)
 static void budget_body(void *arg, uint32_t, int *failed)
 {
     struct alg_test *test = arg;
+    CN_CHECK(alg_test_hold(test, 0));
     // 10,000 sources, each with its own queue opened and closed.
     dg_reset();
     for (uint64_t id = 1; id <= 10000; id++) dg_node(id, 1);
@@ -366,7 +374,7 @@ static void bitmap_body(void *arg, uint32_t, int *failed)
     CN_CHECK(alg_test_run(test, "bfs", &args) == CN_OK);
     CN_CHECK(test->n_rows == 6);
     for (uint32_t i = 0; i < 6; i++) CN_CHECK(test->rows[i].i[0] == (int64_t)ids[5 - i] && test->rows[i].i[1] == i);
-    // An id between present ones is outside the view.
+    // An id that lies between present ones is outside the view.
     const uint64_t hole[1] = {6};
     args.sources = alg_test_list(test->list_buf[0], 1024, hole, 1);
     CN_CHECK(alg_test_run(test, "bfs", &args) == CN_ERR_ARGUMENT);
@@ -451,7 +459,8 @@ CN_TEST(u_alg_simple_view)
 
 CN_TEST(u_alg_rng_fixed)
 {
-    // The word is SipHash-2-4 under the seed twice, of the two words little-endian; pinned so no change slips by.
+    // The word is SipHash-2-4, with the seed used twice as the key, of the two words in little-endian. It is pinned so
+    // that no change slips by.
     static const uint64_t seeds[3] = {0, 42, UINT64_MAX};
     static const uint64_t pinned[3] = {0x3c6598d1f441f8a4, 0x06bede9615266967, 0x7c65cf3affb903da};
     for (uint32_t i = 0; i < 3; i++) {

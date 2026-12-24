@@ -98,7 +98,7 @@ static void validity(int *failed)
     CN_CHECK(decodes("ldt(0,999999999)") && !decodes("ldt(0,1000000000)"));
     CN_CHECK(decodes("ldt(31556889832780799,0)") && !decodes("ldt(31556889832780800,0)"));
     CN_CHECK(decodes("ldt(-31557014135596800,0)") && !decodes("ldt(-31557014135596801,0)"));
-    // A datetime's local time at its offset stays in range; its instant may lie just past it.
+    // The local time of a datetime at its offset stays in range, while its instant may lie just past it.
     CN_CHECK(decodes("dt(31556889832780799,0,0)") && !decodes("dt(31556889832780799,0,1)"));
     CN_CHECK(decodes("dt(31556889832784399,0,-3600)") && !decodes("dt(31556889832784400,0,-3600)"));
     CN_CHECK(!decodes("dt(0,0,64801)") && !decodes("dt(0,1000000000,0)") && !decodes("dt(9223372036854775807,0,-1)"));
@@ -172,10 +172,10 @@ static void clamping_and_ranges(int *failed)
     CN_CHECK(add_status(epoch, lit("dur(0,9223372036854775807,0,0)")) == CN_ERR_ARGUMENT);
     CN_CHECK(add_status(lit("ldt(0,0)"), lit("dur(0,0,9223372036854775807,999999999)")) == CN_ERR_ARGUMENT);
     CN_CHECK(add_status(lit("dt(0,0,0)"), lit("dur(-9223372036854775807,0,0,0)")) == CN_ERR_ARGUMENT);
-    // Times wrap whatever the size of the duration.
+    // Times wrap whatever size the duration is.
     CN_CHECK(
         adds_to(lit("lt(0)"), lit("dur(9223372036854775807,9223372036854775807,-1,0)"), lit("lt(86399000000000)")));
-    // Named zones need the zone table; other types are refused.
+    // Named zones need the zone table, and other types are refused.
     CN_CHECK(add_status(lit("dt(0,0,0,7)"), month) == CN_ERR_UNKNOWN_ZONE);
     CN_CHECK(add_status(epoch, lit("1")) == CN_ERR_TYPE && add_status(lit("'a'"), month) == CN_ERR_TYPE);
     CN_CHECK(add_status(month, month) == CN_ERR_TYPE);

@@ -12,7 +12,6 @@ struct fuzz_call {
     uint64_t size;
 };
 
-// cppcheck-suppress constParameterCallback ; io_source fixes the signature
 static cn_status fuzz_read_at(void *ctx, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
 {
     const struct fuzz_call *call = ctx;
@@ -24,7 +23,6 @@ static cn_status fuzz_read_at(void *ctx, uint64_t off, uint8_t *dst, uint32_t ca
     return CN_OK;
 }
 
-// cppcheck-suppress constParameterCallback ; io_source fixes the signature
 static cn_status fuzz_size(void *ctx, uint64_t *bytes)
 {
     *bytes = ((const struct fuzz_call *)ctx)->size;
@@ -56,7 +54,7 @@ static void fuzz_body(void *arg, uint32_t, int *)
     CN_ASSERT(mem_slab_get(temp->ctx.runtime, temp->ctx.account, &batch) == CN_OK);
     uint32_t base = tmp_test_slabs(temp);
     struct io_reader reader;
-    cn_status status = io_reader_open(&reader, &ctx, IO_FMT_PARQUET, &options, &src, nullptr);
+    cn_status status = io_reader_open(&reader, &ctx, IO_FMT_PARQUET, &options, &src);
     while (status == CN_OK) {
         status = io_reader_next(&reader, batch.ptr);
         // With the caller's batch, 6 slabs.

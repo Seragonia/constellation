@@ -7,12 +7,12 @@ $fetch = Join-Path $tools 'fetch'
 New-Item -ItemType Directory -Force $fetch | Out-Null
 
 $pins = @(
-    @{ Name = 'llvm'; Check = 'llvm\bin\clang.exe'
-       Url = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.6/clang%2Bllvm-23.1.6-x86_64-pc-windows-msvc.tar.xz'
-       Sha = '16af05919cf36958dfb4ddaa4fc4d9d4ff577f5daeb76bc112ea49cd8ced82b2' },
     @{ Name = 'cmake'; Check = 'cmake\cmake-4.5.1-windows-x86_64\bin\cmake.exe'
        Url = 'https://github.com/Kitware/CMake/releases/download/v4.5.1/cmake-4.5.1-windows-x86_64.zip'
        Sha = 'bfe6eadb245dc8213e0d3feea316b520cb2aae92f5667ffd76059ba6b05c430c' },
+    @{ Name = 'llvm'; Check = 'llvm\bin\clang.exe'
+       Url = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.6/clang%2Bllvm-23.1.6-x86_64-pc-windows-msvc.tar.xz'
+       Sha = '16af05919cf36958dfb4ddaa4fc4d9d4ff577f5daeb76bc112ea49cd8ced82b2' },
     @{ Name = 'ninja'; Check = 'ninja\ninja.exe'
        Url = 'https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip'
        Sha = '07fc8261b42b20e71d1720b39068c2e14ffcee6396b76fb7a795fb460b78dc65' }
@@ -26,9 +26,14 @@ foreach ($p in $pins) {
     $dest = Join-Path $tools $p.Name
     New-Item -ItemType Directory -Force $dest | Out-Null
     if ($p.Name -eq 'llvm') {
-        # The archive holds one top folder; its contents go straight into tools\llvm.
-        tar -xf $file -C $dest --strip-components=1
-        if ($LASTEXITCODE -ne 0) { throw "tar failed: $file" }
+        # CMake unpacks .xz, which the tar of Windows Server 2022 cannot. The archive holds one top folder, whose contents
+        # go straight into tools\llvm.
+        $unpacked = Join-Path $fetch 'llvm'
+        New-Item -ItemType Directory -Force $unpacked | Out-Null
+        $cmake = Join-Path $tools 'cmake\cmake-4.5.1-windows-x86_64\bin\cmake.exe'
+        & $cmake -E chdir $unpacked $cmake -E tar xf $file
+        if ($LASTEXITCODE -ne 0) { throw "unpacking failed: $file" }
+        Get-ChildItem -LiteralPath $unpacked | Get-ChildItem | Move-Item -Destination $dest
     } else {
         Expand-Archive -Path $file -DestinationPath $dest -Force
     }

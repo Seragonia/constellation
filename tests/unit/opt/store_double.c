@@ -1,5 +1,5 @@
-/* The store calls the optimizer makes, until store's code lands: counts from a table, one fixed tree shape, a name
- * table of one name, a catalog of value indexes and KS_HIST rows. Every call may be made to fail. */
+/* The store calls that the optimizer makes, until store's code lands: counts from a table, one fixed tree shape, a name
+ * table of one name, a catalog of value indexes, and KS_HIST rows. Every call may be made to fail. */
 #include "opt_test.h"
 #include "store_rebuild.h"
 
@@ -23,6 +23,11 @@ cn_status store_stat_read(struct txn *, uint64_t graph, uint8_t stat, const uint
             ot_store.counts[i].kind == subject[1])
             *value = ot_store.counts[i].value;
     return CN_OK;
+}
+
+cn_status store_stat_estimate(struct txn *txn, uint64_t graph, uint8_t stat, const uint64_t subject[3], int64_t *value)
+{
+    return store_stat_read(txn, graph, stat, subject, value);
 }
 
 cn_status store_tree_shape(struct txn *, uint16_t, uint64_t, uint64_t, struct store_shape *out)
@@ -128,7 +133,7 @@ cn_status store_iter_next_rows(struct store_iter *iter, const struct store_rows 
     fake->rows.n = 0;
     *out = &fake->rows;
     CN_TRY(ot_call());
-    // The table is kept in key order; one row per call, so a scan spans calls.
+    // The table is kept in key order. Each call gives one row, so a scan spans calls.
     while (fake->next < ot_store.n_hist) {
         const struct ot_hist *row = &ot_store.hist[fake->next++];
         if (ot_key_cmp(row->key, OPT_HIST_KEY_BYTES, fake->lo, fake->lo_len) < 0) continue;
@@ -145,7 +150,7 @@ void store_iter_close(struct store_iter *iter)
     memset(iter, 0, sizeof *iter);
 }
 
-/* Exec's operator table links its write operators; the optimizer never runs them. */
+/* Exec's operator table links its write operators, and the optimizer never runs them. */
 cn_status store_index_register(struct txn *, const struct run_ctx *, uint8_t, const struct cat_index *)
 {
     return CN_ERR_INTERNAL;
@@ -176,8 +181,8 @@ cn_status store_pmeta_del(struct txn *, struct store_wstate *, struct sch_wait_d
     return CN_ERR_INTERNAL;
 }
 
-cn_status store_rebuild(struct txn *, struct sch_wait_desc *, uint64_t, uint64_t, const uint8_t *, uint32_t,
-                        uint32_t, store_update_fn *, void *, uint32_t)
+cn_status store_rebuild(struct txn *, struct sch_wait_desc *, uint64_t, uint64_t, const uint8_t *, uint32_t, uint32_t,
+                        store_update_fn *, void *, uint32_t)
 {
     return CN_EOF;
 }
@@ -266,6 +271,7 @@ cn_status store_stmt_open(struct txn *, const struct run_ctx *)
 {
     return CN_ERR_INTERNAL;
 }
+void store_stmt_count_into(struct txn *, _Atomic(uint64_t) *) {}
 cn_status store_stmt_check(struct txn *)
 {
     return CN_ERR_INTERNAL;
@@ -279,6 +285,13 @@ cn_status store_index_range(const struct txn *, uint64_t, uint64_t, const val_re
                             uint32_t *low_len, uint8_t *, uint32_t *high_len)
 {
     *low_len = *high_len = 0;
+    return CN_ERR_INTERNAL;
+}
+cn_status store_index_span(const struct txn *, uint64_t, uint64_t, const val_ref *, const val_ref *, bool, uint8_t *,
+                           uint32_t *low_len, uint8_t *, uint32_t *high_len, bool *any)
+{
+    *low_len = *high_len = 0;
+    *any = false;
     return CN_ERR_INTERNAL;
 }
 cn_status store_term_find(struct txn *, uint64_t, const val_ref *, bool *found, uint64_t *id)
@@ -361,8 +374,8 @@ cn_status store_element_prop(struct txn *txn, const struct store_owner *owner, u
     return store_element_props(txn, owner, sd_one_prop_take, &one);
 }
 
-cn_status store_update_existing(struct txn *txn, uint64_t graph, uint64_t prop, struct store_update *rows,
-                                uint32_t n, bool read)
+cn_status store_update_existing(struct txn *txn, uint64_t graph, uint64_t prop, struct store_update *rows, uint32_t n,
+                                bool read)
 {
     for (uint32_t i = 0; i < n; i++) {
         struct store_owner owner = {.kind = FMT_TAG_NODE, .graph = graph, .node = rows[i].node};
@@ -373,7 +386,8 @@ cn_status store_update_existing(struct txn *txn, uint64_t graph, uint64_t prop, 
         if (!found || lob) return CN_EOF;
         base_cursor cur = {bytes, bytes + len};
         if (read && (!val_decode(&cur, &rows[i].value) ||
-                     (rows[i].value.tag != FMT_TAG_INTEGER && rows[i].value.tag != FMT_TAG_FLOAT))) return CN_EOF;
+                     (rows[i].value.tag != FMT_TAG_INTEGER && rows[i].value.tag != FMT_TAG_FLOAT)))
+            return CN_EOF;
     }
     return CN_OK;
 }

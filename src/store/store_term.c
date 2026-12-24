@@ -2,9 +2,9 @@
 
 #include "store_internal.h"
 
-/* Inline term ids (06-model.md): top bit 0 is a dictionary id; 10 an integer in [-2^60, 2^60) plus 2^60; 11, the
- * value's tag in bits 61..56 and a payload: 0 for a boolean, days plus 2^55 for a date, UTC seconds plus 2^55 for a
- * datetime with no fraction, offset or zone. */
+/* Inline term ids (06-model.md). A top bit of 0 is a dictionary id. Top bits 10 are an integer in [-2^60, 2^60) plus
+ * 2^60. Top bits 11 are followed by the tag of the value in bits 61..56 and a payload: 0 for a boolean, days plus 2^55
+ * for a date, and UTC seconds plus 2^55 for a datetime with no fraction, offset or zone. */
 enum : uint64_t {
     INLINE_INT = 2ULL << 62,
     INLINE_TAGGED = 3ULL << 62,
@@ -12,18 +12,6 @@ enum : uint64_t {
     PAYLOAD_BIAS = 1ULL << 55,
     PAYLOAD_MASK = (1ULL << 56) - 1,
 };
-
-static int64_t rd_i64(const uint8_t *raw)
-{
-    uint64_t bits = 0;
-    bits |= base_le64(raw);
-    return (int64_t)bits;
-}
-
-static void wr_i64(uint8_t *raw, int64_t val)
-{
-    for (uint32_t i = 0; i < 8; i++) raw[i] = (uint8_t)((uint64_t)val >> (8 * i));
-}
 
 static bool biased(int64_t val, uint64_t bias, uint64_t *out)
 {
@@ -43,14 +31,14 @@ static bool term_inline(const val_ref *term, uint64_t *id)
     case FMT_TAG_FALSE:
     case FMT_TAG_TRUE: break;
     case FMT_TAG_DATE:
-        if (!biased(rd_i64(term->u.raw), PAYLOAD_BIAS, &payload)) return false;
+        if (!biased((int64_t)base_le64(term->u.raw), PAYLOAD_BIAS, &payload)) return false;
         break;
     case FMT_TAG_DATETIME: {
         const uint8_t *raw = term->u.raw;
         // Only a whole second in UTC has one lexical form to come back to.
         for (uint32_t i = 8; i < 18; i++)
             if (raw[i] != 0) return false;
-        if (!biased(rd_i64(raw), PAYLOAD_BIAS, &payload)) return false;
+        if (!biased((int64_t)base_le64(raw), PAYLOAD_BIAS, &payload)) return false;
         break;
     }
     default: return false;
@@ -73,7 +61,7 @@ static bool inline_term(uint64_t id, val_ref *out)
     case FMT_TAG_FALSE:
     case FMT_TAG_TRUE: return payload == 0;
     case FMT_TAG_DATE:
-    case FMT_TAG_DATETIME: wr_i64(out->u.raw, (int64_t)(payload - PAYLOAD_BIAS)); return true;
+    case FMT_TAG_DATETIME: base_put_le64(out->u.raw, payload - PAYLOAD_BIAS); return true;
     default: return false;
     }
 }
@@ -97,43 +85,23 @@ static uint32_t piece(uint64_t left, uint32_t cap)
     return (uint32_t)(left < cap ? left : cap);
 }
 
-/* *n bytes of a large value's encoding from off: its tag at 0, then its content, when tagged. */
+/* Reads *n bytes of the encoding of a large value from off: its tag at 0, then its content, when tagged. */
 static cn_status lob_piece(const struct txn_env *env, const lob_loc *loc, bool tagged, uint64_t off, uint8_t *dst,
                            uint32_t want, uint32_t *n)
 {
-    *n = 0;
-    if (tagged && off == 0 && want > 0) {
-        dst[0] = loc->lob.inner_tag;
-        *n = 1;
-    }
-    const uint64_t base = tagged ? 1 : 0;
-    while (*n < want) {
-        uint32_t part = 0;
-        CN_TRY(lob_read(env->pool, env->sm, loc, off + *n - base, dst + *n, want - *n, &part));
-        if (part == 0) return CN_ERR_CORRUPT_PAGE;
-        *n += part;
-    }
-    return CN_OK;
+    const uint32_t tag = tagged && off == 0 && want > 0 ? 1 : 0;
+    if (tag != 0) dst[0] = loc->lob.inner_tag;
+    *n = want;
+    return store_lob_read(env->pool, env->sm, loc, off + tag - (tagged ? 1 : 0), dst + tag, want - tag);
 }
 
 static cn_status enc_read(const struct base_src *src, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
 {
     const struct store_enc *enc = src->ctx;
     const uint32_t want = piece(src->len - off, cap);
-    if (enc->loc.lob.len == 0) {
-        memcpy(dst, enc->buf + off, want);
-        *n = want;
-        return CN_OK;
-    }
-    uint32_t done = 0;
-    if (off < enc->head_len) {
-        done = enc->head_len - (uint32_t)off < want ? enc->head_len - (uint32_t)off : want;
-        memcpy(dst, enc->head + off, done);
-    }
-    uint32_t got = 0;
-    if (done < want)
-        CN_TRY(lob_piece(enc->env, &enc->loc, false, off + done - enc->head_len, dst + done, want - done, &got));
-    *n = done + got;
+    if (enc->loc.lob.len != 0) return lob_piece(enc->env, &enc->loc, true, off, dst, want, n);
+    memcpy(dst, enc->buf + off, want);
+    *n = want;
     return CN_OK;
 }
 
@@ -152,7 +120,7 @@ static cn_status enc_collect_write(struct val_sink *sink, const uint8_t *bytes, 
     return CN_OK;
 }
 
-cn_status store_enc_open(const struct txn_env *env, const val_ref *value, struct store_enc *enc)
+static cn_status store_enc_open(const struct txn_env *env, const val_ref *value, struct store_enc *enc)
 {
     enc->env = env;
     enc->loc = (lob_loc){0};
@@ -161,9 +129,7 @@ cn_status store_enc_open(const struct txn_env *env, const val_ref *value, struct
         memcpy(&enc->loc, value->u.raw, sizeof enc->loc);
         if (enc->loc.lob.len == 0) return CN_ERR_ARGUMENT;
         // The content is the encoding after the tag (04-format.md).
-        enc->head[0] = enc->loc.lob.inner_tag;
-        enc->head_len = 1;
-        enc->src.len = enc->head_len + enc->loc.lob.len;
+        enc->src.len = 1 + enc->loc.lob.len;
         return CN_OK;
     }
     struct enc_collect sink = {{enc_collect_write}, enc};
@@ -197,7 +163,8 @@ cn_status store_vsrc_open(const struct txn_env *env, const uint8_t *val, uint32_
     return CN_OK;
 }
 
-cn_status store_src_same(const struct base_src *lhs, const struct base_src *rhs, bool *same)
+/* Whether two sources hold the same bytes, compared in pieces. */
+static cn_status store_src_same(const struct base_src *lhs, const struct base_src *rhs, bool *same)
 {
     *same = false;
     if (lhs->len != rhs->len) return CN_OK;
@@ -220,7 +187,7 @@ struct term_probe {
     const struct base_src *enc;
 };
 
-/* Whether KS_ID2TERM of id holds the probe's encoding. */
+/* Whether the KS_ID2TERM entry of id holds the encoding of the probe. */
 static cn_status term_same(struct txn *txn, const void *ctx, uint64_t id, const struct base_src *, bool *same)
 {
     const struct term_probe *probe = ctx;
@@ -237,7 +204,7 @@ static cn_status term_same(struct txn *txn, const void *ctx, uint64_t id, const 
     return store_src_same(&stored.src, probe->enc, same);
 }
 
-/* A cut KS_FT_TERM entry keeps its full term after the id. */
+/* A cut KS_FT_TERM entry keeps the full term after the id. */
 static cn_status ft_same(struct txn *, const void *ctx, uint64_t, const struct base_src *tail, bool *same)
 {
     return store_src_same(tail, ((const struct term_probe *)ctx)->enc, same);
@@ -289,38 +256,57 @@ cn_status store_term_key(struct txn *txn, const struct store_dict *dict, const v
                              id);
 }
 
-cn_status store_term_find(struct txn *txn, uint64_t graph, const val_ref *term, bool *found, uint64_t *id)
+static cn_status term_find(struct txn *txn, const struct store_dict *dict, const val_ref *term, bool *found,
+                           uint64_t *id)
 {
-    const struct store_dict dict = {graph, 0, FMT_KS_TERM2ID};
     struct store_key key;
     uint32_t disamb = 0;
-    return store_term_key(txn, &dict, term, false, &key, &disamb, found, id, nullptr);
+    CN_TRY(store_term_key(txn, dict, term, false, &key, &disamb, found, id, nullptr));
+    // As in store_name_find.
+    if (!*found) txn_read_all(txn);
+    return CN_OK;
+}
+
+cn_status store_term_find(struct txn *txn, uint64_t graph, const val_ref *term, bool *found, uint64_t *id)
+{
+    return term_find(txn, &(const struct store_dict){graph, 0, FMT_KS_TERM2ID}, term, found, id);
+}
+
+cn_status store_ft_term_part(struct txn *txn, const val_ref *term, uint8_t *out, uint32_t *len, bool *cut)
+{
+    const struct txn_env *env = txn_env(txn);
+    // Only a cut component needs its hash, which takes a second pass.
+    struct store_scan scan = {0};
+    struct scan_sink sink = {{scan_write}, &scan};
+    CN_TRY(val_key(term, VAL_CMP_CYPHER, env->pool, &sink.sink));
+    *cut = scan.len > FMT_KEY_CUT_PREFIX;
+    if (!*cut) {
+        memcpy(out, scan.head, scan.len);
+        *len = (uint32_t)scan.len;
+        return CN_OK;
+    }
+    uint8_t hash[FMT_KEY_HASH_BYTES];
+    scan = (struct store_scan){.hash_key = ((const struct store *)env->store)->hash_key};
+    CN_TRY(val_key(term, VAL_CMP_CYPHER, env->pool, &sink.sink));
+    scan_end(&scan, hash);
+    return fmt_key_cut((cn_slice){scan.head, FMT_KEY_CUT_PREFIX}, hash, false, 0, out, STORE_FT_PART_MAX, len);
 }
 
 cn_status store_ft_term_find(struct txn *txn, uint64_t graph, uint64_t index, const val_ref *term, bool *found,
                              uint64_t *id)
 {
     if (store_value_tag(term) != FMT_TAG_STRING) return CN_ERR_TYPE;
-    const struct store_dict dict = {graph, index, FMT_KS_FT_TERM};
-    struct store_key key;
-    uint32_t disamb = 0;
-    return store_term_key(txn, &dict, term, false, &key, &disamb, found, id, nullptr);
+    return term_find(txn, &(const struct store_dict){graph, index, FMT_KS_FT_TERM}, term, found, id);
 }
 
-/* A KS_ID2TERM value: inline bytes, or a large value's locator. */
+/* A KS_ID2TERM value: inline bytes, or the locator of a large value. */
 static cn_status id2term_read(struct txn *txn, uint64_t graph, uint64_t id, uint8_t val[STORE_DVAL_MAX], uint32_t *len,
                               bool *lob, lob_loc *loc, bool *found)
 {
     struct store_key key;
     store_key_ids(&key, FMT_KS_ID2TERM, (const uint64_t[]){graph, id}, 2);
     CN_TRY(store_point_read(txn, FMT_KS_ID2TERM, graph, 0, store_key_slice(&key), val, len, lob, found));
-    if (!*found || !*lob) return CN_OK;
-    const struct txn_env *env = txn_env(txn);
-    *loc = (lob_loc){0};
-    base_cursor cur = {val, val + *len};
-    if (!fmt_lob_decode(&cur, &loc->lob) || cur.p != cur.end) return CN_ERR_CORRUPT_PAGE;
-    *loc = lob_loc_of(env->pool, env->sm, &loc->lob);
-    return CN_OK;
+    return *found && *lob ? store_row_lob(txn, (cn_slice){val, *len}, loc) : CN_OK;
 }
 
 cn_status store_term_get(struct txn *txn, uint64_t graph, uint64_t id, struct val_sink *out)
@@ -358,13 +344,7 @@ cn_status store_term_value(struct txn *txn, uint64_t graph, uint64_t id, uint8_t
     lob_loc loc;
     CN_TRY(id2term_read(txn, graph, id, buf, &len, &lob, &loc, &found));
     if (!found) return CN_ERR_ENTITY_NOT_FOUND;
-    if (lob) {
-        *out = (val_ref){.tag = FMT_TAG_LOB_REF};
-        memcpy(out->u.raw, &loc, sizeof loc);
-        return CN_OK;
-    }
-    base_cursor cur = {buf, buf + len};
-    return val_decode(&cur, out) && cur.p == cur.end ? CN_OK : CN_ERR_CORRUPT_PAGE;
+    return store_row_value(txn, (cn_slice){buf, len}, lob, out);
 }
 
 cn_status store_key_tuple(const struct txn *txn, uint16_t tag, uint64_t graph, uint64_t index, uint32_t n,
@@ -402,7 +382,6 @@ cn_status store_key_tuple(const struct txn *txn, uint16_t tag, uint64_t graph, u
     return CN_OK;
 }
 
-// cppcheck-suppress constParameterCallback ; the store_tuple_fn signature
 static cn_status array_value(void *ctx, uint32_t idx, val_ref *out, bool *present)
 {
     *out = ((const val_ref *)ctx)[idx];
@@ -417,14 +396,50 @@ cn_status store_index_range(const struct txn *txn, uint64_t graph, uint64_t inde
     struct store_key key;
     bool present = false, cut = false;
     CN_TRY(store_key_tuple(txn, FMT_KS_KEY, graph, index, n, array_value, (void *)values, &key, &present, &cut));
-    // Every entry of the value extends the component with its owner, so the range ends at the prefix's successor.
+    // Every entry of the value extends the component with its owner, so the range ends at the successor of the prefix.
     memcpy(low, key.b, key.len);
+    *low_len = key.len;
+    store_key_after(&key);
     memcpy(high, key.b, key.len);
-    *low_len = *high_len = key.len;
-    uint32_t last = key.len;
-    while (last > 0 && high[last - 1] == 0xFF) last--;
-    CN_ASSERT(last > 0);
-    high[last - 1]++;
-    *high_len = last;
+    *high_len = key.len;
+    return CN_OK;
+}
+
+/* The first bytes of a value's component that an entry of the index holds whether or not it is cut. */
+static cn_status key_head(const struct txn *txn, uint64_t graph, uint64_t index, const val_ref *value, bool prefix,
+                          struct store_key *key, uint8_t *rank)
+{
+    const struct txn_env *env = txn_env(txn);
+    struct store_scan scan = {.hash_key = ((const struct store *)env->store)->hash_key};
+    struct scan_sink sink = {{scan_write}, &scan};
+    CN_TRY(val_key(value, VAL_CMP_CYPHER, env->pool, &sink.sink));
+    if (prefix) scan.len -= 2; // the terminator of the string
+    *rank = scan.head[0];
+    store_key_ids(key, FMT_KS_KEY, (const uint64_t[]){graph, index}, 2);
+    store_key_bytes(key, (cn_slice){scan.head, scan.len < FMT_KEY_CUT_PREFIX ? scan.len : FMT_KEY_CUT_PREFIX});
+    return CN_OK;
+}
+
+cn_status store_index_span(const struct txn *txn, uint64_t graph, uint64_t index, const val_ref *from,
+                           const val_ref *to, bool prefix, uint8_t *low, uint32_t *low_len, uint8_t *high,
+                           uint32_t *high_len, bool *any)
+{
+    enum : uint16_t { GROUP_LEN = 2 + 8 + 8 + 1 }; // tag, graph, index, the first byte of the value's key
+    const val_ref *const ends[2] = {from != nullptr ? from : to, to != nullptr ? to : from};
+    struct store_key key[2];
+    uint8_t rank[2] = {0};
+    if (ends[0] == nullptr) return CN_ERR_ARGUMENT;
+    *any = false;
+    if (prefix && store_value_tag(ends[0]) != FMT_TAG_STRING) return CN_OK;
+    for (uint32_t i = 0; i < 2; i++) CN_TRY(key_head(txn, graph, index, ends[i], prefix, &key[i], &rank[i]));
+    *any = rank[0] == rank[1];
+    // An open end is that of the values of the other end's type group, whose keys share their first byte.
+    if (!prefix && from == nullptr) key[0].len = GROUP_LEN;
+    if (!prefix && to == nullptr) key[1].len = GROUP_LEN;
+    memcpy(low, key[0].b, key[0].len);
+    *low_len = key[0].len;
+    store_key_after(&key[1]);
+    memcpy(high, key[1].b, key[1].len);
+    *high_len = key[1].len;
     return CN_OK;
 }

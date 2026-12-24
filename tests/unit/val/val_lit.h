@@ -22,13 +22,13 @@ struct test_sink {
 
 struct test_sink test_sink_of(uint8_t *bytes, uint32_t cap);
 
-/* Encodes text; false on text it cannot read. */
+/* Encodes text. False on text that it cannot read. */
 bool lit_encode(const char *text, uint8_t *out, uint32_t cap, uint32_t *len);
 
-/* Encodes and decodes text into one of a ring of buffers; traps when either fails. */
+/* Encodes and decodes text into one of a ring of buffers. Traps when either fails. */
 val_ref lit(const char *text);
 
-/* The Cypher key of v into key, its length returned; traps on failure. */
+/* Writes the Cypher key of value into key and returns its length. Traps on failure. */
 uint32_t lit_key(const val_ref *value, uint8_t *key, uint32_t cap);
 uint32_t lit_key_in(uint8_t mode, const val_ref *value, uint8_t *key, uint32_t cap);
 

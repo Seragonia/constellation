@@ -1,11 +1,11 @@
-/* Commit tokens over the real engine: the token of a transaction, its outcome in every state, after a reopen, and the
- * refusals. Files live under out/api_scratch and are deleted. */
+/* Commit tokens over the real engine: the token of a transaction, its outcome in every state and after a reopen, and
+ * the refusals. Files live under out/api_scratch and are deleted. */
 #include "engine_test.h"
 
-/* The token of a write transaction, its outcome while it runs, after commit and after a reopen. */
+/* The token of a write transaction, and its outcome while it runs, after commit and after a reopen. */
 CN_TEST(u_api_admin_token)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     uint8_t token[32], again[32];
@@ -36,14 +36,14 @@ CN_TEST(u_api_admin_token)
     CN_CHECK(cn_commit_outcome(database, token, &outcome, &csn, nullptr) == CN_OK);
     CN_CHECK(outcome == CN_OUTCOME_COMMITTED && csn == info.csn);
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
-/* The outcome of a rolled-back token, of an unknown token, of a token whose nonce is another, and of a token of
- * another database. */
+/* The outcome of a rolled-back token, of an unknown token, of a token with another nonce, and of a token of another
+ * database. */
 CN_TEST(u_api_admin_outcome)
 {
-    char first_path[MAX_PATH], second_path[MAX_PATH];
+    char first_path[CN_TEST_PATH], second_path[CN_TEST_PATH];
     cn_db first, second;
     cn_conn conn;
     uint8_t rolled[32], committed[32], forged[32], foreign[32];
@@ -89,13 +89,13 @@ CN_TEST(u_api_admin_outcome)
     CN_CHECK(db_open_at(second_path, &second) == CN_OK);
     CN_CHECK(cn_commit_outcome(second, committed, &outcome, &csn, nullptr) == CN_ERR_FOREIGN_TOKEN);
     CN_CHECK(cn_close(second) == CN_OK);
-    CN_CHECK(DeleteFileA(first_path) && DeleteFileA(second_path));
+    CN_CHECK(cn_test_remove(first_path) && cn_test_remove(second_path));
 }
 
 /* The refusals of both calls: null and closed handles, null pointers, and a token with no transaction behind it. */
 CN_TEST(u_api_admin_misuse)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database, stale_db;
     cn_conn conn, stale_conn;
     uint8_t token[32];
@@ -121,5 +121,5 @@ CN_TEST(u_api_admin_misuse)
     CN_CHECK(cn_txn_token(stale_conn, token) == CN_ERR_HANDLE_CLOSED);
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(cn_commit_outcome(stale_db, token, &outcome, &csn, nullptr) == CN_ERR_HANDLE_CLOSED);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }

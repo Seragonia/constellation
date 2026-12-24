@@ -1,4 +1,4 @@
-/* libFuzzer: the Snappy raw format; what our encoder writes from any input reads back to it. */
+/* libFuzzer: the raw Snappy format. What the encoder writes from any input reads back to that input. */
 #include "z_io_fuzz.h"
 
 // NOLINTNEXTLINE(readability-identifier-naming)

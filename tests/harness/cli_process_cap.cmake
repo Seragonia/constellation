@@ -1,5 +1,6 @@
 # CN_TEST(f_mem_process_cap): every CLI script run under the CLI's own process cap of 64 MiB, then a load, two sorts
-# and a streamed result under the cap, whose .memory shows a process peak within the cap and no failed OS call at it.
+# and a streamed result under the cap, whose .memory shows the process claim in force, a process peak within the cap and
+# no engine memory that the OS refused at it.
 set(CAPPED 1)
 foreach(script run restrict param_types no_file_access pipe_closed open_repair)
   include(${CMAKE_CURRENT_LIST_DIR}/cli_${script}.cmake)
@@ -20,8 +21,8 @@ if(NOT out MATCHES "\nprocess_peak_bytes=([0-9]+)" )
 elseif(CMAKE_MATCH_1 GREATER 67108864)
   message(SEND_ERROR "capped workload: process peak ${CMAKE_MATCH_1} bytes above the 64 MiB cap")
 endif()
-if(NOT out MATCHES "\nos_cap_hits=0\r?\n")
-  message(SEND_ERROR "capped workload: an OS call failed at the cap")
+if(NOT out MATCHES "scope=1\r?\nlimit=67108864\r?\n" OR NOT out MATCHES "\ncommit_failures=0\r?\n")
+  message(SEND_ERROR "capped workload: no process claim of 64 MiB, or the OS refused engine memory under it")
 endif()
 file(REMOVE ${script} ${SCRATCH}/cli_${tag}_cap.csv ${db})
 
@@ -41,7 +42,7 @@ if(NOT out MATCHES "\nprocess_peak_bytes=([0-9]+)" )
 elseif(CMAKE_MATCH_1 GREATER 67108864)
   message(SEND_ERROR "capped in-memory database: process peak ${CMAKE_MATCH_1} bytes above the 64 MiB cap")
 endif()
-if(NOT out MATCHES "\nos_cap_hits=0\r?\n")
-  message(SEND_ERROR "capped in-memory database: an OS call failed at the cap")
+if(NOT out MATCHES "scope=1\r?\nlimit=67108864\r?\n" OR NOT out MATCHES "\ncommit_failures=0\r?\n")
+  message(SEND_ERROR "capped in-memory database: no process claim of 64 MiB, or the OS refused engine memory under it")
 endif()
 file(REMOVE ${script} ${SCRATCH}/cli_${tag}_cap.csv)

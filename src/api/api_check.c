@@ -1,4 +1,4 @@
-/* cn_check: the check procedure run as a statement of the connection, its report the result. */
+/* cn_check: the check procedure, run as a statement of the connection. Its report is the result. */
 #include <stdio.h>
 
 #include "api_internal.h"

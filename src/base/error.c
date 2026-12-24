@@ -6,15 +6,13 @@ cn_status base_error_set(struct base_error *err, cn_status code, uint32_t detail
     if (err == nullptr) return code;
     *err = (struct base_error){.code = code, .detail = detail, .position = UINT64_MAX};
     if (message == nullptr) return code;
-    // A loop, not strnlen: the CRT declares it imported, and the fuzz targets link base with the static CRT.
+    // A loop instead of strnlen, because the CRT declares it imported and the fuzz targets link base with the static
+    // CRT.
     size_t len = 0;
     while (len < BASE_ERROR_MESSAGE_BYTES && message[len] != 0) len++;
-    if (len == BASE_ERROR_MESSAGE_BYTES) {
-        len--;
-        // Never end on half a UTF-8 character.
-        while (len > 0 && ((uint8_t)message[len] & 0xC0) == 0x80) len--;
-    }
+    if (len == BASE_ERROR_MESSAGE_BYTES) len--;
     memcpy(err->message, message, len);
+    err->message[base_utf8_keep(err->message, len)] = 0;
     return code;
 }
 
@@ -49,9 +47,11 @@ void base_error_suggest(struct base_error *err, cn_slice name)
 
 #ifndef NDEBUG
 #ifdef _WIN32
+// NOLINTBEGIN(readability-identifier-naming): Windows names
 __declspec(dllimport) void *__stdcall GetStdHandle(unsigned long handle);
 __declspec(dllimport) int __stdcall WriteFile(void *file, const void *bytes, unsigned long len, unsigned long *written,
                                               void *overlapped);
+// NOLINTEND(readability-identifier-naming)
 static void assert_write(const char *bytes, size_t len)
 {
     unsigned long written = 0;
@@ -65,7 +65,7 @@ static void assert_write(const char *bytes, size_t len)
 }
 #endif
 
-/* No CRT stream: the fuzz targets link base with the static CRT. */
+/* No CRT stream is used, because the fuzz targets link base with the static CRT. */
 void base_assert_fail(const char *file, int line)
 {
     char text[24];

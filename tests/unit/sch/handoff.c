@@ -1,5 +1,5 @@
-/* A worker task and host threads in sch_request_run pass one slab back and forth: a stream, cancels around a
- * handover, a provider error, polls between handovers, a slot dropped while the host holds it, and several hosts. */
+/* A worker task and host threads in sch_request_run pass one slab back and forth: a stream, cancels around a handover,
+ * a provider error, polls between handovers, a slot dropped while the host holds it, and several hosts. */
 #include "sch_internal.h"
 #include "sch_test.h"
 
@@ -56,7 +56,6 @@ static enum sch_turn_result stream_turn(void *state, struct sch_wait_desc *wait,
     return *status == CN_WAIT ? SCH_WAIT : SCH_DONE;
 }
 
-// cppcheck-suppress constParameterCallback ; sch_handoff_fn fixes the signature
 static cn_status stream_provider(void *ctx, uint8_t *slab, uint32_t *len)
 {
     struct handoff_run *run = ctx;
@@ -74,7 +73,7 @@ static cn_status stream_provider(void *ctx, uint8_t *slab, uint32_t *len)
 static enum sch_turn_result cancelled_turn(void *state, struct sch_wait_desc *wait, cn_status *status)
 {
     struct handoff_run *run = state;
-    // A turn that ignores the cancel and keeps handing over gets empty slabs, never the provider again.
+    // A turn that ignores the cancel and keeps handing over gets empty slabs, and never reaches the provider again.
     if (run->mode == HANDOFF_STUBBORN) {
         if (run->phase != 0) run->bytes_after_error += run->slot.len;
         if (run->phase++ == 3) {
@@ -104,8 +103,8 @@ static enum sch_turn_result cancelled_turn(void *state, struct sch_wait_desc *wa
     return SCH_WAIT;
 }
 
-/* During: cancels, then holds the slab 30 ms. Failing: fills the slab and fails. Endless: takes 1 ms per handover. */
-// cppcheck-suppress constParameterCallback ; sch_handoff_fn fixes the signature
+/* During: cancels, then holds the slab for 30 ms. Failing: fills the slab and fails. Endless: takes 1 ms per
+ * handover. */
 static cn_status cancel_provider(void *ctx, uint8_t *, uint32_t *len)
 {
     struct handoff_run *run = ctx;
@@ -122,7 +121,6 @@ static cn_status cancel_provider(void *ctx, uint8_t *, uint32_t *len)
     return CN_OK;
 }
 
-// cppcheck-suppress constParameterCallback ; sch_poll_fn fixes the signature
 static uint32_t cancel_at_third_poll(void *ctx)
 {
     struct handoff_run *run = ctx;
@@ -149,7 +147,7 @@ static cn_status handoff_case(struct sch_test *test, mem_account account, enum h
     return status;
 }
 
-/* Waits for go, hands the slab over, and when the slab comes back ends cancelled after dropping its own slot. */
+/* Waits for go and hands the slab over. When the slab comes back, it drops its own slot and ends cancelled. */
 static enum sch_turn_result teardown_turn(void *state, struct sch_wait_desc *wait, cn_status *status)
 {
     struct handoff_run *run = state;
@@ -167,17 +165,16 @@ static enum sch_turn_result teardown_turn(void *state, struct sch_wait_desc *wai
     return SCH_DONE;
 }
 
-/* The host's poll lets the task start and stays blocked until it has handed over, then tears the request down; in
+/* The host's poll lets the task start and stays blocked until the task has handed over, then tears the request down. In
  * drop mode it drops the slot itself instead, which traps. */
-// cppcheck-suppress constParameterCallback ; sch_poll_fn fixes the signature
 static uint32_t teardown_poll(void *ctx)
 {
     struct handoff_run *run = ctx;
     sch_test_open(run->sch, &run->go);
-    if (!sch_test_wait_count(&run->handed, 1)) return 1;
+    sch_test_wait_count(&run->handed, 1);
     if (run->mode == HANDOFF_DROP_HANDED) {
         sch_handoff_deinit(&run->slot);
-        ExitProcess(0);
+        _Exit(0);
     }
     return 1;
 }
@@ -210,7 +207,7 @@ CN_TEST(u_sch_handoff)
     CN_CHECK(mem_account_open(test.runtime, 1, 1, &account) == CN_OK);
     if (strcmp(os_test_mode(), "drop_handed") == 0) {
         (void)teardown_case(&test, account, HANDOFF_DROP_HANDED, &run);
-        ExitProcess(0);
+        _Exit(0);
     }
     CN_CHECK(handoff_case(&test, account, HANDOFF_STREAM, &run) == CN_OK);
     CN_CHECK(run.received && run.matched && run.provider_calls == 2);
@@ -247,7 +244,7 @@ CN_TEST(u_sch_handoff_cancel)
     CN_CHECK(sch_handoff_host(test.sch, &run.slot, cancel_provider, &run) == CN_ERR_CANCELLED);
     sch_handoff_deinit(&run.slot);
 
-    // Cancelled by the host's poll after the last handover.
+    // Cancelled by host's poll after last handover.
     CN_CHECK(handoff_case(&test, account, HANDOFF_LATE, &run) == CN_ERR_CANCELLED && run.provider_calls == 1);
     sch_handoff_deinit(&run.slot);
 
@@ -262,7 +259,7 @@ CN_TEST(u_sch_handoff_cancel)
     CN_CHECK(run.polls >= 3 && run.provider_calls < ENDLESS_HANDOVERS);
     sch_handoff_deinit(&run.slot);
 
-    // After a provider error the task wakes already cancelled, with no bytes: never a short stream.
+    // After a provider error the task wakes already cancelled, with no bytes, so it never sees a short stream.
     for (uint32_t i = 0; i < 200; i++) {
         CN_CHECK(handoff_case(&test, account, HANDOFF_FAILING, &run) == CN_ERR_IO);
         CN_CHECK(run.phase == 1 && run.ended == 1 && run.resumed_len == 0);
@@ -277,7 +274,7 @@ CN_TEST(u_sch_handoff_cancel)
 
 /* Several hosts stream at once while a canceller thread cancels at random; each request may fail its provider, be
  * cancelled by a poll or drop its slot. */
-enum { HOSTS = 4 };
+enum { HOSTS = 4, HOST_REQUESTS = 100 };
 
 struct host_conn {
     struct sch *sch;
@@ -298,7 +295,7 @@ struct host_conn {
     bool failed;
     bool dropped;
     bool random;
-    uint32_t requests;
+    _Atomic uint32_t requests;
     uint32_t anomalies;
 };
 
@@ -343,7 +340,6 @@ static enum sch_turn_result host_turn(void *state, struct sch_wait_desc *wait, c
     return SCH_WAIT;
 }
 
-// cppcheck-suppress constParameterCallback ; sch_handoff_fn fixes the signature
 static cn_status host_provider(void *ctx, uint8_t *slab, uint32_t *len)
 {
     struct host_conn *conn = ctx;
@@ -358,7 +354,6 @@ static cn_status host_provider(void *ctx, uint8_t *slab, uint32_t *len)
     return conn->failed ? CN_ERR_IO : CN_OK;
 }
 
-// cppcheck-suppress constParameterCallback ; sch_poll_fn fixes the signature
 static uint32_t host_poll(void *ctx)
 {
     struct host_conn *conn = ctx;
@@ -392,22 +387,22 @@ static void host_request(struct host_conn *conn)
     atomic_store_explicit(&conn->in_request, 0, memory_order_release);
     conn->anomalies += conn->failed != (status == CN_ERR_IO);
     conn->anomalies += !conn->random && status != CN_OK;
-    // The slot is closed once the request returns: a host that serves it again returns at once.
+    // The slot is closed once the request returns, so a host that serves it again returns at once.
     if (!conn->dropped)
         conn->anomalies += sch_handoff_host(conn->sch, &conn->slot, host_provider, conn) != CN_ERR_CANCELLED;
     sch_owner_close(conn->sch, conn->owner);
     sch_handoff_deinit(&conn->slot);
-    conn->requests++;
+    atomic_fetch_add_explicit(&conn->requests, 1, memory_order_release);
 }
 
-static DWORD WINAPI host_main(void *arg)
+static int host_main(void *arg)
 {
     struct host_conn *conn = arg;
     while (atomic_load_explicit(&hosts.stop, memory_order_acquire) == 0) host_request(conn);
     return 0;
 }
 
-static DWORD WINAPI canceller_main(void *arg)
+static int canceller_main(void *arg)
 {
     struct sch *sch = arg;
     uint32_t seed = 12345;
@@ -422,10 +417,10 @@ static DWORD WINAPI canceller_main(void *arg)
     return 0;
 }
 
-/* Runs the hosts for run_ms; false when a thread did not start or did not finish. */
-static bool hosts_run(struct sch_test *test, bool random, uint32_t run_ms)
+/* Runs the hosts until each made HOST_REQUESTS requests; false when a thread did not start. */
+static bool hosts_run(struct sch_test *test, bool random)
 {
-    HANDLE threads[HOSTS + 1] = {nullptr};
+    cn_test_thread *threads[HOSTS + 1] = {nullptr};
     uint32_t started = 0;
     atomic_store_explicit(&hosts.stop, 0, memory_order_relaxed);
     for (uint32_t i = 0; i < HOSTS; i++) {
@@ -433,19 +428,19 @@ static bool hosts_run(struct sch_test *test, bool random, uint32_t run_ms)
         *conn = (struct host_conn){
             .sch = test->sch, .runtime = test->runtime, .seed = 0x9e3779b9u * (i + 1), .random = random};
         if (mem_account_open(test->runtime, 1, 1, &conn->account) != CN_OK) break;
-        threads[started] = CreateThread(nullptr, 1 << 20, host_main, conn, 0, nullptr);
+        threads[started] = cn_test_thread_start(host_main, conn);
         started += threads[started] != nullptr;
     }
     if (random && started == HOSTS) {
-        threads[started] = CreateThread(nullptr, 1 << 20, canceller_main, test->sch, 0, nullptr);
+        threads[started] = cn_test_thread_start(canceller_main, test->sch);
         started += threads[started] != nullptr;
     }
-    sch_test_sleep(run_ms);
+    const bool all = started == HOSTS + (random ? 1 : 0);
+    for (uint32_t i = 0; all && i < HOSTS; i++) sch_test_wait_count(&hosts.conns[i].requests, HOST_REQUESTS);
     atomic_store_explicit(&hosts.stop, 1, memory_order_release);
-    bool finished = WaitForMultipleObjects(started, threads, TRUE, 20000) == WAIT_OBJECT_0;
-    for (uint32_t i = 0; i < started; i++) CloseHandle(threads[i]);
-    for (uint32_t i = 0; finished && i < HOSTS; i++) mem_account_close(test->runtime, hosts.conns[i].account);
-    return finished && started == HOSTS + (random ? 1 : 0);
+    for (uint32_t i = 0; i < started; i++) cn_test_thread_wait(threads[i], UINT32_MAX, nullptr);
+    for (uint32_t i = 0; all && i < HOSTS; i++) mem_account_close(test->runtime, hosts.conns[i].account);
+    return all;
 }
 
 CN_TEST(u_sch_handoff_hosts)
@@ -454,11 +449,8 @@ CN_TEST(u_sch_handoff_hosts)
         struct sch_test test;
         CN_CHECK(sch_test_start(&test, n_workers) == CN_OK);
         for (uint32_t random = 0; random < 2; random++) {
-            CN_CHECK(hosts_run(&test, random != 0, 1000));
-            for (uint32_t i = 0; i < HOSTS; i++) {
-                CN_CHECK(hosts.conns[i].requests > 0);
-                CN_CHECK(hosts.conns[i].anomalies == 0);
-            }
+            CN_CHECK(hosts_run(&test, random != 0));
+            for (uint32_t i = 0; i < HOSTS; i++) CN_CHECK(hosts.conns[i].anomalies == 0);
         }
         sch_test_stop(&test);
     }

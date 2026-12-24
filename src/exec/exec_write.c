@@ -8,7 +8,7 @@ struct wstep {
     uint8_t detach;
     uint8_t replace; /* PROPS: SET n = value; otherwise n += value */
     uint8_t cardinality;
-    uint32_t col;    /* NODE, REL: the output column (or PLAN_COL_NONE); PROP, LABEL: the target column */
+    uint32_t col; /* NODE, REL: the output column (or PLAN_COL_NONE); PROP, LABEL: the target column */
     uint32_t from_col;
     uint32_t to_col;
     uint32_t n_labels;
@@ -22,9 +22,10 @@ struct wstep {
     plan_ref key_expr; /* PROP: the compiled expression naming the key per row, with key PLAN_ID_ANY */
 };
 
-/* The scratch slab: what each of the row's first MADE_SLAB steps made, the paged array that holds it for the steps
- * past them, the first label ids being written (a paged array takes the ones past LABELS_SLAB), then a chunk of
- * properties: the ids a SET n = value removes, or the key and value pairs it copies from another element. */
+/* The scratch slab: the contents of each of the row's first MADE_SLAB steps, the paged array used to store it in the
+ * steps after them, the first label ids that have been written (a paged array stores the ones after LABELS_SLAB), and
+ * then a chunk of properties: the ids that a SET n = value removes, or the key-value pairs that a SET copies from
+ * another element. The value being written is at its end. */
 struct made {
     uint32_t col;
     uint32_t pad;
@@ -40,17 +41,23 @@ enum : uint32_t {
     LABELS_AT = MORE_AT + sizeof(struct made_more),
     LABELS_SLAB = 112,
 };
+struct held {
+    val_ref value;
+    uint8_t bytes[FMT_INLINE_VALUE_MAX];
+};
 enum : uint32_t {
     PROPS_AT = LABELS_AT + LABELS_SLAB * sizeof(uint64_t),
-    PROPS_CHUNK = (MEM_SLAB_BYTES - PROPS_AT) / sizeof(uint64_t) - 1,
+    HELD_AT = MEM_SLAB_BYTES - sizeof(struct held),
+    PROPS_CHUNK = (HELD_AT - PROPS_AT) / sizeof(uint64_t) - 1,
 };
-static_assert(PROPS_AT + 2 * FMT_INLINE_VALUE_MAX <= MEM_SLAB_BYTES);
-/* A whole-map write's phase: below PH_SET it removes the target's properties (0 collects a chunk of ids, k removes
- * the k-th); from PH_SET, the entries written so far, with PH_KEY once the current entry's key id is in key_id. */
+static_assert(PROPS_AT + 2 * FMT_INLINE_VALUE_MAX <= HELD_AT && HELD_AT % alignof(struct held) == 0);
+/* The phase of a whole-map write. Below PH_SET it removes the target's properties (0 collects a chunk of ids, k removes
+ * the k-th). From PH_SET on, it counts the entries written so far, with PH_KEY set once the key id of the current entry
+ * is in key_id. */
 enum : uint32_t { PH_SET = 1u << 31, PH_KEY = 1u << 30, PH_COUNT = PH_KEY - 1 };
 
-/* Names unknown at compile time, by kind (label, relationship type, property key): the first row interns them,
- * NAME_CHUNK at a time through the scratch slab. Until then a step names one as NAME_REF | kind << 32 | its index. */
+/* Names unknown at compile time, by kind (label, relationship type, property key). The first row interns them,
+ * NAME_CHUNK at a time, through the scratch slab. Until then, a step names one as NAME_REF | kind << 32 | its index. */
 enum : uint32_t { NAME_KINDS = 3, NAME_CHUNK = 60 };
 enum : uint64_t { NAME_REF = 1ull << 63 };
 static_assert(NAME_CHUNK * (sizeof(val_ref) + sizeof(uint64_t) + FMT_INLINE_VALUE_MAX) <= MEM_SLAB_BYTES);
@@ -64,7 +71,7 @@ struct write_state {
     uint64_t set_id; /* the label set interned for the current step, kept across a wait */
     uint64_t key_id; /* the property key a row names, kept across a wait */
     uint64_t parent_key, ordinal;
-    bool gremlin, selected, check_properties;
+    bool gremlin, selected, check_properties, held;
     uint32_t assigned;
     plan_ref names[NAME_KINDS];
     plan_ref name_ids[NAME_KINDS];
@@ -204,7 +211,7 @@ static cn_status id_of(struct exec_ctx *ctx, const struct write_state *state, ui
     return plan_list_get(ctx->arena, state->name_ids[((raw & ~NAME_REF) >> 32) % NAME_KINDS], raw & UINT32_MAX, id);
 }
 
-/* A list of LABEL expressions of kind as a list of ids. */
+/* Turns a list of LABEL expressions of kind into a list of ids. */
 static cn_status label_ids(struct exec_ctx *ctx, struct write_state *state, plan_ref exprs, uint8_t kind, plan_ref *ids,
                            uint32_t *n)
 {
@@ -224,8 +231,8 @@ static cn_status label_ids(struct exec_ctx *ctx, struct write_state *state, plan
     return CN_OK;
 }
 
-/* A MAP of PROP children (key id in arg, the value its one child) as keys and compiled values; any other expression
- * goes to *whole, written by a step of its own. */
+/* Splits a MAP of PROP children (key id in arg, value in the only child) into keys and compiled values; any other
+ * expression goes to *whole, which a step of its own writes. */
 static cn_status map_props(struct exec_ctx *ctx, struct write_state *state, plan_ref map, struct wstep *step_def,
                            plan_ref *whole)
 {
@@ -309,7 +316,7 @@ static cn_status open_create(struct exec_ctx *ctx, struct write_state *state, pl
     return CN_OK;
 }
 
-/* Only expressions reading this row's target or constants may be evaluated before the previous row's install. */
+/* Only expressions that read this row's target or constants may be evaluated before the previous row is installed. */
 static cn_status independent_value(struct exec_ctx *ctx, plan_ref ref, uint32_t col, bool *ok)
 {
     struct plan_expr root;
@@ -386,7 +393,7 @@ static cn_status open_delete(struct exec_ctx *ctx, struct write_state *state, pl
     return CN_OK;
 }
 
-/* Merge's steps: the pattern's creates, ON CREATE, then ON MATCH from on_match. */
+/* The steps of Merge: the creates of the pattern, ON CREATE, and then ON MATCH from on_match. */
 static cn_status open_merge(struct exec_ctx *ctx, struct write_state *state, const struct plan_node *node)
 {
     struct plan_merge params;
@@ -401,8 +408,9 @@ static cn_status open_merge(struct exec_ctx *ctx, struct write_state *state, con
     return open_items(ctx, state, params.on_match, PLAN_OP_MERGE);
 }
 
-/* Merge's outer row and the batch its writes read. The Argument has not read its spool yet when the stage opens, and
- * exec_spool_first leaves the spool's reader where it is. Sequence order needs one outer row per inner run. */
+/* The outer row of Merge and the batch that its writes read. The Argument has not read its spool yet when the stage
+ * opens, and exec_spool_first leaves the reader of the spool where it is. Sequence order needs one outer row per inner
+ * run. */
 static cn_status merge_slabs(exec_op *oper, struct write_state *state)
 {
     struct exec_ctx *ctx = exec_op_ctx(oper);
@@ -483,7 +491,8 @@ static cn_status write_open(exec_op *oper, struct exec_ctx *ctx)
 
 /* Running. */
 
-/* Interns the names the steps stand in for, one chunk of one kind per call: the values, their ids, then the bytes. */
+/* Interns the names that the steps refer to by stand-in ids, one chunk of one kind per call. The chunk holds the
+ * values, their ids, and then the bytes. */
 static cn_status names_resolve(exec_op *oper, struct write_state *state)
 {
     struct exec_ctx *ctx = exec_op_ctx(oper);
@@ -521,7 +530,8 @@ static cn_status names_resolve(exec_op *oper, struct write_state *state)
     return plan_save(ctx, oper->node, state);
 }
 
-/* The id of the name of kind a row gives (a property key, a label, a relationship type): a string, interned when new. */
+/* The id of the name (of kind a) that a row's install step gives; this is a property key, a label or a relationship
+ * type: a string, interned when new. */
 static cn_status row_key(exec_op *oper, struct write_state *state, const struct wstep *step_def,
                          const struct exec_batch *batch, uint32_t row, uint8_t kind)
 {
@@ -563,7 +573,7 @@ static cn_status other_graph(struct exec_ctx *ctx)
     return exec_error(ctx, CN_ERR_ARGUMENT, EXEC_DETAIL_ARG_VALUE, nullptr, 0);
 }
 
-/* The owner of a node or relationship value; false for a null, which the caller skips. */
+/* The owner given by a node or relationship value; false for a null, which the caller skips. */
 static cn_status owner_of(struct exec_ctx *ctx, const struct write_state *state, const val_ref *src_value,
                           bool nodes_only, struct store_owner *owner_o, bool *present)
 {
@@ -583,8 +593,8 @@ static cn_status owner_of(struct exec_ctx *ctx, const struct write_state *state,
     return CN_OK;
 }
 
-/* The label ids of the node being written, in the scratch slab and past LABELS_SLAB in more: any number of them.
- * Zeroed but for ids and run; labels_close after use. */
+/* The label ids of the node being written, in the scratch slab and, past LABELS_SLAB, in more; there may be any number
+ * of them. Everything except ids and run starts zeroed; call labels_close after use. */
 struct label_list {
     uint64_t *ids;
     struct run_ctx *run;
@@ -595,7 +605,8 @@ struct label_list {
 
 static struct label_list labels_of(struct exec_ctx *ctx, const struct write_state *state)
 {
-    return (struct label_list){.ids = (uint64_t *)(void *)((uint8_t *)state->scratch.ptr + LABELS_AT), .run = &ctx->run};
+    return (struct label_list){.ids = (uint64_t *)(void *)((uint8_t *)state->scratch.ptr + LABELS_AT),
+                               .run = &ctx->run};
 }
 
 static void labels_close(struct label_list *labels)
@@ -631,7 +642,7 @@ static cn_status label_seen(void *ctx, uint64_t label)
     return label_put(labels, labels->n++, label);
 }
 
-/* Moves the id at root down the heap of [0, end) to its place. */
+/* Moves the id at root down the heap [0, end) to its place. */
 static cn_status label_sift(struct label_list *labels, uint64_t root, uint64_t end)
 {
     uint64_t top = 0;
@@ -650,7 +661,8 @@ static cn_status label_sift(struct label_list *labels, uint64_t root, uint64_t e
     return label_put(labels, root, top);
 }
 
-/* Ascending with each id once, as a set is stored: a heap sort, which needs the ids by position only. */
+/* Sorts the ids in ascending order and keeps each one once, as a set is stored. It is a heap sort, which needs access
+ * to the ids only by position. */
 static cn_status labels_sort(struct label_list *labels)
 {
     for (uint64_t root = labels->n / 2; root-- > 0;) CN_TRY(label_sift(labels, root, labels->n));
@@ -674,7 +686,7 @@ static cn_status labels_sort(struct label_list *labels)
     return CN_OK;
 }
 
-/* The label set id of the sorted labels: 0 for none. */
+/* The label set id of the sorted labels; 0 for none. */
 static cn_status label_set(exec_op *oper, struct write_state *state, struct label_list *labels)
 {
     struct exec_ctx *ctx = exec_op_ctx(oper);
@@ -685,7 +697,7 @@ static cn_status label_set(exec_op *oper, struct write_state *state, struct labe
                                  &state->set_id);
 }
 
-/* The node's labels with the step's one added or removed; CN_EOF when it changes nothing. */
+/* The labels of the node with the step's label added or removed; CN_EOF when this changes nothing. */
 static cn_status labels_changed(struct exec_ctx *ctx, const struct wstep *step_def, const struct store_owner *owner,
                                 uint64_t label, struct label_list *labels)
 {
@@ -702,8 +714,8 @@ static cn_status labels_changed(struct exec_ctx *ctx, const struct wstep *step_d
     return label_put(labels, pos, id);
 }
 
-/* The label work of a SET or REMOVE of one label: phase first interns the new set, the next phase writes it. A label
- * the row names is in key_id. */
+/* The label work of a SET or REMOVE of one label: phase first interns the new set, and the next phase writes it. A
+ * label that the row names is in key_id. */
 static cn_status label_step(exec_op *oper, struct write_state *state, const struct wstep *step_def,
                             const struct store_owner *owner, uint32_t first)
 {
@@ -736,8 +748,7 @@ struct property_copy {
 
 static void property_release(struct exec_ctx *ctx, struct property_copy *copy)
 {
-    if (copy->value.tag == FMT_TAG_LOB_REF)
-        exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)copy->value.u.raw);
+    if (copy->value.tag == FMT_TAG_LOB_REF) exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)copy->value.u.raw);
     copy->value.tag = FMT_TAG_NULL;
 }
 
@@ -799,6 +810,25 @@ static cn_status property_write(struct exec_ctx *ctx, struct write_state *state,
     return status;
 }
 
+/* Value i of a step, evaluated once: a write that waited is called again with the same value, and by then the
+ * expression could read what the write has done so far. */
+static cn_status step_value(struct exec_ctx *ctx, struct write_state *state, plan_ref values, uint32_t i,
+                            const struct exec_batch *batch, uint32_t row, val_ref *out)
+{
+    struct held *held = (struct held *)(void *)((uint8_t *)state->scratch.ptr + HELD_AT);
+    if (!state->held) {
+        CN_TRY(exec_exprs_eval(ctx, values, i, batch, row, &held->value));
+        if (exec_tag_body(held->value.tag) == EXEC_BODY_BYTES) {
+            if (held->value.u.s.len > sizeof held->bytes) return CN_ERR_INTERNAL;
+            if (held->value.u.s.len) memcpy(held->bytes, held->value.u.s.ptr, held->value.u.s.len);
+        }
+        state->held = true;
+    }
+    *out = held->value;
+    if (exec_tag_body(out->tag) == EXEC_BODY_BYTES) out->u.s.ptr = held->bytes;
+    return CN_OK;
+}
+
 /* The properties of a new element, phase first onwards. */
 static cn_status props_step(exec_op *oper, struct write_state *state, const struct wstep *step_def,
                             const struct exec_batch *batch, uint32_t row, const struct store_owner *owner,
@@ -811,12 +841,13 @@ static cn_status props_step(exec_op *oper, struct write_state *state, const stru
         val_ref src_value;
         CN_TRY(plan_list_get(ctx->arena, step_def->keys, prop_i, &key));
         CN_TRY(id_of(ctx, state, key, &key));
-        CN_TRY(exec_exprs_eval(ctx, step_def->values, prop_i, batch, row, &src_value));
+        CN_TRY(step_value(ctx, state, step_def->values, prop_i, batch, row, &src_value));
         bool null = src_value.tag == FMT_TAG_NULL || src_value.tag == FMT_TAG_UNBOUND;
         if (null && state->merge && state->null_error)
             return exec_error(ctx, CN_ERR_SEMANTIC, EXEC_DETAIL_MERGE_NULL, nullptr, 0);
         if (!null || (state->keep_null && src_value.tag == FMT_TAG_NULL))
             CN_TRY(property_write(ctx, state, owner, key, &src_value, false));
+        state->held = false;
         memset(&state->ws, 0, sizeof state->ws);
     }
     return CN_OK;
@@ -869,7 +900,7 @@ static cn_status endpoint(struct exec_ctx *ctx, struct write_state *state, const
         return CN_OK;
     }
     if (value.tag != FMT_TAG_NODE) {
-        // The text of the message is the one for mergeE()'s vertex ends, in the names table.
+        // The text of the message is the one for the vertex ends of mergeE(), in the names table.
         static const char name[] = "mergeE:vertex";
         cn_slice outer = ctx->func;
         ctx->func = (cn_slice){(const uint8_t *)name, sizeof name - 1};
@@ -932,15 +963,7 @@ static cn_status clear_extra(struct exec_ctx *ctx, struct write_state *state, co
 static cn_status same_value(struct exec_ctx *ctx, struct store_pmeta *row, const val_ref *value, bool *same)
 {
     val_ref old;
-    if (row->lob) {
-        lob_loc loc;
-        CN_TRY(store_row_lob(ctx->txn, (cn_slice){row->bytes, row->len}, &loc));
-        old = (val_ref){.tag = FMT_TAG_LOB_REF};
-        memcpy(old.u.raw, &loc, sizeof loc);
-    } else {
-        base_cursor cur = {row->bytes, row->bytes + row->len};
-        if (!val_decode(&cur, &old)) return CN_ERR_CORRUPT_PAGE;
-    }
+    CN_TRY(store_row_value(ctx->txn, (cn_slice){row->bytes, row->len}, row->lob, &old));
     int8_t equal = 0;
     CN_TRY(val_equal(&old, value, VAL_CMP_GREMLIN, ctx->vals, &equal));
     *same = equal == 1;
@@ -984,7 +1007,8 @@ static cn_status vertex_put(struct exec_ctx *ctx, struct write_state *state, con
 {
     if (card == PLAN_PROP_META) {
         if (!state->parent_key) return CN_OK;
-        if (!value) return store_pmeta_del(ctx->txn, &state->ws, ctx->wait, owner, state->parent_key, state->ordinal, key);
+        if (!value)
+            return store_pmeta_del(ctx->txn, &state->ws, ctx->wait, owner, state->parent_key, state->ordinal, key);
         return store_pmeta_put(ctx->txn, &state->ws, ctx->wait, owner, state->parent_key, state->ordinal, key, value);
     }
     if (!value && card != PLAN_PROP_SINGLE) {
@@ -1014,15 +1038,13 @@ static cn_status delete_property(struct exec_ctx *ctx, struct write_state *state
     CN_TRY(owner_of(ctx, state, &element, false, &owner, &present));
     if (!present) return CN_OK;
     uint64_t key = exec_u64_at(body + 1 + owner_len, 0), ordinal = exec_u64_at(body + 1 + owner_len, 1);
-    if (meta)
-        return store_pmeta_del(ctx->txn, &state->ws, ctx->wait, &owner, key, ordinal, exec_u64_at(body + 33, 0));
+    if (meta) return store_pmeta_del(ctx->txn, &state->ws, ctx->wait, &owner, key, ordinal, exec_u64_at(body + 33, 0));
     if (owner.kind == FMT_TAG_NODE) CN_TRY(clear_extra(ctx, state, &owner, key, ordinal, false));
     if (ordinal) return CN_OK;
     return store_prop_put(ctx->txn, &state->ws, ctx->wait, &owner, key, nullptr);
 }
 
-static cn_status detach_chunk(struct exec_ctx *ctx, struct write_state *state, struct exec_batch *batch,
-                              uint32_t col)
+static cn_status detach_chunk(struct exec_ctx *ctx, struct write_state *state, struct exec_batch *batch, uint32_t col)
 {
     struct store_detach *group = state->scratch.ptr;
     static_assert(sizeof *group <= MORE_AT);
@@ -1067,11 +1089,12 @@ static cn_status delete_step(exec_op *oper, struct write_state *state, const str
                                                                       owner.node, step_def->detach != 0)
                                                   : store_rel_delete(ctx->txn, &state->ws, ctx->wait, state->graph,
                                                                      owner.node, owner.type, owner.dst, owner.rel_id);
-    /* An element deleted earlier in the statement is deleted already. */
+    /* An element deleted earlier in the statement is already gone. */
     if (status == CN_ERR_ENTITY_NOT_FOUND) return CN_OK;
     CN_TRY(status);
     if (owner.kind != FMT_TAG_NODE || step_def->detach) return CN_OK;
-    /* Its relationships may still go later in the statement: the statement's end checks it (D-DELETE-CHECK). */
+    /* Its relationships may still be deleted later in the statement; the end of the statement checks this
+     * (D-DELETE-CHECK). */
     if (state->deleted.ptr == nullptr) {
         enum : uint8_t { INT_FLAGS = FMT_TAG_INTEGER << EXEC_COL_TAG_SHIFT };
         static const struct exec_col_def defs[] = {{.kind = EXEC_COL_FIXED8, .flags = INT_FLAGS},
@@ -1096,12 +1119,7 @@ static cn_status delete_step(exec_op *oper, struct write_state *state, const str
     return exec_batch_row_end(ctx, ids);
 }
 
-/* Whole-map writes: SET n = value and n += value, value a map, a node or a relationship. */
-
-static val_ref null_value(void)
-{
-    return (val_ref){.tag = FMT_TAG_NULL};
-}
+/* Whole-map writes: SET n = value and n += value, where value is a map, a node or a relationship. */
 
 /* One store change of a whole-map write; the next one starts from a clean state. */
 static cn_status prop_put(exec_op *oper, struct write_state *state, const struct store_owner *owner, uint64_t key,
@@ -1127,7 +1145,7 @@ static cn_status id_seen(void *arg, uint64_t prop, cn_slice, bool)
     return CN_OK;
 }
 
-/* Removes the target's properties a chunk of ids at a time, the chunk's size first in the scratch. */
+/* Removes the target's properties one chunk of ids at a time; the size of the chunk comes first in the scratch. */
 static cn_status props_clear(exec_op *oper, struct write_state *state, const struct store_owner *owner)
 {
     struct exec_ctx *ctx = exec_op_ctx(oper);
@@ -1141,14 +1159,15 @@ static cn_status props_clear(exec_op *oper, struct write_state *state, const str
             *count = chunk.n;
             state->phase = 1;
         }
-        for (; state->phase <= *count; state->phase++) CN_TRY(prop_put(oper, state, owner, count[state->phase], nullptr));
+        for (; state->phase <= *count; state->phase++)
+            CN_TRY(prop_put(oper, state, owner, count[state->phase], nullptr));
         state->phase = 0;
     }
     state->phase = PH_SET;
     return CN_OK;
 }
 
-/* A map's entries from the one at phase on: each key is interned, then its value set. */
+/* Writes the entries of a map, from the one at phase on: each key is interned, then its value is set. */
 static cn_status props_from_map(exec_op *oper, struct write_state *state, const struct store_owner *owner,
                                 const val_ref *map, uint8_t cardinality)
 {
@@ -1167,7 +1186,7 @@ static cn_status props_from_map(exec_op *oper, struct write_state *state, const 
             ctx->names_added++;
             state->phase |= PH_KEY;
         }
-        if (value.tag == FMT_TAG_UNBOUND) value = null_value();
+        if (value.tag == FMT_TAG_UNBOUND) value = val_null();
         if (state->gremlin && owner->kind == FMT_TAG_NODE && state->key_id != FMT_PROP_USERID) {
             bool remove = value.tag == FMT_TAG_NULL && !state->keep_null;
             status = vertex_put(ctx, state, owner, state->key_id, cardinality, remove ? nullptr : &value);
@@ -1205,23 +1224,18 @@ static cn_status pair_seen(void *arg, uint64_t prop, cn_slice value_enc, bool is
     if (need > chunk->high - chunk->low) return CN_EOF;
     struct prop_pair *pair = (struct prop_pair *)(void *)(chunk->scratch + chunk->low);
     pair->key = prop;
-    if (is_lob) {
-        lob_loc loc;
-        CN_TRY(store_row_lob(chunk->ctx->txn, value_enc, &loc));
-        pair->value = (val_ref){.tag = FMT_TAG_LOB_REF};
-        memcpy(pair->value.u.raw, &loc, sizeof loc);
-    } else {
+    if (!is_lob) {
         chunk->high -= (uint32_t)value_enc.len;
         memcpy(chunk->scratch + chunk->high, value_enc.ptr, value_enc.len);
-        base_cursor cur = {chunk->scratch + chunk->high, chunk->scratch + chunk->high + value_enc.len};
-        if (!val_decode(&cur, &pair->value) || cur.p != cur.end) return CN_ERR_CORRUPT_PAGE;
+        value_enc.ptr = chunk->scratch + chunk->high;
     }
+    CN_TRY(store_row_value(chunk->ctx->txn, value_enc, is_lob, &pair->value));
     chunk->low += (uint32_t)sizeof(struct prop_pair);
     chunk->n++;
     return CN_OK;
 }
 
-/* Another element's properties from the one at phase on, a chunk at a time. */
+/* Copies the properties of another element, from the one at phase on, a chunk at a time. */
 static cn_status props_from_element(exec_op *oper, struct write_state *state, const struct store_owner *owner,
                                     const struct store_owner *source)
 {
@@ -1229,7 +1243,7 @@ static cn_status props_from_element(exec_op *oper, struct write_state *state, co
     uint8_t *scratch = state->scratch.ptr;
     for (;;) {
         uint32_t first = state->phase & PH_COUNT;
-        struct pair_chunk chunk = {ctx, scratch, first, 0, 0, PROPS_AT, MEM_SLAB_BYTES};
+        struct pair_chunk chunk = {ctx, scratch, first, 0, 0, PROPS_AT, HELD_AT};
         cn_status status = store_element_props(ctx->txn, source, pair_seen, &chunk);
         if (status == CN_ERR_ENTITY_NOT_FOUND)
             return exec_error(ctx, CN_ERR_ENTITY_NOT_FOUND, EXEC_DETAIL_DELETED_ENTITY, nullptr, 0);
@@ -1254,7 +1268,7 @@ static cn_status props_step_all(exec_op *oper, struct write_state *state, const 
     val_ref value;
     struct store_owner source;
     bool element = false;
-    CN_TRY(exec_exprs_eval(ctx, step_def->values, 0, batch, row, &value));
+    CN_TRY(step_value(ctx, state, step_def->values, 0, batch, row, &value));
     if (value.tag == FMT_TAG_NODE || value.tag == FMT_TAG_RELATIONSHIP) {
         CN_TRY(owner_of(ctx, state, &value, false, &source, &element));
         if (same_element(&source, owner)) return CN_OK; /* SET n = n and n += n change nothing */
@@ -1313,8 +1327,9 @@ static cn_status step_run(exec_op *oper, struct write_state *state, const struct
     else
         CN_TRY(id_of(ctx, state, step_def.key, &key));
     val_ref value = {.tag = FMT_TAG_NULL};
-    if (step_def.values != 0) CN_TRY(exec_exprs_eval(ctx, step_def.values, 0, batch, row, &value));
-    if (state->gremlin && owner.kind == FMT_TAG_NODE && (key != FMT_PROP_USERID || step_def.cardinality == PLAN_PROP_META)) {
+    if (step_def.values != 0) CN_TRY(step_value(ctx, state, step_def.values, 0, batch, row, &value));
+    if (state->gremlin && owner.kind == FMT_TAG_NODE &&
+        (key != FMT_PROP_USERID || step_def.cardinality == PLAN_PROP_META)) {
         bool remove = value.tag == FMT_TAG_UNBOUND || (value.tag == FMT_TAG_NULL && !state->keep_null);
         return vertex_put(ctx, state, &owner, key, step_def.cardinality, remove ? nullptr : &value);
     }
@@ -1324,7 +1339,7 @@ static cn_status step_run(exec_op *oper, struct write_state *state, const struct
     return property_write(ctx, state, &owner, key, &value, true);
 }
 
-/* The input row, then what Create made after it. */
+/* The input row, followed by what Create made. */
 static cn_status create_cells(struct exec_ctx *ctx, struct write_state *state, const struct exec_batch *batch,
                               uint32_t row, struct exec_batch *out)
 {
@@ -1339,7 +1354,7 @@ static cn_status create_cells(struct exec_ctx *ctx, struct write_state *state, c
     return CN_OK;
 }
 
-/* Merge's output: comb's columns after the outer row's, with what the row created and the created mark. */
+/* Merge's output: the columns of comb after those of the outer row, with what the row created and the created mark. */
 static cn_status merge_cells(struct exec_ctx *ctx, struct write_state *state, struct exec_batch *out)
 {
     const struct exec_batch *comb = state->comb.ptr;
@@ -1366,7 +1381,8 @@ static cn_status merge_cells(struct exec_ctx *ctx, struct write_state *state, st
     return CN_OK;
 }
 
-/* The row's steps from first to end, then its output row; CN_WAIT and CN_PENDING keep the place in the state. */
+/* Runs the row's steps from first to end, then makes its output row; CN_WAIT and CN_PENDING keep the place in the
+ * state. */
 static cn_status row_write(exec_op *oper, struct write_state *self, const struct exec_batch *batch, uint32_t row)
 {
     struct exec_ctx *ctx = exec_op_ctx(oper);
@@ -1374,7 +1390,7 @@ static cn_status row_write(exec_op *oper, struct write_state *self, const struct
     CN_TRY(names_resolve(oper, self));
     for (; !self->emitting && self->step < self->end; self->step++) {
         CN_TRY(step_run(oper, self, batch, row));
-        self->selected = false;
+        self->selected = self->held = false;
         memset(&self->ws, 0, sizeof self->ws);
         self->phase = 0;
     }
@@ -1400,7 +1416,7 @@ static cn_status row_write(exec_op *oper, struct write_state *self, const struct
     return CN_OK;
 }
 
-/* Merge's row in comb: the outer row, then the match row when there is one; steps first to end run on it. */
+/* Merge's row in comb: the outer row, then the match row if there is one; steps first to end run on it. */
 static cn_status merge_build(exec_op *oper, struct write_state *state, const struct exec_batch *match, uint32_t row,
                              uint32_t first, uint32_t end)
 {
@@ -1476,7 +1492,8 @@ static cn_status update_chunk(exec_op *oper, struct write_state *state, struct e
     return CN_OK;
 }
 
-/* Each input row's writes in order, then the row with what Create made. Merge: each match row runs ON MATCH. */
+/* Runs the writes of each input row in order, then outputs the row with what Create made. For Merge, each match row
+ * runs ON MATCH. */
 static cn_status write_rows(exec_op *oper, struct exec_batch *batch)
 {
     struct write_state *self = wstate_of(oper);
@@ -1500,7 +1517,7 @@ static cn_status write_rows(exec_op *oper, struct exec_batch *batch)
 
 struct targets {
     uint32_t count, limit, next;
-    uint8_t bits[MEM_SLAB_BYTES - PROPS_AT - 12];
+    uint8_t bits[HELD_AT - PROPS_AT - 12];
 };
 
 static struct targets *targets_of(struct write_state *state)
@@ -1508,7 +1525,7 @@ static struct targets *targets_of(struct write_state *state)
     return (void *)((uint8_t *)state->scratch.ptr + PROPS_AT);
 }
 
-// The terminal result discards all columns. Reuse its input batch to replay a sparse selection.
+// The terminal result discards all columns, so its input batch is reused to replay a sparse selection.
 static cn_status replay(exec_op *oper)
 {
     struct write_state *state = wstate_of(oper);
@@ -1534,7 +1551,8 @@ static cn_status selection_open(exec_op *oper, struct write_state *state, const 
 {
     struct exec_ctx *ctx = exec_op_ctx(oper);
     if (state->merge || !state->n_steps || state->gremlin || state->keep_null || exec_out(oper)->n_cols != 1 ||
-        exec_live_count(batch) < 2) return CN_OK;
+        exec_live_count(batch) < 2)
+        return CN_OK;
     bool eligible;
     CN_TRY(exec_node_write_only(oper, &eligible));
     if (!eligible) return CN_OK;
@@ -1571,14 +1589,14 @@ static cn_status write_push(exec_op *oper, struct exec_batch *batch)
             val_ref node;
             exec_cell_get(batch, 0, exec_live_row(batch, i), &node);
             uint64_t id = exec_u64_at(node.u.raw, 1);
-            if (node.tag != FMT_TAG_NODE || exec_u64_at(node.u.raw, 0) != state->graph ||
-                id >= 8 * sizeof ids->bits || id < ids->limit) {
+            if (node.tag != FMT_TAG_NODE || exec_u64_at(node.u.raw, 0) != state->graph || id >= 8 * sizeof ids->bits ||
+                (ids->bits[id / 8] & (1u << (id % 8)))) {
                 state->collect = TARGET_REPLAY;
                 ids->count = i;
                 break;
             }
             ids->bits[id / 8] |= (uint8_t)(1u << (id % 8));
-            ids->limit = (uint32_t)id + 1;
+            if (id >= ids->limit) ids->limit = (uint32_t)id + 1;
             ids->count++;
         }
         if (state->collect == TARGET_COLLECT) return CN_OK;
@@ -1631,11 +1649,15 @@ static cn_status selection_finish(exec_op *oper, struct write_state *state)
             }
         }
         struct targets *ids = targets_of(state);
-        cn_status status = store_rebuild(ctx->txn, ctx->wait, state->graph, state->key_id, ids->bits,
-                                         ids->limit, ids->count, item ? assign_value : change.enabled ? exec_update_apply : nullptr,
-                                         item ? (void *)&a : (void *)&change, item);
+        cn_status status =
+            store_rebuild(ctx->txn, ctx->wait, state->graph, state->key_id, ids->bits, ids->limit, ids->count,
+                          item             ? assign_value
+                          : change.enabled ? exec_update_apply
+                                           : nullptr,
+                          item ? (void *)&a : (void *)&change, item);
         property_release(ctx, &a.copy);
-        if (status == CN_EOF) state->collect = TARGET_REPLAY;
+        if (status == CN_EOF)
+            state->collect = TARGET_REPLAY;
         else {
             CN_TRY(status);
             state->assigned++;
@@ -1686,5 +1708,4 @@ static void write_close(exec_op *oper)
     state->scratch = state->deleted = state->arg = state->comb = (mem_slab){0};
 }
 
-const exec_vtab exec_write_vtab = {write_open,   write_push,     write_finish, exec_no_park,
-                                   exec_no_park, exec_no_shrink, write_close};
+const exec_vtab exec_write_vtab = {write_open, write_push, write_finish, exec_no_park, exec_no_park, write_close};

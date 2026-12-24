@@ -1,5 +1,5 @@
-/* The SPARQL symbol table: variables, blank node labels and prefixes, found by SipHash in an open-addressing index
- * with a full compare, and the log that tracks which variables are in scope. */
+/* The SPARQL symbol table: variables, blank node labels and prefixes, found by SipHash in an open-addressing index with
+ * a full compare. A log tracks which variables are in scope. */
 #include "sparql_internal.h"
 
 #include "bt.h"

@@ -1,9 +1,10 @@
 /* Record bounds (traps in a child process), the largest legal records, and spill turns with a cancel between them. */
+#include "sort_internal.h"
 #include "sort_test.h"
 
 #include <string.h>
 
-/* One add the bounds refuse: it must trap, so the child never returns. */
+/* One add that the bounds refuse. It must trap, so the child never returns. */
 static void sort_limits_add(struct sort_test *test, uint32_t key_len, uint32_t payload_len)
 {
     static uint8_t key[SORT_PREFIX_MAX + SORT_REF_BYTES], payload[SORT_RECORD_MAX];
@@ -79,7 +80,7 @@ CN_TEST(u_sort_record_bounds)
     sort_test_stop(&test);
 }
 
-/* Fills the sorter's area until it refuses, and returns how many records it took. */
+/* Fills the area of the sorter until it refuses, and returns how many records it took. */
 static uint32_t sort_turns_fill(struct sorter *srt, const struct sort_shape *shape, uint64_t *rng)
 {
     static struct sort_rec rec;
@@ -100,7 +101,7 @@ static void sort_turns_body(void *arg, uint32_t, int *failed)
         .prefix_len = 4, .alphabet = 200, .long_keys = false, .payload_max = 0, .seed = 11};
     struct sort_spec spec = sort_test_spec(4, 4);
     struct sorter srt = {0};
-    /* A cancel between two turns of a spill stops it, sticky. */
+    /* A cancel between two turns of a spill stops it, and the error is sticky. */
     uint64_t rng = shape.seed;
     CN_CHECK(sort_open(&srt, &test->base.ctx, &spec) == CN_OK);
     CN_CHECK(sort_turns_fill(&srt, &shape, &rng) > 0);
@@ -111,7 +112,8 @@ static void sort_turns_body(void *arg, uint32_t, int *failed)
     atomic_store(&test->cancel, 0);
     sort_close(&srt);
     CN_CHECK(tmp_test_balanced(&test->base, 0));
-    /* Uncancelled, a full area spills in several turns, the add after it stores, and the output has every record. */
+    /* Uncancelled, a full area spills in several turns, the add after it stores its record, and the output has every
+     * record. */
     rng = shape.seed;
     CN_CHECK(sort_open(&srt, &test->base.ctx, &spec) == CN_OK);
     uint32_t filled = sort_turns_fill(&srt, &shape, &rng);
@@ -142,6 +144,39 @@ CN_TEST(u_sort_turns)
     static struct sort_test test;
     CN_CHECK(sort_test_start(&test, 0) == CN_OK);
     CN_CHECK(buf_test_run(&test.base.base, 1, sort_turns_body, &test));
+    sort_test_stop(&test);
+}
+
+static void refused_body(void *arg, uint32_t, int *failed)
+{
+    struct sort_test *test = arg;
+    const struct sort_spec spec = sort_test_spec(4, 8);
+    const struct sort_shape shape = {.prefix_len = 8, .alphabet = 4, .payload_max = 300, .seed = 5};
+    uint64_t rng = 5;
+    struct sorter srt = {0};
+    CN_CHECK(sort_open(&srt, &test->base.ctx, &spec) == CN_OK && sort_turns_fill(&srt, &shape, &rng) > 0);
+    // The spill has begun and is refused a page.
+    bool done = false, stored = false;
+    CN_CHECK(sort_spill_step(&srt, &done) == CN_OK && !done);
+    CN_CHECK(sort_fail((struct sort_state *)srt.state, CN_ERR_NO_FRAME) == CN_ERR_NO_FRAME);
+    const uint8_t key = 1;
+    cn_slice got, payload;
+    CN_CHECK(sort_spill_step(&srt, &done) == CN_ERR_MEMORY_LIMIT);
+    CN_CHECK(sort_add(&srt, &key, 1, 1, &key, 1, &stored) == CN_ERR_MEMORY_LIMIT && !stored);
+    CN_CHECK(sort_finish_step(&srt, &done) == CN_ERR_MEMORY_LIMIT);
+    sort_close(&srt);
+    CN_CHECK(sort_open(&srt, &test->base.ctx, &spec) == CN_OK);
+    CN_CHECK(sort_add(&srt, &key, 1, 1, &key, 1, &stored) == CN_OK && stored);
+    CN_CHECK(sort_test_finish(&srt) == CN_OK && sort_next(&srt, &got, &payload) == CN_OK && got.len == 1);
+    sort_close(&srt);
+}
+
+/* A sorter that gave the refusal of a page ends the statement when it is called again; a new one sorts. */
+CN_TEST(u_sort_refused)
+{
+    static struct sort_test test;
+    CN_CHECK(sort_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, refused_body, &test));
     sort_test_stop(&test);
 }
 
@@ -184,7 +219,7 @@ CN_TEST(u_sort_short_run)
     sort_test_stop(&test);
 }
 
-/* Every run-area offset (slab index << 16 | offset) fits the entry's u32 at the largest run area. */
+/* Every run-area offset (slab index << 16 | offset) fits the u32 of the entry at the largest run area. */
 // NOLINTNEXTLINE(readability-non-const-parameter): cn_test_fn takes a non-const failed
 CN_TEST(u_sort_offset_cap)
 {
@@ -233,6 +268,57 @@ CN_TEST(u_sort_wide_merge)
     static struct sort_test test;
     CN_CHECK(sort_test_start(&test, 0) == CN_OK);
     CN_CHECK(buf_test_run(&test.base.base, 1, wide_merge_body, &test));
+    sort_test_stop(&test);
+}
+
+/* Nine runs over the fan: the pass merges the ten runs it pops first and moves the others as they are, so the large
+ * run popped later is written once, and the output keeps its order. */
+static void excess_merge_body(void *arg, uint32_t, int *failed)
+{
+    struct sort_test *test = arg;
+    struct run_ctx *ctx = &test->base.ctx;
+    struct sorter srt = {0};
+    struct sort_spec spec = sort_test_spec(4, 8);
+    spec.share = 30;
+    // The list gives back its last 6 runs, then runs 0 to 34: run 20 is the 27th, after the first ten.
+    enum : uint32_t { RUNS = 41, BIG_RUN = 20, BIG = 40000 };
+    CN_CHECK(mem_grant_grow(ctx->runtime, ctx->account, spec.share));
+    CN_CHECK(sort_open(&srt, ctx, &spec) == CN_OK);
+    struct base_obs spilled = {0}, merged = {0};
+    uint64_t sum = 0;
+    for (uint32_t run = 0; run < RUNS; run++) {
+        base_obs_now = run == BIG_RUN ? &spilled : nullptr;
+        for (uint32_t i = 0; i < (run == BIG_RUN ? BIG : 1); i++) {
+            uint32_t value = run == BIG_RUN ? i * 2 + 1 : run * 2;
+            uint64_t key = __builtin_bswap64(value);
+            bool stored = false;
+            CN_CHECK(sort_add(&srt, (uint8_t *)&key, 8, value, (uint8_t *)&value, 4, &stored) == CN_OK && stored);
+            sum += value;
+        }
+        bool done = false;
+        while (!done) CN_CHECK(sort_spill_step(&srt, &done) == CN_OK);
+    }
+    base_obs_now = &merged;
+    CN_CHECK(sort_test_finish(&srt) == CN_OK);
+    base_obs_now = nullptr;
+    CN_CHECK(merged.n[BASE_OBS_TEMP_WRITTEN] * 2 < spilled.n[BASE_OBS_TEMP_WRITTEN]);
+    cn_slice k, v;
+    uint32_t last = 0;
+    for (uint32_t i = 0; i < RUNS - 1 + BIG; i++) {
+        CN_CHECK(sort_next(&srt, &k, &v) == CN_OK && (i == 0 || base_le32(v.ptr) > last));
+        last = base_le32(v.ptr);
+        sum -= last;
+    }
+    CN_CHECK(sort_next(&srt, &k, &v) == CN_EOF && sum == 0);
+    sort_close(&srt);
+    CN_CHECK(tmp_test_balanced(&test->base, 0));
+}
+
+CN_TEST(u_sort_excess_merge)
+{
+    static struct sort_test test;
+    CN_CHECK(sort_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, excess_merge_body, &test));
     sort_test_stop(&test);
 }
 

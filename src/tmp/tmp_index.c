@@ -1,5 +1,5 @@
-/* A stream's extent index: TMP_ROOT_ENTRIES entries in the stream, then TEMP_INDEX pages of TMP_FANOUT entries, each
- * page alone in its extent. An entry holds an extent plus one; 0 is empty. */
+/* The extent index of a stream: TMP_ROOT_ENTRIES entries in the stream, then TEMP_INDEX pages of TMP_FANOUT entries,
+ * each page alone in its extent. An entry holds an extent plus one; 0 is empty. */
 #include "tmp_internal.h"
 
 static uint64_t tmp_span(uint32_t level)
@@ -21,7 +21,7 @@ static uint8_t *tmp_page_owner(uint8_t *page)
     return page + FMT_PAGE_HDR_BYTES + 8 * (size_t)TMP_FANOUT;
 }
 
-/* error is nullptr in a drop, which keeps the statement's first error. */
+/* error is nullptr in a drop, which keeps the first error of the statement. */
 static cn_status tmp_index_fix(struct tmp_stream *stream, struct base_error *error, uint64_t extent, enum buf_mode mode,
                                buf_frame **out)
 {
@@ -30,7 +30,7 @@ static cn_status tmp_index_fix(struct tmp_stream *stream, struct base_error *err
                                tmp_tree(stream), mode, out);
     if (status == CN_ERR_CORRUPT_PAGE || status == CN_ERR_CORRUPT_TRUNCATED) status = CN_ERR_CORRUPT_TEMP;
     if (status != CN_OK) return base_error_set(error, status, 0, "temp read failed");
-    // buf checks neither the type nor the owner of temp pages: the header's type is byte 4.
+    // buf checks neither the type nor the owner of temp pages. The type is byte 4 of the header.
     base_cursor cur = {tmp_page_owner(buf_data(*out)), buf_data(*out) + FMT_PAGE_SIZE};
     uint64_t id = 0;
     if (buf_data(*out)[4] == FMT_PAGE_TEMP_INDEX && base_rd_u64le(&cur, &id) && id == stream->id) return CN_OK;
@@ -72,7 +72,8 @@ static cn_status tmp_index_load(struct tmp_stream *stream, const uint64_t *path,
     return CN_OK;
 }
 
-/* Writes ordinal's entry at level into the root, or into page, pinned by the caller, whose pin it then drops. */
+/* Writes the entry of ordinal at level into the root, or into page, which the caller has pinned and whose pin this then
+ * drops. */
 static void tmp_entry_write(struct tmp_stream *stream, buf_frame *page, uint32_t level, uint64_t ordinal,
                             uint64_t value)
 {
@@ -99,7 +100,7 @@ static cn_status tmp_index_store(struct tmp_stream *stream, const uint64_t *path
     return CN_OK;
 }
 
-/* path[l] for l from the height down to 1: the index pages above ordinal, TMP_NONE below an empty entry. */
+/* path[l], for l from the height down to 1, holds the index pages above ordinal, with TMP_NONE below an empty entry. */
 static cn_status tmp_index_path(struct tmp_stream *stream, uint64_t ordinal, uint64_t *path)
 {
     for (uint32_t level = stream->height; level >= 1; level--) {
@@ -146,7 +147,7 @@ cn_status tmp_index_get(struct tmp_stream *stream, uint64_t ordinal, uint64_t *e
 }
 
 /* Called for ordinal == completed: grows the height while the root cannot cover it, makes the missing pages above it,
- * and stores the entry last, so a failure leaves only pages the index already names. */
+ * and stores the entry last. A failure therefore leaves only pages that the index already names. */
 cn_status tmp_index_add(struct tmp_stream *stream, uint64_t ordinal, uint64_t extent)
 {
     while (ordinal / tmp_span(stream->height) >= TMP_ROOT_ENTRIES) {
@@ -171,7 +172,7 @@ cn_status tmp_index_add(struct tmp_stream *stream, uint64_t ordinal, uint64_t ex
     return tmp_index_store(stream, path, 0, ordinal, extent + 1);
 }
 
-/* Clears the entry at levels 0 to last - 1, last being the first level whose page keeps other entries. The pages of
+/* Clears the entry at levels 0 to last - 1, where last is the first level whose page keeps other entries. The pages of
  * those entries are pinned first, so a failed read changes nothing. */
 cn_status tmp_index_release(struct tmp_stream *stream, uint64_t ordinal, uint64_t *extent)
 {
@@ -211,8 +212,8 @@ struct tmp_index_frame {
     uint32_t slot;
 };
 
-/* Pins an index page for the drop. A page whose write failed is read from its frame; any other failure, such as a
- * transient read error, is tried once more. */
+/* Pins an index page for the drop. A page whose write failed is read from its frame. After any other failure, such as a
+ * transient read error, it is tried once more. */
 static cn_status tmp_index_pin(struct tmp_stream *stream, uint64_t extent, buf_frame **out)
 {
     struct tmp_space *space = stream->ctx.temp;
@@ -224,9 +225,9 @@ static cn_status tmp_index_pin(struct tmp_stream *stream, uint64_t extent, buf_f
     return status;
 }
 
-/* Frees what the index names from ordinal released on, depth first, each page after its entries. Entries below
- * released are skipped: they were freed already, and a write the disk silently lost can show them again. A page
- * that cannot be read keeps what it names out of use, counted as used. */
+/* Frees what the index names from ordinal released on, depth first, each page after its entries. Entries below released
+ * are skipped: they were freed already, and a write that the disk silently lost can make them appear again. A page that
+ * cannot be read keeps what it names out of use, counted as used. */
 void tmp_index_free(struct tmp_stream *stream)
 {
     struct tmp_space *space = stream->ctx.temp;
@@ -267,8 +268,8 @@ void tmp_index_free(struct tmp_stream *stream)
     stream->height = 0;
 }
 
-/* The least height that holds the extents, and a root naming, inside the file, exactly the subtrees that still hold
- * unreleased extents. */
+/* Checks that the height is the least one that holds the extents, and that the root names, inside the file, exactly the
+ * subtrees that still hold unreleased extents. */
 const char *tmp_index_refusal(const struct tmp_stream *stream, uint64_t file_extents)
 {
     uint64_t last = stream->completed == 0 ? 0 : stream->completed - 1;

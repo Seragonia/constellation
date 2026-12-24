@@ -12,7 +12,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-# COPY runs only on the engine: the test stub refuses cn_bind_arrow_source.
+# COPY runs only on the engine, because the test stub refuses cn_bind_arrow_source.
 engine_only = pytest.mark.skipif(cn.version().startswith("constellation-stub"), reason="needs the engine")
 
 
@@ -24,8 +24,9 @@ def db():
 
 def test_pyarrow_reads_a_result(db):
     # CN_TEST(u_py_capsule)
-    # Each array counts against the statement's credit (two batches by default) until pyarrow drops it.
+    # In ERROR mode each array counts against the statement's credit (two batches by default) until pyarrow drops it.
     with db.connect() as conn, conn.execute("UNWIND range(1, 3000) AS i RETURN i") as result:
+        result.arrow_large_values = cn.ARROW_ERROR
         reader = pa.RecordBatchReader.from_stream(result)
         assert reader.schema.names == ["i"]
         rows = last = 0
@@ -39,9 +40,23 @@ def test_pyarrow_reads_a_result(db):
     assert db.memory_stats()["result_bytes"] == 0
 
 
+@engine_only
+def test_pyarrow_keeps_a_whole_result(db):
+    # The default copies every array into host memory: a table of many batches takes no credit of the result.
+    query = "UNWIND range(1, 100000) AS i RETURN i, 'n' + toString(i) AS s, CASE WHEN i % 2 = 0 THEN i END AS e"
+    with db.connect() as conn, conn.execute(query) as result:
+        table = pa.table(result)
+        assert db.memory_stats()["result_bytes"] == 0
+    assert table.num_rows == 100000 and table.column("i").num_chunks > 16
+    assert table.column("i").to_pylist() == list(range(1, 100001))
+    assert table.column("s").to_pylist()[-1] == "n100000"
+    assert table.column("e").null_count == 50000
+    assert table.to_pandas()["i"].sum() == 5000050000
+
+
 @pytest.mark.parametrize("large_values", [cn.ARROW_REFERENCE, cn.ARROW_HOST])
 def test_strings_through_either_allocator(db, large_values):
-    # REFERENCE gives every string column as {value, handle, length}; the handle is null for a value inline.
+    # REFERENCE gives every string column as {value, handle, length}. The handle is null for a value that is inline.
     with db.connect() as conn, conn.execute("RETURN $a AS a, $b AS b", {"a": "été", "b": 7}) as result:
         result.arrow_large_values = large_values
         table = pa.table(result)
@@ -50,6 +65,18 @@ def test_strings_through_either_allocator(db, large_values):
         del table
     gc.collect()
     assert db.memory_stats()["result_bytes"] == 0
+
+
+def test_a_stream_keeps_its_result(db):
+    # The result and its statement have no other owner than the stream while the consumer reads it.
+    with db.connect() as conn:
+        reader = pa.RecordBatchReader.from_stream(conn.execute("UNWIND range(1, 5000) AS i RETURN i"))
+        gc.collect()
+        assert reader.read_all().column("i").to_pylist() == list(range(1, 5001))
+        del reader
+        gc.collect()
+        handles = db.open_handles()
+        assert (handles["statement"], handles["result"], handles["batch"]) == (0, 0, 0)
 
 
 def test_capsule_dropped_unread(db):
@@ -106,7 +133,8 @@ def union(dense):
 
 
 utc = datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.UTC)
-# Each Arrow type the reader takes: the column's two values as the engine reads them, in the query's terms.
+# Each Arrow type that the reader takes, with the two values of the column as the engine reads them, in the query's
+# terms.
 TYPES = [
     (pa.array([True, None]), "true", None),
     (pa.array([-2, None], pa.int8()), "-2", None),
@@ -191,7 +219,7 @@ def test_repeated_loads_stay_flat(db):
 @engine_only
 @pytest.mark.parametrize("codec", ["none", "snappy", "gzip"])
 def test_parquet_export_reads_in_pyarrow(db, codec):
-    # Every column class, a column of nulls only and a result of no rows, as pyarrow reads the file.
+    # Every column class, a column of only nulls and a result with no rows, as pyarrow reads the file.
     value = uuid.UUID(int=0x0123456789ABCDEF0123456789ABCDEF)
     query = (
         "UNWIND [1, 2] AS i RETURN 's' + toString(i) AS s, $b AS b, $u AS u, date('2024-02-29') AS d, "
@@ -222,7 +250,7 @@ def test_parquet_export_reads_in_pyarrow(db, codec):
                 stmt.bind_sink("out", out)
                 stmt.execute(bound).close()
             got = pq.read_table(io.BytesIO(out.getvalue())).to_pylist()
-            # pyarrow gives a UUID column as uuid.UUID or as its 16 bytes, by version.
+            # pyarrow gives a UUID column as uuid.UUID or as its 16 bytes, depending on the version.
             for cells in got:
                 if isinstance(cells.get("u"), bytes):
                     cells["u"] = uuid.UUID(bytes=cells["u"])
@@ -231,7 +259,7 @@ def test_parquet_export_reads_in_pyarrow(db, codec):
 
 @engine_only
 def test_copy_in_batches(db):
-    # Many arrays, each cut to its slice: rows are read in stream order, none twice.
+    # Many arrays, each cut to its slice: rows are read in stream order, and none is read twice.
     n = 100_000
     table = pa.table({"id": pa.array(range(n), pa.int64()), "s": [f"v{i}" for i in range(n)]})
     with db.connect() as conn:
@@ -247,7 +275,7 @@ def test_copy_in_batches(db):
 
 @engine_only
 def test_a_value_the_engine_cannot_hold(db):
-    # A uint64 above the integer range is a row error: it stops the COPY, or under skip goes to the rejects.
+    # A uint64 above the integer range is a row error. It stops the COPY or, under skip, goes to the rejects.
     table = pa.table({"id": [1, 2, 3], "v": pa.array([1, 2**63, 3], pa.uint64())})
     with db.connect() as conn:
         with pytest.raises(cn.Error, match="source #0:2:2: a uint64 value above the integer range"):
@@ -300,7 +328,7 @@ def test_a_stream_is_read_once(db):
         stmt.bind_arrow("rows", pa.table({"id": [3]}))
         with stmt.execute() as result:
             assert result.fetchall()[0][:2] == (1, 1)
-        # A stream bound and never executed is released with the statement.
+        # A stream that is bound but never executed is released along with the statement.
         stmt.bind_arrow("rows", pa.table({"id": [4]}))
 
 
@@ -328,7 +356,7 @@ def test_a_key_the_graph_holds(db):
 
 @engine_only
 def test_a_long_decimal_both_ways(db):
-    # 400 digits: exported as its text, read back by the COPY as the same decimal.
+    # 400 digits: exported as text and read back by the COPY as the same decimal.
     value = decimal.Decimal("-" + "7" * 390 + "." + "1" * 10)
     with db.connect() as conn:
         with conn.execute("RETURN 1 AS id, $d AS v", {"d": value}) as result:

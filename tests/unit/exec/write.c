@@ -89,7 +89,8 @@ static plan_ref plan(void)
                     exec_test_expr(&fixture, PLAN_EXPR_MAP, 0, 0, 0, 1, prop(K_SEQ, exec_test_col(&fixture, 0)))),
     };
     struct plan_writes create = {.items = exec_test_list(&fixture, 3, items), .graph = GRAPH};
-    /* A value index and a constraint store keeps itself; one full-text index, declared twice, registered once. */
+    /* A value index and a constraint, which store keeps itself, and one full-text index, declared twice and registered
+     * once. */
     root = exec_test_node(&fixture, PLAN_OP_CREATE, root, &create, sizeof create, 5, tags);
     root = index_write(index_write(root, 0, INDEX), 1, CONSTRAINT);
     plan_ref value = exec_test_col(&fixture, 0);
@@ -113,7 +114,7 @@ static bool set_is(uint64_t set, const uint64_t *ids, uint32_t n)
     return set != 0 && store_dbl.set[set - 1].n == n && memcmp(store_dbl.set[set - 1].ids, ids, n * sizeof *ids) == 0;
 }
 
-/* Two a nodes left with labels {A} and id = col0, no name; both b nodes and both relationships deleted. */
+/* Two a nodes are left with labels {A} and id = col0, and no name. Both b nodes and both relationships are deleted. */
 static void check_store(int *failed)
 {
     CN_CHECK(store_dbl.n_nodes == 4 && sd_live_nodes() == 2 && store_dbl.n_rels == 2 && sd_live_rels() == 0);
@@ -130,7 +131,8 @@ static void check_store(int *failed)
         CN_CHECK(store_dbl.rel[row].src == node_a->id && store_dbl.rel[row].dst == node->id &&
                  store_dbl.rel[row].type == T_R);
     }
-    CN_CHECK(store_dbl.registered == (store_dbl.second_fts_id ? 2u : 1u) && store_dbl.flushed == 2 && store_dbl.stmt_opens == 1);
+    CN_CHECK(store_dbl.registered == (store_dbl.second_fts_id ? 2u : 1u) && store_dbl.flushed == 2 &&
+             store_dbl.stmt_opens == 1);
     CN_CHECK(store_dbl.stmt_checks == 1);
 }
 
@@ -171,7 +173,7 @@ static void refusals(int *failed)
     CN_CHECK(exec_test_rows(&fixture, exec_test_result(&fixture, root, 1, tags), 40, text, sizeof text, &batches) ==
              CN_ERR_TYPE);
     CN_CHECK(store_dbl.n_nodes == 0 && store_dbl.n_props == 0);
-    /* A foreign key the statement left without its parent fails the statement at its end. */
+    /* A foreign key that the statement left without its parent fails the statement at its end. */
     store_dbl.orphan = true;
     const uint32_t made_tags[] = {1u << FMT_TAG_INTEGER, NODE_TAGS};
     root = exec_test_values(&fixture, 1, 1, (plan_ref[]){exec_test_int(&fixture, 1)}, made_tags);
@@ -368,7 +370,7 @@ static void whole_maps(bool wait, int *failed)
                  lacks(node_b, "id") && lacks(node_b, "newk") && lacks(node_b, "seq"));
         CN_CHECK(has_int(FMT_TAG_RELATIONSHIP, store_dbl.rel[row].id, "w", row + 1));
     }
-    /* SET n = 5 is a type error; SET n = null removes every property. */
+    /* SET n = 5 is a type error. SET n = null removes every property. */
     const uint32_t tags[] = {NODE_TAGS};
     const uint64_t first = store_dbl.node[0].id;
     for (uint32_t i = 0; i < 2; i++) {
@@ -415,7 +417,7 @@ static cn_status delete_rows(uint32_t n_rows, const plan_ref *cells, const uint3
     return exec_test_rows(&fixture, exec_test_result(&fixture, root, 1, tags), 40, text, sizeof text, &batches);
 }
 
-/* D-DELETE-CHECK: a deleted node's leftover relationships are checked once, at the statement's end. */
+/* D-DELETE-CHECK: the leftover relationships of a deleted node are checked once, at the statement's end. */
 static void delete_check(int *failed)
 {
     sd_reset();
@@ -430,7 +432,7 @@ static void delete_check(int *failed)
     /* x_cypher_delete_row_order: MATCH (n)-[r]-() DELETE n, r over two rows, the node first. */
     CN_CHECK(delete_rows(2, (plan_ref[]){node1, rel1, node1, rel2}, (const uint32_t[]){3}, 1) == CN_OK);
     CN_CHECK(sd_live_nodes() == 2 && sd_live_rels() == 0 && store_dbl.stmt_checks == 1);
-    /* x_cypher_delete_two_clauses: the node in one clause, its relationship in a later one. */
+    /* x_cypher_delete_two_clauses: one clause with a node, another later with a relationship of a node; */
     sd_reset();
     for (uint64_t id = 1; id <= 2; id++) sd_node_add(GRAPH, id);
     rel1_id = sd_rel_add(GRAPH, 1, T_R, 2);
@@ -540,7 +542,7 @@ static void merge_run(bool wait, int *failed)
     store_dbl.wait = wait;
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
     fixture.ctx.txn = (struct txn *)(void *)&fake_txn;
-    /* The first row creates, the later ones match what it made. */
+    /* The first row creates, and the later ones match what it made. */
     CN_CHECK(exec_test_rows(&fixture, merge_plan(exec_test_str(&fixture, "x"), false), 40, text, sizeof text,
                             &batches) == CN_OK);
     char want[64];
@@ -560,7 +562,7 @@ static void merge_run(bool wait, int *failed)
     (void)snprintf(want, sizeof want, "1,n%llu,t;2,n%llu,f;3,n%llu,f;", (unsigned long long)made,
                    (unsigned long long)made, (unsigned long long)made);
     CN_CHECK(strcmp(text, want) == 0 && store_dbl.n_nodes == 1);
-    /* Merge1[17]: a null property in the pattern fails. */
+    /* Merge1[17]: null property on pattern causes failure. */
     sd_reset();
     const val_ref null = {.tag = FMT_TAG_NULL};
     CN_CHECK(exec_test_rows(&fixture, merge_plan(exec_test_const(&fixture, &null), false), 40, text, sizeof text,

@@ -1,4 +1,4 @@
-/* Expressions that bind their own variables (list comprehensions, quantifiers, reduce) and map projections. Each
+/* Expressions that bind their own variables (list comprehensions, quantifiers, reduce), and map projections. Each
  * variable is a LOCAL at the nesting depth of its construct, in a binder scope of its own. */
 #include "cy_bind.h"
 
@@ -34,7 +34,7 @@ static cn_status push_child(struct cy_bind *bind, struct cy_bind_frame *frame, u
     return cy_push_expr(bind, child, flags);
 }
 
-/* Opens the scope of the construct and declares its variable (and reduce's accumulator) at the next depth. */
+/* Opens the scope of the construct and declares its variable (and the accumulator of reduce) at the next depth. */
 static cn_status open_locals(struct cy_bind *bind, struct cy_bind_frame *frame, uint64_t var_index, uint32_t elem)
 {
     plan_ref var_ref = 0;
@@ -83,7 +83,8 @@ static uint8_t quantifier_op(uint16_t keyword)
     }
 }
 
-/* [x IN list WHERE p | e], all(x IN list WHERE p): the list, then the filter and the mapping inside the scope. */
+/* [x IN list WHERE p | e], all(x IN list WHERE p) => the list, then the filter, and the mapping expression inside the
+ * scope. */
 static cn_status comprehension_step(struct cy_bind *bind, struct cy_bind_frame *frame)
 {
     struct cy_val got = bind->value;
@@ -153,7 +154,7 @@ static cn_status reduce_step(struct cy_bind *bind, struct cy_bind_frame *frame)
     return deliver(bind, out, (struct cy_type){CY_ANY, 0}, frame->vflags);
 }
 
-/* One map entry of key's name and value. */
+/* One map entry, with the name of key and value. */
 static cn_status map_entry(struct cy_bind *bind, plan_ref map, const struct lang_ast *key, plan_ref value)
 {
     plan_ref name = 0, entry = 0;
@@ -163,7 +164,7 @@ static cn_status map_entry(struct cy_bind *bind, plan_ref map, const struct lang
     return cy_expr_add(bind, map, entry);
 }
 
-/* A selector that needs no expression frame: .key, .* or a variable. */
+/* A selector that requires no expression frame: .key, .* or a variable. */
 static cn_status selector_direct(struct cy_bind *bind, struct cy_bind_frame *frame, const struct lang_ast *sel)
 {
     plan_ref key_ref = 0, value = 0, name = 0;
@@ -182,14 +183,13 @@ static cn_status selector_direct(struct cy_bind *bind, struct cy_bind_frame *fra
     struct cy_var var;
     bool found = false;
     CN_TRY(cy_lookup(bind, &key, &var, &found));
-    if (!found)
-        return cy_undefined(bind, &key, "variable not defined");
+    if (!found) return cy_undefined(bind, &key);
     CN_TRY(cy_var_expr(bind, &var, &value));
     return map_entry(bind, frame->out, &key, value);
 }
 
-/* subject { .key, key: value, variable, .* }: a map of the entries, null when the subject is; with .* the subject's
- * properties come first, through a registry call. */
+/* subject { .key, key: value, variable, .* }: a map of the entries, or null when the subject is null. With .*, the
+ * properties of the subject come first, through a registry call. */
 static cn_status projection_step(struct cy_bind *bind, struct cy_bind_frame *frame)
 {
     struct cy_val got = bind->value;
@@ -231,7 +231,7 @@ static cn_status projection_step(struct cy_bind *bind, struct cy_bind_frame *fra
     plan_ref result = frame->out, test = 0, null_value = 0, out = 0;
     if (frame->extra) {
         plan_ref args[2] = {frame->keep[0], frame->out};
-        CN_TRY(cy_call(bind, frame->node.offset, "projection:all", args, 2, true, &result));
+        CN_TRY(cy_call(bind, frame->node.offset, "projection:all", args, 2, &result));
     }
     val_ref null_val = {.tag = FMT_TAG_NULL};
     CN_TRY(cy_expr2(bind, PLAN_EXPR_IS_NULL, 0, frame->keep[0], 0, &test));

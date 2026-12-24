@@ -27,7 +27,8 @@ static struct ckpt_commit *entry_at(const struct ckpt *ckp, uint32_t nth)
     return ckp->ring[(ckp->ring_head + nth) % ckp->ring_cap];
 }
 
-void ckpt_queue_pop(struct ckpt *ckp, uint32_t n)
+/* Holding leadership: removes the first n entries, then sets each done with the status already in it. */
+static void ckpt_queue_pop(struct ckpt *ckp, uint32_t n)
 {
     os_mutex_lock(&ckp->queue_mutex);
     for (uint32_t ent = 0; ent < n; ent++) ckp->wake[ent] = entry_at(ckp, ent);
@@ -54,7 +55,7 @@ static void fail_queued(struct ckpt *ckp)
 }
 
 /* Rule 3: the slot's halt, from a cleaner write, becomes the engine's. */
-static cn_status halt_check(struct ckpt *ckp)
+cn_status ckpt_halt_check(struct ckpt *ckp)
 {
     struct buf_file_stats stats;
     buf_file_stats(ckp->deps.buf, ckp->deps.db_slot, &stats);
@@ -64,7 +65,7 @@ static cn_status halt_check(struct ckpt *ckp)
 
 /* The KS_TREEDIR rows of the trees txn built, the last one publishing their staging owner (07-mvcc.md, "Index and
  * constraint builds"). */
-static cn_status trees_install(struct ckpt *ckp, struct txn *txn, mem_account account)
+static cn_status trees_install(struct ckpt *ckp, struct txn *txn, mem_account account, bool *installed)
 {
     uint64_t owner = 0, n_trees = 0;
     txn_tree_fn *tree = nullptr;
@@ -84,17 +85,21 @@ static cn_status trees_install(struct ckpt *ckp, struct txn *txn, mem_account ac
             graph = build->trees[i].graph;
             index = build->trees[i].index;
             ref = build->trees[i].ref;
+            // A rewrite may leave no row: the entry then names no tree.
+            if (ref.root.page_id == 0) ref = (struct fmt_tree_ref){0};
         }
         uint8_t key[2 + 2 + 8 + 8] = {FMT_KS_TREEDIR >> 8, FMT_KS_TREEDIR & 0xFF, (uint8_t)(tag >> 8), (uint8_t)tag};
         uint8_t val[64];
-        base_wcursor kout = {key + 4, key + sizeof key}, vout = {val, val + sizeof val};
-        if (!base_wr_u64be(&kout, graph) || !base_wr_u64be(&kout, index) || !fmt_tree_ref_encode(&ref, &vout))
-            return CN_ERR_INTERNAL;
+        base_put_be64(key + 4, graph);
+        base_put_be64(key + 12, index);
+        base_wcursor vout = {val, val + sizeof val};
+        if (!fmt_tree_ref_encode(&ref, &vout)) return CN_ERR_INTERNAL;
         const cn_slice k = {key, sizeof key}, v = {val, (size_t)(vout.p - val)};
         if (nth + 1 < total)
             CN_TRY(ckpt_edit_put(ckp, &ckp->lead_edit, SM_MAINTENANCE, account, &ckp->meta.tree, k, v, BT_PUT_UPSERT));
         else
             CN_TRY(ckpt_edit_put_owned(ckp, &ckp->lead_edit, account, &ckp->meta.tree, k, v, owner));
+        *installed = true;
     }
     return CN_OK;
 }
@@ -106,19 +111,24 @@ cn_status ckpt_entry_prepare(struct ckpt *ckp, struct txn *txn, mem_account acco
     struct txn_rebuild *build = txn_rebuild_get(txn);
     if (build) {
         CN_TRY(txn_rebuild_fence(txn, true));
-        // Freeze readers on the old directory before the first copy-on-write directory change.
+        // Freeze the readers of the old directory before the first copy-on-write directory change.
         sch_gate_freeze(&ckp->gate);
         buf_epoch_advance(ckp->deps.buf, ckp->deps.db_slot);
         txn_view_publish(ckp->txn, buf_epoch(ckp->deps.buf, ckp->deps.db_slot));
         sch_gate_release(&ckp->gate);
     }
+    bool installed = build != nullptr;
     cn_status status = build ? store_rebuild_trim(txn) : CN_OK;
-    if (status == CN_OK) status = trees_install(ckp, txn, account);
+    if (status == CN_OK) status = trees_install(ckp, txn, account, &installed);
     for (uint32_t i = 0; build && status == CN_OK && i < build->n_runs; i++)
         status = ckpt_retire_run(ckp, account, &build->runs[i]);
     const struct fmt_status_row row = {.csn = csn, .nonce = txn_nonce(txn)};
     if (status == CN_OK) status = ckpt_status_put(ckp, &ckp->lead_edit, account, txn_id(txn), &row);
-    if (status != CN_OK && build) ckpt_halt(ckp, status);
+    if (status != CN_OK && installed) {
+        // No root may ever hold a part of the trees, and the rollback leaves their pages to the next open.
+        ckpt_halt(ckp, status);
+        (void)txn_publish_set(txn, 0, 0, nullptr, nullptr);
+    }
     CN_TRY(status);
     ckp->next_csn = csn;
     txn_committing(txn, csn);
@@ -148,7 +158,7 @@ static void put_record(struct encoder *enc, const struct fmt_log_record *rec)
     put_bytes(enc, head, (uint64_t)(out.p - head));
 }
 
-/* A failed redo read moves nothing: one retry at the same place. */
+/* A failed redo read moves nothing, so there is one retry at the same place. */
 static cn_status redo_next(struct txn_redo_iter *iter, struct txn_redo_rec *rec)
 {
     cn_status status = txn_redo_iter_next(iter, rec);
@@ -170,7 +180,8 @@ static cn_status redo_value(struct encoder *enc, struct txn_redo_iter *iter, uin
     return enc->status;
 }
 
-/* P4 for one transaction: TXN_BEGIN, its redo list, TXN_COMMIT with the checksum of all before its own field. */
+/* P4 for one transaction: TXN_BEGIN, its redo list, then TXN_COMMIT with the checksum of everything before its own
+ * field. */
 static cn_status encode_txn(struct ckpt *ckp, struct encoder *enc, struct txn *txn, uint64_t csn)
 {
     enc->crc = 0;
@@ -212,7 +223,7 @@ static cn_status encode_txn(struct ckpt *ckp, struct encoder *enc, struct txn *t
     return enc->status;
 }
 
-/* P4 to P6 for the n transactions P3 gave csns; P7 is the caller's pop. */
+/* P4 to P6 for the n transactions that P3 gave csns. P7 is the caller's pop. */
 static void write_group(struct ckpt *ckp, uint32_t n, uint64_t bytes, uint32_t reserved)
 {
     struct encoder enc = {.batch = &ckp->batch};
@@ -239,7 +250,7 @@ static void write_group(struct ckpt *ckp, uint32_t n, uint64_t bytes, uint32_t r
     }
 }
 
-/* P3 over the head of the queue while its entries fit one batch, then P4 to P7. */
+/* P3 over the head of the queue while its entries fit in one batch, then P4 to P7. */
 static void lead_batch(struct ckpt *ckp)
 {
     os_mutex_lock(&ckp->queue_mutex);
@@ -264,7 +275,7 @@ static void lead_batch(struct ckpt *ckp)
                 continue;
             }
         }
-        cn_status status = halt_check(ckp);
+        cn_status status = ckpt_halt_check(ckp);
         if (status == CN_OK) status = ckpt_entry_prepare(ckp, rec->txn, MEM_ACC_RES_COMMIT);
         if (status != CN_OK) {
             log_unreserve(&ckp->log, rec->blocks, rec->epoch_tag);
@@ -287,6 +298,11 @@ static void lead_batch(struct ckpt *ckp)
     ckpt_queue_pop(ckp, taken);
     uint32_t ticket = 0;
     if (2 * (uint64_t)ckp->log.next_block > ckp->log.log_blocks) (void)ckpt_request(ckp, CKPT_REASON_LOG, &ticket);
+    // The first batch of the log starts the timer; the release of leadership wakes the task to arm its wait.
+    uint64_t none = 0;
+    if (ckp->log.next_block > 0)
+        atomic_compare_exchange_strong_explicit(&ckp->timer_due_ns, &none, ckp->last_ckpt_ns + CKPT_TIMER_NS,
+                                                memory_order_acq_rel, memory_order_relaxed);
 }
 
 /* Under queue_mutex: the head entry, unless it waits for the checkpoint its re-reservation asked for. */
@@ -309,7 +325,7 @@ void ckpt_lead(struct ckpt *ckp)
             ckpt_queue_kick(ckp);
             return;
         }
-        if (halt_check(ckp) != CN_OK) {
+        if (ckpt_halt_check(ckp) != CN_OK) {
             fail_queued(ckp);
         } else if (head->ckpt_path) {
             (void)ckpt_cycle(ckp, head);
@@ -350,7 +366,6 @@ cn_status ckpt_tasks_start(struct ckpt *ckp)
     CN_TRY(sch_owner_open(ckp->deps.sch, SCH_TICKETS_DEFAULT, nullptr, &ckp->owner));
     struct sch_task *leader = nullptr, *checkpoint = nullptr;
     CN_TRY(sch_task_spawn(ckp->deps.sch, ckp->owner, SCH_CLASS_COMMIT_LEADER, leader_turn, ckp, &leader));
-    sch_task_set_urgent(ckp->deps.sch, leader, true);
     return sch_task_spawn(ckp->deps.sch, ckp->owner, SCH_CLASS_CHECKPOINT, ckpt_task_turn, ckp, &checkpoint);
 }
 
@@ -397,7 +412,8 @@ cn_status ckpt_wait(struct ckpt *ckp, uint32_t ticket, struct sch_wait_desc *wai
     return CN_WAIT;
 }
 
-/* CN_OK once word reached ticket; else a host thread parks and looks again, a worker gets CN_WAIT with wait armed. */
+/* CN_OK once word has reached ticket. Otherwise a host thread parks and looks again, while a worker gets CN_WAIT with
+ * wait armed. */
 static cn_status await(_Atomic uint32_t *word, uint32_t ticket, struct sch_wait_desc *wait)
 {
     for (;;) {
@@ -433,7 +449,7 @@ static struct ckpt_commit *commit_at(struct ckpt *ckp, uint32_t index)
     return (struct ckpt_commit *)ckp->commit_slab[index / CKPT_COMMITS_PER_SLAB].ptr + index % CKPT_COMMITS_PER_SLAB;
 }
 
-/* txn's record, or a fresh one: one per transaction, and there are more records than table entries. */
+/* txn's record, or a fresh one. There is one per transaction, and there are more records than table entries. */
 static struct ckpt_commit *commit_of(struct ckpt *ckp, struct txn *txn)
 {
     uint32_t slot = CKPT_COMMITS, free_at = CKPT_COMMITS;
@@ -469,7 +485,7 @@ static cn_status commit_end(struct ckpt *ckp, struct ckpt_commit *rec, cn_status
     return status;
 }
 
-/* P1: a pending repair first, then the path, then on the log path the blocks; a full run asks for a checkpoint. */
+/* P1: a pending repair first, then the path, then the blocks on the log path. A full run asks for a checkpoint. */
 static cn_status choose_path(struct ckpt *ckp, struct ckpt_commit *rec)
 {
     if (rec->phase == PHASE_NEW && atomic_load(&ckp->repair_pending)) {
@@ -510,8 +526,8 @@ static void enqueue(struct ckpt *ckp, struct ckpt_commit *rec, bool owned)
     ckp->ring[(ckp->ring_head + ckp->ring_count) % ckp->ring_cap] = rec;
     ckp->ring_count++;
     // A worker with the first small commit can lead one group without parking and waking the leader task.
-    bool lead = owned && !rec->ckpt_path && rec->blocks == 1 && ckp->ring_count == 1 && !ckp->closing &&
-                ckpt_lead_try(ckp);
+    bool lead =
+        owned && !rec->ckpt_path && rec->blocks == 1 && ckp->ring_count == 1 && !ckp->closing && ckpt_lead_try(ckp);
     os_mutex_unlock(&ckp->queue_mutex);
     if (lead) {
         lead_batch(ckp);
@@ -528,9 +544,9 @@ cn_status ckpt_commit_owned(struct ckpt *ckp, struct txn *txn, struct sch_wait_d
     if (out != nullptr) {
         *out = (struct cn_commit_info){.struct_size = sizeof *out};
         memcpy(out->token, ckp->root.prologue.db_id, 16);
-        base_wcursor wcur = {out->token + 16, out->token + sizeof out->token};
-        bool ok = base_wr_u64le(&wcur, txn_id(txn)) && base_wr_u64le(&wcur, txn_nonce(txn));
-        CN_ASSERT(ok);
+        static_assert(sizeof out->token == 32);
+        base_put_le64(out->token + 16, txn_id(txn));
+        base_put_le64(out->token + 24, txn_nonce(txn));
     }
     CN_ASSERT(wait != nullptr);
     if (ckp->ring == nullptr || txn_id(txn) == 0) return CN_ERR_MISUSE;
@@ -578,6 +594,7 @@ cn_status ckpt_env_commit(struct ckpt *ckp, struct txn *txn, struct sch_wait_des
 
 cn_status ckpt_close_clean(struct ckpt *ckp)
 {
+    if (ckp->store != nullptr) store_stop(ckp->store);
     cn_status status = ckpt_halted(ckp);
     uint32_t ticket = 0;
     if (status == CN_OK && ckp->ring != nullptr) status = ckpt_request(ckp, CKPT_REASON_CLOSE, &ticket);
@@ -618,6 +635,20 @@ cn_status ckpt_pin_drop(struct ckpt *ckp, uint64_t job, struct txn *txn)
     return status;
 }
 
+void ckpt_pin_forget(struct ckpt *ckp, const struct txn *txn)
+{
+    (void)pin_ops_of(ckp, txn, true);
+}
+
+uint32_t ckpt_pin_jobs(struct ckpt *ckp, uint64_t jobs[CKPT_PINS_MAX])
+{
+    os_mutex_lock(&ckp->queue_mutex);
+    const uint32_t n = ckp->root.n_pins;
+    for (uint32_t pin = 0; pin < n; pin++) jobs[pin] = ckp->root.pins[pin].job;
+    os_mutex_unlock(&ckp->queue_mutex);
+    return n;
+}
+
 static bool root_pins(const struct fmt_root *root, uint64_t job)
 {
     for (uint32_t pin = 0; pin < root->n_pins; pin++)
@@ -627,7 +658,7 @@ static bool root_pins(const struct fmt_root *root, uint64_t job)
 
 void ckpt_pin_views(struct ckpt *ckp)
 {
-    // Drops first, so the views of the root's pins never exceed the slots txn keeps for them.
+    // Drops come first, so the views of the root's pins never exceed the slots txn keeps for them.
     for (uint32_t slot = 0; slot < CKPT_PINS_MAX; slot++) {
         struct view *view = ckp->pin_view[slot];
         if (view == nullptr || root_pins(&ckp->root, ckp->pin_job[slot])) continue;
@@ -676,7 +707,7 @@ cn_status ckpt_outcome_floor_raise(struct ckpt *ckp, uint64_t id)
     return CN_OK;
 }
 
-/* The KS_STATUS row of id: *found, and the row when found. */
+/* Reads the KS_STATUS row of id: sets *found, and the row when found. */
 static cn_status status_row(struct ckpt *ckp, uint64_t id, bool *found, struct fmt_status_row *row)
 {
     uint8_t key[TXN_STATUS_KEY_BYTES];

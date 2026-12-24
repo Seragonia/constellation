@@ -10,7 +10,7 @@ static uint64_t space_rand(uint64_t *state)
     return *state >> 33;
 }
 
-/* The first owned page at or after from, wrapping, or 0. */
+/* The first owned page at or after from, wrapping around, or 0. */
 static uint64_t space_owned_from(struct sm_test *test, uint64_t from)
 {
     uint64_t end = test->sm->file_pages;
@@ -21,7 +21,7 @@ static uint64_t space_owned_from(struct sm_test *test, uint64_t from)
     return 0;
 }
 
-/* Every page the model owns lies in a run the page check's walk of the map reports. */
+/* Every page that the model owns lies in a run that the page check's walk of the map reports. */
 static bool space_runs_cover(struct sm_test *test)
 {
     struct sm_check_cursor cur = {0};
@@ -148,6 +148,46 @@ CN_TEST(u_sm_run_leaf_boundary)
     sm_test_stop(test);
 }
 
+/* Claims held at once: each is a run free in the model, apart from the others, in one leaf, and one that follows a held
+ * claim in its leaf takes the first free pages after it. */
+static void claims_body(void *arg, uint32_t, int *failed)
+{
+    struct sm_test *test = arg;
+    const uint64_t pages = FMT_SM_LEAF_PAGES;
+    while (test->sm->file_pages < pages + 2000) CN_CHECK(sm_test_alloc(test, 1000, SM_ORDINARY, 0, nullptr) == CN_OK);
+    static struct sm_edit edits[3];
+    static const uint32_t sizes[3] = {10, 64, 64};
+    uint64_t first[3] = {0};
+    for (uint32_t i = 0; i < 3; i++) {
+        memset(&edits[i], 0, sizeof edits[i]);
+        CN_CHECK(sm_reserve_pages(test->sm, &edits[i], sm_test_extra(test), SM_ORDINARY) == CN_OK);
+        CN_CHECK(sm_claim_run(test->sm, &edits[i], sizes[i], &first[i]) == CN_OK);
+        CN_CHECK(first[i] / pages == (first[i] + sizes[i] - 1) / pages);
+        for (uint64_t page = first[i]; page < first[i] + sizes[i]; page++) CN_CHECK(!sm_test_bit(test->owned, page));
+        for (uint32_t j = 0; j < i; j++) {
+            CN_CHECK(first[i] + sizes[i] <= first[j] || first[j] + sizes[j] <= first[i]);
+            bool free_after = first[j] / pages == first[i] / pages && first[j] < first[i];
+            for (uint64_t page = first[j] + sizes[j]; free_after && page < first[j] + sizes[j] + sizes[i]; page++)
+                free_after = !sm_test_bit(test->owned, page);
+            if (free_after && j == i - 1) CN_CHECK(first[i] == first[j] + sizes[j]);
+        }
+    }
+    for (uint32_t i = 0; i < 3; i++) {
+        sm_claim_drop(test->sm, &edits[i]);
+        sm_test_take_frees(test, &edits[i]);
+        sm_unreserve_pages(test->sm, &edits[i]);
+    }
+    CN_CHECK(sm_test_check(test));
+}
+
+CN_TEST(u_sm_run_held_claims)
+{
+    struct sm_test *test = &alloc_test;
+    CN_CHECK(sm_test_start(test, 1, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test->base, 1, claims_body, test));
+    sm_test_stop(test);
+}
+
 /* Fills the file to max_file_bytes: ordinary writes stop above the reserve, maintenance above its last 64 pages. */
 static void full_body(void *arg, uint32_t, int *failed)
 {
@@ -163,7 +203,7 @@ static void full_body(void *arg, uint32_t, int *failed)
     while (sm_test_alloc(test, 1, SM_MAINTENANCE, 0, nullptr) == CN_OK) {
     }
     CN_CHECK(test->sm->free_pages <= SM_RELEASE_FLOOR + sm_test_extra(test) && sm_test_check(test));
-    // Pages inside full leaves are freed and released over and over: every copy of the map finds a page.
+    // Pages inside full leaves are freed and released over and over, and every copy of the map finds a page.
     uint64_t rng = 3;
     for (uint32_t round = 0; round < 30; round++) {
         for (uint32_t k = 0; k < 20; k++) {
@@ -192,7 +232,7 @@ static void no_shrink_body(void *arg, uint32_t, int *failed)
     CN_CHECK(sm_test_alloc(test, 100, SM_ORDINARY, 0, nullptr) == CN_OK);
     sm_capture(test->sm, &test->root);
     sm_close(test->sm);
-    // A crash left the file 3,000 pages past the root's file_pages.
+    // A crash left the file 3,000 pages past the file_pages of the root.
     uint64_t big = (test->root.file_pages + 3000) * FMT_PAGE_SIZE, size = 0;
     CN_CHECK(os_file_resize(test->file.file, big) == CN_OK);
     CN_CHECK(sm_open(test->base.runtime, test->base.pool, test->base.sch, &test->gate, test->file.slot, test->file.file,
@@ -236,7 +276,7 @@ static void latch_body(void *arg, uint32_t index, int *failed)
     for (uint32_t i = 0; i < n; i++) mine[(*n_mine)++] = got[i];
     for (uint32_t i = 0; i < n / 2; i++) sm_test_free_in(test, edit, mine[--(*n_mine)], 1);
     for (;;) {
-        EnterCriticalSection(&test->model);
+        sm_test_lock(test);
         uint64_t epoch = buf_epoch(test->base.pool, test->file.slot);
         uint32_t pick = UINT32_MAX;
         for (uint32_t i = 0; i < test->n_runs && pick == UINT32_MAX; i++)
@@ -247,14 +287,14 @@ static void latch_body(void *arg, uint32_t index, int *failed)
             test->runs[pick] = test->runs[--test->n_runs];
             test->freed_epoch[pick] = test->freed_epoch[test->n_runs];
         }
-        LeaveCriticalSection(&test->model);
+        sm_test_unlock(test);
         if (pick == UINT32_MAX) break;
         status = sm_test_release_run(test, edit, run);
         if (status == CN_WAIT) {
-            EnterCriticalSection(&test->model);
+            sm_test_lock(test);
             test->freed_epoch[test->n_runs] = 0;
             test->runs[test->n_runs++] = run;
-            LeaveCriticalSection(&test->model);
+            sm_test_unlock(test);
         }
         CN_CHECK(status == CN_OK || status == CN_WAIT);
     }
@@ -276,7 +316,7 @@ CN_TEST(u_sm_latch_order)
     memset(&latch_tasks, 0, sizeof latch_tasks);
     for (uint32_t round = 0; round < SPACE_ROUNDS; round++) {
         CN_CHECK(buf_test_run(&test->base, SPACE_TASKS, latch_body, test));
-        // Every map page each edit copies came from the previous epoch: the copies race on the same path.
+        // Every map page that each edit copies came from the previous epoch, so the copies race on the same path.
         sm_test_publish(test);
         if (round % 8 == 7) CN_CHECK(buf_test_run(&test->base, 1, latch_check_body, test));
     }
@@ -307,7 +347,7 @@ static void frees_body(void *arg, uint32_t, int *failed)
     CN_CHECK(sm_frees_held(test->sm) == 0);
     sm_unreserve_pages(test->sm, edit);
 
-    // Frees stay counted until they are taken, also across the edit's reservation.
+    // Frees stay counted until they are taken, even across the reservation of the edit.
     memset(edit, 0, sizeof *edit);
     CN_CHECK(sm_reserve_pages(test->sm, edit, 1, SM_ORDINARY) == CN_OK);
     sm_free(edit, pages[1], 1, epoch);

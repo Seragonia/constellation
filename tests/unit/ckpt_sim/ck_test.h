@@ -1,4 +1,4 @@
-/* The ckpt tests' fixture on os_sim: one worker, a pool, the database file attached under its seed. */
+/* The fixture of the ckpt tests on os_sim: one worker, a pool, and the database file attached under its seed. */
 #ifndef CN_CK_TEST_H
 #define CN_CK_TEST_H
 
@@ -13,7 +13,7 @@ enum : uint32_t { CK_CLAIM_SLOTS = 4, CK_CAT_ENTRIES = 1024 };
 
 struct ck_test {
     struct buf_test base;
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     os_file *file;
     uint8_t slot;
     bool attached;
@@ -48,7 +48,7 @@ static inline bool ck_start_n(struct ck_test *tst, uint64_t seed, const char *pa
     os_sim_reset(seed);
     setvbuf(stdout, nullptr, _IONBF, 0);
     *tst = (struct ck_test){0};
-    snprintf(tst->path, MAX_PATH, "%s", path);
+    snprintf(tst->path, CN_TEST_PATH, "%s", path);
     void *scratch = nullptr;
     if (os_mem_reserve(MEM_SLAB_BYTES, &scratch) != CN_OK) return false;
     tst->base.scratch = scratch;
@@ -116,8 +116,8 @@ static inline void detach_body(void *arg, uint32_t, int *)
     tst->attached = false;
 }
 
-/* Closes the database without a checkpoint, as a crash leaves it, and the file. The close ends ckpt's tasks, so it
- * runs on the host thread. */
+/* Closes the database without a checkpoint, as a crash leaves it, and closes the file. The close ends ckpt's tasks, so
+ * it runs on the host thread. */
 static inline void ck_detach(struct ck_test *tst)
 {
     if (tst->ckp != nullptr) ckpt_close(tst->ckp);
@@ -146,7 +146,7 @@ static inline void ck_stop(struct ck_test *tst)
     buf_test_stop(&tst->base);
 }
 
-/* After a simulated crash: the temp file's handle is dead, so the space starts again on a new file. */
+/* After a simulated crash the temp file's handle is dead, so the space starts again on a new file. */
 static inline bool ck_temp_reopen(struct ck_test *tst)
 {
     ck_detach(tst);
@@ -283,7 +283,8 @@ struct ck_store {
     cn_status status;
 };
 
-/* Worker: one statement that stores property values of nodes first.. of graph 1, which dirties tree pages. */
+/* Worker: one statement to store property values of nodes first.. of graph 1 dirties tree pages. A value past the
+ * inline limit is stored as a large one. */
 static inline void store_body(void *arg, uint32_t, int *)
 {
     struct ck_store *job = arg;
@@ -291,14 +292,21 @@ static inline void store_body(void *arg, uint32_t, int *)
     struct base_error error = {0};
     mem_account account = 0;
     uint32_t stmt = 0;
-    job->status = mem_account_open(tst->base.runtime, 2, 4, &account);
+    job->status = mem_account_open(tst->base.runtime, 2, 8, &account);
     if (job->status != CN_OK) return;
-    const struct run_ctx ctx = {
+    struct run_ctx ctx = {
         .runtime = tst->base.runtime, .account = account, .temp = tst->temp, .pool = tst->base.pool, .error = &error};
     job->status = txn_stmt_begin(job->txn, true, &stmt);
     if (job->status == CN_OK) job->status = store_stmt_open(job->txn, &ctx);
     memset(ck_value, 0x61, job->value_len);
-    const val_ref value = {.tag = FMT_TAG_STRING, .u.s = {ck_value, job->value_len}};
+    val_ref value = {.tag = FMT_TAG_STRING, .u.s = {ck_value, job->value_len}};
+    struct val_builder builder = {0};
+    const bool large = job->value_len > FMT_INLINE_VALUE_MAX;
+    if (large && job->status == CN_OK) {
+        job->status = val_builder_init(&builder, &ctx, FMT_TAG_STRING);
+        if (job->status == CN_OK) job->status = val_builder_append(&builder, (cn_slice){ck_value, job->value_len});
+        if (job->status == CN_OK) job->status = val_builder_finish(&builder, &value);
+    }
     for (uint64_t i = 0; i < job->n && job->status == CN_OK; i++) {
         struct store_key key = {0};
         store_key_ids(&key, FMT_KS_NPROP, (const uint64_t[]){1, 5, job->first + i}, 3);
@@ -306,6 +314,8 @@ static inline void store_body(void *arg, uint32_t, int *)
         struct sch_wait_desc wait = {0};
         job->status = store_put(job->txn, &wst, &wait, store_key_slice(&key), &value);
     }
+    if (value.tag == FMT_TAG_LOB_REF) lob_drop_temp(&ctx, (const lob_loc *)(const void *)value.u.raw);
+    if (large) val_builder_close(&builder);
     job->status = txn_stmt_end(job->txn, job->status);
     mem_account_close(tst->base.runtime, account);
 }
@@ -335,7 +345,7 @@ static inline enum sch_turn_result commit_turn(void *state, struct sch_wait_desc
     return *status == CN_WAIT ? SCH_WAIT : SCH_DONE;
 }
 
-/* Host thread: commits txn in a statement task and ends it when it committed. */
+/* Host thread: commits txn in a statement task and ends it when it has committed. */
 static inline cn_status ck_commit(struct ck_test *tst, struct txn *txn, struct cn_commit_info *info)
 {
     struct ck_commit_run run = {.ckp = tst->ckp, .txn = txn, .info = info};

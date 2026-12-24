@@ -30,22 +30,32 @@ CN_TEST(u_os_log_writer)
     CN_CHECK(os_mem_reserve(SLAB, &slab) == CN_OK && os_mem_commit(slab, SLAB) == CN_OK);
     uint32_t len = file_align(file);
     CN_CHECK(os_file_resize(file, len) == CN_OK && os_file_sync(file) == CN_OK);
+#ifdef _WIN32
     atomic_fetch_or(&os_state.faults, OS_FAULT_PORT_ADD);
     CN_CHECK(os_file_log_writer(file) == file);
     uint64_t syncs = os_test_calls(OS_CALL_SYNC);
-    CN_CHECK(os_file_log_sync(file) == CN_OK && os_test_calls(OS_CALL_SYNC) == syncs + 1);
+    CN_CHECK(os_file_sync(file) == CN_OK && os_test_calls(OS_CALL_SYNC) == syncs + 1);
     os_file *writer = os_file_log_writer(file);
-    CN_CHECK(writer != file && writer->direct && writer->write_through);
+    CN_CHECK(writer != file && writer->direct);
+    uint64_t synced = syncs + 2;
+#else
+    // POSIX has no separate log writer: the database descriptor writes the log and its sync is the ordinary one.
+    os_file *writer = os_file_log_writer(file);
+    CN_CHECK(writer == file);
+    uint64_t synced = os_test_calls(OS_CALL_SYNC) + 1;
+#endif
     memset(slab, 42, len);
     os_io req = request(writer, OS_IO_WRITE, 0, slab, len);
     os_io *one = &req, *done = nullptr;
     CN_CHECK(os_io_submit(&one, 1) == CN_OK && os_test_collect(&done, 1) && req.status == CN_OK);
-    CN_CHECK(os_file_log_sync(writer) == CN_OK && os_test_calls(OS_CALL_SYNC) == syncs + 2);
+    CN_CHECK(os_file_sync(writer) == CN_OK && os_test_calls(OS_CALL_SYNC) == synced);
     memset(slab, 0, len);
     req = request(file, OS_IO_READ, 0, slab, len);
     CN_CHECK(os_io_submit(&one, 1) == CN_OK && os_test_collect(&done, 1) && req.status == CN_OK);
     CN_CHECK(((uint8_t *)slab)[0] == 42);
+#ifdef _WIN32
     os_file_close(writer);
+#endif
     os_file_close(file);
     CN_CHECK(os_file_open(path, OS_READ | OS_WRITE | OS_DIRECT | OS_LOCK_EXCLUSIVE, &file, nullptr) == CN_OK);
     CN_CHECK(os_file_log_writer(file) == file);
@@ -128,7 +138,7 @@ CN_TEST(u_os_short_io)
     CN_CHECK(req.status == CN_ERR_CORRUPT_TRUNCATED && req.done_len == align);
     os_file_close(file);
 
-    // Buffered positioned reads report how much they got and 0 at the end.
+    // Buffered positioned reads report how much they got, and 0 at the end.
     CN_CHECK(os_file_open(path, OS_READ, &file, nullptr) == CN_OK);
     uint32_t got = 0;
     CN_CHECK(os_file_read_at(file, align - 10, slab, 100, &got) == CN_OK && got == 10);
@@ -141,24 +151,29 @@ CN_TEST(u_os_short_io)
 CN_TEST(u_os_io_wake)
 {
     os_io *done[2];
+#ifdef _WIN32
     CN_CHECK(os_io_queue_depth() == 32);
-    // A wake token ends a wait without handing back a request.
+#else
+    // One request in flight per engine thread, and none runs here: the synchronous backend counts one.
+    CN_CHECK(os_io_queue_depth() == 1);
+#endif
+    // A wake token ends a wait without handing back a request; a wait it did not end would never return.
     os_io_wake(0);
-    uint64_t start = os_now_monotonic_ns();
-    CN_CHECK(os_io_collect(done, 2, 5000) == 0);
-    CN_CHECK(os_now_monotonic_ns() - start < 2000000000ull);
+    CN_CHECK(os_io_collect(done, 2, UINT32_MAX) == 0);
     CN_CHECK(os_io_collect(done, 2, 0) == 0);
     // No room for a completion takes none and returns at once.
-    CN_CHECK(os_io_collect(done, 0, 5000) == 0);
+    CN_CHECK(os_io_collect(done, 0, UINT32_MAX) == 0);
+#ifdef _WIN32
     // A wake the port refuses still ends the next wait.
     os_test_fault(OS_FAULT_PORT_POST);
     os_io_wake(0);
     CN_CHECK(os_test_fault_used(OS_FAULT_PORT_POST));
-    start = os_now_monotonic_ns();
-    CN_CHECK(os_io_collect(done, 2, 5000) == 0 && os_now_monotonic_ns() - start < 2000000000ull);
+    CN_CHECK(os_io_collect(done, 2, UINT32_MAX) == 0);
+#endif
 }
 
-/* A collector blocked for up to 10 s on another thread. */
+#ifdef _WIN32
+/* A collector blocked on another thread. */
 struct blocked {
     HANDLE thread;
     os_io *done[2];
@@ -168,7 +183,7 @@ struct blocked {
 static DWORD WINAPI blocked_collect(void *arg)
 {
     struct blocked *run = arg;
-    run->got = os_io_collect(run->done, 2, 10000);
+    run->got = os_io_collect(run->done, 2, INFINITE);
     return 0;
 }
 
@@ -177,21 +192,18 @@ static bool blocked_start(struct blocked *run)
 {
     DWORD id = 0;
     run->thread = CreateThread(nullptr, 0, blocked_collect, run, 0, &id);
-    for (uint32_t tries = 0; run->thread != nullptr && tries < 5000; tries++) {
+    if (run->thread == nullptr) return false;
+    for (;;) {
         for (uint32_t i = 0; i < OS_COLLECTORS; i++)
             if (atomic_load(&os_state.collectors[i]) == id) return true;
-        Sleep(1);
+        cn_test_yield();
     }
-    return false;
 }
 
-/* True when the collector returned within 2 s, far below its own timeout. */
-static bool blocked_ended(struct blocked *run)
+static void blocked_ended(struct blocked *run)
 {
-    bool ended = WaitForSingleObject(run->thread, 2000) == WAIT_OBJECT_0;
-    if (!ended) WaitForSingleObject(run->thread, INFINITE);
+    WaitForSingleObject(run->thread, INFINITE);
     CloseHandle(run->thread);
-    return ended;
 }
 
 CN_TEST(u_os_io_refused)
@@ -201,34 +213,80 @@ CN_TEST(u_os_io_refused)
     os_test_join(path, dir, "spill.tmp");
     os_file *file = nullptr;
     CN_CHECK(os_file_open(path, OS_WRITE | OS_TEMP, &file, nullptr) == CN_OK);
-    // A read the OS refuses at once, on a port that refuses the packet, still reaches a collector already blocked.
+    // A read that the OS refuses at once, on a port that refuses the packet, still reaches a collector that is already
+    // blocked.
     uint8_t buf[16];
     os_io req = request(file, OS_IO_READ, 0, buf, sizeof(buf));
     os_io *batch = &req;
     struct blocked run = {0};
     CN_CHECK(blocked_start(&run));
-    Sleep(50);
+    cn_test_sleep(50);
     os_test_fault(OS_FAULT_PORT_POST);
     CN_CHECK(os_io_submit(&batch, 1) == CN_OK && os_test_fault_used(OS_FAULT_PORT_POST));
-    CN_CHECK(blocked_ended(&run) && run.got == 1 && run.done[0] == &req);
+    blocked_ended(&run);
+    CN_CHECK(run.got == 1 && run.done[0] == &req);
     CN_CHECK(req.status != CN_OK && atomic_load(&req.done) == 1);
     // So does a wake the port refuses.
     run = (struct blocked){0};
     CN_CHECK(blocked_start(&run));
-    Sleep(50);
+    cn_test_sleep(50);
     os_test_fault(OS_FAULT_PORT_POST);
     os_io_wake(0);
-    CN_CHECK(blocked_ended(&run) && run.got == 0);
+    blocked_ended(&run);
+    CN_CHECK(run.got == 0);
     // Refused with no collector to alert, the read is returned by the next collect at once.
     os_test_fault(OS_FAULT_PORT_POST);
     CN_CHECK(os_io_submit(&batch, 1) == CN_OK && os_test_fault_used(OS_FAULT_PORT_POST));
     os_io *done[2];
-    uint64_t start = os_now_monotonic_ns();
-    CN_CHECK(os_io_collect(done, 2, 5000) == 1 && done[0] == &req);
-    CN_CHECK(os_now_monotonic_ns() - start < 2000000000ull);
+    CN_CHECK(os_io_collect(done, 2, INFINITE) == 1 && done[0] == &req);
     os_file_close(file);
     os_test_remove(dir);
 }
+#else
+/* A collector that waits without a timeout on another thread; with for_request it waits again after an early return,
+ * which a collect may make with nothing to report. */
+struct blocked {
+    os_io *done[2];
+    uint32_t got;
+    bool for_request;
+};
+
+static int blocked_collect(void *arg)
+{
+    struct blocked *run = arg;
+    do run->got = os_io_collect(run->done, 2, UINT32_MAX);
+    while (run->got == 0 && run->for_request);
+    return 0;
+}
+
+CN_TEST(u_os_io_failed)
+{
+    char dir[OS_TEST_PATH], path[OS_TEST_PATH];
+    os_test_dir("io_failed", dir);
+    os_test_join(path, dir, "spill.tmp");
+    os_file *file = nullptr;
+    CN_CHECK(os_file_open(path, OS_WRITE | OS_TEMP, &file, nullptr) == CN_OK);
+    // A read the OS refuses, from a write-only file, comes back with its error to a collector on another thread,
+    // whether it blocked before the submit or after.
+    uint8_t buf[16];
+    os_io req = request(file, OS_IO_READ, 0, buf, sizeof(buf));
+    os_io *batch = &req;
+    struct blocked run = {.for_request = true};
+    cn_test_thread *thread = cn_test_thread_start(blocked_collect, &run);
+    CN_CHECK(thread != nullptr);
+    CN_CHECK(os_io_submit(&batch, 1) == CN_OK);
+    CN_CHECK(cn_test_thread_wait(thread, UINT32_MAX, nullptr) && run.got == 1 && run.done[0] == &req);
+    CN_CHECK(req.status == CN_ERR_IO && atomic_load(&req.done) == 1);
+    // A wake ends such a wait too.
+    run = (struct blocked){0};
+    thread = cn_test_thread_start(blocked_collect, &run);
+    CN_CHECK(thread != nullptr);
+    os_io_wake(0);
+    CN_CHECK(cn_test_thread_wait(thread, UINT32_MAX, nullptr) && run.got == 0);
+    os_file_close(file);
+    os_test_remove(dir);
+}
+#endif
 
 static void count_completion(os_io *req)
 {
@@ -260,6 +318,7 @@ CN_TEST(u_os_io_complete)
     os_test_remove(dir);
 }
 
+#ifdef _WIN32
 CN_TEST(u_os_io_alert_process)
 {
     if (strcmp(os_test_mode(), "alertable") == 0) {
@@ -282,7 +341,7 @@ CN_TEST(u_os_io_alert_process)
         CreateProcessA(exe, line, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child);
     SetEnvironmentVariableA("CN_OS_CHILD", nullptr);
     SetEnvironmentVariableA("CN_OS_CHILD_ARG", nullptr);
-    CN_CHECK(started && WaitForSingleObject(ready, 10000) == WAIT_OBJECT_0);
+    CN_CHECK(started && WaitForSingleObject(ready, INFINITE) == WAIT_OBJECT_0);
     // A collector's thread id, read after the collector left, may name a thread of another process.
     DWORD free_slot = 0;
     CN_CHECK(atomic_compare_exchange_strong(&os_state.collectors[OS_COLLECTORS - 1], &free_slot, child.dwThreadId));
@@ -300,3 +359,4 @@ CN_TEST(u_os_io_alert_process)
     CloseHandle(ready);
     CN_CHECK(code == 0);
 }
+#endif

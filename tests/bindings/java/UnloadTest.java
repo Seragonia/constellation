@@ -18,8 +18,7 @@ public final class UnloadTest {
                 Paths.get(System.getProperty("constellation.cache.dir"), "é").toString());
         URL jar = new File(System.getProperty("constellation.jar")).toURI().toURL();
         WeakReference<ClassLoader> first = use(jar);
-        long deadline = System.nanoTime() + 60_000_000_000L;
-        while (first.get() != null && System.nanoTime() < deadline) collect();
+        while (first.get() != null) collect();
         Check.that(first.get() == null, "the first class loader was unloaded");
         for (;;) {
             try {
@@ -27,7 +26,6 @@ public final class UnloadTest {
                 break;
             } catch (UnsatisfiedLinkError e) {
                 // The library unloads one collection after its class loader.
-                if (System.nanoTime() > deadline) throw e;
                 collect();
             }
         }

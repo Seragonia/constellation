@@ -1,6 +1,6 @@
 /* The simulated namespace: volumes, directories, files and links, and the local walk over them. */
-#include "os_sim_internal.h"
 #include "os_drive.h"
+#include "os_sim_internal.h"
 
 cn_status os_temp_root(char *out, uint32_t cap)
 {
@@ -14,6 +14,11 @@ static bool os_sim_sep(char character)
     return character == '\\' || character == '/';
 }
 
+bool os_path_sep(char c)
+{
+    return os_sim_sep(c);
+}
+
 static char os_sim_fold(char character)
 {
     return character >= 'A' && character <= 'Z' ? (char)(character + ('a' - 'A')) : character;
@@ -25,20 +30,35 @@ static uint32_t os_sim_volume_index(char letter)
     return folded >= 'a' && folded <= 'z' ? (uint32_t)(folded - 'a') : OS_SIM_NONE;
 }
 
-bool os_sim_is_root(uint32_t node)
+static bool os_sim_is_root(uint32_t node)
 {
     return os_sim.volumes[os_sim.nodes[node].volume].root == node && os_sim.nodes[node].kind == OS_SIM_DIR;
 }
 
-/* Names compare as NTFS compares them, by upcasing each UTF-16 unit, so "é" and "É" are one name. The upcase table is
- * the host's, not the volume's, so a run on another Windows build may fold a few names differently. */
+/* The upper case of one UTF-16 unit, as NTFS upcases name units: the simple mapping of a BMP code point to a BMP code
+ * point; units of a supplementary code point stay as they are. */
+static uint32_t os_sim_upcase(uint32_t code_point)
+{
+    uint32_t upper[3];
+    if (code_point > 0xFFFF || base_ucd_upper(code_point, upper) != 1 || upper[0] > 0xFFFF) return code_point;
+    return upper[0];
+}
+
+/* Names compare as NTFS compares them, by upcasing each UTF-16 unit, so "é" and "É" are one name. The upcase table
+ * comes from the engine's Unicode data, not the volume's, so a volume formatted by another Windows build may fold a
+ * few names differently. */
 static bool os_sim_same_name(const char *left, size_t left_len, const char *right, size_t right_len)
 {
-    wchar_t left_wide[OS_SIM_NAME], right_wide[OS_SIM_NAME];
-    int left_units = MultiByteToWideChar(CP_UTF8, 0, left, (int)left_len, left_wide, OS_SIM_NAME);
-    int right_units = MultiByteToWideChar(CP_UTF8, 0, right, (int)right_len, right_wide, OS_SIM_NAME);
-    return left_units > 0 && right_units > 0 &&
-           CompareStringOrdinal(left_wide, left_units, right_wide, right_units, TRUE) == CSTR_EQUAL;
+    size_t at_left = 0, at_right = 0;
+    while (at_left < left_len && at_right < right_len) {
+        uint32_t left_point, right_point;
+        size_t left_step = base_utf8_next((const uint8_t *)left + at_left, left_len - at_left, &left_point);
+        size_t right_step = base_utf8_next((const uint8_t *)right + at_right, right_len - at_right, &right_point);
+        if (left_step == 0 || right_step == 0 || os_sim_upcase(left_point) != os_sim_upcase(right_point)) return false;
+        at_left += left_step;
+        at_right += right_step;
+    }
+    return at_left == left_len && at_right == right_len && left_len != 0;
 }
 
 uint32_t os_sim_child(uint32_t dir, const char *name, size_t len)
@@ -51,13 +71,22 @@ uint32_t os_sim_child(uint32_t dir, const char *name, size_t len)
     return OS_SIM_NONE;
 }
 
-/* UTF-16 units of len bytes of valid UTF-8. */
+/* The number of UTF-16 units in len bytes of valid UTF-8. */
 static size_t os_sim_units(const char *text, size_t len)
 {
-    return len == 0 ? 0 : (size_t)MultiByteToWideChar(CP_UTF8, 0, text, (int)len, nullptr, 0);
+    size_t units = 0;
+    for (size_t at = 0; at < len;) {
+        uint32_t code_point;
+        size_t step = base_utf8_next((const uint8_t *)text + at, len - at, &code_point);
+        CN_ASSERT(step != 0);
+        units += code_point > 0xFFFF ? 2 : 1;
+        at += step;
+    }
+    return units;
 }
 
-/* Whether a name component has a character NtCreateFile refuses: separators, the stream colon, wildcards, controls. */
+/* Whether a name component has a character that NtCreateFile refuses: a separator, the stream colon, a wildcard or a
+ * control character. */
 static bool os_sim_bad_chars(const char *name, size_t len)
 {
     for (size_t i = 0; i < len; i++)
@@ -68,18 +97,18 @@ static bool os_sim_bad_chars(const char *name, size_t len)
 /* Whether name is a DOS device name, which Win32 paths map to a device in any directory, case or extension. */
 static bool os_sim_device_name(const char *name, size_t len)
 {
-    wchar_t wide[OS_SIM_NAME];
-    int units = MultiByteToWideChar(CP_UTF8, 0, name, (int)len, wide, OS_SIM_NAME);
-    int base = 0;
-    while (base < units && wide[base] != L'.') base++;
-    while (base > 0 && wide[base - 1] == L' ') base--;
-    static const wchar_t *const devices[] = {L"CON", L"PRN", L"AUX", L"NUL", L"CONIN$", L"CONOUT$"};
+    size_t base = 0;
+    while (base < len && name[base] != '.') base++;
+    while (base > 0 && name[base - 1] == ' ') base--;
+    static const char *const devices[] = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"};
     for (size_t i = 0; i < sizeof(devices) / sizeof(devices[0]); i++)
-        if (CompareStringOrdinal(wide, base, devices[i], -1, TRUE) == CSTR_EQUAL) return true;
-    if (base != 4) return false;
-    bool port = CompareStringOrdinal(wide, 3, L"COM", 3, TRUE) == CSTR_EQUAL ||
-                CompareStringOrdinal(wide, 3, L"LPT", 3, TRUE) == CSTR_EQUAL;
-    return port && ((wide[3] >= L'0' && wide[3] <= L'9') || wcschr(L"\u00B9\u00B2\u00B3", wide[3]) != nullptr);
+        if (os_sim_same_name(name, base, devices[i], strlen(devices[i]))) return true;
+    // COM and LPT take a digit or a superscript one, two or three, whose UTF-8 is two bytes.
+    bool port = base >= 4 && (os_sim_same_name(name, 3, "COM", 3) || os_sim_same_name(name, 3, "LPT", 3));
+    if (port && base == 4) return name[3] >= '0' && name[3] <= '9';
+    if (!port || base != 5) return false;
+    return memcmp(name + 3, "\u00B9", 2) == 0 || memcmp(name + 3, "\u00B2", 2) == 0 ||
+           memcmp(name + 3, "\u00B3", 2) == 0;
 }
 
 cn_status os_sim_name_check(const char *name, bool listed)
@@ -139,7 +168,7 @@ void os_sim_dir_flush(uint32_t dir)
         if (entry->kind == OS_SIM_FREE) continue;
         if (entry->parent == dir) os_sim_name_settle(entry);
         if (!entry->removed || entry->durable_parent != dir) continue;
-        // The removal is on disk; a file still open lives on without a name until its last handle goes.
+        // The removal is on disk. A file that is still open lives on without a name until its last handle goes.
         entry->removed = false;
         entry->durable_parent = OS_SIM_NONE;
         if (entry->handles + entry->requests == 0) os_sim_node_free(i);
@@ -197,8 +226,8 @@ cn_status os_sim_canonical(uint32_t node, char *out, uint32_t cap)
     return CN_OK;
 }
 
-/* Starts a walk of text: the volume's root, after checking the volume is present and local. A path without a drive
- * starts on C:, and one such as "C:x" in the drive's current directory, which is the root here. */
+/* Starts a walk of text at the root of the volume, after checking that the volume is present and local. A path without
+ * a drive starts on C:. A path such as "C:x" starts in the current directory of the drive, which is the root here. */
 static cn_status os_sim_anchor(const char *text, uint32_t *dir, size_t *start)
 {
     if (os_sim_sep(text[0]) && os_sim_sep(text[1])) return CN_ERR_NOT_LOCAL; // UNC and device paths
@@ -224,8 +253,8 @@ static void os_sim_leaf(struct os_sim_found *found, const char *name, size_t len
     found->leaf[len] = 0;
 }
 
-/* Walks text's components from dir; stops at the first link to follow, returned in *link with its component's
- * bounds, or fills found. */
+/* Walks the components of text from dir. It either stops at the first link to follow, returned in *link with the bounds
+ * of its component, or fills found. */
 static cn_status os_sim_components(const char *text, size_t start, uint32_t dir, uint32_t *mode,
                                    struct os_sim_found *found, uint32_t *link, size_t *link_start, size_t *link_end)
 {
@@ -260,8 +289,8 @@ static cn_status os_sim_components(const char *text, size_t start, uint32_t dir,
             return CN_OK;
         }
         uint32_t swapped = OS_SIM_NONE;
-        // Another program renames a link over the name, without flushing the directory; no rename replaces a name an
-        // engine handle holds, as none shares deletion.
+        // Another program renames a link over the name, without flushing the directory. No rename replaces a name that
+        // an engine handle holds, because no handle shares deletion.
         if (last && (*mode & OS_SIM_WALK_SWAP) != 0 && os_sim.nodes[child].kind != OS_SIM_LINK &&
             os_sim.nodes[child].handles == 0 &&
             os_sim_node_create(OS_SIM_LINK, dir, os_sim.nodes[dir].volume, os_sim.nodes[child].name, &swapped) ==
@@ -309,8 +338,8 @@ static bool os_sim_lexical(char *text, size_t anchor)
             while (out > anchor && !os_sim_sep(text[out - 1])) out--;
             if (out > anchor) out--;
         } else if (len != 1 || text[read] != '.') {
-            // A last component loses every trailing dot and space; any other loses one trailing dot. Windows keeps
-            // both dots of an inner "x..", which only names a missing directory either way, as no name ends in a dot.
+            // A last component loses every trailing dot and space; any other loses one trailing dot. Windows keeps both
+            // dots of an inner "x..", but either way it only names a missing directory, since no name ends in a dot.
             while (last && len > 0 && (text[read + len - 1] == '.' || text[read + len - 1] == ' ')) len--;
             if (!last && text[end - 1] == '.') len--;
             size_t base = len > 0 && text[read + len - 1] == ':' ? len - 1 : len;
@@ -328,7 +357,7 @@ static bool os_sim_lexical(char *text, size_t anchor)
 }
 
 /* Writes into out the path text with the component [link_start, link_end) replaced by target. A relative target keeps
- * what came before the component; one rooted at a separator starts at the root of the link's own volume. */
+ * what came before the component. One rooted at a separator starts at the root of the link's own volume. */
 static cn_status os_sim_substitute(const char *text, size_t anchor, size_t link_start, size_t link_end,
                                    const char *target, char *out)
 {
@@ -362,7 +391,7 @@ cn_status os_sim_walk(const char *utf8_path, uint32_t mode, struct os_sim_found 
         if (os_sim_units(text, strlen(text)) >= OS_SIM_PATH_UNITS) return CN_ERR_ARGUMENT;
         CN_TRY(os_sim_anchor(text, &dir, &start));
         if (os_sim_lexical(text, start)) return CN_ERR_NOT_LOCAL;
-        // A colon after the anchor names a stream; the real walk refuses it before opening anything.
+        // A colon after the anchor names a stream; the real walk refuses it before it opens anything.
         if (strchr(text + start, ':') != nullptr) return CN_ERR_ARGUMENT;
         CN_TRY(os_sim_components(text, start, dir, &mode, found, &link, &link_start, &link_end));
         if (link == OS_SIM_NONE) return CN_OK;
@@ -386,7 +415,7 @@ cn_status os_path_identity(const char *utf8_path, os_file_id *out)
     const struct os_sim_node *probed = &os_sim.nodes[found.node];
     if (os_sim_fault_kind(fault) != OS_SIM_REPLACE || probed->kind != OS_SIM_FILE || probed->handles != 0) return CN_OK;
     // Another program replaces the file between this probe and the caller's open, without flushing the directory. It
-    // cannot while an engine handle holds the file, as none shares deletion.
+    // cannot do so while an engine handle holds the file, because no handle shares deletion.
     uint32_t replacement = OS_SIM_NONE;
     CN_TRY(os_sim_node_create(OS_SIM_FILE, probed->parent, probed->volume, probed->name, &replacement));
     os_sim_node_remove(found.node);
@@ -434,14 +463,14 @@ cn_status os_sim_link(const char *utf8_path, const char *target)
     CN_TRY(os_sim_node_create(OS_SIM_LINK, found.parent, os_sim.nodes[found.parent].volume, found.leaf, &link));
     memcpy(os_sim.nodes[link].target, target, len);
     os_sim_name_settle(&os_sim.nodes[link]);
-    // Like a symbolic link made with or without the directory flag, as its target is when it is made.
+    // Like a symbolic link made with or without the directory flag, depending on what its target is when it is made.
     struct os_sim_found reached = {0};
     os_sim.nodes[link].to_file = os_sim_walk(utf8_path, 0, &reached) == CN_OK && reached.node != OS_SIM_NONE &&
                                  os_sim.nodes[reached.node].kind == OS_SIM_FILE;
     return CN_OK;
 }
 
-/* Whether a crash keeps the name of node that was never made durable. */
+/* Whether a crash keeps a name of node that was never made durable. */
 static bool os_sim_name_kept(const struct os_sim_node *node, uint32_t policy, uint64_t choice)
 {
     if (policy == OS_SIM_CRASH_KEEP) return true;
@@ -462,7 +491,8 @@ static uint32_t os_sim_holder(uint32_t dir, const char *name, const bool *revert
 void os_sim_crash_names(uint32_t policy, uint64_t choice)
 {
     static bool reverting[OS_SIM_NODES];
-    // First each entry's own change: kept as it is now, or back to its durable name, or gone if it never had one.
+    // First, the change of each entry itself: it is kept as it is now, goes back to its durable name, or is gone if it
+    // never had one.
     for (uint32_t i = 0; i < OS_SIM_NODES; i++) {
         struct os_sim_node *node = &os_sim.nodes[i];
         node->doomed = false;
@@ -475,7 +505,7 @@ void os_sim_crash_names(uint32_t policy, uint64_t choice)
         reverting[i] = node->durable_parent != OS_SIM_NONE;
         node->doomed = !reverting[i];
     }
-    // Then the changes going back, each to its old name unless an entry that stays holds that name now.
+    // Then the entries that go back: each returns to its old name, unless an entry that stays holds that name now.
     for (uint32_t i = 0; i < OS_SIM_NODES; i++) {
         if (!reverting[i]) continue;
         struct os_sim_node *node = &os_sim.nodes[i];

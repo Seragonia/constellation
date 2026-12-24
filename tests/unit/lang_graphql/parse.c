@@ -130,7 +130,7 @@ CN_TEST(u_graphql_parse_errors)
     plan_test_stop(&test);
 }
 
-/* A document cut into one-token turns gives the same tree; 200,000 nested selection sets parse in linear turns with
+/* A document cut into one-token turns gives the same tree, and 200,000 nested selection sets parse in linear turns with
  * no recursion. */
 static void turns_body(void *arg, uint32_t, int *failed)
 {
@@ -158,7 +158,7 @@ static void turns_body(void *arg, uint32_t, int *failed)
         printf("  deep: status %u at %llu: %s\n", status, (unsigned long long)test->base.error.position,
                test->base.error.message);
     CN_CHECK(status == CN_OK);
-    // Each level is about four parser steps: the turns grow with the text, not with its square.
+    // Each level is roughly four parser steps (the turns grow with the text, not with the square of the text).
     CN_CHECK(gql.turns < DEPTH * 5 / 256 + 10);
     gql_test_end(&gql);
 }
@@ -170,6 +170,14 @@ CN_TEST(u_graphql_parse_turns)
     CN_CHECK(buf_test_run(&test.base.base, 1, turns_body, &test));
     CN_CHECK(plan_test_close(&test));
     plan_test_stop(&test);
+}
+
+static cn_status select_named(struct gql_test *gql, const char *name, plan_ref *operation)
+{
+    struct gql_names names = {.arena = &gql->test->arena, .run = &gql->test->base.ctx};
+    const cn_slice bytes = {(const uint8_t *)name, strlen(name)};
+    const struct base_src src = base_src_slice(&bytes);
+    return gql_operation_select(&names, &gql->parser, &src, operation);
 }
 
 static void kinds_body(void *arg, uint32_t, int *failed)
@@ -195,32 +203,30 @@ static void kinds_body(void *arg, uint32_t, int *failed)
 
     CN_CHECK(gql_test_parse(&gql, test, "query A { a } query AB { b } fragment F on T { c }") == CN_OK);
     CN_CHECK(gql_doc_classify(&gql.parser, &kind) == CN_OK && kind == GQL_DOC_EXECUTABLE);
-    CN_CHECK(gql_operation_select(&gql.parser, (const uint8_t *)"AB", 2, &operation) == CN_OK && operation != 0);
+    CN_CHECK(select_named(&gql, "AB", &operation) == CN_OK && operation != 0);
     CN_CHECK(gql_node_get(&test->arena, operation, &node) == CN_OK && node.name.offset == 20);
-    CN_CHECK(gql_operation_select(&gql.parser, (const uint8_t *)"A", 1, &operation) == CN_OK);
+    CN_CHECK(select_named(&gql, "A", &operation) == CN_OK);
     CN_CHECK(gql_node_get(&test->arena, operation, &node) == CN_OK && node.name.offset == 6);
-    CN_CHECK(gql_operation_select(&gql.parser, (const uint8_t *)"B", 1, &operation) == CN_ERR_SEMANTIC &&
-             operation == 0);
-    CN_CHECK(gql_operation_select(&gql.parser, nullptr, 0, &operation) == CN_ERR_SEMANTIC && operation == 0);
-    CN_CHECK(strstr(test->base.error.message, "several operations") != nullptr);
+    CN_CHECK(select_named(&gql, "B", &operation) == CN_ERR_SEMANTIC && operation == 0);
+    CN_CHECK(select_named(&gql, "", &operation) == CN_OK && operation == 0);
     gql_test_end(&gql);
 
     CN_CHECK(gql_test_parse(&gql, test, "{ a } fragment F on T { c }") == CN_OK);
-    CN_CHECK(gql_operation_select(&gql.parser, nullptr, 0, &operation) == CN_OK && operation != 0);
+    CN_CHECK(select_named(&gql, "", &operation) == CN_OK && operation != 0);
     gql_test_end(&gql);
 
-    // Names are unique and an anonymous operation stands alone, even when another operation is chosen.
+    // Names are unique and an anonymous operation stands alone even if another operation is chosen.
     CN_CHECK(gql_test_parse(&gql, test, "query A { a } query A { b }") == CN_OK);
-    CN_CHECK(gql_operation_select(&gql.parser, (const uint8_t *)"A", 1, &operation) == CN_ERR_SEMANTIC);
+    CN_CHECK(select_named(&gql, "A", &operation) == CN_ERR_SEMANTIC);
     CN_CHECK(strstr(test->base.error.message, "There can be only one operation named \"A\".") != nullptr);
     gql_test_end(&gql);
     CN_CHECK(gql_test_parse(&gql, test, "{ a } query B { b }") == CN_OK);
-    CN_CHECK(gql_operation_select(&gql.parser, (const uint8_t *)"B", 1, &operation) == CN_ERR_SEMANTIC);
+    CN_CHECK(select_named(&gql, "B", &operation) == CN_ERR_SEMANTIC);
     CN_CHECK(strstr(test->base.error.message, "This anonymous operation must be the only defined operation.") !=
              nullptr);
     gql_test_end(&gql);
     CN_CHECK(gql_test_parse(&gql, test, "query { a } query { b }") == CN_OK);
-    CN_CHECK(gql_operation_select(&gql.parser, nullptr, 0, &operation) == CN_ERR_SEMANTIC);
+    CN_CHECK(select_named(&gql, "", &operation) == CN_ERR_SEMANTIC);
     CN_CHECK(strstr(test->base.error.message, "anonymous operation must be the only") != nullptr);
     gql_test_end(&gql);
 }

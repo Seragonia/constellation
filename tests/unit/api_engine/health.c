@@ -1,22 +1,19 @@
 /* The background full check of a database whose root records corruption, as cn_db_health reports it. */
 #include "engine_test.h"
 
-#include "ckpt.h"
+#include "ckpt_internal.h"
 
 enum : uint32_t { PAGE = 4096 };
 
-/* Waits for the check to leave RUNNING, at most a minute. */
+/* Waits for the check to leave RUNNING. */
 static struct cn_db_health check_end(cn_db database)
 {
     struct cn_db_health health = {.struct_size = sizeof health};
-    for (uint32_t i = 0; i < 3000; i++) {
-        if (cn_db_health(database, &health) != CN_OK || health.check_state != CN_HEALTH_CHECK_RUNNING) break;
-        Sleep(20);
-    }
+    while (cn_db_health(database, &health) == CN_OK && health.check_state == CN_HEALTH_CHECK_RUNNING) cn_test_sleep(20);
     return health;
 }
 
-/* Flips one byte of the k-th copy of marker in the file, saving that page first; false when there is no k-th copy. */
+/* Flips one byte of the k-th copy of marker in the file, after saving that page. false when there is no k-th copy. */
 static bool spoil(const char *path, const char *marker, uint32_t k, uint64_t *page_at, uint8_t *saved)
 {
     FILE *file = fopen(path, "r+b");
@@ -47,11 +44,38 @@ static bool restore(const char *path, uint64_t page_at, const uint8_t *saved)
     return fclose(file) == 0 && done;
 }
 
-/* A page that fails its checksum when a scan reads it is recorded and the record outlives the close; the next
- * read-write open checks the database in the background and reports PROBLEMS; with the page repaired, CLEAN. */
+cn_status api_db_ckpt(cn_db handle, struct ckpt **out); /* api's test hook */
+
+/* A background tree edit that fails halts the file: the health says so before any commit, a write ends with an error,
+ * the close ends, and the reopened database has what was committed and takes writes. */
+CN_TEST(u_api_health_halted)
+{
+    char path[CN_TEST_PATH];
+    cn_db database;
+    cn_conn conn;
+    struct ckpt *ckp = nullptr;
+    struct cn_db_health health = {.struct_size = sizeof health};
+    scratch_path(path, sizeof path, "health_halted");
+    CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(exec_text(conn, "UNWIND range(1, 100) AS i CREATE (:N {i: i})") == CN_OK);
+    CN_CHECK(cn_db_health(database, &health) == CN_OK && health.halted == CN_OK);
+    CN_CHECK(api_db_ckpt(database, &ckp) == CN_OK);
+    buf_file_halt(ckp->deps.buf, ckp->deps.db_slot, CN_ERR_CORRUPT_PAGE);
+    CN_CHECK(cn_db_health(database, &health) == CN_OK && health.halted == CN_ERR_CORRUPT_PAGE);
+    CN_CHECK(exec_text(conn, "CREATE (:N {i: 101})") == CN_ERR_CORRUPT_PAGE);
+    CN_CHECK(query_i64(conn, "MATCH (n:N) RETURN count(n)") == 100);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && cn_close(database) == CN_OK);
+    CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(exec_text(conn, "CREATE (:N {i: 101})") == CN_OK);
+    CN_CHECK(query_i64(conn, "MATCH (n:N) RETURN count(n)") == 101);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && cn_close(database) == CN_OK && cn_test_remove(path));
+}
+
+/* A page that fails its checksum when a scan reads it is recorded, and the record outlives the close. The next
+ * read-write open checks the database in the background and reports PROBLEMS or, once the page is repaired, CLEAN. */
 CN_TEST(u_api_health)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     scratch_path(path, sizeof path, "health");
@@ -61,13 +85,16 @@ CN_TEST(u_api_health)
     CN_CHECK(health.check_state == CN_HEALTH_CHECK_NONE && health.corruption_page == 0);
     CN_CHECK(cn_disconnect(conn) == CN_OK && cn_close(database) == CN_OK);
 
-    // The copy a scan reads: a copy in the log fails the open, a stale one fails no scan.
+    // The copy that a scan reads: a copy in the log fails the open, and a stale one fails no scan.
     static uint8_t saved[PAGE];
     uint64_t page_at = 0;
     bool recorded = false;
     for (uint32_t k = 0; !recorded && spoil(path, "MARK101500", k, &page_at, saved); k++) {
-        cn_open_options options = {.struct_size = sizeof options, .flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
-                                   .memory_limit = 256ull << 20, .threads = 2};
+        cn_open_options options = {.struct_size = sizeof options,
+                                   .busy_timeout_ms = UINT32_MAX,
+                                   .flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                                   .memory_limit = 256ull << 20,
+                                   .threads = 2};
         cn_error error;
         cn_status opened = cn_open(path, strlen(path), &options, &database, &error);
         if (opened == CN_ERR_CORRUPT_PAGE || opened == CN_ERR_CORRUPT_LOG)
@@ -92,7 +119,8 @@ CN_TEST(u_api_health)
     CN_CHECK(health.corruption_page == info.corruption_page);
     CN_CHECK(cn_close(database) == CN_OK);
 
-    // Repaired, the next open's check ends clean; the clean pass clears the record at the next checkpoint.
+    // Once repaired, the check of the next open ends clean, and the clean pass clears the record at the next
+    // checkpoint.
     CN_CHECK(restore(path, page_at, saved));
     CN_CHECK(db_open_at(path, &database) == CN_OK);
     health = check_end(database);
@@ -106,5 +134,5 @@ CN_TEST(u_api_health)
     CN_CHECK(info.corruption_page == 0 && check_end(database).check_state == CN_HEALTH_CHECK_NONE);
     CN_CHECK(cn_close(database) == CN_OK);
 #endif
-    DeleteFileA(path);
+    cn_test_remove(path);
 }

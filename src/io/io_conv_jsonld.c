@@ -1,29 +1,59 @@
 /* JSON-LD 1.1 as N-Quads. The document is copied to temp with an index of where each container ends, checked, then
  * expanded by position: an explicit stack of frames walks it, and quads are written as soon as their terms are known,
  * as the node map would give them. Active contexts are layers of term definitions in paged arrays, found through one
- * hash table over the string pool, a temp stream every decoded or built string lives in. */
+ * hash table over the string pool, a temp stream that holds every decoded or built string. */
 #include "io_conv.h"
 #include "io_json.h"
 #include "mem.h"
 
+#include <stdio.h>
 #include <string.h>
 
-enum : uint64_t { NONE = UINT64_MAX, CTX_BIT = 1ull << 62, NESTED_BIT = 1ull << 63 };
-enum : uint32_t { CHUNK = 256, WIN = 4096, OBUF = 16384, SBUF = 512, COPY = 16384, CANCEL_EVERY = 4096, JLD_NEED = 0x7E000001u };
-enum : uint64_t { AUX_INTERN = 1, AUX_BLANK, AUX_URL, AUX_TERM };
+enum : uint64_t { NONE = UINT64_MAX, NESTED_BIT = 1ull << 63 };
+enum : uint32_t { CHUNK = 256, WIN = 4096, OBUF = 16384, SBUF = 512, COPY = 16384, JLD_NEED = 0x7E000001u };
+enum : uint64_t { AUX_INTERN = 1, AUX_BLANK, AUX_CONTEXT, AUX_TERM };
 
-/* Keywords; K_NULL marks a null mapping and T_IRI a type mapping that is an IRI. */
+/* Keywords; K_NULL marks a null mapping, and T_IRI marks a type mapping that is an IRI. */
 enum : uint8_t {
-    K_NOT, K_BASE, K_CONTAINER, K_CONTEXT, K_DEFAULT, K_DIRECTION, K_EMBED, K_EXPLICIT, K_GRAPH, K_ID, K_IMPORT,
-    K_INCLUDED, K_INDEX, K_JSON, K_LANGUAGE, K_LIST, K_NEST, K_NONE, K_OMIT_DEFAULT, K_PREFIX, K_PRESERVE, K_PROPAGATE,
-    K_PROTECTED, K_REQUIRE_ALL, K_REVERSE, K_SET, K_TYPE, K_VALUE, K_VERSION, K_VOCAB, K_COUNT,
+    K_NOT,
+    K_BASE,
+    K_CONTAINER,
+    K_CONTEXT,
+    K_DEFAULT,
+    K_DIRECTION,
+    K_EMBED,
+    K_EXPLICIT,
+    K_GRAPH,
+    K_ID,
+    K_IMPORT,
+    K_INCLUDED,
+    K_INDEX,
+    K_JSON,
+    K_LANGUAGE,
+    K_LIST,
+    K_NEST,
+    K_NONE,
+    K_OMIT_DEFAULT,
+    K_PREFIX,
+    K_PRESERVE,
+    K_PROPAGATE,
+    K_PROTECTED,
+    K_REQUIRE_ALL,
+    K_REVERSE,
+    K_SET,
+    K_TYPE,
+    K_VALUE,
+    K_VERSION,
+    K_VOCAB,
+    K_COUNT,
     K_NULL = K_COUNT,
     T_IRI = 0xFF,
 };
 static const char *const kw_names[K_COUNT] = {
-    "", "@base", "@container", "@context", "@default", "@direction", "@embed", "@explicit", "@graph", "@id", "@import",
-    "@included", "@index", "@json", "@language", "@list", "@nest", "@none", "@omitDefault", "@prefix", "@preserve",
-    "@propagate", "@protected", "@requireAll", "@reverse", "@set", "@type", "@value", "@version", "@vocab"};
+    "",         "@base", "@container",   "@context",  "@default",  "@direction", "@embed",     "@explicit",
+    "@graph",   "@id",   "@import",      "@included", "@index",    "@json",      "@language",  "@list",
+    "@nest",    "@none", "@omitDefault", "@prefix",   "@preserve", "@propagate", "@protected", "@requireAll",
+    "@reverse", "@set",  "@type",        "@value",    "@version",  "@vocab"};
 
 enum : uint16_t { C_LIST = 1, C_SET = 2, C_INDEX = 4, C_LANGUAGE = 8, C_ID = 16, C_TYPE = 32, C_GRAPH = 64 };
 
@@ -32,50 +62,46 @@ enum : uint16_t { C_LIST = 1, C_SET = 2, C_INDEX = 4, C_LANGUAGE = 8, C_ID = 16,
 enum : uint8_t { RDF_TYPE, RDF_FIRST, RDF_REST, RDF_NIL };
 static const char *const rdf_names[] = {RDF "type", RDF "first", RDF "rest", RDF "nil"};
 
-/* The reasons: the spec's error code in parentheses. */
-#define E_ID_VALUE "an @id value that is not a string (invalid @id value)"
-#define E_TYPE_VALUE "an @type value that is not a string or an array of strings (invalid type value)"
-#define E_COLLIDING "two keys of one object that expand to the same keyword (colliding keywords)"
-#define E_IRI_MAPPING "a term that does not map to an IRI, a blank node or a keyword (invalid IRI mapping)"
-#define E_CYCLIC "terms whose IRIs depend on each other (cyclic IRI mapping)"
-#define E_TERM_DEF "a term definition that is not valid (invalid term definition)"
-#define E_PROTECTED "a protected term defined again differently (protected term redefinition)"
-#define E_REVERSE_VALUE "an @reverse value that is not an object (invalid @reverse value)"
-#define E_SET_LIST "an @list or @set object with other keys (invalid set or list object)"
-#define E_LANG_STRING "an @language value that is not a string (invalid language-tagged string)"
-#define E_LANG_VALUE "a language-tagged value that is not a string (invalid language-tagged value)"
-#define E_VALUE_OBJECT "a value object with keys it cannot hold (invalid value object)"
-#define E_VALUE_VALUE "an @value that is an object or an array (invalid value object value)"
-#define E_TYPED_VALUE "a value whose @type is not an IRI (invalid typed value)"
-#define E_KW_REDEF "a keyword defined as a term (keyword redefinition)"
-#define E_CONTAINER "an @container value that is not a valid container (invalid container mapping)"
-#define E_NEST "an @nest value that is not an object or that holds @value (invalid @nest value)"
-#define E_INCLUDED "an @included value that is not a node object (invalid @included value)"
-#define E_TYPE_MAPPING "an @type mapping that is not an IRI, @id, @vocab, @json or @none (invalid type mapping)"
+/* The reasons, each with the spec's error code in parentheses. */
+#define E_ID_VALUE       "an @id value that is not a string (invalid @id value)"
+#define E_TYPE_VALUE     "an @type value that is not a string or an array of strings (invalid type value)"
+#define E_COLLIDING      "two keys of one object that expand to the same keyword (colliding keywords)"
+#define E_IRI_MAPPING    "a term that does not map to an IRI, a blank node or a keyword (invalid IRI mapping)"
+#define E_CYCLIC         "terms whose IRIs depend on each other (cyclic IRI mapping)"
+#define E_TERM_DEF       "a term definition that is not valid (invalid term definition)"
+#define E_PROTECTED      "a protected term defined again differently (protected term redefinition)"
+#define E_REVERSE_VALUE  "an @reverse value that is not an object (invalid @reverse value)"
+#define E_SET_LIST       "an @list or @set object with other keys (invalid set or list object)"
+#define E_LANG_STRING    "an @language value that is not a string (invalid language-tagged string)"
+#define E_LANG_VALUE     "a language-tagged value that is not a string (invalid language-tagged value)"
+#define E_VALUE_OBJECT   "a value object with keys it cannot hold (invalid value object)"
+#define E_VALUE_VALUE    "an @value that is an object or an array (invalid value object value)"
+#define E_TYPED_VALUE    "a value whose @type is not an IRI (invalid typed value)"
+#define E_KW_REDEF       "a keyword defined as a term (keyword redefinition)"
+#define E_CONTAINER      "an @container value that is not a valid container (invalid container mapping)"
+#define E_NEST           "an @nest value that is not an object or that holds @value (invalid @nest value)"
+#define E_INCLUDED       "an @included value that is not a node object (invalid @included value)"
+#define E_TYPE_MAPPING   "an @type mapping that is not an IRI, @id, @vocab, @json or @none (invalid type mapping)"
 #define E_REV_PROP_VALUE "a value of a reverse property that is not a node object (invalid reverse property value)"
-#define E_REV_PROP_MAP "a keyword inside an @reverse object (invalid reverse property map)"
-#define E_REV_PROP "a reverse term with @id, @nest or a container other than @set or @index (invalid reverse property)"
-#define E_ALIAS "a term that aliases @context (invalid keyword alias)"
+#define E_REV_PROP_MAP   "a keyword inside an @reverse object (invalid reverse property map)"
+#define E_REV_PROP  "a reverse term with @id, @nest or a container other than @set or @index (invalid reverse property)"
+#define E_ALIAS     "a term that aliases @context (invalid keyword alias)"
 #define E_LOCAL_CTX "a context that is not an object, a string, an array or null (invalid local context)"
-#define E_NULLIFY "a null context over protected terms (invalid context nullification)"
-#define E_VOCAB "an @vocab value that is not an IRI or a blank node (invalid vocab mapping)"
-#define E_BASE "an @base value that is not an IRI (invalid base IRI)"
-#define E_DEFAULT_LANG "an @language default that is not a string (invalid default language)"
-#define E_DIRECTION "an @direction value other than ltr or rtl (invalid base direction)"
-#define E_INDEX_VALUE "an @index value that is not a string (invalid @index value)"
-#define E_VERSION "an @version value other than 1.1 (invalid @version value)"
-#define E_IMPORT "an @import value that is not a string (invalid @import value)"
-#define E_PROPAGATE "an @propagate value that is not a boolean (invalid @propagate value)"
+#define E_NULLIFY   "a null context over protected terms (invalid context nullification)"
+#define E_VOCAB     "an @vocab value that is not an IRI or a blank node (invalid vocab mapping)"
+#define E_BASE      "an @base value that is not an IRI (invalid base IRI)"
+#define E_DEFAULT_LANG    "an @language default that is not a string (invalid default language)"
+#define E_DIRECTION       "an @direction value other than ltr or rtl (invalid base direction)"
+#define E_INDEX_VALUE     "an @index value that is not a string (invalid @index value)"
+#define E_VERSION         "an @version value other than 1.1 (invalid @version value)"
+#define E_IMPORT          "an @import value that is not a string (invalid @import value)"
+#define E_PROPAGATE       "an @propagate value that is not a boolean (invalid @propagate value)"
 #define E_PROTECTED_VALUE "an @protected value that is not a boolean (invalid @protected value)"
-#define E_PREFIX "an @prefix value that is not a boolean (invalid @prefix value)"
-#define E_LANG_MAPPING "an @language mapping that is not a string or null (invalid language mapping)"
-#define E_LANG_MAP "a language map value that is not a string (invalid language map value)"
-#define E_SCOPED "a scoped @context that is not a context (invalid scoped context)"
-#define E_REMOTE "a remote context without an @context object (invalid remote context)"
-#define E_CONTEXT_ENTRY "an imported context with its own @import (invalid context entry)"
-#define E_RECURSIVE "a remote context that includes itself (recursive context inclusion)"
-#define E_LOADING "loading remote context failed"
-#define E_TRAILING "text after the JSON value"
+#define E_PREFIX          "an @prefix value that is not a boolean (invalid @prefix value)"
+#define E_LANG_MAPPING    "an @language mapping that is not a string or null (invalid language mapping)"
+#define E_LANG_MAP        "a language map value that is not a string (invalid language map value)"
+#define E_SCOPED          "a scoped @context that is not a context (invalid scoped context)"
+#define E_TRAILING        "text after the JSON value"
 
 struct str {
     uint64_t off, len;
@@ -90,7 +116,7 @@ struct node {
 
 enum : uint8_t { T_NONE, T_NODE, T_VALUE, T_LIST };
 enum : uint8_t { L_JSTR, L_STR, L_NUM, L_TRUE, L_FALSE, L_JSON };
-/* An object of a quad: a node, a list's head, or a literal whose lexical form is in the document or the pool. */
+/* The object of a quad: a node, the head of a list, or a literal whose lexical form is in the document or the pool. */
 struct term {
     struct node nd;
     struct str lex, dt, lang;
@@ -99,8 +125,8 @@ struct term {
     bool has_dt, has_lang, bad;
 };
 
-/* Where the terms a frame produces go: R_PROP writes (a b term), R_REV (term b a), R_LIST appends to the list whose head
- * is a and last cell b. g is the graph. */
+/* Where the terms that a frame produces go: R_PROP writes (a b term), R_REV writes (term b a), and R_LIST appends to
+ * the list whose head is a and whose last cell is b. g is the graph. */
 enum : uint8_t { R_DROP, R_PROP, R_REV, R_LIST, R_INCL };
 struct recv {
     struct node a, b, g;
@@ -114,7 +140,7 @@ struct ap {
     struct str key;
     uint64_t def;
     uint16_t cont;
-    uint8_t kind, tm;
+    uint8_t kind;
 };
 
 /* What a container map adds to the node objects of its values. */
@@ -171,12 +197,6 @@ struct kv {
     uint64_t v;
 };
 
-struct citem {
-    struct str base;
-    uint64_t pos;
-    bool has_base, remote, pop;
-};
-
 struct xiri {
     struct str s;
     uint8_t kw;
@@ -193,28 +213,28 @@ struct jld {
     const struct io_options *opt;
     struct tmp_stream *out;
     struct io_conv_error *err;
-    struct tmp_stream doc, cdoc, pool;
-    struct io_nt_line dl, cl;
+    struct tmp_stream doc, pool;
+    struct io_nt_line dl;
     struct io_json_work w;
-    struct pc_array ends[2], ht, layers, defs, kv, astk, chain, pieces;
+    struct pc_array ends, ht, layers, defs, kv, astk, pieces;
     struct pc_stack frames, cw, dstk;
-    uint64_t n_ends[2], hint[2], ht_slots, ht_count, n_layers, n_defs, kv_top, astk_top, n_chain, n_pieces, depth, steps;
+    uint64_t n_ends, hint, ht_slots, ht_count, n_layers, n_defs, kv_top, astk_top, n_pieces, depth;
     uint64_t pool_len, blanks, need, def_layer, def_cur;
     struct str doc_base, map_base;
     cn_status sticky;
-    bool has_doc_base, map_has_base, map_prot, override, cdoc_open;
+    bool has_doc_base, map_has_base, map_prot, override;
     struct frame f;
     uint32_t olen;
-    uint8_t way[2];
-    struct win win[2][2];
+    uint8_t way;
+    struct win win[2];
     uint8_t obuf[OBUF];
     uint8_t sbuf[SBUF];
     uint8_t cbuf[COPY];
 };
 static_assert(sizeof(struct jld) <= MEM_SLAB_BYTES);
 
-/* Storage. Reads and appends are sticky: the first failure is kept and later reads give zeros; the walk checks it after
- * each step. */
+/* Storage. Reads and appends are sticky: the first failure is kept and later reads give zeros; the walk checks for it
+ * after each step. */
 
 static void keep(struct jld *st, cn_status status)
 {
@@ -233,31 +253,19 @@ static void aset(struct jld *st, struct pc_array *a, uint64_t i, const void *src
     if (st->sticky == CN_OK) keep(st, pc_array_set(a, i, src));
 }
 
-static uint64_t loc(uint64_t p)
-{
-    return p & ~CTX_BIT;
-}
-
-static struct io_nt_line *ln(struct jld *st, uint64_t p)
-{
-    return (p & CTX_BIT) != 0 ? &st->cl : &st->dl;
-}
-
-/* The byte at p, -1 past the end. Two aligned windows per text: the walk reads an item's start and its end in turn,
- * which lie far apart in a deep nest, and the temp stream reloads a whole extent each time it moves between them. */
+/* Byte at p, -1 past end. Two aligned windows: walk reads an item's start, and then its end, which are very
+ * far apart in a deep nest, and reloads a whole extent each time the temp stream moves between them. */
 static int at(struct jld *st, uint64_t p)
 {
-    const struct io_nt_line *l = ln(st, p);
-    const uint64_t q = loc(p);
-    if (q >= l->len) return -1;
-    const uint32_t t = (p & CTX_BIT) != 0;
-    struct win *w = &st->win[t][st->way[t]];
-    if (q - w->pos >= w->len) {
-        st->way[t] ^= 1;
-        w = &st->win[t][st->way[t]];
+    const struct io_nt_line *l = &st->dl;
+    if (p >= l->len) return -1;
+    struct win *w = &st->win[st->way];
+    if (p - w->pos >= w->len) {
+        st->way ^= 1;
+        w = &st->win[st->way];
     }
-    if (q - w->pos >= w->len) {
-        const uint64_t start = q & ~(uint64_t)(WIN - 1);
+    if (p - w->pos >= w->len) {
+        const uint64_t start = p & ~(uint64_t)(WIN - 1);
         const uint32_t n = (uint32_t)(l->len - start < WIN ? l->len - start : WIN);
         w->pos = start;
         w->len = 0;
@@ -275,7 +283,7 @@ static int at(struct jld *st, uint64_t p)
             w->len += got;
         }
     }
-    return w->b[q - w->pos];
+    return w->b[p - w->pos];
 }
 
 static uint64_t ws(struct jld *st, uint64_t p)
@@ -286,7 +294,7 @@ static uint64_t ws(struct jld *st, uint64_t p)
 
 static cn_status fail(struct jld *st, uint64_t p, const char *reason)
 {
-    st->err->offset = loc(p);
+    st->err->offset = p;
     st->err->reason = reason;
     return CN_ERR_IMPORT_CORRUPT;
 }
@@ -316,7 +324,7 @@ static void pool_read(struct jld *st, uint64_t off, uint8_t *dst, uint32_t n)
     if (st->sticky != CN_OK) memset(dst, 0, n);
 }
 
-/* A string's bytes in order, a chunk at a time. */
+/* A string's bytes in order, one chunk at a time. */
 struct cur {
     struct jld *st;
     struct str s;
@@ -411,7 +419,7 @@ static bool is_digit(int c)
     return c >= '0' && c <= '9';
 }
 
-/* "@" then letters only: reserved for keywords, ignored with a warning in the spec. */
+/* "@" followed only by letters: reserved for keywords, and ignored with a warning in the spec. */
 static bool kw_form(struct jld *st, struct str s)
 {
     struct cur c = {.st = st, .s = s};
@@ -432,7 +440,7 @@ static uint8_t kw_of(struct jld *st, struct str s)
     return K_NOT;
 }
 
-/* A scheme and a colon: the form of an absolute IRI. */
+/* Whether s has a scheme and a colon, the form of an absolute IRI. */
 static bool has_scheme(struct jld *st, struct str s)
 {
     struct cur c = {.st = st, .s = s};
@@ -445,7 +453,8 @@ static bool has_scheme(struct jld *st, struct str s)
     return false;
 }
 
-/* An absolute IRI that N-Quads can write: no space, control or delimiter it forbids. */
+/* An absolute IRI that N-Quads can write: it has no space, no control character and no delimiter that N-Quads
+ * forbids. */
 static bool iri_ok(struct jld *st, struct str s)
 {
     if (!has_scheme(st, s)) return false;
@@ -460,7 +469,7 @@ static bool is_blank(struct jld *st, struct str s)
     return str_starts(st, s, "_:");
 }
 
-/* A language tag of the BCP 47 form: letters, then subtags of letters and digits, each 1 to 8 long. */
+/* A language tag in BCP 47 form: letters, then subtags of letters and digits, each 1 to 8 characters long. */
 static bool lang_ok(struct jld *st, struct str s)
 {
     struct cur c = {.st = st, .s = s};
@@ -488,7 +497,7 @@ static bool gen_delim_end(struct jld *st, struct str s)
     return strchr(":/?#[]@", b) != nullptr && b != 0;
 }
 
-/* The hash table: interned strings, blank node labels, loaded contexts and term definitions by layer. */
+/* The hash table: interned strings, blank node labels, loaded contexts, and term definitions by layer. */
 
 struct key {
     const uint8_t *mem; /* the bytes in memory, or nullptr: s in the pool */
@@ -599,7 +608,7 @@ static struct str intern(struct jld *st, const uint8_t *bytes, uint64_t n)
     return s;
 }
 
-/* A decoded document string: interned when short, else written to the pool as it is decoded. */
+/* A decoded document string: interned when it is short, otherwise written to the pool while it is decoded. */
 struct dec {
     struct jld *st;
     uint64_t start;
@@ -625,12 +634,12 @@ static struct str str_dec(struct jld *st, uint64_t p)
 {
     struct dec d = {st, st->pool_len, 0, false};
     uint8_t buf[CHUNK];
-    keep(st, io_json_string(ln(st, p), loc(p), buf, CHUNK, dec_piece, &d, nullptr));
+    keep(st, io_json_string(&st->dl, p, buf, CHUNK, dec_piece, &d, nullptr));
     if (d.spilled) return (struct str){d.start, st->pool_len - d.start};
     return intern(st, st->sbuf, d.n);
 }
 
-/* The document: containers and their ends, values and iteration. */
+/* The document: its containers and their ends, its values, and iteration. */
 
 struct span {
     uint64_t start, end;
@@ -642,19 +651,18 @@ static uint64_t value_end(struct jld *st, uint64_t p)
     const int c = at(st, p);
     if (c == '{' || c == '[') {
         // The walk mostly asks for a neighbour of the last container found, so that span is tried before a search.
-        const uint32_t which = (p & CTX_BIT) != 0;
-        const uint64_t h = st->hint[which], tries[3] = {h, h + 1, h - 1};
-        uint64_t lo = 0, hi = st->n_ends[which];
+        const uint64_t h = st->hint, tries[3] = {h, h + 1, h - 1};
+        uint64_t lo = 0, hi = st->n_ends;
         for (uint32_t i = 0; lo < hi; i++) {
             const uint64_t mid = i < 3 ? tries[i] : lo + (hi - lo) / 2;
             if (mid < lo || mid >= hi) continue;
             struct span e;
-            aget(st, &st->ends[which], mid, &e, sizeof e);
-            if (e.start == loc(p)) {
-                st->hint[which] = mid;
-                return e.end > loc(p) ? e.end | (p & CTX_BIT) : p + 1;
+            aget(st, &st->ends, mid, &e, sizeof e);
+            if (e.start == p) {
+                st->hint = mid;
+                return e.end > p ? e.end : p + 1;
             }
-            if (e.start < loc(p))
+            if (e.start < p)
                 lo = mid + 1;
             else
                 hi = mid;
@@ -675,7 +683,7 @@ static uint64_t value_end(struct jld *st, uint64_t p)
     return q;
 }
 
-/* Members of the object at obj: it is the next key, NONE after the last. */
+/* The members of the object at obj: gives the next key, or NONE after the last. */
 static uint64_t mfirst(struct jld *st, uint64_t obj)
 {
     const uint64_t p = ws(st, obj + 1);
@@ -699,7 +707,7 @@ static uint64_t afirst(struct jld *st, uint64_t arr)
     return c == ']' || c < 0 ? NONE : p;
 }
 
-/* The array item after item, NONE after the last. */
+/* The array item after item, or NONE after the last. */
 static uint64_t after(struct jld *st, uint64_t item)
 {
     const uint64_t p = ws(st, value_end(st, item));
@@ -733,7 +741,7 @@ static bool is_bool(struct jld *st, uint64_t p)
     return c == 't' || c == 'f';
 }
 
-/* Work stacks: kv holds strings to sort and collected items, astk positions. */
+/* Work stacks: kv holds the strings to sort and the collected items, and astk holds positions. */
 
 static void kv_push(struct jld *st, struct str k, uint64_t v)
 {
@@ -760,7 +768,7 @@ static uint64_t apop(struct jld *st)
     return v;
 }
 
-/* The next UTF-16 code unit of a string, -1 at its end: object keys sort by code units (RFC 8785). */
+/* The next UTF-16 code unit of a string, or -1 at its end; object keys sort by code units (RFC 8785). */
 static int32_t u16_next(struct cur *c, uint32_t *low)
 {
     if (*low != 0) {
@@ -828,7 +836,7 @@ static void lset(struct jld *st, uint64_t id, const struct layer *l)
     aset(st, &st->layers, id, l);
 }
 
-/* A layer over parent with its values; NONE as parent: a fresh context. */
+/* A new layer over parent that starts with its values; with NONE as parent, a fresh context. */
 static uint64_t lnew(struct jld *st, uint64_t parent)
 {
     struct layer l = {.base = st->doc_base, .has_base = st->has_doc_base, .parent = NONE, .prev = NONE};
@@ -840,6 +848,38 @@ static uint64_t lnew(struct jld *st, uint64_t parent)
     return st->n_layers++;
 }
 
+/* What a processed context depends on. A node of a million that share one finds the layer it made for the first. */
+struct ckey {
+    uint64_t parent, pos, base, how;
+};
+enum : uint64_t { CTX_OVERRIDE = 1, CTX_HAS_BASE = 2, CTX_PREV = 4 };
+
+static bool ctx_seen(struct jld *st, const struct ckey *key, uint64_t *layer)
+{
+    const struct key k = {(const uint8_t *)key, {0, sizeof *key}};
+    return ht_find(st, AUX_CONTEXT, &k, hash_key(st, &k), layer);
+}
+
+static void ctx_done(struct jld *st, const struct ckey *key, uint64_t layer)
+{
+    const struct key k = {(const uint8_t *)key, {0, sizeof *key}};
+    ht_put(st, AUX_CONTEXT, pool_add(st, key, sizeof *key), hash_key(st, &k), layer);
+}
+
+/* The layer over parent that goes back to prev. */
+static uint64_t lprev(struct jld *st, uint64_t parent, uint64_t prev)
+{
+    const struct ckey key = {parent, prev, 0, CTX_PREV};
+    uint64_t id = 0;
+    if (ctx_seen(st, &key, &id)) return id;
+    id = lnew(st, parent);
+    struct layer l = lget(st, id);
+    l.prev = prev;
+    lset(st, id, &l);
+    ctx_done(st, &key, id);
+    return id;
+}
+
 static struct tdef dget(struct jld *st, uint64_t i)
 {
     struct tdef d;
@@ -849,8 +889,7 @@ static struct tdef dget(struct jld *st, uint64_t i)
 
 /* The definition of key in layer or the layers under it. While a context's terms are defined, a pending one of them is
  * JLD_NEED with st->need, the one being defined is absent, and another one being defined is a cycle. */
-static cn_status term_find(struct jld *st, uint64_t layer, struct str key, bool *found, struct tdef *out,
-                           uint64_t *idx)
+static cn_status term_find(struct jld *st, uint64_t layer, struct str key, bool *found, struct tdef *out, uint64_t *idx)
 {
     *found = false;
     const struct key k = {nullptr, key};
@@ -876,7 +915,7 @@ static cn_status term_find(struct jld *st, uint64_t layer, struct str key, bool 
     return CN_OK;
 }
 
-/* IRI resolution against a base in the pool */
+/* IRI resolution against base in pool */
 
 struct psrc {
     struct jld *st;
@@ -920,9 +959,10 @@ static struct str resolve(struct jld *st, struct str ref, struct str base)
         if (piece.from == BASE_IRI_SLASH)
             pool_add(st, "/", 1);
         else
-            str_each(st, (struct str){(piece.from == BASE_IRI_BASE ? base.off : ref.off) + piece.start,
-                                      piece.end - piece.start},
-                     copy_chunk, nullptr);
+            str_each(
+                st,
+                (struct str){(piece.from == BASE_IRI_BASE ? base.off : ref.off) + piece.start, piece.end - piece.start},
+                copy_chunk, nullptr);
     }
     return (struct str){start, st->pool_len - start};
 }
@@ -972,27 +1012,21 @@ static cn_status iri_expand(struct jld *st, uint64_t layer, struct str v, uint8_
     return CN_OK;
 }
 
-/* Remote contexts: each document is appended to cdoc whole, indexed and checked, and found again by its URL. */
-
-typedef cn_status read_fn(void *ctx, uint8_t *dst, uint32_t cap, uint32_t *got);
-
-/* Copies a document into dst, which starts at start, recording each container's span in ends[which]. */
-static cn_status copy_in(struct jld *st, uint32_t which, struct tmp_stream *dst, uint64_t start, read_fn *rd,
-                         void *rctx, uint64_t *end)
+/* Copies the document to temp; the span of each of its containers is recorded in ends. */
+static cn_status copy_in(struct jld *st, struct io_conv_in *in, uint64_t *len)
 {
-    uint64_t pos = start;
-    const uint64_t base = st->kv_top;
+    uint64_t pos = 0;
     bool in_str = false, esc = false;
     for (;;) {
         uint32_t got = 0;
-        cn_status status = rd(rctx, st->cbuf, COPY, &got);
+        cn_status status = in->read(in->ctx, st->cbuf, COPY, &got);
         if (status == CN_EOF) {
             status = CN_OK;
             got = 0;
         }
         CN_TRY(status);
         if (got == 0) break;
-        CN_TRY(tmp_stream_append(dst, (cn_slice){st->cbuf, got}));
+        CN_TRY(tmp_stream_append(&st->doc, (cn_slice){st->cbuf, got}));
         for (uint32_t i = 0; i < got; i++) {
             const uint8_t b = st->cbuf[i];
             if (in_str) {
@@ -1005,63 +1039,33 @@ static cn_status copy_in(struct jld *st, uint32_t which, struct tmp_stream *dst,
             } else if (b == '"') {
                 in_str = true;
             } else if (b == '{' || b == '[') {
-                kv_push(st, (struct str){pos + i, 0}, st->n_ends[which]++);
-            } else if ((b == '}' || b == ']') && st->kv_top > base) {
+                kv_push(st, (struct str){pos + i, 0}, st->n_ends++);
+            } else if ((b == '}' || b == ']') && st->kv_top > 0) {
                 const struct kv open = kv_get(st, --st->kv_top);
                 const struct span e = {open.k.off, pos + i + 1};
-                aset(st, &st->ends[which], open.v, &e);
+                aset(st, &st->ends, open.v, &e);
             }
         }
         pos += got;
         CN_TRY(st->sticky);
     }
-    st->kv_top = base;
-    *end = pos;
+    st->kv_top = 0;
+    *len = pos;
     return CN_OK;
 }
 
-static cn_status source_read(void *ctx, uint8_t *dst, uint32_t cap, uint32_t *got)
+/* Refuses the context at url, which the value at p names: the engine loads no document but the one it reads. */
+static cn_status remote_refuse(struct jld *st, struct str url, uint64_t p)
 {
-    const struct io_source *src = ctx;
-    return src->read(src->ctx, dst, cap, got);
-}
-
-/* The @context value of the remote document at url, at *ctxval; at is the referring value, for errors. */
-static cn_status remote(struct jld *st, struct str url, uint64_t at_pos, uint64_t *ctxval)
-{
-    const struct key k = {nullptr, url};
-    const uint64_t h = hash_key(st, &k);
-    if (ht_find(st, AUX_URL, &k, h, ctxval)) return CN_OK;
-    const struct io_context_map *map = st->opt->contexts;
-    if (map == nullptr || map->find == nullptr || url.len > MEM_SLAB_BYTES) return fail(st, at_pos, E_LOADING);
-    mem_slab slab = {nullptr};
-    CN_TRY(mem_slab_get(st->ctx->runtime, st->ctx->account, &slab));
-    pool_read(st, url.off, slab.ptr, (uint32_t)url.len);
-    struct io_source src = {0};
-    cn_status status = st->sticky != CN_OK ? st->sticky : map->find(map->ctx, (cn_slice){slab.ptr, url.len}, &src);
-    mem_slab_put(st->ctx->runtime, st->ctx->account, slab);
-    if (status == CN_ERR_NOT_FOUND) return fail(st, at_pos, E_LOADING);
-    CN_TRY(status);
-    if (!st->cdoc_open) {
-        status = tmp_stream_create(st->ctx, TMP_REWINDABLE, &st->cdoc);
-        st->cdoc_open = status == CN_OK;
-    }
-    uint64_t start = st->cl.len, end = start;
-    if (status == CN_OK) status = copy_in(st, 1, &st->cdoc, start, source_read, &src, &end);
-    if (src.close != nullptr) src.close(src.ctx);
-    CN_TRY(status);
-    st->cl.len = end;
-    uint64_t vend = 0, err_pos = 0;
-    uint8_t kind = 0;
-    const char *reason = nullptr;
-    const uint64_t first = io_json_ws(&st->cl, start);
-    status = io_json_check(&st->cl, &st->w, first, &vend, &kind, &err_pos, &reason);
-    if (status == CN_ERR_IMPORT_CORRUPT || (status == CN_OK && io_json_ws(&st->cl, vend) != end))
-        return fail(st, at_pos, E_REMOTE);
-    CN_TRY(status);
-    if (kind != IO_JSON_OBJECT || !mfind(st, first | CTX_BIT, "@context", ctxval)) return fail(st, at_pos, E_REMOTE);
-    ht_put(st, AUX_URL, url, h, *ctxval);
-    return CN_OK;
+    uint8_t bytes[IO_CONV_NAME_BYTES];
+    char shown[IO_CONV_NAME_BYTES + 1];
+    const uint32_t n = (uint32_t)min64(url.len, sizeof bytes);
+    pool_read(st, url.off, bytes, n);
+    CN_TRY(st->sticky);
+    io_escape_sample((cn_slice){bytes, n}, shown, IO_CONV_NAME_BYTES);
+    snprintf(st->err->text, sizeof st->err->text, "only inline contexts load, not the remote context <%s%s>", shown,
+             url.len > n ? "..." : "");
+    return fail(st, p, st->err->text);
 }
 
 /* Create Term Definition */
@@ -1095,16 +1099,16 @@ static cn_status container_of(struct jld *st, uint64_t p, uint16_t *out)
         return fail(st, p, E_CONTAINER);
     }
     const uint16_t rest = c & (uint16_t)~C_SET;
-    const bool ok = (c & C_LIST) != 0 ? c == C_LIST
-                                      : rest == 0 || rest == C_INDEX || rest == C_LANGUAGE || rest == C_ID ||
-                                            rest == C_TYPE || rest == C_GRAPH || rest == (C_GRAPH | C_ID) ||
-                                            rest == (C_GRAPH | C_INDEX);
+    const bool ok = (c & C_LIST) != 0
+                        ? c == C_LIST
+                        : rest == 0 || rest == C_INDEX || rest == C_LANGUAGE || rest == C_ID || rest == C_TYPE ||
+                              rest == C_GRAPH || rest == (C_GRAPH | C_ID) || rest == (C_GRAPH | C_INDEX);
     if (!ok) return fail(st, p, E_CONTAINER);
     *out = c;
     return CN_OK;
 }
 
-/* The scoped contexts of two definitions, compared as JSON text. */
+/* Whether the scoped contexts of two definitions are the same, compared as JSON text. */
 static bool same_json(struct jld *st, uint64_t a, uint64_t b)
 {
     if (a == NONE || b == NONE) return a == b;
@@ -1137,7 +1141,7 @@ static cn_status term_skip(struct jld *st, uint64_t di, struct tdef *t)
     return CN_OK;
 }
 
-/* The IRI mapping of a definition without @id, or whose @id is the term itself. */
+/* The IRI mapping of a definition that has no @id, or whose @id is the term itself. */
 static cn_status implicit_iri(struct jld *st, struct tdef *n, uint64_t v)
 {
     const struct str term = n->term;
@@ -1201,7 +1205,7 @@ static cn_status id_iri(struct jld *st, uint64_t di, struct tdef *n, uint64_t id
     return CN_OK;
 }
 
-/* The entries of an expanded term definition at v into p, by keyword. */
+/* Puts the entries of the expanded term definition at v into p, by keyword. */
 static cn_status def_entries(struct jld *st, uint64_t v, uint64_t p[K_COUNT])
 {
     uint64_t it = mfirst(st, v), k = 0, val = 0;
@@ -1225,7 +1229,8 @@ static cn_status def_entries(struct jld *st, uint64_t v, uint64_t p[K_COUNT])
     return CN_OK;
 }
 
-/* The protected check against the definition the term had below this context, then the definition stored. */
+/* Makes the protected check against the definition that the term had below this context, then stores the new
+ * definition. */
 static cn_status term_store(struct jld *st, uint64_t di, struct tdef *n, uint64_t v)
 {
     struct layer l = lget(st, n->layer);
@@ -1247,7 +1252,7 @@ static cn_status term_store(struct jld *st, uint64_t di, struct tdef *n, uint64_
     return CN_OK;
 }
 
-/* Defines one term of the context being processed, or JLD_NEED when it needs another of them first. */
+/* Defines one term of the context being processed, or returns JLD_NEED when it needs another of its terms first. */
 static cn_status term_try(struct jld *st, uint64_t di)
 {
     struct tdef t = dget(st, di);
@@ -1373,7 +1378,7 @@ static cn_status term_try(struct jld *st, uint64_t di)
     return term_store(st, di, &n, v);
 }
 
-/* Defines di and, first, every term of the same context it needs. */
+/* Defines di and, before it, every term of the same context that it needs. */
 static cn_status term_define(struct jld *st, uint64_t di)
 {
     uint64_t n = 1;
@@ -1396,18 +1401,13 @@ static cn_status term_define(struct jld *st, uint64_t di)
 
 /* Context Processing */
 
-static bool cfind(struct jld *st, uint64_t local, uint64_t imp, const char *name, uint64_t *v)
-{
-    return mfind(st, local, name, v) || (imp != NONE && mfind(st, imp, name, v));
-}
-
 static bool ctx_keyword(uint8_t kw)
 {
     return kw == K_BASE || kw == K_DIRECTION || kw == K_IMPORT || kw == K_LANGUAGE || kw == K_PROPAGATE ||
            kw == K_PROTECTED || kw == K_VERSION || kw == K_VOCAB;
 }
 
-/* Every term of the map as a pending definition of layer, unless the layer has it already. */
+/* Adds every term of map as a pending definition of layer, unless the layer already has it. */
 static void terms_pending(struct jld *st, uint64_t layer, uint64_t map)
 {
     uint64_t it = mfirst(st, map), k = 0, v = 0;
@@ -1424,27 +1424,25 @@ static void terms_pending(struct jld *st, uint64_t layer, uint64_t map)
     }
 }
 
-static cn_status ctx_map(struct jld *st, uint64_t result, const struct citem *ci, uint64_t *out)
+static cn_status ctx_map(struct jld *st, uint64_t result, uint64_t m, struct str base, bool has_base, uint64_t *out)
 {
-    const uint64_t m = ci->pos;
-    uint64_t imp = NONE, v = 0;
+    const struct ckey key = {result, m, base.off, (st->override ? CTX_OVERRIDE : 0) | (has_base ? CTX_HAS_BASE : 0)};
+    if (ctx_seen(st, &key, out)) return CN_OK;
+    uint64_t v = 0;
     if (mfind(st, m, "@import", &v)) {
         if (at(st, v) != '"') return fail(st, v, E_IMPORT);
         const struct str s = str_dec(st, v);
-        CN_TRY(remote(st, ci->has_base ? resolve(st, s, ci->base) : s, v, &imp));
-        uint64_t again = 0;
-        if (at(st, imp) != '{') return fail(st, v, E_REMOTE);
-        if (mfind(st, imp, "@import", &again)) return fail(st, v, E_CONTEXT_ENTRY);
+        return remote_refuse(st, has_base ? resolve(st, s, base) : s, v);
     }
     const uint64_t id = lnew(st, result);
     struct layer l = lget(st, id);
-    if (cfind(st, m, imp, "@version", &v)) {
+    if (mfind(st, m, "@version", &v)) {
         double d = 0;
         const int c = at(st, v);
-        if (!(c == '-' || is_digit(c)) || io_json_float(ln(st, v), loc(v), &d) != CN_OK || d != 1.1)
+        if (!(c == '-' || is_digit(c)) || io_json_float(&st->dl, v, &d) != CN_OK || d != 1.1)
             return fail(st, v, E_VERSION);
     }
-    if (!ci->remote && cfind(st, m, imp, "@base", &v)) {
+    if (mfind(st, m, "@base", &v)) {
         const int c = at(st, v);
         if (c == 'n') {
             l.has_base = false;
@@ -1462,7 +1460,7 @@ static cn_status ctx_map(struct jld *st, uint64_t result, const struct citem *ci
         }
         lset(st, id, &l);
     }
-    if (cfind(st, m, imp, "@vocab", &v)) {
+    if (mfind(st, m, "@vocab", &v)) {
         const int c = at(st, v);
         if (c == 'n') {
             l.has_vocab = false;
@@ -1476,29 +1474,29 @@ static cn_status ctx_map(struct jld *st, uint64_t result, const struct citem *ci
             return fail(st, v, E_VOCAB);
         }
     }
-    if (cfind(st, m, imp, "@language", &v)) {
+    if (mfind(st, m, "@language", &v)) {
         const int c = at(st, v);
         if (c != 'n' && c != '"') return fail(st, v, E_DEFAULT_LANG);
         l.has_lang = c == '"';
         if (l.has_lang) l.lang = str_dec(st, v);
     }
-    if (cfind(st, m, imp, "@direction", &v)) {
+    if (mfind(st, m, "@direction", &v)) {
         const int c = at(st, v);
         const struct str s = c == '"' ? str_dec(st, v) : (struct str){0};
-        if (c != 'n' && !(c == '"' && (str_eqc(st, s, "ltr") || str_eqc(st, s, "rtl")))) return fail(st, v, E_DIRECTION);
+        if (c != 'n' && !(c == '"' && (str_eqc(st, s, "ltr") || str_eqc(st, s, "rtl"))))
+            return fail(st, v, E_DIRECTION);
     }
-    if (cfind(st, m, imp, "@propagate", &v) && !is_bool(st, v)) return fail(st, v, E_PROPAGATE);
+    if (mfind(st, m, "@propagate", &v) && !is_bool(st, v)) return fail(st, v, E_PROPAGATE);
     st->map_prot = false;
-    if (cfind(st, m, imp, "@protected", &v)) {
+    if (mfind(st, m, "@protected", &v)) {
         if (!is_bool(st, v)) return fail(st, v, E_PROTECTED_VALUE);
         st->map_prot = is_true(st, v);
     }
     lset(st, id, &l);
     const uint64_t first = st->n_defs;
     terms_pending(st, id, m);
-    if (imp != NONE) terms_pending(st, id, imp);
-    st->map_base = ci->base;
-    st->map_has_base = ci->has_base;
+    st->map_base = base;
+    st->map_has_base = has_base;
     st->def_layer = id;
     for (uint64_t d = first; d < st->n_defs; d++) {
         const cn_status status = term_define(st, d);
@@ -1508,11 +1506,12 @@ static cn_status ctx_map(struct jld *st, uint64_t result, const struct citem *ci
         }
     }
     st->def_layer = NONE;
+    ctx_done(st, &key, id);
     *out = id;
     return CN_OK;
 }
 
-/* The active context in that is local (at pos) processed over in. Remote and nested contexts go through a worklist. */
+/* The active context in this is local (at pos) over in. Nested contexts go through a worklist. */
 static cn_status ctx_process(struct jld *st, uint64_t in, uint64_t pos, struct str base, bool has_base, bool override,
                              bool propagate, uint64_t *out)
 {
@@ -1521,68 +1520,41 @@ static cn_status ctx_process(struct jld *st, uint64_t in, uint64_t pos, struct s
         if (!is_bool(st, v)) return fail(st, v, E_PROPAGATE);
         propagate = is_true(st, v);
     }
-    if (!propagate && lget(st, in).prev == NONE) {
-        result = lnew(st, in);
-        struct layer l = lget(st, result);
-        l.prev = in;
-        lset(st, result, &l);
-    }
+    if (!propagate && lget(st, in).prev == NONE) result = lprev(st, in, in);
     const bool saved_override = st->override;
     st->override = override;
-    const struct citem first = {base, pos, has_base, false, false};
-    CN_TRY(pc_stack_push(&st->cw, &first));
+    CN_TRY(pc_stack_push(&st->cw, &pos));
     uint64_t pending = 1;
     cn_status status = CN_OK;
     while (status == CN_OK && pending > 0) {
-        struct citem ci;
-        CN_TRY(pc_stack_pop(&st->cw, &ci));
+        uint64_t p = 0;
+        CN_TRY(pc_stack_pop(&st->cw, &p));
         pending--;
-        if (ci.pop) {
-            st->n_chain--;
-            continue;
-        }
-        const int c = at(st, ci.pos);
+        const int c = at(st, p);
         if (c == 'n') {
             const struct layer r = lget(st, result);
             if (!override && r.prot) {
-                status = fail(st, ci.pos, E_NULLIFY);
+                status = fail(st, p, E_NULLIFY);
                 break;
             }
-            const uint64_t id = lnew(st, NONE);
-            struct layer l = lget(st, id);
-            l.prev = propagate ? NONE : r.prev != NONE ? r.prev : result;
-            lset(st, id, &l);
-            result = id;
+            result = lprev(st, NONE, propagate ? NONE : r.prev != NONE ? r.prev : result);
         } else if (c == '[') {
             const uint64_t base0 = st->kv_top;
-            uint64_t it = afirst(st, ci.pos), item = 0;
+            uint64_t it = afirst(st, p), item = 0;
             while (anext(st, &it, &item)) kv_push(st, (struct str){0}, item);
             for (uint64_t i = st->kv_top; i > base0 && status == CN_OK; i--) {
-                const struct citem e = {ci.base, kv_get(st, i - 1).v, ci.has_base, ci.remote, false};
-                status = pc_stack_push(&st->cw, &e);
+                const uint64_t nested = kv_get(st, i - 1).v;
+                status = pc_stack_push(&st->cw, &nested);
                 pending++;
             }
             st->kv_top = base0;
         } else if (c == '"') {
-            struct str url = str_dec(st, ci.pos);
-            if (ci.has_base) url = resolve(st, url, ci.base);
-            for (uint64_t i = 0; i < st->n_chain && status == CN_OK; i++) {
-                struct str seen;
-                aget(st, &st->chain, i, &seen, sizeof seen);
-                if (str_eq(st, seen, url)) status = fail(st, ci.pos, E_RECURSIVE);
-            }
-            uint64_t ctxval = 0;
-            if (status == CN_OK) status = remote(st, url, ci.pos, &ctxval);
-            if (status != CN_OK) break;
-            aset(st, &st->chain, st->n_chain++, &url);
-            const struct citem pop = {.pop = true}, next = {url, ctxval, true, true, false};
-            status = pc_stack_push(&st->cw, &pop);
-            if (status == CN_OK) status = pc_stack_push(&st->cw, &next);
-            pending += 2;
+            const struct str url = str_dec(st, p);
+            status = remote_refuse(st, has_base ? resolve(st, url, base) : url, p);
         } else if (c == '{') {
-            status = ctx_map(st, result, &ci, &result);
+            status = ctx_map(st, result, p, base, has_base, &result);
         } else {
-            status = fail(st, ci.pos, E_LOCAL_CTX);
+            status = fail(st, p, E_LOCAL_CTX);
         }
     }
     st->override = saved_override;
@@ -1633,7 +1605,11 @@ static void out_esc(struct jld *st, const uint8_t *b, uint64_t n)
 {
     uint64_t run = 0;
     for (uint64_t i = 0; i < n; i++) {
-        const char *e = b[i] == '"' ? "\\\"" : b[i] == '\\' ? "\\\\" : b[i] == '\n' ? "\\n" : b[i] == '\r' ? "\\r" : nullptr;
+        const char *e = b[i] == '"'    ? "\\\""
+                        : b[i] == '\\' ? "\\\\"
+                        : b[i] == '\n' ? "\\n"
+                        : b[i] == '\r' ? "\\r"
+                                       : nullptr;
         if (e == nullptr) continue;
         out_bytes(st, b + run, i - run);
         out_c(st, e);
@@ -1701,7 +1677,7 @@ static cn_status fsink_write(struct val_sink *sink, const uint8_t *bytes, uint32
     return CN_OK;
 }
 
-/* d = 0.dig x 10^n with k digits, no leading or trailing zero; k 0 for zero. */
+/* d = 0.dig x 10^n with k digits and no leading or trailing zero; k is 0 for zero. */
 static void digits_of(struct jld *st, double d, char dig[24], uint32_t *k, int32_t *n, bool *neg)
 {
     struct fsink f = {.sink = {fsink_write}};
@@ -1763,7 +1739,7 @@ static void out_double(struct jld *st, double d)
     out_exp(st, n - 1);
 }
 
-/* An integral double's exact digits; |d| < 10^21 < 2^70. */
+/* Writes the exact digits of an integral double; |d| < 10^21 < 2^70. */
 static void out_integer(struct jld *st, double d)
 {
     uint64_t bits = 0;
@@ -1842,14 +1818,21 @@ static void out_es_number(struct jld *st, double d)
     out_esc(st, (const uint8_t *)buf, len);
 }
 
-/* RFC 8785, the JSON Canonicalization Scheme, of the value at pos, inside a literal. Containers open on astk. */
+/* Writes the value at pos in the form of RFC 8785, the JSON Canonicalization Scheme, inside a literal. Open containers
+ * are on astk. */
 
 static void jcs_byte(struct jld *st, uint8_t b)
 {
     static const char hex[] = "0123456789abcdef";
     char buf[8];
-    const char *e = b == '"' ? "\\\"" : b == '\\' ? "\\\\" : b == 8 ? "\\b" : b == 12 ? "\\f" : b == '\n' ? "\\n"
-                    : b == '\r' ? "\\r" : b == '\t' ? "\\t" : nullptr;
+    const char *e = b == '"'    ? "\\\""
+                    : b == '\\' ? "\\\\"
+                    : b == 8    ? "\\b"
+                    : b == 12   ? "\\f"
+                    : b == '\n' ? "\\n"
+                    : b == '\r' ? "\\r"
+                    : b == '\t' ? "\\t"
+                                : nullptr;
     if (e == nullptr && b < 0x20) {
         memcpy(buf, "\\u00", 4);
         buf[4] = hex[b >> 4];
@@ -1877,15 +1860,15 @@ static cn_status jcs_piece(void *arg, cn_slice piece)
 
 enum : uint64_t { J_ARR = 1, J_ARR_NEXT, J_OBJ };
 
-/* A scalar written, or a container opened: an array as (it, J_ARR), J_ARR_NEXT after its first item, an object as its
- * sorted members on kv and (base, next, J_OBJ). */
+/* Writes a scalar, or opens a container: an array as (it, J_ARR), which becomes J_ARR_NEXT after its first item, and an
+ * object as its sorted members on kv and (base, next, J_OBJ). */
 static void jcs_value(struct jld *st, uint64_t p)
 {
     uint8_t buf[CHUNK];
     const int c = at(st, p);
     if (c == '"') {
         out_esc(st, (const uint8_t *)"\"", 1);
-        keep(st, io_json_string(ln(st, p), loc(p), buf, CHUNK, jcs_piece, st, nullptr));
+        keep(st, io_json_string(&st->dl, p, buf, CHUNK, jcs_piece, st, nullptr));
         out_esc(st, (const uint8_t *)"\"", 1);
     } else if (c == 't' || c == 'f' || c == 'n') {
         const char *w = c == 't' ? "true" : c == 'f' ? "false" : "null";
@@ -1905,7 +1888,7 @@ static void jcs_value(struct jld *st, uint64_t p)
         apush(st, J_OBJ);
     } else {
         double d = 0;
-        keep(st, io_json_float(ln(st, p), loc(p), &d));
+        keep(st, io_json_float(&st->dl, p, &d));
         out_es_number(st, d);
     }
 }
@@ -1956,14 +1939,14 @@ static void out_term(struct jld *st, const struct term *t)
     bool as_double = false;
     out_c(st, "\"");
     switch (t->lexk) {
-    case L_JSTR: keep(st, io_json_string(ln(st, t->pos), loc(t->pos), buf, CHUNK, esc_piece, st, nullptr)); break;
+    case L_JSTR: keep(st, io_json_string(&st->dl, t->pos, buf, CHUNK, esc_piece, st, nullptr)); break;
     case L_STR: str_each(st, t->lex, esc_chunk, nullptr); break;
     case L_TRUE: out_c(st, "true"); break;
     case L_FALSE: out_c(st, "false"); break;
     case L_JSON: jcs(st, t->pos); break;
     default: {
         double d = 0;
-        keep(st, io_json_float(ln(st, t->pos), loc(t->pos), &d));
+        keep(st, io_json_float(&st->dl, t->pos, &d));
         as_double = !integral(d) || d >= 1e21 || d <= -1e21 || (t->has_dt && str_eqc(st, t->dt, XSD "double"));
         if (as_double)
             out_double(st, d);
@@ -2005,8 +1988,7 @@ static bool graph_ok(const struct node *g)
     return g->kind == N_NONE || subject_ok(g);
 }
 
-static void emit(struct jld *st, const struct node *s, const struct node *p, const struct term *o,
-                 const struct node *g)
+static void emit(struct jld *st, const struct node *s, const struct node *p, const struct term *o, const struct node *g)
 {
     if (!subject_ok(s) || !predicate_ok(p) || !graph_ok(g)) return;
     if (o->what == T_VALUE ? o->bad : !(subject_ok(&o->nd) || o->nd.kind == N_CONST)) return;
@@ -2105,7 +2087,7 @@ static struct recv list_open(const struct recv *outer)
     return (struct recv){.kind = R_LIST, .live = link_live(outer), .g = outer->g};
 }
 
-/* The list's head, or rdf:nil, after its last rest. */
+/* The list's head after its last rest is written, or rdf:nil. */
 static struct term list_close(struct jld *st, const struct recv *l, uint64_t pos)
 {
     struct term t = {.what = T_LIST, .pos = pos, .nd = {.kind = N_BAD}};
@@ -2119,7 +2101,7 @@ static struct term list_close(struct jld *st, const struct recv *l, uint64_t pos
     return t;
 }
 
-/* t as the only item of a list delivered to r. */
+/* Delivers t to r as the only item of a list. */
 static cn_status list_one(struct jld *st, struct recv *r, const struct term *t)
 {
     struct recv l = list_open(r);
@@ -2135,7 +2117,7 @@ static void lit_check(struct jld *st, struct term *t)
     t->bad = (t->has_dt && !iri_ok(st, t->dt)) || (t->has_lang && !lang_ok(st, t->lang));
 }
 
-/* The scalar at pos, or the pool string *ps, under the term definition d (nullptr: none). */
+/* Expands the scalar at pos, or the pool string *ps, under the term definition d (nullptr for none). */
 static cn_status value_expand(struct jld *st, uint64_t layer, const struct tdef *d, uint64_t pos, const struct str *ps,
                               struct term *t)
 {
@@ -2163,7 +2145,7 @@ static cn_status value_expand(struct jld *st, uint64_t layer, const struct tdef 
     return CN_OK;
 }
 
-/* The triples a container map adds to a node: its type, or its index as a property value. */
+/* Writes the triples that a container map adds to a node: its type, or its index as a property value. */
 static cn_status extras(struct jld *st, const struct env *e, const struct node *id, const struct node *g)
 {
     if ((e->ex.has & X_TYPE) != 0) {
@@ -2186,7 +2168,7 @@ static cn_status extras(struct jld *st, const struct env *e, const struct node *
     return CN_OK;
 }
 
-/* A scalar under a property: its property-scoped context applied, then Value Expansion. */
+/* A scalar under a property: its property-scoped context is applied, then Value Expansion. */
 static cn_status scalar(struct jld *st, const struct env *e, uint64_t pos, const struct node *g, struct term *t)
 {
     uint64_t layer = e->layer;
@@ -2213,7 +2195,7 @@ static cn_status push(struct jld *st, const struct frame *child, uint8_t carry)
     return CN_OK;
 }
 
-/* The value at pos expanded into rv: a scalar at once, a container as a new frame (*pushed). */
+/* Expands the value at pos into rv: a scalar at once, a container as a new frame (*pushed). */
 static cn_status expand_item(struct jld *st, uint64_t pos, const struct env *e, struct recv *rv, uint8_t carry,
                              bool *pushed)
 {
@@ -2248,8 +2230,8 @@ static bool listy(const struct env *e)
     return e->ap.kind == AP_PROP && (e->ap.cont & C_LIST) != 0;
 }
 
-/* An array, a list (list: its items into lst, its head into recv), or the maps of an @nest value (M_NEST). Nested arrays
- * that flatten keep their place on astk, so depth costs no frame. */
+/* An array, a list (list: its items into lst, its head into recv), or the maps of an @nest value (M_NEST). Nested
+ * arrays that flatten keep their place on astk, so depth costs no frame. */
 static cn_status step_arr(struct jld *st, bool *done)
 {
     struct frame *f = &st->f;
@@ -2267,8 +2249,8 @@ static cn_status step_arr(struct jld *st, bool *done)
     }
     struct recv *rv = f->list ? &f->lst : &f->recv;
     const uint8_t carry = f->list ? CARRY_LST : CARRY_RECV;
-    // An item's successor is found only when the item is done, so a deep nest reads the text forward on the way down
-    // and backward on the way up instead of jumping between both ends at every level.
+    // An item's successor is looked up only when the item is done, so that a deep nest reads the text forward on the
+    // way down and backward on the way up, instead of jumping between both ends at every level.
     while (f->it != NONE || f->adepth > 0) {
         if (f->it == NONE) {
             const uint64_t nested = apop(st);
@@ -2287,8 +2269,15 @@ static cn_status step_arr(struct jld *st, bool *done)
         f->it = after(st, item);
         bool pushed = false;
         if (f->mode == M_NEST) {
-            const struct frame ch = {.kind = F_OBJ, .mode = M_PROPS, .phase = P_PROPS, .pos = item, .it = mfirst(st, item),
-                                     .env = f->env, .recv = f->recv, .id = f->id, .tlayer = f->tlayer};
+            const struct frame ch = {.kind = F_OBJ,
+                                     .mode = M_PROPS,
+                                     .phase = P_PROPS,
+                                     .pos = item,
+                                     .it = mfirst(st, item),
+                                     .env = f->env,
+                                     .recv = f->recv,
+                                     .id = f->id,
+                                     .tlayer = f->tlayer};
             return push(st, &ch, CARRY_NONE);
         }
         if (c == '[' && listy(&f->env)) {
@@ -2307,7 +2296,7 @@ static cn_status step_arr(struct jld *st, bool *done)
     return CN_OK;
 }
 
-/* The keywords of an object and its @nest maps, counted and checked. */
+/* The keywords of an object and of its @nest maps, counted and checked. */
 struct pre {
     uint64_t pos[K_COUNT];
     uint8_t cnt[K_COUNT];
@@ -2407,7 +2396,7 @@ static cn_status prescan(struct jld *st, uint64_t layer, uint64_t obj, bool json
     return status;
 }
 
-/* The frame's own term, delivered to its receiver, or as a one-item list when the frame wraps it. */
+/* Delivers the frame's own term to its receiver, as a one-item list when the frame wraps it. */
 static cn_status own(struct jld *st, const struct term *t)
 {
     return (st->f.env.flags & E_WRAP) != 0 ? list_one(st, &st->f.recv, t) : deliver(st, &st->f.recv, t);
@@ -2504,7 +2493,7 @@ static cn_status obj_context(struct jld *st, bool *json)
     return CN_OK;
 }
 
-/* An object, from its context to its kind: a value, a list or set, the top-level @graph, or a node. */
+/* Takes an object from its context to its kind: a value, a list or set, the top-level @graph, or a node. */
 static cn_status obj_init(struct jld *st, bool *done)
 {
     struct frame *f = &st->f;
@@ -2513,7 +2502,8 @@ static cn_status obj_init(struct jld *st, bool *done)
     struct pre pr;
     CN_TRY(prescan(st, f->env.layer, f->pos, json, &pr));
     if (pr.cnt[K_VALUE] != 0) {
-        if (pr.props != 0 || !only(&pr, BIT(K_VALUE) | BIT(K_TYPE) | BIT(K_LANGUAGE) | BIT(K_INDEX) | BIT(K_DIRECTION)) ||
+        if (pr.props != 0 ||
+            !only(&pr, BIT(K_VALUE) | BIT(K_TYPE) | BIT(K_LANGUAGE) | BIT(K_INDEX) | BIT(K_DIRECTION)) ||
             (pr.cnt[K_TYPE] != 0 && pr.cnt[K_LANGUAGE] != 0))
             return fail(st, f->pos, E_VALUE_OBJECT);
         struct term t;
@@ -2605,9 +2595,17 @@ static cn_status keyword(struct jld *st, uint8_t kw, uint64_t v, bool *pushed)
     case K_REVERSE:
     case K_NEST: {
         const bool arr = at(st, v) == '[';
-        const struct frame ch = {.kind = arr ? F_ARR : F_OBJ, .mode = kw == K_REVERSE ? M_REV : arr ? M_NEST : M_PROPS,
-                                 .phase = arr ? P_INIT : P_PROPS, .pos = v, .it = arr ? NONE : mfirst(st, v), .env = e,
-                                 .recv = {.kind = R_DROP, .g = f->recv.g}, .id = f->id, .tlayer = f->tlayer};
+        const struct frame ch = {.kind = arr ? F_ARR : F_OBJ,
+                                 .mode = kw == K_REVERSE ? M_REV
+                                         : arr           ? M_NEST
+                                                         : M_PROPS,
+                                 .phase = arr ? P_INIT : P_PROPS,
+                                 .pos = v,
+                                 .it = arr ? NONE : mfirst(st, v),
+                                 .env = e,
+                                 .recv = {.kind = R_DROP, .g = f->recv.g},
+                                 .id = f->id,
+                                 .tlayer = f->tlayer};
         *pushed = true;
         return push(st, &ch, CARRY_NONE);
     }
@@ -2625,16 +2623,15 @@ static cn_status property(struct jld *st, struct str key, const struct xiri *x, 
     if (!found) d = (struct tdef){0}, di = NONE;
     const bool rev = d.reverse != (f->mode == M_REV);
     struct recv r = {.kind = rev ? R_REV : R_PROP, .a = f->id, .b = node_of(st, x->s), .g = f->recv.g};
-    struct env e = {.layer = f->env.layer,
-                    .ap = {.kind = AP_PROP, .key = key, .def = di, .cont = d.container, .tm = d.type_kw}};
+    struct env e = {.layer = f->env.layer, .ap = {.kind = AP_PROP, .key = key, .def = di, .cont = d.container}};
     const int c = at(st, v);
     if (d.type_kw == K_JSON) {
         const struct term t = {.what = T_VALUE, .lexk = L_JSON, .pos = v};
         return (d.container & C_LIST) != 0 ? list_one(st, &r, &t) : deliver(st, &r, &t);
     }
     if ((d.container & (C_LANGUAGE | C_INDEX | C_ID | C_TYPE)) != 0 && c == '{') {
-        const struct frame ch = {.kind = F_MAP, .mode = (d.container & C_LANGUAGE) != 0 ? M_LANG : M_IDX, .pos = v,
-                                 .env = e, .recv = r};
+        const struct frame ch = {
+            .kind = F_MAP, .mode = (d.container & C_LANGUAGE) != 0 ? M_LANG : M_IDX, .pos = v, .env = e, .recv = r};
         *pushed = true;
         return push(st, &ch, CARRY_NONE);
     }
@@ -2693,7 +2690,7 @@ static cn_status step_obj(struct jld *st, bool *done)
     return obj_props(st, done);
 }
 
-/* A language map's entry: each string a literal tagged with the key. */
+/* An entry of a language map: each string is a literal tagged with the key. */
 static cn_status lang_entry(struct jld *st, struct str key, uint64_t v)
 {
     struct frame *f = &st->f;
@@ -2711,7 +2708,7 @@ static cn_status lang_entry(struct jld *st, struct str key, uint64_t v)
     return CN_OK;
 }
 
-/* A language, index, @id or @type map: each value expanded with what its key adds. */
+/* A language, index, @id or @type map: each value is expanded with what its key adds. */
 static cn_status step_map(struct jld *st, bool *done)
 {
     struct frame *f = &st->f;
@@ -2736,7 +2733,8 @@ static cn_status step_map(struct jld *st, bool *done)
             bool found = false;
             struct tdef kd;
             CN_TRY(term_find(st, e.layer, ks, &found, &kd, nullptr));
-            if (found && kd.cpos != NONE) CN_TRY(ctx_process(st, e.layer, kd.cpos, kd.base, kd.has_base, false, true, &e.layer));
+            if (found && kd.cpos != NONE)
+                CN_TRY(ctx_process(st, e.layer, kd.cpos, kd.base, kd.has_base, false, true, &e.layer));
         }
         struct xiri xi;
         CN_TRY(iri_expand(st, f->env.layer, ks, X_VOCAB, &xi));
@@ -2774,15 +2772,18 @@ static cn_status step_root(struct jld *st, bool *done)
     return CN_OK;
 }
 
-/* Past a UTF-8 byte order mark, which JSON readers may skip. */
+/* The position after a UTF-8 byte order mark, which JSON readers may skip. */
 static uint64_t text_start(struct io_nt_line *line)
 {
-    return line->len >= 3 && io_nt_at(line, 0) == 0xEF && io_nt_at(line, 1) == 0xBB && io_nt_at(line, 2) == 0xBF ? 3 : 0;
+    return line->len >= 3 && io_nt_at(line, 0) == 0xEF && io_nt_at(line, 1) == 0xBB && io_nt_at(line, 2) == 0xBF ? 3
+                                                                                                                 : 0;
 }
 
 static cn_status walk(struct jld *st)
 {
-    st->f = (struct frame){.kind = F_ROOT, .pos = ws(st, text_start(&st->dl)), .env = {.layer = 0, .flags = E_TOP, .ap = {.def = NONE}},
+    st->f = (struct frame){.kind = F_ROOT,
+                           .pos = ws(st, text_start(&st->dl)),
+                           .env = {.layer = 0, .flags = E_TOP, .ap = {.def = NONE}},
                            .recv = {.kind = R_DROP}};
     st->depth = 1;
     while (st->depth > 0) {
@@ -2796,11 +2797,8 @@ static cn_status walk(struct jld *st)
         }
         CN_TRY(st->sticky);
         CN_TRY(st->dl.status);
-        CN_TRY(st->cl.status);
         CN_TRY(status);
-        if ((++st->steps & (CANCEL_EVERY - 1)) == 0 && st->ctx->cancel != nullptr &&
-            atomic_load_explicit(st->ctx->cancel, memory_order_relaxed) != 0)
-            return base_error_set(st->ctx->error, CN_ERR_CANCELLED, 0, "cancelled");
+        CN_TRY(io_cancelled(st->ctx));
         if (!done) continue;
         const struct recv carry = st->f.recv;
         if (--st->depth == 0) break;
@@ -2813,15 +2811,9 @@ static cn_status walk(struct jld *st)
     return CN_OK;
 }
 
-/* Setup: the arrays, the document in temp and checked, the root context. */
+/* Setup: the arrays, the document copied to temp and checked, and the root context. */
 
-static cn_status conv_in_read(void *ctx, uint8_t *dst, uint32_t cap, uint32_t *got)
-{
-    const struct io_conv_in *in = ctx;
-    return in->read(in->ctx, dst, cap, got);
-}
-
-/* io_json's work arrays live on pages: one element set and parked, so they never grow into slabs again. */
+/* io_json's work arrays live on pages: one element is set and parked, so they never grow into slabs again. */
 static cn_status json_work_open(struct jld *st)
 {
     static const uint8_t zeros[PC_ELEM_MAX] = {0};
@@ -2836,27 +2828,27 @@ static cn_status json_work_open(struct jld *st)
 
 static cn_status run(struct jld *st, struct io_conv_in *in)
 {
-    struct pc_array *arrays[] = {&st->ends[0], &st->ends[1], &st->ht, &st->layers, &st->defs, &st->kv, &st->astk,
-                                 &st->chain, &st->pieces};
-    const uint32_t sizes[] = {sizeof(struct span), sizeof(struct span), sizeof(struct hent), sizeof(struct layer),
-                              sizeof(struct tdef), sizeof(struct kv), sizeof(uint64_t), sizeof(struct str),
+    struct pc_array *arrays[] = {&st->ends, &st->ht, &st->layers, &st->defs, &st->kv, &st->astk, &st->pieces};
+    const uint32_t sizes[] = {sizeof(struct span),          sizeof(struct hent), sizeof(struct layer),
+                              sizeof(struct tdef),          sizeof(struct kv),   sizeof(uint64_t),
                               sizeof(struct base_iri_piece)};
-    for (uint32_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) CN_TRY(pc_array_open(arrays[i], st->ctx, sizes[i], 0));
+    for (uint32_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++)
+        CN_TRY(pc_array_open(arrays[i], st->ctx, sizes[i], 0));
     CN_TRY(pc_stack_open(&st->frames, st->ctx, sizeof(struct frame)));
-    CN_TRY(pc_stack_open(&st->cw, st->ctx, sizeof(struct citem)));
+    CN_TRY(pc_stack_open(&st->cw, st->ctx, sizeof(uint64_t)));
     CN_TRY(pc_stack_open(&st->dstk, st->ctx, sizeof(uint64_t)));
     CN_TRY(json_work_open(st));
     CN_TRY(tmp_stream_create(st->ctx, TMP_REWINDABLE, &st->pool));
     CN_TRY(tmp_stream_create(st->ctx, TMP_REWINDABLE, &st->doc));
     uint64_t len = 0;
-    CN_TRY(copy_in(st, 0, &st->doc, 0, conv_in_read, in, &len));
+    CN_TRY(copy_in(st, in, &len));
     CN_TRY(tmp_stream_seal(&st->doc));
     st->dl = (struct io_nt_line){.stream = &st->doc, .len = len};
-    st->cl = (struct io_nt_line){.stream = &st->cdoc, .len = 0};
     uint64_t end = 0, err_pos = 0;
     uint8_t kind = 0;
     const char *reason = nullptr;
-    const cn_status status = io_json_check(&st->dl, &st->w, io_json_ws(&st->dl, text_start(&st->dl)), &end, &kind, &err_pos, &reason);
+    const cn_status status =
+        io_json_check(&st->dl, &st->w, io_json_ws(&st->dl, text_start(&st->dl)), &end, &kind, &err_pos, &reason);
     if (status == CN_ERR_IMPORT_CORRUPT) return fail(st, err_pos, reason);
     CN_TRY(status);
     if (io_json_ws(&st->dl, end) != len) return fail(st, end, E_TRAILING);
@@ -2887,8 +2879,7 @@ cn_status io_conv_jsonld(struct run_ctx *ctx, const struct io_options *options, 
     cn_status status = run(st, in);
     if (status == CN_OK) out_flush(st);
     if (st->sticky != CN_OK) status = st->sticky;
-    struct pc_array *arrays[] = {&st->ends[0], &st->ends[1], &st->ht, &st->layers, &st->defs, &st->kv, &st->astk,
-                                 &st->chain, &st->pieces};
+    struct pc_array *arrays[] = {&st->ends, &st->ht, &st->layers, &st->defs, &st->kv, &st->astk, &st->pieces};
     for (uint32_t i = 0; i < sizeof arrays / sizeof arrays[0]; i++) pc_array_close(arrays[i]);
     pc_stack_close(&st->frames);
     pc_stack_close(&st->cw);
@@ -2896,7 +2887,6 @@ cn_status io_conv_jsonld(struct run_ctx *ctx, const struct io_options *options, 
     io_json_work_close(&st->w);
     tmp_stream_drop(&st->pool);
     tmp_stream_drop(&st->doc);
-    tmp_stream_drop(&st->cdoc);
     mem_slab_put(ctx->runtime, ctx->account, slab);
     return status;
 }

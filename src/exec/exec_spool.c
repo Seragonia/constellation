@@ -2,14 +2,14 @@
 
 #include "pc.h"
 
-/* A sealed segment: its saved stream and where its bytes sit in the spool. */
+/* A sealed segment: its saved stream and the position of its bytes in the spool. */
 struct segment {
     uint8_t saved[TMP_SAVED_BYTES];
     uint64_t start;
     uint64_t len;
 };
 
-/* The reader points into this state, so a spool is copied only once parked or sealed with no reader. */
+/* The reader points into this state, so a spool may be copied only once it is parked, or sealed with no reader. */
 struct spool {
     struct exec_ctx *ctx;
     struct pc_array segments;
@@ -50,6 +50,12 @@ cn_status exec_spool_open(struct exec_spool *spool, struct exec_ctx *ctx, enum t
 
 static cn_status seal(struct spool *spl);
 
+/* Bytes were given back or lost, so a refused page ends the statement here: the call cannot be made again. */
+static cn_status fail(struct spool *spl, cn_status status)
+{
+    return spl->failed = exec_no_retry(status);
+}
+
 static void held_put(struct spool *spl)
 {
     if (spl->held.ptr != nullptr) mem_slab_put(spl->ctx->run.runtime, spl->ctx->run.account, spl->held);
@@ -57,7 +63,8 @@ static void held_put(struct spool *spl)
     spl->held_len = 0;
 }
 
-/* The held bytes go to a temp stream, which then takes the writes; a sealed spool's become its first segment. */
+/* Moves the held bytes to a temp stream, which then takes the writes; those of a sealed spool become its first
+ * segment. */
 static cn_status held_spill(struct spool *spl)
 {
     const bool sealed = !spl->writing;
@@ -71,7 +78,13 @@ static cn_status held_spill(struct spool *spl)
     spl->writing = true;
     if (!sealed) return CN_OK;
     spl->total = 0;
-    return seal(spl);
+    status = seal(spl);
+    if (status != CN_OK) { // the slab is gone, so no later read may take the spool for whole
+        if (spl->writing) tmp_stream_drop(&spl->stream);
+        spl->writing = false;
+        return fail(spl, status);
+    }
+    return CN_OK;
 }
 
 static cn_status append(struct spool *spl, cn_slice bytes)
@@ -86,8 +99,8 @@ static cn_status append(struct spool *spl, cn_slice bytes)
     return CN_OK;
 }
 
-/* A dense node scan feeding an eager write needs just the first (graph, id)
- * of a consecutive vector. All other spans, including null bits, stay unchanged. */
+/* A dense node scan that feeds an eager write needs only the first (graph, id) of a consecutive vector. All other
+ * spans, including null bits, stay unchanged. */
 static bool node_run(const struct exec_batch *batch)
 {
     if (batch->n_cols != 1 || batch->rows < 2 || exec_col_kind_of(batch, 0) != EXEC_COL_NODE) return false;
@@ -106,7 +119,7 @@ cn_status exec_spool_write(struct exec_spool *spool, const struct exec_batch *ba
     if (!spl->writing && spl->held.ptr != nullptr) CN_TRY(held_spill(spl));
     if (!spl->writing && spl->n_segments == 0 && spl->may_hold) {
         // The first bytes stay in a slab of their own until they outgrow it, so a short spool never reaches the temp
-        // file. That slab stands for the reader's window, so it costs no more than the stream.
+        // file. That slab takes the place of the reader's window, so it costs no more than the stream.
         CN_TRY(mem_slab_get(spl->ctx->run.runtime, spl->ctx->run.account, &spl->held));
         spl->writing = true;
     } else if (!spl->writing) {
@@ -114,8 +127,8 @@ cn_status exec_spool_write(struct exec_spool *spool, const struct exec_batch *ba
         spl->writing = true;
     }
     if (spl->mode == TMP_REWINDABLE && !spl->holds_lobs) spl->holds_lobs = exec_batch_has_lobs(batch);
-    // A record is its length, then the batch's pieces, so a batch of few rows takes few bytes. Pieces that touch
-    // go in one append.
+    // A record is its length followed by the pieces of the batch, so a batch of few rows takes few bytes. Adjacent
+    // pieces go in one append.
     uint32_t len = 0, off = 0, n = 0;
     for (uint32_t i = 0; exec_batch_span(batch, i, &off, &n); i++) len += n;
     uint8_t prefix[4] = {(uint8_t)len, (uint8_t)(len >> 8), (uint8_t)(len >> 16), (uint8_t)(len >> 24)};
@@ -175,7 +188,7 @@ cn_status exec_spool_seal(struct exec_spool *spool)
     return seal(state(spool));
 }
 
-/* Puts the segment being read back as saved bytes (rewindable) or drops what is left of it (forward, at its end). */
+/* Puts the segment being read back as saved bytes (rewindable), or drops what is left of it (forward, at its end). */
 static cn_status unload(struct spool *spl, bool ended)
 {
     tmp_reader_close(&spl->reader);
@@ -191,12 +204,12 @@ static cn_status unload(struct spool *spl, bool ended)
     if (status != CN_OK) {
         drop_saved(spl, &seg);
         spl->lost = spl->read_segment + 1;
-        spl->failed = status;
+        return fail(spl, status);
     }
-    return status;
+    return CN_OK;
 }
 
-/* Reads exactly n bytes of the current segment; CN_EOF only when it ends before the first byte. */
+/* Reads exactly n bytes of the current segment; CN_EOF only when the segment ends before the first byte. */
 static cn_status read_exact(struct spool *spl, uint8_t *dst, uint32_t n)
 {
     for (uint32_t done = 0; done < n;) {
@@ -212,7 +225,7 @@ static cn_status read_exact(struct spool *spl, uint8_t *dst, uint32_t n)
     return CN_OK;
 }
 
-/* Opens the reader on read_segment past the bytes already consumed. */
+/* Opens the reader on read_segment, past the bytes already consumed. */
 static cn_status load(struct spool *spl)
 {
     struct segment seg;
@@ -256,12 +269,12 @@ static cn_status read_at(struct spool *spl, uint64_t offset, uint8_t *dst, uint3
     if (put != CN_OK) {
         drop_saved(spl, &seg);
         spl->lost = low;
-        spl->failed = put;
+        return fail(spl, put);
     }
-    return status != CN_OK ? status : put;
+    return status;
 }
 
-/* Where a record's bytes come from: the reader, or offsets of the spool with the reader left where it is. */
+/* Where the bytes of a record come from: the reader, or offsets of the spool, which leave the reader where it is. */
 struct source {
     struct spool *spl;
     uint64_t at;
@@ -282,8 +295,10 @@ static cn_status take(struct source *src, uint8_t *dst, uint32_t n)
     cn_status status = src->direct || n == 0 ? CN_OK : read_exact(spl, dst, n);
     for (uint32_t done = 0, got = 0; src->direct && done < n; done += got, src->at += got) {
         CN_TRY(read_at(spl, src->at, dst + done, n - done, &got));
-        if (got == 0) status = CN_EOF;
-        if (got == 0) break;
+        if (got == 0) {
+            status = CN_EOF;
+            break;
+        }
     }
     if (status == CN_EOF) return base_error_set(spl->ctx->run.error, CN_ERR_CORRUPT_TEMP, 0, "temp spool record cut");
     return status;
@@ -307,13 +322,25 @@ static cn_status record(struct source *src, const uint8_t prefix[4], struct exec
                 return base_error_set(err, CN_ERR_CORRUPT_TEMP, 0, "temp node run");
             struct exec_node *nodes = (void *)((uint8_t *)out + off);
             CN_TRY(take(src, (uint8_t *)nodes, sizeof *nodes));
-            for (uint32_t j = 1; j < out->rows; j++)
-                nodes[j] = (struct exec_node){nodes[0].graph, nodes[0].id + j};
-        } else CN_TRY(take(src, (uint8_t *)out + off, n));
+            for (uint32_t j = 1; j < out->rows; j++) nodes[j] = (struct exec_node){nodes[0].graph, nodes[0].id + j};
+        } else
+            CN_TRY(take(src, (uint8_t *)out + off, n));
         used += n;
     }
     if (used != len) return base_error_set(err, CN_ERR_CORRUPT_TEMP, 0, "temp batch length");
     return exec_batch_check(out, exec_batch_bytes(out), err);
+}
+
+/* A record cut short by a refused page is read again from its start at, unless the stream has given that back. */
+static cn_status step_back(struct spool *spl, uint64_t at)
+{
+    if (spl->stream.released > at / TMP_PAYLOAD_BYTES) return fail(spl, CN_ERR_NO_FRAME);
+    tmp_reader_close(&spl->reader);
+    const cn_status status = tmp_reader_open(&spl->stream, &spl->reader);
+    if (status != CN_OK) return fail(spl, status);
+    tmp_reader_skip_to(&spl->reader, at);
+    spl->read_pos = at;
+    return CN_ERR_NO_FRAME;
 }
 
 cn_status exec_spool_first(struct exec_spool *spool, struct exec_batch *out)
@@ -350,6 +377,7 @@ cn_status exec_spool_read(struct exec_spool *spool, struct exec_batch *out)
             CN_TRY(load(spl));
         }
         uint8_t prefix[4];
+        const uint64_t at = spl->read_pos;
         cn_status status = read_exact(spl, prefix, sizeof prefix);
         if (status == CN_EOF) {
             CN_TRY(unload(spl, true));
@@ -358,7 +386,8 @@ cn_status exec_spool_read(struct exec_spool *spool, struct exec_batch *out)
             continue;
         }
         CN_TRY(status);
-        return record(&(struct source){.spl = spl}, prefix, out);
+        status = record(&(struct source){.spl = spl}, prefix, out);
+        return status == CN_ERR_NO_FRAME ? step_back(spl, at) : status;
     }
 }
 
@@ -382,7 +411,7 @@ void exec_spool_park(struct exec_spool *spool)
     struct spool *spl = state(spool);
     CN_ASSERT(!spl->writing);
     if (spl->reading) (void)unload(spl, false); /* a failure is kept in failed */
-    // Parked, a spool keeps no slab: its held bytes go to the temp file. A failure keeps them held.
+    // A parked spool keeps no slab: its held bytes go to the temp file. After a failure they stay held.
     if (spl->held.ptr != nullptr && spl->failed == CN_OK) (void)held_spill(spl);
 }
 
@@ -428,19 +457,21 @@ void exec_spool_close(struct exec_spool *spool)
 
 static cn_status cursor_restore(struct exec_cursor *cur)
 {
-    uint64_t target = cur->ord;
-    *cur = (struct exec_cursor){.spool = cur->spool, .batch = cur->batch};
+    // Stale and at its row until the row is there: a refused read starts over.
+    *cur = (struct exec_cursor){.spool = cur->spool, .batch = cur->batch, .ord = cur->ord, .stale = 1};
     CN_TRY(exec_spool_rewind(cur->spool));
-    for (;;) {
-        CN_TRY(exec_spool_read(cur->spool, cur->batch));
+    for (uint64_t ord = 0;;) {
+        cn_status status = exec_spool_read(cur->spool, cur->batch);
+        if (status == CN_EOF) cur->stale = 0;
+        CN_TRY(status);
         uint32_t n = exec_live_count(cur->batch);
-        if (target - cur->ord < n) {
-            cur->idx = (uint32_t)(target - cur->ord);
-            cur->ord = target;
+        if (cur->ord - ord < n) {
+            cur->idx = (uint32_t)(cur->ord - ord);
             cur->loaded = 1;
+            cur->stale = 0;
             return CN_OK;
         }
-        cur->ord += n;
+        ord += n;
     }
 }
 

@@ -11,7 +11,7 @@ static inline uint64_t mem_test_clamp(uint64_t value, uint64_t low, uint64_t hig
 }
 
 /* The tables of T at this arena, as 01-memory.md lists them, with statements_max at its floor of 4 and one open
- * database; mem adds its own account table. */
+ * database. mem adds its own account table. */
 static inline uint64_t mem_test_fixed_bytes(uint32_t arena_slabs, uint32_t n_workers, uint32_t, void *ctx)
 {
     (void)ctx;
@@ -34,7 +34,7 @@ static inline uint64_t mem_test_min_limit(const struct mem_terms *terms, uint32_
     return CN_IMAGE_BYTES + (uint64_t)n_workers * MEM_STACK_BYTES + (uint64_t)min_slabs * MEM_SLAB_BYTES;
 }
 
-/* An engine-scope runtime for one worker with extra_slabs above the minimum arena. */
+/* An engine-scope runtime for one worker, with extra_slabs above the minimum arena. */
 static inline mem_runtime *mem_test_runtime(uint32_t extra_slabs)
 {
     mem_runtime *runtime = nullptr;
@@ -54,7 +54,7 @@ static inline uint32_t mem_test_granted(mem_runtime *runtime, mem_account accoun
     return mem_word_granted(atomic_load_explicit(&runtime->accounts[account].grant_used, memory_order_relaxed));
 }
 
-/* Used slabs fit the commit, the commit fits the arena, no account is above its grant, the grants fit the arena,
+/* The used slabs fit the commit, the commit fits the arena, no account is above its grant, the grants fit the arena,
  * the runtime's totals match the accounts, and exactly the used slabs are out of the free state. */
 static inline bool mem_test_invariants(mem_runtime *runtime)
 {
@@ -100,7 +100,7 @@ static inline uint32_t mem_test_free(const mem_runtime *runtime)
     return runtime->slab_count - runtime->granted_total;
 }
 
-/* Admits min_slabs to want_slabs that must succeed on the first call; 0 otherwise. */
+/* Admits min_slabs to want_slabs, which must succeed on the first call. 0 otherwise. */
 static inline mem_account mem_test_admit_now(mem_runtime *runtime, uint32_t min_slabs, uint32_t want_slabs,
                                              uint32_t flags)
 {

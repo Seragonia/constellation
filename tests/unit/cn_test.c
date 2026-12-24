@@ -1,6 +1,7 @@
 /* Runs every registered test, or those whose id starts with argv[1]. */
 #include "cn_test.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 enum { MAX_TESTS = 1024 };
@@ -26,6 +27,11 @@ void cn_test_register(const char *id, cn_test_fn *run)
     tests[test_count].id = id;
     tests[test_count].run = run;
     test_count++;
+}
+
+bool cn_test_timed(void)
+{
+    return getenv("CN_TIMED") != nullptr;
 }
 
 int main(int argc, char **argv)

@@ -1,4 +1,4 @@
-/* Parquet footer: the schema's leaves and every row group's column chunks, checked and spooled to temp. */
+/* The Parquet footer: the schema's leaves and the column chunks of every row group, checked and spooled to temp. */
 #include "io_parquet.h"
 
 #include <string.h>
@@ -26,7 +26,7 @@ enum : int32_t {
     LT_GEOGRAPHY = 18,
 };
 
-/* One SchemaElement, the fields this reader uses, and its place in the tree. */
+/* One SchemaElement: the fields that this reader uses, and its place in the tree. */
 struct element {
     uint64_t name_off;
     uint32_t name_len;
@@ -126,8 +126,8 @@ static cn_status logical_type(struct io_thrift_reader *thrift, struct element *e
             CN_TRY(io_thrift_skip(thrift, type));
             continue;
         }
-        // A logical type newer than this reader is left out, so the column reads by its converted type, else by its
-        // physical type, as other readers do.
+        // A logical type newer than this reader is left out, so the column is read by its converted type, or else by
+        // its physical type, as other readers do.
         if (id >= 1 && id <= LT_GEOGRAPHY && id != 9) element->logical = id;
         if (id == LT_DECIMAL || id == LT_TIME || id == LT_TIMESTAMP || id == LT_INTEGER)
             CN_TRY(logical_params(thrift, element));
@@ -166,7 +166,7 @@ static cn_status schema_element(struct io_thrift_reader *thrift, struct element 
     }
 }
 
-/* The converted type's meaning as a logical type, for files that only carry the older annotation. */
+/* The converted type's meaning as a logical type, for files that carry only the older annotation. */
 static void from_converted(struct element *element)
 {
     int32_t converted = element->converted;
@@ -192,7 +192,7 @@ static void from_converted(struct element *element)
     }
 }
 
-/* The leaf a primitive element makes; the refused feature's name when it makes none. */
+/* The leaf that a primitive element makes; returns the name of the refused feature when it makes none. */
 static const char *classify(struct element *element, struct pq_leaf *leaf)
 {
     if (element->logical == 0) from_converted(element);
@@ -206,8 +206,7 @@ static const char *classify(struct element *element, struct pq_leaf *leaf)
                              .unit = element->unit,
                              .max_def = element->repetition == REP_OPTIONAL ? 1 : 0,
                              .bits = 64,
-                             .is_signed = true,
-                             .adjusted = element->adjusted};
+                             .is_signed = true};
     if (physical < PQ_BOOLEAN || physical > PQ_FIXED) return "unknown Parquet physical type";
     if (physical == PQ_FIXED && element->type_length <= 0) return "Parquet FIXED_LEN_BYTE_ARRAY without a length";
     static const uint8_t plain_tags[] = {FMT_TAG_TRUE,  FMT_TAG_INTEGER, FMT_TAG_INTEGER, FMT_TAG_LOCAL_DATETIME,
@@ -306,7 +305,7 @@ cn_status pq_node_get(struct io_reader_state *reader, uint32_t node, struct pq_n
     return CN_OK;
 }
 
-cn_status pq_node_put(struct io_reader_state *reader, uint32_t node, const struct pq_node *one)
+static cn_status pq_node_put(struct io_reader_state *reader, uint32_t node, const struct pq_node *one)
 {
     union pq_entry entry = {.node = *one};
     return pc_array_set(&pq_of(reader)->table, (uint64_t)pq_of(reader)->n_leaves + node, &entry);
@@ -325,7 +324,7 @@ static cn_status name_is(struct io_reader_state *reader, const struct element *e
 
 enum : uint32_t { NAME_PIECE = 256 };
 
-/* The order of two names of the source by unsigned bytes, then length. */
+/* The order of two names in the source, by unsigned bytes, then by length. */
 static cn_status names_order(struct io_reader_state *reader, uint64_t a_off, uint64_t a_len, uint64_t b_off,
                              uint64_t b_len, int *order)
 {
@@ -347,7 +346,7 @@ static cn_status names_order(struct io_reader_state *reader, uint64_t a_off, uin
     return CN_OK;
 }
 
-/* A field name is UTF-8, as a map key must be; a sequence cut by a read is read again whole. */
+/* A field name must be UTF-8, as a map key must be; a sequence cut by a read is read again whole. */
 static cn_status name_utf8(struct io_reader_state *reader, uint64_t off, uint64_t len)
 {
     uint8_t buf[NAME_PIECE];
@@ -365,8 +364,8 @@ static cn_status name_utf8(struct io_reader_state *reader, uint64_t off, uint64_
     return CN_OK;
 }
 
-/* An unshredded VARIANT group's two binaries, metadata and value in either order, as two leaves of one column; *plain
- * false for any other VARIANT, which reads as a nested column. */
+/* The two binaries of an unshredded VARIANT group, metadata and value in either order, as two leaves of one column;
+ * *plain is false for any other VARIANT, which is read as a nested column. */
 static cn_status variant_group(struct io_reader_state *reader, struct pc_array *elems, uint32_t place,
                                const struct element *group, uint32_t first, bool *plain)
 {
@@ -406,7 +405,7 @@ static cn_status variant_group(struct io_reader_state *reader, struct pc_array *
     return CN_OK;
 }
 
-/* A VARIANT column declared as bytes reads raw. */
+/* A VARIANT column declared as bytes is read raw. */
 static cn_status variant_raw(struct io_reader_state *reader)
 {
     const struct io_schema *declared = reader->options->schema;
@@ -431,7 +430,7 @@ struct open_group {
     uint32_t left; /* children not yet seen */
 };
 
-/* Each element's subtree end and each primitive's leaf ordinal; the tree's counts checked. */
+/* Finds the end of each element's subtree and the leaf ordinal of each primitive, and checks the counts of the tree. */
 static cn_status shape(struct io_reader_state *reader, struct pc_array *elems, uint32_t count, uint64_t where,
                        uint32_t *leaves)
 {
@@ -470,7 +469,7 @@ static cn_status shape(struct io_reader_state *reader, struct pc_array *elems, u
         element.leaf = (*leaves)++;
         element.end = i + 1;
         status = pc_array_set(elems, i, &element);
-        // Every group whose last child this was ends here.
+        // All groups whose last child this was.
         while (status == CN_OK && (status = pc_stack_pop(&open, &top)) == CN_OK) {
             if (top.left != 0) {
                 status = pc_stack_push(&open, &top);
@@ -489,12 +488,12 @@ static cn_status shape(struct io_reader_state *reader, struct pc_array *elems, u
     return status;
 }
 
-/* AS_VFIELD: a shredded field or element, a VARIANT without metadata; AS_VBIN: a VARIANT's metadata or value binary;
- * AS_TYPED: its typed_value. */
+/* AS_VFIELD: a shredded field or element, which is a VARIANT without metadata; AS_VBIN: a VARIANT's metadata or value
+ * binary; AS_TYPED: its typed_value. */
 enum : uint8_t { AS_FIELD, AS_ITEM, AS_PAIR, AS_VFIELD, AS_VBIN, AS_TYPED };
 
-/* An element to read as node: a struct's field, a list's item (required, its repetition already taken), or a map's
- * key and value group. slot is the definition level at which its place exists; reps counts the lists above it. */
+/* An element to read as a node: a struct's field, a list's item (required, since its repetition is already taken), or a
+ * map's key and value group. slot is the definition level at which its place exists; reps counts the lists above it. */
 struct task {
     uint32_t elem;
     uint32_t node;
@@ -508,7 +507,6 @@ struct build {
     struct io_reader_state *reader;
     struct pc_array *elems;
     struct pc_stack tasks;
-    uint32_t top_leaf; /* the column's first leaf */
     uint32_t leaves;   /* made so far */
     uint64_t name_off; /* the column's name */
     uint32_t name_len;
@@ -566,7 +564,7 @@ static cn_status sift(struct io_reader_state *reader, uint32_t first, uint32_t r
     }
 }
 
-/* Nodes [first, first + n) in name order: a heapsort in the table, whatever the count. */
+/* Puts nodes [first, first + n) in name order: a heapsort in the table, whatever the count. */
 static cn_status sort_fields(struct io_reader_state *reader, uint32_t first, uint32_t n)
 {
     for (uint32_t start = n / 2; start-- > 0;) CN_TRY(sift(reader, first, start, n));
@@ -577,7 +575,8 @@ static cn_status sort_fields(struct io_reader_state *reader, uint32_t first, uin
     return CN_OK;
 }
 
-/* The children of element elem as nodes awaiting their tasks; a struct's in name order, each name UTF-8 and once. */
+/* The children of element elem as nodes awaiting their tasks; those of a struct are in name order, and each name must
+ * be UTF-8 and appear once. */
 static cn_status child_block(struct build *bld, const struct element *elt, const struct task *task, uint32_t slot,
                              bool fields, uint8_t mode, struct pq_node *node)
 {
@@ -623,7 +622,8 @@ static cn_status child_block(struct build *bld, const struct element *elt, const
     return CN_OK;
 }
 
-/* A LIST group's repeated field named "array" or after the list with "_tuple" is the element itself. */
+/* The repeated field of a LIST group is the element itself when it is named "array", or after the list with "_tuple"
+ * added. */
 static cn_status legacy_element(struct io_reader_state *reader, const struct element *list, const struct element *inner,
                                 bool *out)
 {
@@ -653,7 +653,7 @@ static cn_status leaf_node(struct build *bld, struct element *elt, const struct 
     slot.leaf.max_rep = task->reps;
     slot.leaf.node = task->node;
     slot.leaf.nested = true;
-    // The sort key: row, then per list the subtree's first leaf and the item's index, then the leaf.
+    // The sort key: the row, then for each list the first leaf of the subtree and the item's index, then the leaf.
     uint64_t key = 12 + 12 * (uint64_t)task->reps;
     if (key > pstate->key_max) pstate->key_max = key;
     node->kind = PQ_N_LEAF;
@@ -662,7 +662,7 @@ static cn_status leaf_node(struct build *bld, struct element *elt, const struct 
     return pq_slot_put(reader, elt->leaf, &slot);
 }
 
-/* A VARIANT group: its metadata (the outermost's only), value and typed_value as children in that order. */
+/* A VARIANT group: its metadata (only for the outermost), value and typed_value as children, in that order. */
 static cn_status variant_node(struct build *bld, const struct element *elt, const struct task *task,
                               struct pq_node *node)
 {
@@ -711,7 +711,7 @@ static cn_status variant_node(struct build *bld, const struct element *elt, cons
     return CN_OK;
 }
 
-/* The task's element as its node, its children queued as tasks. */
+/* Builds the task's element as its node, and queues its children as tasks. */
 static cn_status build_node(struct build *bld, const struct task *task)
 {
     struct io_reader_state *reader = bld->reader;
@@ -737,7 +737,7 @@ static cn_status build_node(struct build *bld, const struct task *task)
         node.kind = PQ_N_PAIR;
         CN_TRY(child_block(bld, &elt, task, def, false, AS_FIELD, &node));
     } else if (repetition == REP_REPEATED) {
-        // A repeated field outside a LIST annotation is a list of it.
+        // A repeated field outside a LIST annotation is a list of that field.
         node.kind = PQ_N_LIST;
         node.item = def + 1;
         CN_TRY(new_nodes(reader, 1, &node.first_child));
@@ -772,7 +772,8 @@ static cn_status build_node(struct build *bld, const struct task *task)
                                 .parent = task->node,
                                 .reps = task->reps + 1,
                                 .mode = elt.logical == LT_MAP ? AS_PAIR : AS_ITEM};
-            // The backward-compatibility rules: only a one-field group not named as a legacy element wraps it.
+            // The backward-compatibility rules: the repeated group wraps the element only when it has one field and is
+            // not named as a legacy element.
             if (elt.logical == LT_LIST && inner.type < 0 && inner.children == 1) {
                 bool legacy = false;
                 CN_TRY(legacy_element(reader, &elt, &inner, &legacy));
@@ -805,7 +806,7 @@ struct rank_frame {
     uint32_t next; /* child */
 };
 
-/* Leaves ranked from first in emit order, each node's rank range, and which lists are MAPs. */
+/* Ranks the leaves from first in emit order, and sets each node's rank range and which lists are MAPs. */
 static cn_status rank(struct io_reader_state *reader, uint32_t top, uint32_t first)
 {
     struct pc_stack stack;
@@ -841,15 +842,11 @@ static cn_status rank(struct io_reader_state *reader, uint32_t top, uint32_t fir
     return status == CN_EOF ? CN_OK : status;
 }
 
-/* A column with lists, maps or structs: its tree of nodes, its leaves from first, *span of them. */
+/* A column with lists, maps or structs: its tree of nodes and its leaves from first; *span is their number. */
 static cn_status nested_column(struct io_reader_state *reader, struct pc_array *elems, uint32_t place,
                                const struct element *element, uint32_t first, uint32_t *span)
 {
-    struct build bld = {.reader = reader,
-                        .elems = elems,
-                        .top_leaf = first,
-                        .name_off = element->name_off,
-                        .name_len = element->name_len};
+    struct build bld = {.reader = reader, .elems = elems, .name_off = element->name_off, .name_len = element->name_len};
     uint32_t top = 0;
     CN_TRY(new_nodes(reader, 1, &top));
     CN_TRY(pc_stack_open(&bld.tasks, &reader->ctx->run, sizeof(struct task)));
@@ -875,7 +872,7 @@ static cn_status nested_column(struct io_reader_state *reader, struct pc_array *
     return pq_slot_put(reader, first, &slot);
 }
 
-/* Struct field names into the table after the nodes, so a row's maps never read the source. */
+/* Copies the names of struct fields into the table after the nodes, so that a row's maps never read the source. */
 static cn_status field_names(struct io_reader_state *reader)
 {
     struct io_read_parquet *pstate = pq_of(reader);
@@ -963,7 +960,7 @@ static cn_status schema(struct io_reader_state *reader, struct io_thrift_reader 
     CN_TRY(io_thrift_list(thrift, type, &elem_type, &count));
     if (elem_type != IO_THRIFT_STRUCT || count < 2)
         return io_source_error(reader, CN_ERR_IMPORT_CORRUPT, start, "Parquet schema without columns");
-    // The elements go to a paged array first: a LIST's layout is known only from its children.
+    // The elements go to a paged array first, because a LIST's layout is known only from its children.
     struct pc_array elems;
     CN_TRY(pc_array_open(&elems, &reader->ctx->run, sizeof(struct element), 0));
     uint32_t leaves = 0;
@@ -1006,8 +1003,13 @@ static cn_status column_meta(struct io_reader_state *reader, struct io_thrift_re
         default: CN_TRY(io_thrift_skip(thrift, type));
         }
     }
-    if (physical != leaf->physical || data < 4 || length <= 0 || values < 0)
+    if (physical != leaf->physical || values < 0 || (values > 0 && (data < 4 || length <= 0)))
         return io_source_error(reader, CN_ERR_IMPORT_CORRUPT, start, "Parquet column chunk metadata is inconsistent");
+    // Without values there is no page to point to, and writers leave the offsets at 0.
+    if (values == 0) {
+        *chunk = (struct pq_chunk){.codec = IO_CODEC_NONE};
+        return CN_OK;
+    }
     if (codec == IO_CODEC_LZO || codec == IO_CODEC_BROTLI)
         return io_source_error(reader, CN_ERR_UNSUPPORTED, start,
                                codec == IO_CODEC_LZO ? "Parquet codec LZO" : "Parquet codec BROTLI");
@@ -1015,7 +1017,7 @@ static cn_status column_meta(struct io_reader_state *reader, struct io_thrift_re
         return io_source_error(reader, CN_ERR_UNSUPPORTED, start, "unknown Parquet codec");
     if (codec != IO_CODEC_NONE && codec != IO_CODEC_LZ4_HADOOP && !io_codec_available((uint8_t)codec, true))
         return io_source_error(reader, CN_ERR_UNSUPPORTED, start, "Parquet codec not available in this build");
-    // Some writers set the dictionary offset to 0 for none.
+    // Some writers set the dictionary offset to 0 when there is no dictionary.
     uint64_t first = dict > 3 && dict < data ? (uint64_t)dict : (uint64_t)data;
     *chunk = (struct pq_chunk){
         .start = first, .length = (uint64_t)length, .num_values = (uint64_t)values, .codec = (uint8_t)codec};
@@ -1094,7 +1096,7 @@ static cn_status row_group(struct io_reader_state *reader, struct io_thrift_read
     for (uint32_t i = 0; i < pstate->n_leaves; i++) {
         struct pq_slot slot;
         CN_TRY(pq_slot_get(reader, i, &slot));
-        // A nested leaf has a level entry for each row at least; its rows are counted when it is sorted.
+        // A nested leaf has at least one level entry for each row; its rows are counted when it is sorted.
         bool fits = slot.leaf.nested ? slot.chunk.num_values >= count : slot.chunk.num_values == count;
         if (!fits)
             return io_source_error(reader, CN_ERR_IMPORT_CORRUPT, start,
@@ -1117,7 +1119,7 @@ static cn_status file_meta(struct io_reader_state *reader, struct io_thrift_read
         uint8_t type = 0;
         CN_TRY(io_thrift_field(thrift, &id, &type));
         if (type == IO_THRIFT_STOP) break;
-        // A repeated schema or row-group list would leave meta and the window disagreeing.
+        // A repeated schema or row-group list would leave meta and the window in disagreement.
         if ((id == 2 && pstate->n_leaves != 0) || (id == 4 && groups_seen))
             return io_source_error(reader, CN_ERR_IMPORT_CORRUPT, start, "Parquet footer repeats a field");
         if (id == 2) {
@@ -1163,7 +1165,7 @@ cn_status pq_footer(struct io_reader_state *reader)
         return io_source_error(reader, CN_ERR_UNSUPPORTED, size - 4, "encrypted Parquet file");
     if (memcmp(head, "PAR1", 4) != 0 || memcmp(tail + 4, "PAR1", 4) != 0)
         return io_source_error(reader, CN_ERR_IMPORT_CORRUPT, 0, "not a Parquet file");
-    uint64_t footer = (uint64_t)tail[0] | (uint64_t)tail[1] << 8 | (uint64_t)tail[2] << 16 | (uint64_t)tail[3] << 24;
+    uint64_t footer = base_le32(tail);
     if (footer > size - 12)
         return io_source_error(reader, CN_ERR_IMPORT_CORRUPT, size - 8, "Parquet footer length past the file");
     struct io_thrift_reader thrift;
@@ -1203,7 +1205,7 @@ cn_status pq_group_load(struct io_reader_state *reader, uint64_t group, uint64_t
         }
         if (part > 0 && status == CN_OK) status = pq_slot_put(reader, (uint32_t)(part - 1), &slot);
     }
-    // Saved again: only its bytes stay, the cache slab goes back.
+    // Saved again: only its bytes stay, and the cache slab is given back.
     tmp_stream_save(&meta, pstate->meta_saved);
     return status;
 }

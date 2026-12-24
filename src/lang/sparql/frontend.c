@@ -80,13 +80,13 @@ static cn_status sparql_step(struct lang_compile *compile, bool *done)
     return status;
 }
 
-/* A compile abandoned between turns, or failed: its state may be all zero, which closes nothing. */
+/* A compile that failed or was abandoned between turns. Its state may be all zero, and then nothing is closed. */
 static void sparql_close(struct lang_compile *compile)
 {
     state_close(lang_compile_state(compile));
 }
 
-/* A name as an IRI reference; bytes an IRIREF cannot hold, escaped or not, have no SPARQL spelling. */
+/* A name as an IRI reference. Bytes that an IRIREF cannot hold, escaped or not, have no SPARQL spelling. */
 static cn_status sparql_quote_name(const struct base_src *name, struct val_sink *out)
 {
     uint8_t piece[256];
@@ -113,18 +113,9 @@ const struct lang_frontend lang_sparql_frontend = {
         {
             .cmp_mode = VAL_CMP_SPARQL_VALUE,
             .result_kind = PLAN_RESULT_BAG,
-            .path_mode = PLAN_PATH_WALK,
             .missing = PLAN_MISSING_UNBOUND,
-            .bad_type_rule = PLAN_BAD_TYPE_ERROR_VALUE,
-            .null_order = PLAN_NULLS_BY_MODE,
             .int_overflow = PLAN_OVERFLOW_PROMOTE,
             .div_zero = PLAN_DIV_ERROR_VALUE,
-            .clock = PLAN_CLOCK_STATEMENT,
-            .write_visibility = PLAN_VIS_REQUEST,
-            .error_scope = PLAN_ERRORS_REQUEST,
-            .union_columns = PLAN_UNION_PAD_UNBOUND,
-            .empty_agg = CN_LANG_SPARQL,
-            .path_selector = PLAN_SELECT_REACHABLE,
         },
     .step = sparql_step,
     .close = sparql_close,

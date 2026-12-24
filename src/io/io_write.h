@@ -1,4 +1,5 @@
-/* io's writers: the state io_writer holds, the shared output buffer with the outer codec, and the per-format parts. */
+/* The writers of io: the state that io_writer holds, the shared output buffer with the outer codec, and the per-format
+ * parts. */
 #ifndef CN_IO_WRITE_H
 #define CN_IO_WRITE_H
 
@@ -17,9 +18,9 @@ struct io_json_write;
 
 struct io_write_state {
     struct exec_ctx *ctx;
-    struct io_sink *sink;   /* the sink being written */
-    struct io_sink *first;  /* the sink given at open */
-    struct io_sink *second; /* a CSV pair's relationships file */
+    struct io_sink *sink;         /* the sink being written */
+    struct io_sink *first;        /* the sink given at open */
+    struct io_sink *second;       /* a CSV pair's relationships file */
     struct io_graph_write *graph; /* GraphML and CSV pairs: in graph_slab */
     mem_slab graph_slab;
     const struct io_schema *schema;
@@ -39,22 +40,25 @@ struct io_write_state {
     bool header;
     bool codec_open;
     bool failed;
-    bool finished;
 };
 static_assert(sizeof(struct io_write_state) <= IO_HANDLE_BYTES);
 
-/* Appends bytes to the buffer, handing full buffers on. */
+/* Appends bytes to buffer, passing full buffers. */
 cn_status io_write_put(struct io_write_state *w, const uint8_t *bytes, uint64_t n);
-/* Hands the buffer on; at the end, also the codec's last bytes. */
+/* Hands the buffer on and, at the end, also the last bytes of the codec. */
 cn_status io_write_flush(struct io_write_state *w, bool end);
-/* CN_ERR_EXPORT_LOSSY naming the column being written and why; the export publishes nothing. */
+/* Gives CN_ERR_EXPORT_LOSSY, naming the column being written and why; the export publishes nothing. */
 cn_status io_write_lossy(struct io_write_state *w, const char *why);
-/* The column's name, cut to cap - 1 bytes, NUL-terminated. */
-void io_write_column_name(const struct io_schema *schema, uint64_t index, char *out, uint32_t cap);
-/* The tag mask a column's declared tag stands for: one tag, with TRUE standing for both booleans; 0 for any. */
-uint32_t io_write_tags(uint8_t tag);
 
-/* Ends the first sink's bytes, the codec's included, and writes the second sink from then on. */
+/* The digits of a decimal given as count > 0 little-endian 4-byte limbs of 9 digits each. */
+static inline uint32_t io_write_decimal_digits(const uint8_t *limbs, uint64_t count)
+{
+    uint32_t top = base_le32(limbs + (count - 1) * 4), digits = 1;
+    while (top >= 10) top /= 10, digits++;
+    return (uint32_t)(count - 1) * 9 + digits;
+}
+
+/* Ends the first sink's bytes, the codec's included, and writes to the second sink from then on. */
 cn_status io_write_switch(struct io_write_state *w);
 
 /* Text formats: CSV and TSV rows; N-Triples, N-Quads, Turtle, TriG, RDF/XML and JSON-LD statements; GraphML and CSV
@@ -70,14 +74,14 @@ void io_write_graph_close(struct io_write_state *w);
 cn_status io_write_json_bytes(struct io_write_state *w, const uint8_t *bytes, uint32_t n);
 cn_status io_write_json_string(struct io_write_state *w, const val_ref *v);
 
-/* JSON Lines and JSON: an object per row, keyed by the column names. */
+/* JSON Lines and JSON: one object per row, keyed by the column names. */
 uint32_t io_write_json_tags(void);
 cn_status io_write_json_open(struct io_write_state *w);
 cn_status io_write_json_row(struct io_write_state *w, const struct exec_batch *batch, uint32_t row);
 cn_status io_write_json_finish(struct io_write_state *w);
 void io_write_json_close(struct io_write_state *w);
 
-/* Arrow IPC stream and file, over the same rows as Parquet: a record batch per group. */
+/* Arrow IPC stream and file, over the same rows as Parquet: one record batch per group. */
 uint32_t io_write_arrow_tags(void);
 cn_status io_write_arrow_open(struct io_write_state *w);
 cn_status io_write_arrow_row(struct io_write_state *w, const struct exec_batch *batch, uint32_t row);

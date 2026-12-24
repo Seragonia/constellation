@@ -1,16 +1,16 @@
-/* Float text both ways without the C library, whose strtod and printf follow the host's locale: a buffer of decimal
- * digits shifted by powers of two gives exact expansions and correctly rounded conversions. */
+/* Converts float text both ways without the C library, whose strtod and printf follow the host's locale. A buffer of
+ * decimal digits shifted by powers of two gives exact expansions and correctly rounded conversions. */
 #include "val_internal.h"
 
 enum : uint32_t {
-    /* Any double is decided by its first 768 significant digits and whether a later one is non-zero. */
+    /* Any double is decided by its first 768 significant digits and by whether a later one is non-zero. */
     DIGITS_MAX = 800,
     SHIFT_MAX = 60,
     MANTISSA_BITS = 52,
 };
 enum : int64_t { POINT_LIMIT = INT64_C(1) << 40, EXP_MIN = -1022, EXP_MAX = 1023 };
 
-/* 0.d[0]d[1]...d[n-1] x 10^point, with no trailing zero digit; truncated when a non-zero digit was dropped. */
+/* 0.d[0]d[1]...d[n-1] x 10^point, with no trailing zero digit. truncated is set when a non-zero digit was dropped. */
 struct digits {
     uint32_t n;
     int64_t point;
@@ -24,7 +24,7 @@ static void trim(struct digits *num)
     if (num->n == 0) num->point = 0;
 }
 
-/* Divides by 2^power: long division reading digits left to right. */
+/* Divides by 2^power with a long division that reads the digits from left to right. */
 static void right_shift(struct digits *num, uint32_t power)
 {
     uint64_t mask = (UINT64_C(1) << power) - 1;
@@ -58,7 +58,7 @@ static void right_shift(struct digits *num, uint32_t power)
     trim(num);
 }
 
-/* Multiplies by 2^power, right to left; the product has at most 19 more digits. */
+/* Multiplies by 2^power, from right to left. The product has at most 19 more digits. */
 static void left_shift(struct digits *num, uint32_t power)
 {
     uint8_t product[DIGITS_MAX + 20];
@@ -89,7 +89,8 @@ static void shift(struct digits *num, int64_t power)
     }
 }
 
-/* Rounding at digit `place` is up: above half, or exactly half (nothing truncated) with an odd digit before it. */
+/* Rounding at digit `place` goes up above half, or at exactly half (nothing truncated) when the digit before it is
+ * odd. */
 static bool round_up(const struct digits *num, int64_t place)
 {
     if (place < 0 || place >= num->n) return false;
@@ -97,7 +98,7 @@ static bool round_up(const struct digits *num, int64_t place)
     return num->d[place] >= 5;
 }
 
-/* The value rounded half to even to an integer; the caller keeps it below 2^54. */
+/* The value rounded half to even to an integer. The caller keeps it below 2^54. */
 static uint64_t rounded_integer(const struct digits *num)
 {
     uint64_t value = 0;
@@ -107,7 +108,7 @@ static uint64_t rounded_integer(const struct digits *num)
     return value + round_up(num, num->point);
 }
 
-/* Bits of the nearest double, ties to even; false when it overflows (bits then hold the infinity). */
+/* The bits of the nearest double, ties to even. false when it overflows, and bits then hold the infinity. */
 static bool digits_to_bits(struct digits *num, bool negative, uint64_t *bits)
 {
     static const uint8_t pow2_steps[] = {1, 3, 6, 9, 13, 16, 19, 23, 26};
@@ -117,7 +118,7 @@ static bool digits_to_bits(struct digits *num, bool negative, uint64_t *bits)
     if (num->n == 0 || num->point < -330) return true;
     *bits = infinity;
     if (num->point > 310) return false;
-    // Scale into [0.5, 1) by powers of two, then extract 53 bits.
+    // Scale the value into [0.5, 1) with powers of two and extract 53 bits.
     int64_t exp2 = 0;
     while (num->point > 0) {
         uint32_t power = num->point < 9 ? pow2_steps[num->point] : 27;
@@ -154,7 +155,7 @@ double val_num_to_double(const struct val_num *num)
     double result = 0;
     if (num->number_class != FMT_NUM_ZERO) {
         value.n = val_num_decimal_digits(num, value.d, DIGITS_MAX, &value.truncated);
-        // Past 10^2000 either way the double is already an infinity or zero.
+        // Past 10^2000 in either direction, the double is already an infinity or zero.
         int64_t exp100 = (int64_t)(num->exp_abs < EXP100_CLAMP ? num->exp_abs : EXP100_CLAMP);
         value.point = 2 * (num->exp_negative ? -exp100 : exp100) - (int64_t)num->shift;
         trim(&value);
@@ -191,7 +192,8 @@ static cn_status special_value(const struct base_src *text, uint64_t off, bool n
     return CN_OK;
 }
 
-/* Adds a digit or a decimal exponent step to the point without overflow; far points all mean zero or overflow. */
+/* Adds a digit or a step of the decimal exponent to the point without overflow. Far points all mean zero or
+ * overflow. */
 static int64_t point_step(int64_t point, int64_t step)
 {
     int64_t sum = point + step;
@@ -205,7 +207,7 @@ struct float_reader {
     uint8_t chunk[256];
 };
 
-/* The byte at the reader's position; 0 at the end. */
+/* The byte at the reader's position, or 0 at the end. */
 static cn_status peek(struct float_reader *reader, uint64_t pos, uint8_t *byte)
 {
     *byte = 0;
@@ -239,7 +241,7 @@ static cn_status read_exponent(struct float_reader *reader, uint64_t pos, int64_
     return CN_OK;
 }
 
-/* The first 800 significant digits of [+-](digits[.[digits]]|.digits)[(e|E)[+-]digits], the rest as a flag. */
+/* The first 800 significant digits of [+-](digits[.[digits]]|.digits)[(e|E)[+-]digits], with the rest as a flag. */
 static cn_status read_digits(struct float_reader *reader, uint64_t pos, struct digits *num)
 {
     uint8_t byte = 0;
@@ -294,7 +296,7 @@ cn_status val_float_parse(const struct base_src *text, double *out)
     return finite ? CN_OK : CN_ERR_ARGUMENT;
 }
 
-/* The exact decimal expansion of a finite non-zero double's magnitude. */
+/* Exact decimal expansion of the magnitude of a finite non-zero double. */
 static void exact_digits(uint64_t bits, struct digits *num)
 {
     uint64_t biased = bits >> MANTISSA_BITS & 0x7FF;
@@ -345,7 +347,7 @@ static void put_digits(struct val_out *out, const struct digits *num, int64_t fr
     for (int64_t i = from; i < end; i++) val_out_byte(out, (uint8_t)('0' + (i < num->n ? num->d[i] : 0)));
 }
 
-/* Plain between 10^-3 and 10^7, otherwise d.dddE[-]x, always with a digit after the point. */
+/* Plain between 10^-3 and 10^7, otherwise d.dddE[-]x. There is always a digit after the point. */
 static void put_layout(struct val_out *out, const struct digits *num)
 {
     int64_t exponent = num->point - 1;
@@ -393,24 +395,19 @@ cn_status val_float_text(double value, struct val_sink *sink)
         put_ascii(&out, "0.0");
         return val_out_flush(&out);
     }
-    // The shortest of 15, 16 or 17 significant digits that reads back to the same bits; 17 always does.
+    // The shortest of 15, 16 or 17 significant digits that reads back to the same bits. 17 always does.
     struct digits exact;
     struct digits trial;
     uint64_t magnitude = bits & ~(UINT64_C(1) << 63);
     exact_digits(magnitude, &exact);
-    uint8_t kept[17];
-    uint32_t kept_n = 0;
-    int64_t kept_point = 0;
-    for (uint32_t keep = 15; keep <= 17; keep++) {
+    uint32_t keep = 15;
+    for (; keep < 17; keep++) {
         uint64_t back = 0;
         round_to(&exact, keep, &trial);
-        memcpy(kept, trial.d, trial.n);
-        kept_n = trial.n;
-        kept_point = trial.point;
         if (digits_to_bits(&trial, false, &back) && back == magnitude) break;
     }
-    trial = (struct digits){.n = kept_n, .point = kept_point};
-    memcpy(trial.d, kept, kept_n);
+    // The conversion used the digits up.
+    round_to(&exact, keep, &trial);
     put_layout(&out, &trial);
     return val_out_flush(&out);
 }

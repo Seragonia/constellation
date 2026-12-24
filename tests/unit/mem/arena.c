@@ -4,11 +4,11 @@
 
 #include <stdio.h>
 
-/* A, without and with the CLI's 4 slabs, and the engine-bound L_MIN of the minimum-limit table. */
+/* A, without and with the 4 slabs of the CLI, and the engine-bound L_MIN of the minimum-limit table. */
 static const struct {
     uint32_t n_workers, library_slabs, cli_slabs;
     uint64_t cli_limit;
-} mem_test_minimums[] = {{1, 74, 78, 10616832}, {8, 95, 99, 13828096}, {64, 267, 271, 39780352}};
+} mem_test_minimums[] = {{1, 74, 78, 11665408}, {8, 95, 99, 14876672}, {64, 267, 271, 40828928}};
 
 /* Fixed tables that grow with the arena, like the caches. */
 static uint64_t mem_test_growing_bytes(uint32_t arena_slabs, uint32_t n_workers, uint32_t, void *ctx)
@@ -24,8 +24,8 @@ static uint64_t mem_test_unbounded_bytes(uint32_t arena_slabs, uint32_t n_worker
     return (uint64_t)arena_slabs * MEM_SLAB_BYTES;
 }
 
-/* The minimum arena by brute force: the smallest s whose tables, overhead and floors fit in s slabs. Overhead is
- * 16 frames of 72 bytes plus 7 bytes of slab tables per slab; the account table holds 64 + 4 x 4 entries. */
+/* The minimum arena by brute force: the smallest s whose tables, overhead and floors fit in s slabs. The overhead is 16
+ * frames of 72 bytes plus 7 bytes of slab tables per slab, and the account table holds 64 + 4 x 4 entries. */
 static uint32_t mem_test_min_slabs(const struct mem_terms *terms, uint32_t n_workers)
 {
     uint64_t floors =
@@ -79,7 +79,7 @@ CN_TEST(u_mem_min_formula)
         snprintf(value, sizeof(value), "%llu", (unsigned long long)minimum);
         CN_CHECK(strstr(err.message, value) != nullptr);
         CN_CHECK(mem_runtime_init(minimum, 1, MEM_SCOPE_ENGINE, cases[i], &runtime, &err) == CN_OK);
-        // At the minimum every floor is exactly held and statements_max is at its floor.
+        // At the minimum, every floor is exactly held and statements_max is at its floor.
         CN_CHECK(mem_statements_max(runtime) == 4 && runtime->account_count == 80);
         CN_CHECK(runtime->slab_count - runtime->granted_total ==
                  2 + MEM_ADMISSION_FLOOR_SLABS + MEM_TXN_SLABS + cases[i]->cli_slabs);
@@ -102,15 +102,15 @@ CN_TEST(u_mem_min_formula)
     CN_CHECK(mem_runtime_init(minimum, 1, 2, &mem_test_terms, &runtime, &err) == CN_ERR_ARGUMENT);
     mem_runtime_deinit(nullptr);
 
-    // statements_max follows the scheduler's formula at a larger arena: every slab above the minimum
-    // holds a third of a parked statement.
+    // At a larger arena, statements_max follows the scheduler's formula: every slab above the minimum holds a third of
+    // a parked statement.
     runtime = mem_test_runtime(300);
     CN_CHECK(runtime != nullptr && mem_statements_max(runtime) >= 4 + 290 / 3);
     CN_CHECK(runtime->account_count == 64 + 4 * mem_statements_max(runtime));
     mem_runtime_deinit(runtime);
 }
 
-/* A child run: puts a slab to an account that did not get it, or puts it twice. Exits 0 only if nothing traps. */
+/* A child run that puts a slab to an account that did not get it, or puts it twice. Exits 0 only if nothing traps. */
 static uint32_t mem_test_bad_put(const char *mode)
 {
     mem_runtime *runtime = mem_test_runtime(8);
@@ -139,7 +139,8 @@ static uint64_t mem_test_counting_bytes(uint32_t arena_slabs, uint32_t n_workers
 
 CN_TEST(u_mem_terms_statements)
 {
-    // The tables are sized at the statements_max the open fixes, so a module's pools match what it later takes.
+    // The tables are sized at the statements_max that the open fixes, so the pools of a module match what it later
+    // takes.
     uint32_t seen = 0;
     const struct mem_terms terms = {.fixed_bytes = mem_test_counting_bytes, .ctx = &seen};
     mem_runtime *runtime = nullptr;
@@ -152,7 +153,7 @@ CN_TEST(u_mem_terms_statements)
 CN_TEST(u_mem_slab)
 {
     const char *mode = os_test_mode();
-    if (mode[0] != 0) ExitProcess(mem_test_bad_put(mode));
+    if (mode[0] != 0) _Exit((int)mem_test_bad_put(mode));
     // Invariant 2: a slab goes back only to the account that holds it.
     CN_CHECK(os_test_child("u_mem_slab", "wrong_account", "") != 0);
     CN_CHECK(os_test_child("u_mem_slab", "stale_put", "") != 0);
@@ -217,7 +218,7 @@ CN_TEST(u_mem_process_scope)
     uint64_t limit = private_bytes + 262144 + 128ull * MEM_SLAB_BYTES;
     mem_runtime *runtime = nullptr;
     struct base_error err;
-    // By default only the header is committed, and a slab the cap refuses is the memory limit.
+    // By default only the header is committed. When the cap refuses a slab, the error is the memory limit.
     CN_CHECK(mem_runtime_init(limit, 1, MEM_SCOPE_PROCESS, &mem_test_terms, &runtime, &err) == CN_OK);
     struct mem_stats stats;
     mem_slab refused;
@@ -237,7 +238,7 @@ CN_TEST(u_mem_process_scope)
     CN_CHECK(stats.arena_bytes <= limit - private_bytes - 262144);
     mem_slab slab;
 #if MEM_ASAN
-    // Slabs no one has taken stay poisoned, though committed.
+    // Slabs that no one has taken stay poisoned, though committed.
     CN_CHECK(__asan_address_is_poisoned(runtime->base + (uint64_t)runtime->header_slabs * MEM_SLAB_BYTES));
     CN_CHECK(__asan_address_is_poisoned(runtime->base + runtime->arena_bytes - 1));
 #endif

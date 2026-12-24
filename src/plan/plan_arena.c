@@ -14,8 +14,8 @@ static cn_status plan_fail(const struct plan_arena_state *state, cn_status statu
     return base_error_set(state->ctx->error, status, 0, message);
 }
 
-/* buf checks only the checksum and page id of temp pages: the type, the tree field and the whole id at the page end
- * are checked here, on every fix. */
+/* buf checks only the checksum and page id of temp pages. The type, the tree field and the whole id at the end of the
+ * page are checked here, on every fix. */
 static cn_status plan_fix(struct plan_arena_state *state, uint64_t page_id, uint8_t type, enum buf_mode mode,
                           buf_frame **out)
 {
@@ -24,7 +24,7 @@ static cn_status plan_fix(struct plan_arena_state *state, uint64_t page_id, uint
         buf_fix(state->ctx->pool, plan_slot(state), (fmt_pref){page_id, 0}, type, (uint32_t)state->id, mode, out);
     if (status != CN_OK) return plan_fail(state, status, "compile arena read failed");
     const uint8_t *data = buf_data(*out);
-    uint32_t tree = (uint32_t)data[24] | (uint32_t)data[25] << 8 | (uint32_t)data[26] << 16 | (uint32_t)data[27] << 24;
+    uint32_t tree = base_le32(data + 24);
     if (data[4] != type || tree != (uint32_t)state->id || base_le64(data + PLAN_PAGE_END) != state->id) {
         buf_unfix(state->ctx->pool, *out, mode);
         *out = nullptr;
@@ -50,7 +50,7 @@ static cn_status plan_cancelled(const struct plan_arena_state *state)
     return CN_OK;
 }
 
-/* Directory: entries of index pages, each page in an extent of its own. */
+/* Directory: the entries of index pages, with each page in an extent of its own. */
 static uint64_t plan_dir_capacity(uint8_t height)
 {
     uint64_t cap = 1;
@@ -159,7 +159,7 @@ void plan_arena_skip_extents(struct plan_arena *arena, uint64_t n)
 
 static void plan_pin_release(struct plan_arena_state *state, uint32_t slot)
 {
-    // Writers change pinned bytes without a latch; the page is dirtied once they are done with it.
+    // Writers change pinned bytes without a latch. The page is marked dirty once they are done with it.
     buf_frame *frame = state->pins[slot].frame;
     buf_latch(state->ctx->pool, frame, BUF_EXCLUSIVE);
     buf_mark_dirty(state->ctx->pool, frame);
@@ -181,7 +181,7 @@ void plan_arena_unpin_all(struct plan_arena *arena)
         if (state->pins[i].frame != nullptr) plan_pin_release(state, i);
 }
 
-/* A failed write can leave the only copy of the directory in a lost frame. Its children still need dropping. */
+/* A failed write can leave the only copy of the directory in a lost frame. Its children still need to be dropped. */
 static bool plan_drop_entry(struct plan_arena_state *state, uint64_t page, uint64_t slot, uint64_t *value)
 {
     buf_frame *frame = nullptr;
@@ -222,7 +222,7 @@ void plan_arena_close(struct plan_arena *arena)
             continue;
         }
         uint64_t value = 0;
-        // An unreadable entry leaves what it names counted as used.
+        // When an entry is unreadable, what it names stays counted as used.
         if (!plan_drop_entry(state, node[level], slot[level], &value) || value == 0) {
             slot[level]++;
             continue;
@@ -325,7 +325,8 @@ void plan_arena_unpin(struct plan_arena *arena, plan_ref ref)
     for (uint32_t i = 0; i < PLAN_PIN_MAX; i++) {
         if (state->pin_count[i] != 0 && state->pins[i].page_index == page_index) {
             if (--state->pin_count[i] != 0) return;
-            // At most PLAN_IDLE_MAX pages stay fixed with no pin: a worker's fixes are counted (BUF_PIN_MAX).
+            // At most PLAN_IDLE_MAX pages stay fixed with no pin, because the fixes of a worker are counted
+            // (BUF_PIN_MAX).
             uint32_t idle = 0, other = PLAN_PIN_MAX;
             for (uint32_t j = 0; j < PLAN_PIN_MAX; j++) {
                 if (state->pins[j].frame == nullptr || state->pin_count[j] != 0) continue;
@@ -337,6 +338,30 @@ void plan_arena_unpin(struct plan_arena *arena, plan_ref ref)
         }
     }
     CN_ASSERT(false);
+}
+
+cn_status plan_arena_read(struct plan_arena *arena, plan_ref ref, void *out, uint32_t bytes)
+{
+    void *ptr = nullptr;
+    CN_TRY(plan_arena_pin(arena, ref, &ptr));
+    memcpy(out, ptr, bytes);
+    plan_arena_unpin(arena, ref);
+    return CN_OK;
+}
+
+cn_status plan_arena_write(struct plan_arena *arena, plan_ref ref, const void *src, uint32_t bytes)
+{
+    void *ptr = nullptr;
+    CN_TRY(plan_arena_pin(arena, ref, &ptr));
+    memcpy(ptr, src, bytes);
+    plan_arena_unpin(arena, ref);
+    return CN_OK;
+}
+
+cn_status plan_arena_new(struct plan_arena *arena, const void *src, uint32_t bytes, plan_ref *out)
+{
+    CN_TRY(plan_arena_alloc(arena, bytes, out));
+    return plan_arena_write(arena, *out, src, bytes);
 }
 
 static_assert(PLAN_IMAGE_PAGE == PLAN_PAGE_END - FMT_PAGE_HDR_BYTES);
@@ -383,7 +408,7 @@ void plan_arena_image_set(struct plan_arena *arena, const struct plan_arena_imag
     state->readonly = image->readonly;
 }
 
-/* Lists: one page pinned at a time, so a caller may hold up to PLAN_PIN_MAX - 1 pins across a list call. */
+/* Lists pin one page at a time, so a caller may hold up to PLAN_PIN_MAX - 1 pins across a list call. */
 static uint64_t plan_list_capacity(uint8_t height)
 {
     uint64_t cap = PLAN_LIST_FANOUT;
@@ -420,26 +445,16 @@ static cn_status plan_ref_write(struct plan_arena *arena, plan_ref block, uint64
 
 static cn_status plan_head_read(struct plan_arena *arena, plan_ref list, struct plan_list_head *head)
 {
-    void *bytes = nullptr;
-    CN_TRY(plan_arena_pin(arena, list, &bytes));
-    CN_ASSERT(bytes != nullptr);
-    memcpy(head, bytes, sizeof *head);
-    plan_arena_unpin(arena, list);
-    return CN_OK;
+    return plan_arena_read(arena, list, head, sizeof *head);
 }
 
 static cn_status plan_head_write(struct plan_arena *arena, plan_ref list, const struct plan_list_head *head)
 {
-    void *bytes = nullptr;
-    CN_TRY(plan_arena_pin(arena, list, &bytes));
-    CN_ASSERT(bytes != nullptr);
-    memcpy(bytes, head, sizeof *head);
-    plan_arena_unpin(arena, list);
-    return CN_OK;
+    return plan_arena_write(arena, list, head, sizeof *head);
 }
 
-/* The block holding index, counted past the inline items, made with the blocks above it when absent; the head names
- * each new top block as soon as it links the old root. */
+/* The block that holds index, counted past the inline items. When absent, it is made together with the blocks above it.
+ * The head names each new top block as soon as that block links to the old root. */
 static cn_status plan_list_leaf(struct plan_arena *arena, plan_ref list, uint64_t index, plan_ref *leaf)
 {
     struct plan_list_head head;
@@ -483,6 +498,11 @@ static cn_status plan_list_put(struct plan_arena *arena, plan_ref list, uint64_t
     }
     CN_TRY(plan_list_leaf(arena, list, index - PLAN_LIST_INLINE, &leaf));
     return plan_ref_write(arena, leaf, plan_list_digit(index - PLAN_LIST_INLINE, 0), item);
+}
+
+cn_status plan_list_new(struct plan_arena *arena, plan_ref *out)
+{
+    return plan_arena_alloc(arena, sizeof(struct plan_list_head), out);
 }
 
 cn_status plan_list_copy(struct plan_arena *arena, plan_ref list, uint64_t n, plan_ref *out)

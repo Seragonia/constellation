@@ -18,7 +18,7 @@
 #define MODEL_MAX_ACTS   64
 #define MODEL_MAX_STATES (1u << 24)
 
-/* CN_MODEL_BROKEN=1 skips the second root write; CN_MODEL_BROKEN=rule breaks that rule alone. */
+/* CN_MODEL_BROKEN=1 skips the second root write. CN_MODEL_BROKEN=rule breaks only that rule. */
 enum broken_rule {
     RULE_UNREADABLE_SLOT_REFUSED = 2, /* an unreadable slot fails the open although the other is valid */
     RULE_NO_SLOT_OVERWRITE,           /* replay runs before the unreadable slot is overwritten with r */
@@ -128,7 +128,7 @@ static bool root_eq(const struct root *left, const struct root *right)
     return memcmp(left, right, sizeof *left) == 0;
 }
 
-/* Index of the valid slot with the higher generation among those readable, slot 0 on a tie, or -1. */
+/* Index of the valid slot with the higher generation among those readable, slot 0 on a tie, or -1 if there is none. */
 static int newest_readable(const model_state *state, uint8_t unread_mask)
 {
     bool ok0 = state->root_slots[0].valid && !(unread_mask & 1u);
@@ -159,7 +159,7 @@ static uint8_t reachable_pages(const model_state *state)
     return mask;
 }
 
-/* The live engine knows both slots: a page no valid slot reaches is free once C8 released it. */
+/* The live engine knows both slots: a page that no valid slot reaches is free once C8 released it. */
 static uint8_t first_free_page(const model_state *state)
 {
     unsigned taken = (unsigned)(reachable_pages(state) | state->reserved_page);
@@ -168,7 +168,7 @@ static uint8_t first_free_page(const model_state *state)
     return NOPAGE;
 }
 
-/* Recovery knows only r: a page is free if r's space map has it free (sm_alloc). */
+/* Recovery knows only r: a page is free if the space map of r has it free (sm_alloc). */
 static uint8_t first_free_in_root(const struct root *root)
 {
     for (uint8_t page = 0; page < PAGE_COUNT; page++)
@@ -255,7 +255,7 @@ static bool recover_begin(const model_state *state, uint8_t arg, model_state *ne
     uint8_t fault = (uint8_t)(arg % ARG_ACCEPT_LOSS), slot_unread = 0, block_unread = 0, zero, chain_len, top_csn;
     bool accept_loss = arg & ARG_ACCEPT_LOSS, seen = false;
     if (state->alive || state->recover_phase != 0 || fault >= FAULT_COUNT) return false;
-    /* A transient read failure hits a healthy sector; the flag is a user's choice after a refused open. */
+    /* A transient read failure hits a healthy sector. The flag is a user's choice after a refused open. */
     if (fault == FAULT_SLOT0 || fault == FAULT_SLOT1) {
         if (!state->root_slots[fault - FAULT_SLOT0].valid || accept_loss) return false;
         slot_unread = bit(fault - FAULT_SLOT0);
@@ -312,7 +312,7 @@ static void zero_unreadable(const model_state *state, model_state *next)
         if (state->recover_zero & (1u << j)) next->log_blocks[j] = (struct log_record){0};
 }
 
-/* R9: replay into a page free in r. */
+/* R9: replay into a page that is free in r. */
 static bool recover_replay(const model_state *state, model_state *next)
 {
     if (state->recover_replays > 0) {
@@ -328,7 +328,7 @@ static bool recover_replay(const model_state *state, model_state *next)
     return true;
 }
 
-/* Applies an action if it is enabled in state; returns false and leaves next unspecified otherwise. */
+/* Applies an action if it is enabled in state. Otherwise returns false and leaves next unspecified. */
 static bool step(const model_state *state, uint32_t code, model_state *next)
 {
     uint8_t kind = to_u8((int)(code / 16)), arg = to_u8((int)(code % 16));
@@ -376,7 +376,7 @@ static bool step(const model_state *state, uint32_t code, model_state *next)
         next->published_csn = state->txns[state->write_txn].csn;
         return true;
     case K_LOG_SYNC_FAIL:
-        /* The batch's csn and status entry exist in memory; it is never published. */
+        /* The batch's csn and status entry exist in memory, but the batch is never published. */
         if (!state->alive || state->write_state != W_BATCH || state->faults >= MAX_FAULTS) return false;
         next->faults++;
         next->write_state = W_NONE;
@@ -436,7 +436,7 @@ static bool step(const model_state *state, uint32_t code, model_state *next)
         next->ckpt_phase = 4;
         return true;
     case K_CKPT_SYNC:
-        /* The log run is in the database file: this sync also makes every written block durable. */
+        /* The log run is in the database file, so this sync also makes every written block durable. */
         if (!state->alive || state->ckpt_phase != 4) return false;
         for (int j = 0; j < LOG_CAPACITY; j++)
             if (state->log_blocks[j].epoch == state->epoch) next->log_blocks[j].durable = 1;
@@ -513,7 +513,7 @@ static bool step(const model_state *state, uint32_t code, model_state *next)
             } else if (batch_fate == BATCH_UNREADABLE) {
                 next->log_blocks[last] = (struct log_record){.unreadable = 1};
             } else if (batch_fate == BATCH_TORN_NEXT_UNREADABLE) {
-                /* A two-block batch: its first block torn, the sector of its second unreadable. */
+                /* A two-block batch: its first block is torn and the sector of its second is unreadable. */
                 if (last + 1 >= LOG_CAPACITY) return false;
                 next->log_blocks[last] = (struct log_record){0};
                 next->log_blocks[last + 1] = (struct log_record){.unreadable = 1};

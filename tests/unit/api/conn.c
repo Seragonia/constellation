@@ -29,7 +29,7 @@ CN_TEST(u_api_cancel_scope)
     CN_CHECK(api_call_begin(conn) == CN_OK);
     CN_CHECK(!api_test_cancel_pending(handle));
     CN_CHECK(api_call_begin(conn) == CN_ERR_BUSY_CONNECTION);
-    // During a call it cancels that call, and the end of the call takes it away.
+    // During a call it cancels that call, and the end of the call clears it.
     CN_CHECK(cn_cancel(handle) == CN_OK);
     CN_CHECK(api_test_cancel_pending(handle));
     api_call_end(conn);
@@ -61,7 +61,7 @@ static int api_test_cancel_loop(void *arg)
     return 0;
 }
 
-/* Cancels racing call ends: each lands in a running call or nowhere, and every call ends with the bit clear. */
+/* Cancels racing the ends of calls: each lands in a running call or nowhere, and every call ends with the bit clear. */
 CN_TEST(u_api_cancel_race)
 {
     cn_db database = {0};
@@ -69,11 +69,11 @@ CN_TEST(u_api_cancel_race)
     struct api_test_cancel_race race = {0};
     CN_CHECK(cn_connect(database, &race.handle, nullptr) == CN_OK);
     race.conn = api_test_conn(race.handle);
-    thrd_t thread;
-    CN_CHECK(thrd_create(&thread, api_test_cancel_loop, &race) == thrd_success);
-    while (atomic_load(&race.started) == 0) thrd_yield();
+    cn_test_thread *thread = cn_test_thread_start(api_test_cancel_loop, &race);
+    CN_CHECK(thread != nullptr);
+    while (atomic_load(&race.started) == 0) cn_test_yield();
     uint32_t cancelled = 0;
-    // Past 200,000 calls, keep going until a cancel lands: the canceller may be descheduled that long.
+    // Past 200,000 calls, keep going until a cancel lands, as the canceller may be descheduled that long.
     for (uint32_t i = 0; i < 200000 || (cancelled == 0 && i < 20000000); i++) {
         CN_CHECK(api_call_begin(race.conn) == CN_OK);
         for (volatile uint32_t spin = 0; spin < 20; spin++) {
@@ -84,7 +84,7 @@ CN_TEST(u_api_cancel_race)
     }
     atomic_store(&race.stop, 1);
     int result = -1;
-    CN_CHECK(thrd_join(thread, &result) == thrd_success && result == 0);
+    CN_CHECK(cn_test_thread_wait(thread, UINT32_MAX, &result) && result == 0);
     CN_CHECK(cancelled > 0);
     CN_CHECK(cn_disconnect(race.handle) == CN_OK);
     CN_CHECK(cn_close(database) == CN_OK);
@@ -110,7 +110,7 @@ CN_TEST(u_api_conn_calls)
     api_call_end(conn);
     CN_CHECK(cn_conn_set_interrupt(handle, 7, nullptr, &handle) == CN_OK);
     CN_CHECK(conn->interrupt_ms == 0 && conn->poll == nullptr && conn->poll_ctx == nullptr);
-    // Restrictions accumulate and are never lifted; templates-only implies read-only.
+    // Restrictions accumulate and are never lifted. templates-only implies read-only.
     CN_CHECK(cn_conn_restrict(handle, 0) == CN_ERR_ARGUMENT);
     CN_CHECK(cn_conn_restrict(handle, 4) == CN_ERR_ARGUMENT);
     CN_CHECK(cn_conn_restrict(handle, CN_CONN_TEMPLATES_ONLY) == CN_OK);
@@ -142,8 +142,8 @@ static int api_test_from_callback(void *arg)
 /* Entry points called from inside a host callback refuse with CN_ERR_MISUSE. */
 CN_TEST(u_api_callback_misuse)
 {
-    thrd_t thread;
-    CN_CHECK(thrd_create(&thread, api_test_from_callback, nullptr) == thrd_success);
+    cn_test_thread *thread = cn_test_thread_start(api_test_from_callback, nullptr);
+    CN_CHECK(thread != nullptr);
     int result = -1;
-    CN_CHECK(thrd_join(thread, &result) == thrd_success && result == 0);
+    CN_CHECK(cn_test_thread_wait(thread, UINT32_MAX, &result) && result == 0);
 }

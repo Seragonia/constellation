@@ -1,5 +1,5 @@
-/* Helpers for the sch tests: a memory runtime with a scheduler, a start word, a bounded wait for a count, and a file
- * to read pages from. */
+/* Helpers for the sch tests: a memory runtime with a scheduler, a start word, a wait for a count, and a file to read
+ * pages from. */
 #ifndef CN_SCH_TEST_H
 #define CN_SCH_TEST_H
 
@@ -32,19 +32,14 @@ static inline void sch_test_stop(struct sch_test *test)
     if (test->runtime != nullptr) mem_runtime_deinit(test->runtime);
 }
 
-/* Parks the host thread until *count reaches target or 10 s pass; true when it did. */
-static inline bool sch_test_wait_count(_Atomic uint32_t *count, uint32_t target)
+/* Parks the host thread until *count reaches target. */
+static inline void sch_test_wait_count(_Atomic uint32_t *count, uint32_t target)
 {
-    uint64_t deadline = os_now_monotonic_ns() + 10000000000ull;
     uint32_t seen = 0;
-    while ((seen = atomic_load_explicit(count, memory_order_acquire)) < target) {
-        if (os_now_monotonic_ns() > deadline) return false;
-        os_park(count, seen, 5);
-    }
-    return true;
+    while ((seen = atomic_load_explicit(count, memory_order_acquire)) < target) os_park(count, seen, 5);
 }
 
-/* Sleeps the host thread for ms milliseconds; a park alone may return early. */
+/* Sleeps the host thread for ms milliseconds. A park alone may return early. */
 static inline void sch_test_sleep(uint32_t ms)
 {
     _Atomic uint32_t never = 0;

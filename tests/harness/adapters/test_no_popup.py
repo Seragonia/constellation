@@ -1,5 +1,5 @@
-"""x_harness_no_popup: the TCK child with a library whose dependency is missing and one that traps ends within
-10 s with no dialog: the first as a harness error, the second as a failed case.
+"""x_harness_no_popup: the TCK child with a library whose dependency is missing and one that traps ends with no
+dialog: the first as a harness error, the second as a failed case.
 
 Usage: test_no_popup.py <library with a missing dependency> <library that traps>
 """
@@ -13,7 +13,8 @@ from pathlib import Path
 
 import tck
 
-DEADLINE_S = 10
+# A hang net far above the second the child takes, so a busy machine never trips it.
+DEADLINE_S = 120
 LIBRARY_COUNT = 2  # the missing-dependency one, then the trapping one
 LIBRARIES: list[Path] = []
 
@@ -22,7 +23,7 @@ def run_child(library: Path) -> subprocess.CompletedProcess[str]:
     with tempfile.TemporaryDirectory() as work:
         request = {"library": str(library), "out": str(Path(work) / "report.json"), "setup": []}
         # A dialog would hold the child open past the deadline, which fails the test with TimeoutExpired.
-        return subprocess.run(  # noqa: S603 - fixed argv, no shell
+        return subprocess.run(
             [sys.executable, "-I", tck.__file__, "--child"],
             input=json.dumps(request),
             capture_output=True,

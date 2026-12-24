@@ -13,7 +13,8 @@
  * u_gremlin_big_literals: BigInteger and BigDecimal literals as decimals. */
 #include "gremlin_test.h"
 
-/* The shape of text's plan, validated; stand-ins counts the registry entries stood in for. */
+/* Whether text's plan, once validated, has the shape want. stand_ins counts the registry entries that were stood in
+ * for. */
 static bool shape_is(struct plan_test *test, struct exec_funcs *funcs, const char *text, const char *want,
                      uint32_t *stand_ins)
 {
@@ -68,7 +69,7 @@ static void union_body(void *arg, uint32_t, int *failed)
     CN_CHECK(plan_node_pin(&test->arena, union_ref, &uni) == CN_OK);
     CN_CHECK(uni->op == PLAN_OP_UNION && uni->child_count == 3 && (uni->flags & PLAN_NODE_ORDERED_BRANCHES));
     plan_node_unpin(&test->arena, union_ref);
-    // mergeV's pattern is a list of one node item, like openCypher's MERGE.
+    // mergeV's pattern is a list of one node item, like that of openCypher's MERGE.
     CN_CHECK(gremlin_test_lower_stubbed(test, funcs, "g.mergeV([name: 'marko'])", &state, &stubs) == CN_OK);
     struct plan_node *node = nullptr;
     plan_ref merge_ref = 0, item_ref = 0;
@@ -123,6 +124,9 @@ static void refusals_body(void *arg, uint32_t, int *failed)
         {"g.V().barrier(-1)", CN_ERR_ARGUMENT, "barrier size must be positive"},
         {"g.V().barrier(0)", CN_ERR_ARGUMENT, "barrier size must be positive"},
         {"g.call('tinker.search')", CN_ERR_SEMANTIC, "call() names no procedure with these parameters"},
+        {"g.inject(1).is(out())", CN_ERR_UNSUPPORTED, "out() is not a predicate here"},
+        {"g.V().is(aggregate('x'))", CN_ERR_UNSUPPORTED, "aggregate() is not a predicate here"},
+        {"g.V().where(is(constant(1)))", CN_ERR_UNSUPPORTED, "constant() is not a predicate here"},
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         cn_status status = gremlin_test_run(test, cases[i].text, true, &state);
@@ -145,7 +149,7 @@ CN_TEST(u_gremlin_refusals)
     plan_test_stop(&test);
 }
 
-/* Compiles text through the core driver in its own turns; *turns counts them. */
+/* Compiles text through the core driver in its own turns, which *turns counts. */
 static cn_status compile_text(struct plan_test *test, const char *text, plan_ref *root, uint32_t *turns)
 {
     static struct lang_compile compile; // holds the scanner and parser, larger than a test frame may be
@@ -154,7 +158,7 @@ static cn_status compile_text(struct plan_test *test, const char *text, plan_ref
     struct exec_ctx ctx = {.run = test->base.ctx, .arena = &test->arena, .funcs = funcs};
     cn_slice bytes = {(const uint8_t *)text, strlen(text)};
     struct base_src src = base_src_slice(&bytes);
-    cn_status status = lang_compile_open(&compile, &ctx, CN_LANG_GREMLIN, &src, nullptr, 0);
+    cn_status status = lang_compile_open(&compile, &ctx, CN_LANG_GREMLIN, &src, nullptr);
     bool done = false;
     *turns = 0;
     while (status == CN_OK && !done) {
@@ -192,7 +196,7 @@ CN_TEST(u_gremlin_frontend_compile)
     plan_test_stop(&test);
 }
 
-/* Whether a record of op carries a graph, and if so its value in *graph. */
+/* Whether a record of op carries a graph and, if so, its value in *graph. */
 static bool record_graph(uint16_t op, const void *record, uint64_t *graph)
 {
     switch (op) {
@@ -344,7 +348,8 @@ static cn_status clash_below(struct plan_arena *arena, plan_ref ref, plan_ref ar
     return CN_OK;
 }
 
-/* Below an Apply the inner side's Expands avoid its arguments; a Join's right Scan numbers its own row from 0. */
+/* Below an Apply, the Expands of the inner side avoid its arguments. The right Scan of a Join numbers its own row from
+ * 0. */
 static cn_status clash_any(struct plan_arena *arena, plan_ref ref, bool *out)
 {
     struct plan_node *node = nullptr;
@@ -461,7 +466,7 @@ static void math_long_body(void *arg, uint32_t, int *failed)
     for (uint32_t round = 0; round < 2; round++) {
         size_t n = 0;
         if (round == 0) {
-            // The expression is a temp large value; its one variable is the long label.
+            // The expression is a temp large value, and its one variable is the long label.
             n = (size_t)snprintf(text, sizeof text, "g.V().as('");
             memset(text + n, 'k', LABEL);
             n += LABEL;
@@ -499,7 +504,7 @@ CN_TEST(u_gremlin_math_long)
     plan_test_stop(&test);
 }
 
-/* The flags of the Repeat under the Result of a plan: the shape is Result, Repeat. */
+/* The flags of the Repeat under the Result of a plan, whose shape is Result, Repeat. */
 static cn_status repeat_flags(struct plan_arena *arena, plan_ref root, uint8_t *flags)
 {
     struct plan_node *node = nullptr;
@@ -526,7 +531,7 @@ static void repeat_times_body(void *arg, uint32_t, int *failed)
     struct plan_test *test = arg;
     struct exec_funcs *funcs = nullptr;
     CN_CHECK(exec_funcs_open(&funcs, test->base.ctx.runtime, test->base.ctx.account) == CN_OK);
-    /* times() before repeat() tests before each pass; after repeat() it tests after the pass */
+    /* times() before repeat() tests before each pass, and after repeat() it tests after the pass */
     static const struct {
         const char *text;
         uint8_t flags;
@@ -567,8 +572,8 @@ static cn_status param_text(void *, uint32_t index, val_ref *out)
     return CN_OK;
 }
 
-/* Without values a name parameter defers the compile and every parameter is still learnt; with a string the plan is
- * the literal's and keyed on the value; a non-string is refused. */
+/* Without values, a name parameter defers the compile, and every parameter is still learnt. With a string, the plan is
+ * that of the literal and is keyed on the value. A non-string is refused. */
 static void param_names_body(void *arg, uint32_t, int *failed)
 {
     struct plan_test *test = arg;
@@ -601,7 +606,7 @@ CN_TEST(u_gremlin_param_names)
     plan_test_stop(&test);
 }
 
-/* BigInteger and BigDecimal literals lower to decimal constants, in every radix and with '_' separators; a hex
+/* BigInteger and BigDecimal literals lower to decimal constants, in every radix and with '_' separators. A hex
  * BigInteger beyond int64 is refused by name. */
 static void big_literals_body(void *arg, uint32_t, int *failed)
 {
@@ -609,9 +614,12 @@ static void big_literals_body(void *arg, uint32_t, int *failed)
     struct exec_funcs *funcs = nullptr;
     CN_CHECK(exec_funcs_open(&funcs, test->base.ctx.runtime, test->base.ctx.account) == CN_OK);
     static const char *const lowered[] = {
-        "g.V().has('a', 25n)",       "g.V().has('a', -0x19N)",  "g.V().has('a', 1_000.25m)",
+        "g.V().has('a', 25n)",
+        "g.V().has('a', -0x19N)",
+        "g.V().has('a', 1_000.25m)",
         "g.V().has('a', -1.0000000000000000000000000000000000000000000000000000000000000000000001d)",
-        "g.V().has('a', 1.5e-3M)",   "g.V().has('a', 017n)",
+        "g.V().has('a', 1.5e-3M)",
+        "g.V().has('a', 017n)",
         "g.V().has('a', 123456789012345678901234567890123456789012345678901234567890123456789n)",
     };
     struct gremlin_state state;

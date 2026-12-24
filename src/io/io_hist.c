@@ -1,4 +1,4 @@
-/* Decompression history: every byte a decoder produced, in a forward temp stream read only by offset. */
+/* Decompression history: every byte that a decoder produced, in a forward temp stream that is read only by offset. */
 #include "io_internal.h"
 
 #include <stdio.h>
@@ -45,18 +45,17 @@ cn_status io_hist_append(struct io_hist *hist, const uint8_t *src, uint32_t n)
     return n == 0 ? CN_OK : hist_add(hist_state(hist), src, n);
 }
 
-/* Kept Parquet pages can alternate distant matches within a frame. Cache complete, immutable slabs on extra grant. */
-static cn_status hist_read(struct io_hist_state *state, uint64_t pos, uint8_t *dst, uint32_t n, uint32_t *read)
+cn_status io_cache_read(struct io_hist_cache *cache, struct tmp_stream *stream, uint64_t pos, uint8_t *dst, uint32_t n,
+                        uint32_t *read)
 {
-    struct io_hist_cache *cache = state->cache;
     uint64_t start = pos - pos % MEM_SLAB_BYTES;
-    if (cache == nullptr || state->stream.length - pos <= MEM_SLAB_BYTES)
-        return tmp_stream_read_at(&state->stream, pos, dst, n, read);
+    if (cache == nullptr || stream->length - pos <= MEM_SLAB_BYTES)
+        return tmp_stream_read_at(stream, pos, dst, n, read);
     uint64_t i = start / MEM_SLAB_BYTES % (sizeof cache->pages / sizeof cache->pages[0]);
     mem_slab *page = &cache->pages[i];
     if (page->ptr == nullptr) {
         struct run_ctx *ctx = cache->ctx;
-        // The cache lives only for zstd_pages. Leave room for the decoder and stream windows.
+        // Leave room for decoder and stream windows.
         if (!cache->full) {
             bool grow = mem_grant_of(ctx->runtime, ctx->account) <= mem_used_of(ctx->runtime, ctx->account) + 8;
             if (!grow || mem_grant_grow(ctx->runtime, ctx->account, 1)) {
@@ -68,13 +67,13 @@ static cn_status hist_read(struct io_hist_state *state, uint64_t pos, uint8_t *d
         }
         if (page->ptr == nullptr) {
             cache->full = true;
-            return tmp_stream_read_at(&state->stream, pos, dst, n, read);
+            return tmp_stream_read_at(stream, pos, dst, n, read);
         }
         cache->offsets[i] = UINT64_MAX;
     }
     if (cache->offsets[i] != start) {
         uint32_t got = 0;
-        CN_TRY(tmp_stream_read_at(&state->stream, start, page->ptr, MEM_SLAB_BYTES, &got));
+        CN_TRY(tmp_stream_read_at(stream, start, page->ptr, MEM_SLAB_BYTES, &got));
         if (got != MEM_SLAB_BYTES) return CN_ERR_CORRUPT_TEMP;
         cache->offsets[i] = start;
     }
@@ -82,6 +81,17 @@ static cn_status hist_read(struct io_hist_state *state, uint64_t pos, uint8_t *d
     *read = n < MEM_SLAB_BYTES - offset ? n : MEM_SLAB_BYTES - offset;
     memcpy(dst, (const uint8_t *)page->ptr + offset, *read);
     return CN_OK;
+}
+
+void io_cache_close(struct io_hist_cache *cache)
+{
+    struct run_ctx *ctx = cache->ctx;
+    for (uint32_t i = 0; i < sizeof cache->pages / sizeof cache->pages[0]; i++) {
+        if (cache->pages[i].ptr == nullptr) continue;
+        mem_slab_put(ctx->runtime, ctx->account, cache->pages[i]);
+    }
+    if (cache->grown) (void)mem_grant_shrink(ctx->runtime, ctx->account, cache->grown);
+    *cache = (struct io_hist_cache){.ctx = ctx};
 }
 
 cn_status io_hist_copy(struct io_hist *hist, uint64_t distance, uint32_t n, uint8_t *dst)
@@ -95,7 +105,7 @@ cn_status io_hist_copy(struct io_hist *hist, uint64_t distance, uint32_t n, uint
     uint32_t first = distance < n ? (uint32_t)distance : n;
     for (uint32_t got = 0; got < first;) {
         uint32_t read = 0;
-        CN_TRY(hist_read(state, length - distance + got, dst + got, first - got, &read));
+        CN_TRY(io_cache_read(state->cache, &state->stream, length - distance + got, dst + got, first - got, &read));
         CN_ASSERT(read > 0);
         got += read;
     }
@@ -107,14 +117,6 @@ void io_hist_close(struct io_hist *hist)
 {
     struct io_hist_state *state = hist_state(hist);
     if (state->open) tmp_stream_drop(&state->stream);
-    struct io_hist_cache *cache = state->cache;
-    if (cache != nullptr) {
-        struct run_ctx *ctx = cache->ctx;
-        for (uint32_t i = 0; i < sizeof cache->pages / sizeof cache->pages[0]; i++) {
-            if (cache->pages[i].ptr == nullptr) continue;
-            mem_slab_put(ctx->runtime, ctx->account, cache->pages[i]);
-        }
-        if (cache->grown) (void)mem_grant_shrink(ctx->runtime, ctx->account, cache->grown);
-    }
+    if (state->cache != nullptr) io_cache_close(state->cache);
     *state = (struct io_hist_state){0};
 }

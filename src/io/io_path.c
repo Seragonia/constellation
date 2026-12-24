@@ -1,8 +1,10 @@
-/* Files a statement names: the read side of the protocol of 23-security.md. A path opens read-only, with no create and no
- * truncate, only a regular file is accepted, and every check after that is on the opened object, so a link or a ".."
- * cannot lead outside a grant and nothing changes between the check and the first read. */
+/* Files that a statement names: the read side of the protocol of 23-security.md. A path opens read-only, with no create
+ * and no truncate, and only a regular file is accepted. Every later check is made on the opened object, so a link or a
+ * ".." cannot lead outside a grant, and nothing changes between the check and the first read. */
+#include <stdio.h>
 #include <string.h>
 
+#include "buf.h"
 #include "exec.h"
 #include "io_internal.h"
 #include "os.h"
@@ -42,7 +44,7 @@ cn_status io_fs_grant(struct io_fs *fs, const char *dir, uint64_t len, uint32_t 
     const cn_status found = os_dir_open(name, &opened, error);
     if (found == CN_ERR_NOT_FOUND) return base_error_set(error, CN_ERR_IO, 0, "no directory has this path");
     CN_TRY(found);
-    // The canonical path is the grant, so case, short names and links cannot make a later check miss.
+    // The canonical path is what is granted, so case, short names and links cannot make a later check miss.
     cn_status status = os_dir_canonical(opened, grant.dir, sizeof grant.dir);
     os_dir_close(opened);
     if (status != CN_OK)
@@ -65,17 +67,19 @@ void io_fs_revoke_all(struct io_fs *fs)
 static cn_status denied(struct exec_ctx *ctx, uint32_t detail, const char *message)
 {
     if (ctx->fs != nullptr && ctx->fs->file_access == IO_FS_RESTRICTED)
-        return base_error_set(ctx->run.error, CN_ERR_NOT_ALLOWED, 0, "a restricted connection's statements access no file");
+        return base_error_set(ctx->run.error, CN_ERR_NOT_ALLOWED, 0,
+                              "a restricted connection's statements access no file");
     return base_error_set(ctx->run.error, CN_ERR_FILE_ACCESS_DENIED, detail, message);
 }
 
-/* Steps 2 and 3 of the read or write protocol, on the opened object: right is IO_FS_READ or IO_FS_WRITE. */
+/* Steps 2 and 3 of the read or write protocol, on the opened object; right is IO_FS_READ or IO_FS_WRITE. */
 static cn_status opened_allowed(struct exec_ctx *ctx, os_file *file, uint32_t right)
 {
     struct io_fs *fs = ctx->fs;
     os_file_id id;
     CN_TRY(os_file_identity(file, &id));
-    if (memcmp(&id, &fs->db_id, sizeof id) == 0) return denied(ctx, IO_DETAIL_NOT_REGULAR, "the file is the database");
+    if (memcmp(&id, &fs->db_id, sizeof id) == 0 || buf_file_is_database(ctx->run.pool, &id))
+        return denied(ctx, IO_DETAIL_NOT_REGULAR, "the file is an open database");
     if (fs->file_access == IO_FS_ALL) return CN_OK;
     bool under = false;
     cn_status status = CN_OK;
@@ -90,13 +94,19 @@ static cn_status opened_allowed(struct exec_ctx *ctx, os_file *file, uint32_t ri
                                : denied(ctx, 0, "the file is not under a directory granted for writing");
 }
 
-/* The path as the NUL-terminated name os_file_open takes, in a slab of the statement's account. */
-static cn_status path_open(struct exec_ctx *ctx, cn_slice path, uint32_t flags, os_file **out)
+static cn_status path_allowed(struct exec_ctx *ctx, cn_slice path)
 {
     if (ctx->fs == nullptr || ctx->fs->file_access == IO_FS_NONE || ctx->fs->file_access == IO_FS_RESTRICTED)
         return denied(ctx, 0, "this database was opened without file access");
     if (path.len == 0 || path.len >= IO_PATH_MAX || memchr(path.ptr, 0, path.len) != nullptr)
         return base_error_set(ctx->run.error, CN_ERR_ARGUMENT, 0, "file name is not a path");
+    return CN_OK;
+}
+
+/* Opens path through the NUL-terminated name that os_file_open takes, in a slab of the statement's account. */
+static cn_status path_open(struct exec_ctx *ctx, cn_slice path, uint32_t flags, os_file **out)
+{
+    CN_TRY(path_allowed(ctx, path));
     mem_slab slab;
     CN_TRY(mem_slab_get(ctx->run.runtime, ctx->run.account, &slab));
     memcpy(slab.ptr, path.ptr, path.len);
@@ -128,7 +138,6 @@ static cn_status file_read(void *ctx, uint8_t *dst, uint32_t cap, uint32_t *n)
     return status;
 }
 
-// cppcheck-suppress constParameterCallback ; io_source fixes the signature
 static cn_status file_size(void *ctx, uint64_t *bytes)
 {
     *bytes = ((const struct io_path_file *)ctx)->size;
@@ -155,16 +164,13 @@ cn_status io_source_open_path(struct exec_ctx *ctx, cn_slice path, struct io_fil
         return status;
     }
     *opened = (struct io_path_file){.file = handle, .size = size};
-    *out = (struct io_source){.read = file_read,
-                              .read_at = file_read_at,
-                              .size = file_size,
-                              .close = file_close,
-                              .ctx = opened};
+    *out = (struct io_source){
+        .read = file_read, .read_at = file_read_at, .size = file_size, .close = file_close, .ctx = opened};
     return CN_OK;
 }
 
 /* A sink's state: the granted directory, the staged file, the final name and the write position. Nothing is published
- * before finish(true), and finish publishes with a rename that never replaces an existing name. */
+ * before finish(true), which publishes with a rename that never replaces an existing name. */
 struct io_sink_file {
     os_dir *dir;
     os_file *file;
@@ -192,11 +198,12 @@ static cn_status staged_name(char *out)
     return CN_OK;
 }
 
-/* Splits path at its last separator: the directory copied into a slab, the final name into the sink's state. */
-static cn_status split_path(struct exec_ctx *ctx, cn_slice path, struct io_sink_file *sink, mem_slab *dir_slab, bool *has_dir)
+/* Splits path at its last separator: the directory is copied into a slab, and the final name into the sink's state. */
+static cn_status split_path(struct exec_ctx *ctx, cn_slice path, struct io_sink_file *sink, mem_slab *dir_slab,
+                            bool *has_dir)
 {
     uint64_t cut = path.len;
-    while (cut > 0 && path.ptr[cut - 1] != '/' && path.ptr[cut - 1] != '\\') cut--;
+    while (cut > 0 && !os_path_sep((char)path.ptr[cut - 1])) cut--;
     const uint64_t name_at = cut;
     const uint64_t name_len = path.len - name_at;
     if (name_len == 0 || name_len >= sizeof sink->name || (name_len == 1 && path.ptr[name_at] == '.') ||
@@ -245,10 +252,7 @@ static cn_status sink_finish(void *ctx, bool commit)
 
 cn_status io_sink_open_path(struct exec_ctx *ctx, cn_slice path, struct io_file *file, struct io_sink *out)
 {
-    if (ctx->fs == nullptr || ctx->fs->file_access == IO_FS_NONE || ctx->fs->file_access == IO_FS_RESTRICTED)
-        return denied(ctx, 0, "this database was opened without file access");
-    if (path.len == 0 || path.len >= IO_PATH_MAX || memchr(path.ptr, 0, path.len) != nullptr)
-        return base_error_set(ctx->run.error, CN_ERR_ARGUMENT, 0, "file name is not a path");
+    CN_TRY(path_allowed(ctx, path));
     struct io_sink_file *sink = (struct io_sink_file *)(void *)file->state;
     *sink = (struct io_sink_file){.error = ctx->run.error};
     mem_slab dir_slab;
@@ -268,7 +272,10 @@ cn_status io_sink_open_path(struct exec_ctx *ctx, cn_slice path, struct io_file 
         status = os_dir_create_file(sink->dir, sink->staged, OS_WRITE | OS_CREATE_NEW, &sink->file, ctx->run.error);
     if (status != CN_OK) {
         os_dir_close(sink->dir);
-        return status;
+        // The staged name is the writer's own: the error names the file the statement asked for.
+        return base_error_set(ctx->run.error, status, 0,
+                              status == CN_ERR_FILE_ACCESS_DENIED ? "the file's directory does not allow writing"
+                                                                  : "the file could not be created in its directory");
     }
     status = opened_allowed(ctx, sink->file, IO_FS_WRITE);
     if (status != CN_OK) {
@@ -281,17 +288,35 @@ cn_status io_sink_open_path(struct exec_ctx *ctx, cn_slice path, struct io_file 
     return CN_OK;
 }
 
-cn_status io_path_check(struct exec_ctx *ctx, cn_slice path, bool write)
+static bool path_ends(cn_slice path, uint64_t *len, const char *ext)
 {
-    if (write) {
-        struct io_file file;
-        struct io_sink sink;
-        CN_TRY(io_sink_open_path(ctx, path, &file, &sink));
-        return sink.finish(sink.ctx, false);
+    const uint64_t n = strlen(ext);
+    if (*len < n) return false;
+    for (uint64_t i = 0; i < n; i++) {
+        uint8_t c = path.ptr[*len - n + i];
+        if ((c >= 'A' && c <= 'Z' ? c + 32 : c) != (uint8_t)ext[i]) return false;
     }
-    os_file *handle = nullptr;
-    CN_TRY(path_open(ctx, path, OS_READ | OS_REGULAR, &handle));
-    cn_status status = opened_allowed(ctx, handle, IO_FS_READ);
-    os_file_close(handle);
-    return status;
+    *len -= n;
+    return true;
+}
+
+cn_status io_path_format_check(struct exec_ctx *ctx, cn_slice path)
+{
+    static const char *const formats[][2] = {
+        {".tsv", "tsv"},         {".jsonl", "jsonl"},      {".ndjson", "jsonl"},       {".json", "json"},
+        {".parquet", "parquet"}, {".nt", "ntriples"},      {".nq", "nquads"},          {".ttl", "turtle"},
+        {".trig", "trig"},       {".arrow", "arrow_file"}, {".feather", "arrow_file"}, {".arrows", "arrow_stream"},
+        {".graphml", "graphml"}, {".rdf", "rdfxml"},       {".jsonld", "jsonld"}};
+    uint64_t len = path.len;
+    if (!path_ends(path, &len, ".gz")) (void)path_ends(path, &len, ".zst");
+    for (uint32_t i = 0; i < sizeof formats / sizeof formats[0]; i++) {
+        uint64_t rest = len;
+        if (!path_ends(path, &rest, formats[i][0])) continue;
+        char message[160];
+        (void)snprintf(message, sizeof message,
+                       "the file name ends in %s: give format: '%s', or format: 'csv' to treat it as CSV",
+                       formats[i][0], formats[i][1]);
+        return base_error_set(ctx->run.error, CN_ERR_ARGUMENT, 0, message);
+    }
+    return CN_OK;
 }

@@ -1,5 +1,5 @@
-/* Layer 13: the scanner core, the expression loop, the scope table, the binder pieces and the front-end contract every
- * language shares. Compile tasks on engine workers; one task at a time per scanner, parser or binder. */
+/* Layer 13: the scanner core, the expression loop, the scope table, the binder pieces and the front-end contract that
+ * every language shares. Compile tasks run on engine workers, with one task at a time per scanner, parser or binder. */
 #ifndef CN_LANG_H
 #define CN_LANG_H
 
@@ -8,9 +8,9 @@
 #include "pc.h"
 #include "plan.h"
 
-/* lang.h — layer 13. Runs as a compile task on a worker. */
-/* Language ids are the public constants CN_LANG_OPENCYPHER = 1, CN_LANG_GQL, CN_LANG_GREMLIN,
- * CN_LANG_SPARQL, CN_LANG_GRAPHQL (uint32_t). */
+/* lang.h (layer 13). Runs as a compile task on a worker. */
+/* Language ids are the public constants CN_LANG_OPENCYPHER = 1, CN_LANG_GQL, CN_LANG_GREMLIN, CN_LANG_SPARQL,
+ * CN_LANG_GRAPHQL (uint32_t). */
 typedef uint32_t cn_lang;
 #define CN_LANG_OPENCYPHER 1u
 #define CN_LANG_GQL        2u
@@ -20,13 +20,13 @@ typedef uint32_t cn_lang;
 
 struct lang_compile;
 struct exec_ctx;
-/* The parameters an execute binds, by name with their plan_type tag masks; nullptr at prepare, where every parameter
- * is ANY and none is known to be present. A procedure called without parentheses takes the parameters named after its
- * arguments. */
+/* The parameters that an execute binds, by name, with their plan_type tag masks; nullptr at prepare, where every
+ * parameter is ANY and none is known to be present. A procedure called without parentheses takes the parameters named
+ * after its arguments. */
 struct lang_param {
     uint32_t types;
 };
-/* Parameter i is pages[i / per_page][i % per_page]: a statement may have any number of parameters. */
+/* Parameter i is pages[i / per_page][i % per_page]; a statement may have any number of parameters. */
 struct lang_param_types {
     const struct lang_param *const *pages;
     uint32_t n;
@@ -41,14 +41,14 @@ lang_compile_step(struct lang_compile *comp,
                   bool *done); /* one bounded turn: scan, parse, bind, validate; an inner piece that used its turn
                                   returns a lang-private status that becomes done = false and never leaves lang */
 cn_status lang_compile_open(struct lang_compile *comp, struct exec_ctx *, cn_lang lang, const struct base_src *text,
-                            const struct lang_param_types *params, uint32_t flags /* EXPLAIN, PROFILE */);
+                            const struct lang_param_types *params);
 plan_ref lang_compile_result(struct lang_compile *comp);
 /* The statement's parameters once the compile is done: a list of name records (plan_name) in the order of the indexes
- * PLAN_EXPR_PARAM carries, 0 for none. The api names bound values by it. */
+ * that PLAN_EXPR_PARAM carries, or 0 when there are none. The api uses it to name bound values. */
 plan_ref lang_compile_params(const struct lang_compile *comp);
 void lang_compile_close(struct lang_compile *comp); /* a failed open holds nothing; closing again does nothing */
 
-/* lang-private: the step used its turn budget; lang_compile_step turns it into done = false and never returns it. */
+/* lang-private: the step used up its turn budget; lang_compile_step turns it into done = false and never returns it. */
 #define LANG_YIELD 990u
 enum : uint32_t { LANG_FRONTEND_STATE_MAX = 4096 };
 
@@ -115,10 +115,8 @@ struct lang_op {
     uint16_t token;
     uint8_t arity;      /* 1 prefix, 2 infix, 3 postfix */
     uint8_t precedence; /* higher binds tighter */
-    uint8_t right_assoc;
-    uint8_t chain; /* 1: a flat chain built as one n-ary node */
-    uint8_t pad[2];
-    uint32_t func; /* exec registry id of the operator's implementation */
+    uint8_t chain;      /* 1: a flat chain built as one n-ary node */
+    uint8_t pad[3];
 };
 
 struct lang_optable {
@@ -127,7 +125,7 @@ struct lang_optable {
     uint32_t pad;
 };
 
-/* One row of a front end's runtime error table; rows sorted by (detail, func), each pair unique. */
+/* One row of a front end's runtime error table; rows are sorted by (detail, func), and each pair is unique. */
 struct lang_error_map {
     uint32_t detail; /* enum exec_detail */
     cn_status code;
@@ -137,7 +135,7 @@ struct lang_error_map {
                                 * function stored in the error */
 };
 
-/* One production of the exported grammar, with the inputs c_<lang>_grammar_cov runs. */
+/* One production of the exported grammar, with the inputs that c_<lang>_grammar_cov runs. */
 struct lang_production {
     const char *name;
     const char *ebnf;
@@ -154,22 +152,22 @@ struct lang_frontend {
     struct lang_optable ops;
     struct plan_sem sem;                                      /* defaults copied into each plan */
     cn_status (*step)(struct lang_compile *comp, bool *done); /* parse and bind, resumable; LANG_YIELD at budget */
-    /* Frees what step still holds; lang_compile_close calls it once, also for a compile abandoned between turns or
-     * failed, whose state may be all zero. May be null. */
+    /* Frees what step still holds. lang_compile_close calls it once, also for a compile that failed or was abandoned
+     * between turns, whose state may be all zero. May be null. */
     void (*close)(struct lang_compile *comp);
     cn_status (*quote_name)(const struct base_src *name, struct val_sink *out); /* grammar export */
     const struct lang_error_map *errors;
     uint32_t error_count;
     uint32_t production_count;
     const struct lang_production *grammar;
-    /* The language code of an error no row of errors names, such as GQL's GQLSTATUS; may be null. */
+    /* The language code of an error that no row of errors names, such as GQL's GQLSTATUS; may be null. */
     const char *(*status_code)(cn_status code);
 };
 
-/* The session and transaction actions of a statement, in its plan_sem.pad (GQL's program): begin a transaction
- * (LANG_TXN_READ_ONLY or LANG_TXN_READ_WRITE) before the body, end it (LANG_TXN_COMMIT or LANG_TXN_ROLLBACK) after,
- * change the session graph (to gql_set or back to the default), and the
- * graph instance the plan reads and writes. */
+/* The session and transaction actions of a statement, in its plan_sem.pad (GQL's program): begin a transaction before
+ * the body (LANG_TXN_READ_ONLY or LANG_TXN_READ_WRITE), end it after the body (LANG_TXN_COMMIT or LANG_TXN_ROLLBACK),
+ * and change the session graph (to gql_set or back to the default). It also holds the graph instance that the plan
+ * reads and writes. */
 enum : uint8_t { LANG_TXN_READ_ONLY = 1, LANG_TXN_READ_WRITE };
 enum : uint8_t { LANG_TXN_COMMIT = 1, LANG_TXN_ROLLBACK };
 enum : uint8_t { LANG_SESSION_SET_GRAPH = 1, LANG_SESSION_RESET_GRAPH, LANG_SESSION_CLOSE };
@@ -182,7 +180,7 @@ static_assert(sizeof(struct lang_actions) == sizeof(((struct plan_sem *)nullptr)
 /* Null when the language's front end is not built. Any thread. */
 const struct lang_frontend *lang_frontend_find(cn_lang lang);
 
-/* The compile's parts, for its front end only, valid during step. */
+/* The parts of the compile, only for its front end, valid during step. */
 struct lang_scanner *lang_compile_scanner(struct lang_compile *comp);
 struct lang_parser *lang_compile_parser(struct lang_compile *comp);
 struct binder *lang_compile_binder(struct lang_compile *comp);
@@ -190,15 +188,18 @@ struct plan_arena *lang_compile_arena(struct lang_compile *comp);
 void *lang_compile_state(struct lang_compile *comp); /* state_bytes, zeroed at open, kept across turns */
 cn_status lang_compile_set_result(struct lang_compile *comp, plan_ref root, const struct plan_sem *sem);
 void lang_compile_set_params(struct lang_compile *comp, plan_ref names); /* lang_compile_params' list */
-/* Parameter values: ctx->param is set during an execute's compile and null at prepare. A front end that needs them,
- * such as GraphQL's variable coercion, calls lang_compile_defer when it is null and returns done: the compile ends
- * with no plan and lang_compile_deferred is true, and the api compiles again at the first execute. Prepare never fails
- * a valid statement for lack of values. */
+/* The parameter values ctx->param is set during a execute's compile and null at prepare. A front end that needs them,
+ * like GraphQL's variable coercion, can call lang_compile_defer if it is null and return done: the compile will be
+ * ended without any plan (lang_compile_result is 0); then the api will compile again at the first execute.
+ * Prepare never fails a valid statement for lack of values. */
 void lang_compile_defer(struct lang_compile *comp);
-bool lang_compile_deferred(const struct lang_compile *comp);
-/* The statement's bound graph: the default graph's instance, instance 1 outside a transaction or without one. */
+/* The graph to which the statement is bound: the default graph's instance, or instance 1 outside a transaction or when
+ * there is no default graph. */
 cn_status lang_bound_graph(struct lang_compile *comp, uint64_t *graph);
-/* The row of (detail, func) in the statement language's table, else of (detail, ""), else null. */
+/* Declares the elements that node reads, if it is a Scan or an Expand (record is its parameters): plan_place_eager
+ * keeps the writes that make or remove some apart from it. */
+cn_status lang_reads(struct plan_arena *arena, uint16_t oper, const void *record, plan_ref node);
+/* The row of (detail, func) in the statement language's table, or else that of (detail, ""), or else null. */
 const struct lang_error_map *lang_error_find(const struct lang_frontend *frontend, uint32_t detail, const char *func);
 
 /* Parses a registration signature, ns.name(a :: INTEGER, b = 1 :: FLOAT?) :: STRING? or :: (out :: STRING?, ...),
@@ -208,8 +209,8 @@ const struct lang_error_map *lang_error_find(const struct lang_frontend *fronten
  * CN_ERR_ARGUMENT for an unknown type name. */
 cn_status lang_signature_parse(const struct base_src *text, struct func_entry *entry, struct base_error *err);
 
-/* Token kinds shared by every language. Punctuation kinds are the language's, from LANG_TOK_PUNCT; keyword tokens are
- * the language's, from LANG_TOK_KEYWORD. */
+/* Token kinds shared by every language. Each language has its own punctuation kinds, from LANG_TOK_PUNCT, and its own
+ * keyword kinds, from LANG_TOK_KEYWORD. */
 enum lang_tok : uint16_t {
     LANG_TOK_END = 1,     /* end of the text */
     LANG_TOK_NAME,        /* identifier that is no keyword */
@@ -251,8 +252,8 @@ static_assert(sizeof(struct lang_token) == 32);
 
 enum : uint32_t { LANG_WINDOW_BYTES = 4096 };
 
-/* Reads the text through a window of LANG_WINDOW_BYTES; parenthesis decisions in a pc_array. Under
- * LANG_SCAN_ESCAPE_PREPASS the scanner reads a view of the text with \u and \U escapes replaced outside strings and
+/* Reads the text through a window of LANG_WINDOW_BYTES; parenthesis decisions are in a pc_array. Under
+ * LANG_SCAN_ESCAPE_PREPASS, the scanner reads a view of the text with \u and \U escapes replaced outside strings and
  * IRIs, and token positions are offsets in that view until lang_scan_raw_pos maps them back. */
 struct lang_scanner {
     struct base_src text;
@@ -284,7 +285,7 @@ struct lang_scanner {
 };
 
 /* Errors: CN_ERR_SYNTAX at the byte offset (ctx->error position, phase compile, kind CN_DIAG_SYNTAX, detail one of
- * LANG_DETAIL_*), the text's read errors, CN_ERR_CANCELLED, and for the scan-ahead the pc errors. */
+ * LANG_DETAIL_*), the text's read errors, CN_ERR_CANCELLED and, for the scan-ahead, the pc errors. */
 enum : uint32_t {
     LANG_DETAIL_INVALID_UTF8 = 1,
     LANG_DETAIL_UNEXPECTED_SYNTAX,
@@ -299,22 +300,24 @@ enum : uint32_t {
     LANG_DETAIL_FRONTEND = 32,
 };
 
+bool lang_is_pn_base(uint32_t chr); /* SPARQL PN_CHARS_BASE */
 void lang_scan_open(struct lang_scanner *scan, struct run_ctx *ctx, struct plan_arena *arena,
                     const struct base_src *text, const struct lang_scan_table *table);
 void lang_scan_close(struct lang_scanner *scan); /* safe zeroed */
 cn_status lang_scan_next(struct lang_scanner *, struct lang_token *out);
-/* For a front end's own term scanner: skips white space and comments from the scan position and returns the new one;
- * lang_scan_set_pos resumes scanning after a term the front end read itself. */
+/* For a front end's own term scanner: skips white space and comments from the scan position and returns the new
+ * position; lang_scan_set_pos resumes scanning after a term that the front end read itself. */
 cn_status lang_scan_skip_space(struct lang_scanner *, uint64_t *pos);
 void lang_scan_set_pos(struct lang_scanner *, uint64_t pos);
-/* Reads [pos, pos + cap) of the text the scanner sees; *n bytes, fewer only at its end. */
+/* Reads [pos, pos + cap) of the text that the scanner sees; *n is the number of bytes read, which is lower than cap
+ * only at the end of the text. */
 cn_status lang_scan_read(struct lang_scanner *, uint64_t pos, uint8_t *dst, uint32_t cap, uint32_t *n);
-/* The original text offset of a scanner position; the identity without the prepass. */
+/* The offset in the original text of a scanner position; it is the same position without the prepass. */
 cn_status lang_scan_raw_pos(struct lang_scanner *, uint64_t pos, uint64_t *raw);
 
-/* The content of a name, quoted name, parameter, variable, IRI or string token, quotes and sigil removed and escapes
- * resolved, folded under LANG_SCAN_NAMES_FOLD, read again from the text: the first cap bytes go to dst (may be nullptr
- * with cap 0), *len is the whole length. */
+/* The content of a name, quoted name, parameter, variable, IRI or string token, read again from the text, with quotes
+ * and sigil removed, escapes resolved, and folded under LANG_SCAN_NAMES_FOLD. The first cap bytes go to dst (may be
+ * nullptr with cap 0), and *len is the whole length. */
 cn_status lang_token_text(struct lang_scanner *scan, const struct lang_token *token, uint8_t *dst, uint32_t cap,
                           uint64_t *len);
 /* The same content from byte off: up to cap bytes to dst, *n of them, fewer only at its end. Reading a token in order,
@@ -322,7 +325,17 @@ cn_status lang_token_text(struct lang_scanner *scan, const struct lang_token *to
 cn_status lang_token_text_at(struct lang_scanner *scan, const struct lang_token *token, uint64_t off, uint8_t *dst,
                              uint32_t cap, uint32_t *n);
 
-/* Syntax nodes: 40 bytes, children as an arena list of references. Front ends add their own kinds from
+/* A token's text as a source: its content, or with raw its bytes in the source text. */
+struct lang_token_source {
+    struct lang_scanner *scanner;
+    struct lang_token token;
+    bool raw;
+};
+cn_status lang_token_src(struct lang_token_source *text, struct base_src *out);
+/* Whether a name or keyword token reads as word (at most 32 bytes), in any case. */
+bool lang_token_is(struct lang_scanner *scan, const struct lang_token *token, const char *word);
+
+/* Syntax nodes: 40 bytes, with children as an arena list of references. Front ends add their own kinds from
  * LANG_AST_FRONTEND. */
 enum lang_ast_kind : uint16_t {
     LANG_AST_LITERAL = 1, /* a number, string or keyword literal token */
@@ -354,7 +367,8 @@ struct lang_ast {
 };
 static_assert(sizeof(struct lang_ast) == 40);
 
-/* A parser over a scanner: one token of lookahead; the expression loop's stacks in the arena, kept across turns. */
+/* A parser over a scanner, with one token of lookahead; the stacks of the expression loop are in the arena and are kept
+ * across turns. */
 struct lang_parser {
     struct lang_scanner *scanner;
     struct plan_arena *arena;
@@ -369,8 +383,8 @@ struct lang_parser {
     struct pc_stack ops;
 };
 
-/* What a hook did: LEAF, ast is a whole operand; OPEN, ast is a node whose items the loop parses next (each item
- * becomes a child, then the item hook runs); NONE, the hook does not take this token. */
+/* What a hook did. LEAF: ast is a whole operand. OPEN: ast is a node whose items the loop parses next (each item
+ * becomes a child, then the item hook runs). NONE: the hook does not take this token. */
 enum : uint8_t { LANG_EXPR_NONE = 0, LANG_EXPR_LEAF, LANG_EXPR_OPEN, LANG_EXPR_SEPARATOR };
 struct lang_expr_action {
     uint8_t step;
@@ -378,15 +392,15 @@ struct lang_expr_action {
     plan_ref ast;
 };
 
-/* A front end's own expression forms. The loop owns every stack, so a hook never parses a nested expression itself:
- * it returns OPEN and the loop parses the items. Any hook may be null. */
+/* A front end's own expression forms. The loop owns every stack, so a hook never parses a nested expression itself: it
+ * returns OPEN and the loop parses the items. Any hook may be null. */
 struct lang_expr_hooks {
     void *ctx;
     /* At an operand position, before the shared forms (literals, parameters, names, a parenthesized expression). */
     cn_status (*operand)(struct lang_parser *, void *ctx, struct lang_expr_action *out);
-    /* A postfix form, or SEPARATOR to end an item at frame level only, outside grouping parentheses. */
+    /* A postfix form, or SEPARATOR to end an item, only at frame level, outside grouping parentheses. */
     cn_status (*postfix)(struct lang_parser *, void *ctx, plan_ref operand, struct lang_expr_action *out);
-    /* After each item of an open node: consume a separator and return OPEN for the next item, or the closer and
+    /* After each item of an open node: consume a separator and return OPEN for the next item, or consume the closer and
      * return LEAF; NONE is a syntax error at the current token. */
     cn_status (*item)(struct lang_parser *, void *ctx, plan_ref node, struct lang_expr_action *out);
 };
@@ -398,7 +412,7 @@ cn_status lang_parser_peek(struct lang_parser *parser, const struct lang_token *
 cn_status lang_parser_advance(struct lang_parser *parser);
 /* A syntax error at the lookahead token, which is the offending name, with the keywords close to it as suggestions. */
 cn_status lang_parser_error(struct lang_parser *parser, const char *message);
-/* Offers the keywords of table within the binder's edit distance of wrong as the error's suggestions. */
+/* Offers the keywords of table that are within the binder's edit distance of wrong as the error's suggestions. */
 void lang_suggest_keywords(struct base_error *error, const struct lang_scan_table *table, const uint8_t *wrong,
                            uint64_t len);
 /* The same for the scalar and aggregate functions of lang in the registry. */
@@ -408,18 +422,18 @@ cn_status lang_ast_new(struct lang_parser *parser, uint16_t kind, uint16_t oper,
                        plan_ref *out);
 cn_status lang_ast_child_add(struct lang_parser *parser, plan_ref node, plan_ref child); /* child may be 0 */
 
-/* One expression by precedence climbing over ops, with no recursion and no depth limit. The operand hook runs first
- * at every operand position; the postfix hook first at every operator position, then ops of arity 2 and 3. The
- * expression ends before the first token that continues nothing; that token is not consumed. Every hook may consume
- * any number of tokens. LANG_YIELD when budget runs out: call again with the same arguments to resume; a hook that
- * returned is never called again for the same step. Hooks never call lang_expr_parse. */
+/* Parses one expression by precedence climbing over ops, with no recursion and no depth limit. The operand hook runs
+ * first at every operand position; at every operator position the postfix hook runs first, then the ops of arity 2 and
+ * 3 are tried. The expression ends before the first token that continues nothing, and that token is not consumed. Every
+ * hook may consume any number of tokens. LANG_YIELD when budget runs out: call again with the same arguments to resume;
+ * a hook that returned is never called again for the same step. Hooks never call lang_expr_parse. */
 /* For a postfix hook whose form binds looser than some operators: reduces the pending operators of precedence above
- * prec down to the nearest group or frame, and gives the operand the form then applies to. */
+ * prec, down to the nearest group or frame, and gives the operand to which the form then applies. */
 cn_status lang_expr_reduce_above(struct lang_parser *parser, uint8_t prec, plan_ref *operand);
 cn_status lang_expr_parse(struct lang_parser *, const struct lang_optable *, const struct lang_expr_hooks *,
                           plan_ref *ast_out);
 
-/* A name is inline bytes up to 1,000 bytes, else a temp large value; both are compared by streaming. */
+/* A name is held inline up to 1,000 bytes and in a temp large value beyond that; both are compared by streaming. */
 struct lang_name {
     uint64_t len;
     uint8_t is_lob;
@@ -434,23 +448,9 @@ enum : uint8_t {
     BIND_KIND_RELATIONSHIP,
     BIND_KIND_PATH,
     BIND_KIND_VALUE,
-    BIND_KIND_GRAPH,
-    BIND_KIND_PROCEDURE_OUTPUT,
-    BIND_KIND_ANY = 255, /* want_kind for a use that takes any bound kind */
 };
 
-/* What bind_resolve found: the scope entry, whether the name was already bound, and the entry's fields. */
-struct bind_sym {
-    plan_ref entry;
-    plan_ref name;
-    uint8_t kind;
-    bool bound;
-    bool nullable;
-    uint8_t pad[5];
-    uint64_t declared_at;
-};
-
-/* The scope table: entries in arena pages, found through a hashed index; positions are byte offsets. */
+/* The scope table: its entries are in arena pages and are found through a hashed index. Positions are byte offsets. */
 struct binder {
     struct plan_arena *arena;
     struct run_ctx *ctx;
@@ -470,55 +470,53 @@ cn_status bind_open(struct binder *binder, struct plan_arena *arena, struct run_
 void bind_close(struct binder *binder);
 /* A name record of len bytes: in the arena up to 1,000 bytes, else a temp large value counted in binder->lobs. */
 cn_status bind_name_new(struct binder *binder, const uint8_t *bytes, uint64_t len, plan_ref *out);
-/* The same for the bytes a source reads, of any length. */
+/* The same for the bytes that a source reads, of any length. */
 cn_status bind_name_src(struct binder *binder, const struct base_src *src, plan_ref *out);
-/* A temp large value holding a name's LEB128 length, then its bytes read from src, counted in lobs so a plan holding
- * it is not kept past its execution: the large form of a name record. */
+/* A temp large value that holds a name's LEB128 length and then its bytes read from src: the large form of a name
+ * record. It is counted in lobs, so a plan holding it is not kept past its execution. */
 cn_status lang_name_lob(struct exec_lobs *lobs, struct run_ctx *ctx, const struct base_src *src, lob_loc *loc);
 cn_status lang_decimal_bytes(struct exec_lobs *lobs, struct run_ctx *ctx, const struct base_src *src,
                              uint8_t bytes[FMT_INLINE_VALUE_MAX], uint32_t *n, lob_loc *loc);
-/* The same for a value of tag STRING or IRI. */
+/* The same for a value whose tag is STRING or IRI. */
 cn_status lang_text_lob(struct exec_lobs *lobs, struct run_ctx *ctx, uint8_t tag, const struct base_src *src,
                         lob_loc *loc);
-/* A string or IRI constant whose text passes this many bytes is a temp large value: with its tag and length its
- * encoding could pass FMT_INLINE_VALUE_MAX. */
+/* A string or IRI constant whose text is longer than this many bytes is a temp large value, because its encoding with
+ * the tag and length could exceed FMT_INLINE_VALUE_MAX. */
 enum : uint32_t { LANG_TEXT_INLINE_MAX = FMT_INLINE_VALUE_MAX - 16 };
-/* Name records compared by their bytes, whatever their length. */
+/* Comparison of name records by their bytes, regardless of length. */
 cn_status bind_name_equal(struct binder *binder, plan_ref lhs, plan_ref rhs, bool *equal);
 cn_status bind_name_compare(struct binder *binder, plan_ref lhs, plan_ref rhs, int *order);
-/* Whether two of the first n name records of list are equal, by hashing: a projection of any width is checked in time
- * linear in its names. */
+/* Whether two of the first n name records of list are equal. It uses hashing, so a projection of any width is checked
+ * in time linear in its number of names. */
 cn_status bind_names_repeat(struct binder *binder, plan_ref list, uint64_t n, bool *repeat);
-/* A hashed index over a list of distinct name records, so a statement with any number of names finds each in constant
- * time. Zeroed means empty; closed by its owner. */
+/* A hashed index over a list of distinct name records, so that a statement with any number of names finds each one in
+ * constant time. Zeroed means empty; its owner closes it. */
 struct bind_name_index {
     struct pc_array slots; /* a list index plus one per slot; zero is empty */
     uint64_t capacity;     /* a power of two, at least twice the list */
     bool open;
 };
-/* *at is name's index in *list, appended at the end when no equal record is there. */
+/* *at is the index of name in *list; the name is appended at the end when the list has no equal record. */
 cn_status bind_name_index_find(struct binder *binder, struct bind_name_index *index, plan_ref *list, plan_ref name,
                                uint64_t *at);
 void bind_name_index_close(struct bind_name_index *index);
-/* min(cap, len - off) bytes of a name record from off; CN_ERR_ARGUMENT past its end. */
-cn_status bind_name_read(struct binder *binder, plan_ref record, uint64_t off, uint8_t *dst, uint32_t cap,
-                         uint32_t *n);
 
 cn_status bind_scope_push(struct binder *), bind_scope_pop(struct binder *);
-/* The innermost entry of name; bound false when none. CN_ERR_SEMANTIC with LANG_DETAIL_VARIABLE_TYPE_CONFLICT when
- * it is bound with a kind other than want_kind. name.u.inline_bytes is the arena object of its bytes. */
-cn_status bind_resolve(struct binder *, const struct lang_name *name, uint8_t want_kind, struct bind_sym *out);
-/* Declares name in the innermost scope; CN_ERR_SEMANTIC with LANG_DETAIL_VARIABLE_ALREADY_BOUND when it is bound
- * there with another kind. */
-cn_status bind_declare(struct binder *, plan_ref name, uint8_t kind, struct bind_sym *out);
-/* The registry entry of name for lang and argc, and its id for plan_expr CALL arg and plan_agg_item func.
- * CN_ERR_NOT_FOUND, with no error written, when none matches: the front end reports it in its own terms. */
+/* The clause that declared the innermost entry of name; *bound is false when no scope has it. name.u.inline_bytes is
+ * the arena object for the name's bytes. */
+cn_status bind_resolve(struct binder *, const struct lang_name *name, bool *bound, uint64_t *declared_at);
+/* Declares name in the innermost scope; *declared_at is binder->clause, or an earlier one when the scope already has
+ * the name. */
+cn_status bind_declare(struct binder *, plan_ref name, uint64_t *declared_at);
+/* The registry entry of name for lang and argc, and its id, used as the arg of a plan_expr CALL and the func of a
+ * plan_agg_item. CN_ERR_NOT_FOUND when none matches; no error is written then, because the front end reports it in its
+ * own terms. */
 cn_status bind_func_lookup(struct binder *, cn_lang, const struct lang_name *name, uint32_t argc,
                            const struct func_entry **out, uint32_t *id);
-/* The node of an operator procedure (FUNC_PROCEDURE_OPERATOR, such as db.analyze or an algorithm) of registry id func:
- * its params a plan_procedure_call of func, args, yields and graph, and its effects its operator's declared ones plus
- * (GRAPH, graph), written when the operator or the procedure writes, else read. exec takes a node's effects from the
- * node only. */
+/* The node of the operator procedure (FUNC_PROCEDURE_OPERATOR, such as db.analyze or an algorithm) with registry id
+ * func. Its params are a plan_procedure_call of func, args, yields and graph. Its effects are those its operator
+ * declares plus (GRAPH, graph), as a write when the operator or the procedure writes and as a read otherwise. exec
+ * takes a node's effects from the node only. */
 cn_status bind_procedure_node(struct binder *, const struct func_entry *entry, uint32_t func, plan_ref args,
                               plan_ref yields, uint64_t graph, plan_ref *out);
 cn_status bind_error(struct binder *, uint32_t code, uint32_t detail, uint8_t kind, uint64_t pos,
@@ -526,15 +524,15 @@ cn_status bind_error(struct binder *, uint32_t code, uint32_t detail, uint8_t ki
                                                        runs in the following turns */
 
 /* Fills plan_node.columns of every node of the plan at root that has none, from its children and its operator's output
- * (12-plan.md); lang_compile runs it after lowering, for every front end. CN_ERR_INTERNAL for an operator only the
- * optimizer or io makes, CN_ERR_UNSUPPORTED past 65,535 columns in one row. */
+ * (12-plan.md); lang_compile runs this after lowering, for every front end. CN_ERR_INTERNAL for an operator that only
+ * the optimizer or io makes, CN_ERR_UNSUPPORTED for more than 65,535 columns in one row. */
 cn_status lang_columns(struct plan_arena *, struct run_ctx *, plan_ref root);
 /* Rewrites every Union with PLAN_NODE_DISTINCT, and every ConstructGraph, under root into a Distinct over a copy of
- * itself (lang_rewrite.c); lang_compile runs it after lowering, before the Eager pass, for every front end. */
+ * itself (lang_rewrite.c); lang_compile runs this after lowering and before the Eager pass, for every front end. */
 cn_status lang_distinct_unions(struct plan_arena *, struct run_ctx *, plan_ref root);
 
-/* The int64 a number token holds, with negative when a unary minus applies to it directly. CN_ERR_SYNTAX with
- * LANG_DETAIL_INTEGER_OVERFLOW beyond the int64 range, at the token. */
+/* The int64 value of a number token; negative is set when a unary minus applies directly to it. CN_ERR_SYNTAX with
+ * LANG_DETAIL_INTEGER_OVERFLOW, at the token, when the value is outside the int64 range. */
 cn_status bind_integer(struct lang_scanner *scan, const struct lang_token *token, bool negative, int64_t *out);
 
 struct lang_digits {
@@ -546,7 +544,7 @@ struct lang_digits {
 cn_status bind_digits(struct lang_scanner *scan, const struct lang_token *token, bool negative,
                       struct lang_digits *text, struct base_src *out);
 
-/* One statement's compile, in the compile window the caller holds; its fields belong to lang. ctx->arena is open. */
+/* The compile of one statement, in the compile window held by the caller; its fields are lang's. ctx->arena is open. */
 enum : uint32_t { LANG_TURN_STEPS = 4096 };
 struct lang_compile {
     const struct lang_frontend *frontend;
@@ -555,15 +553,13 @@ struct lang_compile {
     struct base_src text;
     plan_ref result;
     plan_ref param_names;
-    uint32_t flags;
     uint8_t done;
     uint8_t deferred;
-    uint8_t pad[2];
-    /* CN_STMT_GRAPHQL_OPERATION, or empty: zeroed by lang_compile_open; the api sets it after the open and again at
-     * every resume, since it points into the caller's statement options. */
-    cn_slice graphql_operation;
-    /* GQL's session graph name, or empty for the default graph: the api sets it after the open; the connection holds
-     * the bytes while the statement runs. */
+    uint8_t pad[6];
+    /* CN_STMT_GRAPHQL_OPERATION, or empty: api sets it after open, the statement holds the bytes. */
+    struct base_src graphql_operation;
+    /* GQL's session graph name, or empty for the default graph. The api sets it after the open, and the connection
+     * holds the bytes while the statement runs. */
     struct base_src gql_graph;
     struct lang_token gql_set;
     struct binder binder;

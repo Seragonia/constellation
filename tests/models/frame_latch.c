@@ -1,4 +1,4 @@
-/* Frame latch with readers, writers and cleaners, and the frame state word they share. */
+/* The frame latch with readers, writers and cleaners, and the frame state word they share. */
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -28,7 +28,7 @@ typedef struct {
 } model_state;
 static_assert(sizeof(model_state) == 4 + 4 * NTHREADS + 2 * NTHREADS + 5 + 3, "model_state must have no padding");
 
-/* Actions 0..NTHREADS-1 step a thread; action NTHREADS completes the write in flight. */
+/* Actions 0..NTHREADS-1 each step a thread. Action NTHREADS completes the write in flight. */
 #define MODEL_NAME       "frame_latch"
 #define MODEL_MAX_ACTS   NACTIONS
 #define MODEL_MAX_STATES (1u << 21)
@@ -81,7 +81,6 @@ static void step_thread(model_state *state, int thread)
             state->latch_at_park[thread] = state->latch;
             state->phase[thread] = PHASE_PARK;
         } else {
-            /* cppcheck-suppress arrayIndexOutOfBoundsCond ; model_apply passes only thread < NTHREADS */
             state->phase[thread] = PHASE_DONE;
         }
         break;

@@ -3,8 +3,6 @@
 
 #include "base.h"
 
-#include <threads.h>
-
 static struct base_events ring;
 static struct base_event out[BASE_EVENT_SLOTS + 100];
 
@@ -29,13 +27,13 @@ CN_TEST(u_base_events)
     base_events_read(&ring, out, 10, &n, &lost);
     CN_CHECK(n == 2 && lost == 0 && out[1].exec_id == 4 && out[1].counters[4] == 4);
 
-    // Emitters lap a slow reader: it gets the last full ring and counts the rest lost.
+    // Emitters lap a slow reader: it gets the last full ring and counts the rest as lost.
     for (uint64_t id = 0; id < 1000; id++) emit_id(&ring, 100 + id);
     base_events_read(&ring, out, BASE_EVENT_SLOTS + 100, &n, &lost);
     CN_CHECK(n == BASE_EVENT_SLOTS && lost == 1000 - BASE_EVENT_SLOTS);
     CN_CHECK(out[0].exec_id == 100 + 1000 - BASE_EVENT_SLOTS && out[n - 1].exec_id == 1099);
 
-    // An event still being written stops the read; the next read gets it.
+    // An event that is still being written stops the read, and the next read gets it.
     uint64_t head = atomic_load(&ring.head);
     emit_id(&ring, 7);
     struct base_event_slot *slot = &ring.slots[head % BASE_EVENT_SLOTS];
@@ -46,7 +44,8 @@ CN_TEST(u_base_events)
     base_events_read(&ring, out, 10, &n, &lost);
     CN_CHECK(n == 1 && lost == 0 && out[0].exec_id == 7);
 
-    // An emitter that finds its slot still written by a stalled one a lap behind drops its event, never waits.
+    // An emitter that finds its slot still being written by a stalled one, a lap behind, drops its event and never
+    // waits.
     head = atomic_load(&ring.head);
     slot = &ring.slots[head % BASE_EVENT_SLOTS];
     atomic_store(&slot->seq, 2 * (head - BASE_EVENT_SLOTS) + 1);
@@ -73,7 +72,6 @@ struct shared {
 static struct shared shared;
 static struct base_event batches[READERS][64];
 
-// cppcheck-suppress constParameterCallback
 static int emitter(void *arg)
 {
     uint64_t base = (uint64_t)*(const uint32_t *)arg << 32;
@@ -82,7 +80,6 @@ static int emitter(void *arg)
     return 0;
 }
 
-// cppcheck-suppress constParameterCallback
 static int reader(void *arg)
 {
     uint32_t own = *(const uint32_t *)arg;
@@ -110,15 +107,17 @@ static int reader(void *arg)
 
 CN_TEST(u_base_events_threads)
 {
-    // Each event goes whole to one reader or into one reader's lost count, and one emitter's events keep their order.
+    // Each event goes whole to one reader or into the lost count of one reader, and the events of one emitter keep
+    // their order.
     base_events_init(&ring);
     shared = (struct shared){.emitting = EMITTERS};
     static const uint32_t ids[EMITTERS] = {0, 1, 2, 3};
-    thrd_t threads[EMITTERS + READERS];
-    for (uint32_t i = 0; i < READERS; i++) CN_CHECK(thrd_create(&threads[i], reader, (void *)&ids[i]) == thrd_success);
+    cn_test_thread *threads[EMITTERS + READERS];
+    for (uint32_t i = 0; i < READERS; i++)
+        CN_CHECK((threads[i] = cn_test_thread_start(reader, (void *)&ids[i])) != nullptr);
     for (uint32_t i = 0; i < EMITTERS; i++)
-        CN_CHECK(thrd_create(&threads[READERS + i], emitter, (void *)&ids[i]) == thrd_success);
-    for (uint32_t i = 0; i < EMITTERS + READERS; i++) thrd_join(threads[i], nullptr);
+        CN_CHECK((threads[READERS + i] = cn_test_thread_start(emitter, (void *)&ids[i])) != nullptr);
+    for (uint32_t i = 0; i < EMITTERS + READERS; i++) CN_CHECK(cn_test_thread_wait(threads[i], UINT32_MAX, nullptr));
     uint64_t total = 0;
     for (uint32_t i = 0; i < READERS; i++) {
         CN_CHECK(!shared.torn[i] && !shared.unordered[i]);

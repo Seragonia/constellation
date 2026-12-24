@@ -1,9 +1,9 @@
 #include "exec_internal.h"
 
-/* Apply runs its inner sub-plan per chunk of outer rows: one input batch, or one live row of it when the plan asks
- * for one row per chunk or the inner rows carry no outer-row id. The chunk's argument rows go to a spool the inner
- * Argument reads, the inner rows come back in a second spool, and the merge pairs them with the input batch by
- * outer-row id, which is the inner rows' first column when they carry one and 0 otherwise. */
+/* Apply runs its inner sub-plan once per chunk of outer rows. A chunk is one input batch, or a single live row of it
+ * when the plan asks for one row per chunk or the inner rows carry no outer-row id. The chunk's argument rows go to a
+ * spool that the inner Argument reads, the inner rows come back in a second spool, and the merge pairs them with the
+ * input batch by outer-row id, which is the first column of the inner rows when they carry one and 0 otherwise. */
 
 enum : uint8_t { PH_CALL, PH_MERGE };
 enum : uint32_t { SLAB_ARG, SLAB_INNER, N_SLABS };
@@ -15,14 +15,15 @@ struct apply_state {
     struct exec_cursor inner;
     plan_ref arguments; /* outer column per argument column */
     plan_ref agg;       /* the inner Aggregate's plan_aggregate, when an outer row without inner rows takes its row */
-    uint64_t count;     /* inner rows of the current outer row */
     uint32_t n_args, n_outer, n_inner, mark_col;
     uint32_t first, end; /* the chunk: live indexes of the input batch */
     uint32_t outer;      /* the live index being merged */
     uint8_t phase, kind, tagged, per_row;
+    uint8_t any; /* the current outer row has an inner row */
     uint8_t spool_open[N_SPOOLS];
     uint8_t calling, parked;
     uint8_t pad_unbound; /* PLAN_MISSING_UNBOUND: the inner columns of a LEFT row without inner rows read as unbound */
+    uint8_t mandatory;   /* a LEFT row without inner rows is an error */
     struct exec_col_def defs[EXEC_COLS_MAX]; /* the argument rows' physical columns */
 };
 static_assert(sizeof(struct apply_state) <= MEM_SLAB_BYTES);
@@ -52,13 +53,13 @@ static cn_status spool_start(exec_op *oper, uint32_t idx, enum tmp_mode mode)
     struct apply_state *state = apply_of(oper);
     spool_drop(state, idx);
     CN_TRY(exec_spool_open(&state->spools[idx], exec_op_ctx(oper), mode));
-    // A chunk of a few rows stays in a slab: a call per outer row then opens no temp stream.
+    // A chunk of a few rows stays in a slab, so a call per outer row opens no temp stream.
     exec_spool_hold(&state->spools[idx]);
     state->spool_open[idx] = 1;
     return CN_OK;
 }
 
-/* Column col of a row of src into column dest_col of the open row of dest. */
+/* Copies column col of a row of src into column dest_col of the open row of dest. */
 static cn_status cell_copy(struct exec_ctx *ctx, const struct exec_batch *src, uint32_t col, uint32_t row,
                            struct exec_batch *dest, uint32_t dest_col)
 {
@@ -68,7 +69,7 @@ static cn_status cell_copy(struct exec_ctx *ctx, const struct exec_batch *src, u
     return exec_batch_cell_set(ctx, dest, dest_col, &value);
 }
 
-/* One argument row: the outer-row id when the inner rows carry it, then the argument columns. */
+/* One argument row: the outer-row id if the inner rows carry it, followed by the argument columns. */
 static cn_status arg_row(exec_op *oper, struct exec_batch *input, uint32_t live, struct exec_batch *arg)
 {
     struct apply_state *state = apply_of(oper);
@@ -92,7 +93,7 @@ static cn_status arg_row(exec_op *oper, struct exec_batch *input, uint32_t live,
     return exec_batch_row_end(ctx, arg);
 }
 
-/* Writes the chunk's argument rows and asks for the inner sub-plan over them. */
+/* Writes the chunk's argument rows and requests the inner sub-plan over them. */
 static cn_status chunk_call(exec_op *oper, struct exec_batch *input)
 {
     struct apply_state *state = apply_of(oper);
@@ -117,13 +118,14 @@ static cn_status chunk_call(exec_op *oper, struct exec_batch *input)
     CN_TRY(exec_spool_seal(&state->spools[SPOOL_ARG]));
     state->inner = (struct exec_cursor){.spool = &state->spools[SPOOL_INNER], .batch = slab_batch(state, SLAB_INNER)};
     state->outer = state->first;
-    state->count = 0;
+    state->any = 0;
     state->phase = PH_MERGE;
     state->calling = 1;
     return exec_subplan_call(oper, 1, &state->spools[SPOOL_ARG], &state->spools[SPOOL_INNER]);
 }
 
-/* The inner row's columns after the outer-row id, from column n_outer of out; nullptr for the empty-aggregate row. */
+/* Writes the inner row's columns that follow the outer-row id, starting at column n_outer of out; inner is nullptr for
+ * the empty-aggregate row. */
 static cn_status inner_cells(exec_op *oper, const struct exec_batch *inner, uint32_t row, struct exec_batch *out)
 {
     struct apply_state *state = apply_of(oper);
@@ -145,7 +147,7 @@ static cn_status inner_cells(exec_op *oper, const struct exec_batch *inner, uint
         const struct func_entry *entry = exec_func_get(ctx->funcs, item.func);
         if (entry == nullptr || entry->impl == nullptr) return CN_ERR_INTERNAL;
         ctx->entry = entry;
-        CN_TRY(exec_agg_empty(ctx, item.empty_result, entry->impl, &value));
+        CN_TRY(exec_agg_empty(ctx, entry->impl, &value));
         CN_TRY(exec_batch_cell_set(ctx, out, dest_col, &value));
     }
     return CN_OK;
@@ -156,8 +158,8 @@ static bool pairs_out(uint8_t kind)
     return kind == PLAN_JOIN_INNER || kind == PLAN_JOIN_LEFT;
 }
 
-/* One output row: the outer row, then the inner row (pairs), nulls or unbound (LEFT), or the mark or count. CN_PENDING: made
- * again. */
+/* One output row: the outer row followed by the inner row (a pair), nulls or unbound (LEFT), or mark.
+ * CN_PENDING: made again. */
 static cn_status emit_row(exec_op *oper, const struct exec_batch *input, uint32_t outer_row,
                           const struct exec_batch *inner, uint32_t inner_row, bool with_inner)
 {
@@ -171,36 +173,24 @@ static cn_status emit_row(exec_op *oper, const struct exec_batch *input, uint32_
         exec_batch_pad_unbound(out, state->n_outer, out->n_cols);
     if (status == CN_OK && state->kind == PLAN_JOIN_MARK)
         status = exec_batch_cell_set(ctx, out, state->mark_col,
-                                     &(val_ref){.tag = state->count > 0 ? FMT_TAG_TRUE : FMT_TAG_FALSE});
-    if (status == CN_OK && state->kind == PLAN_JOIN_COUNT)
-        status = exec_batch_cell_set(ctx, out, state->mark_col,
-                                     &(val_ref){.tag = FMT_TAG_INTEGER, .u.i = (int64_t)state->count});
+                                     &(val_ref){.tag = state->any ? FMT_TAG_TRUE : FMT_TAG_FALSE});
     if (status != CN_OK) return exec_row_fail(oper, out, status);
     return exec_row_end_or_emit(oper, out);
 }
 
-static cn_status count_one(exec_op *oper)
-{
-    struct apply_state *state = apply_of(oper);
-    if (state->count == INT64_MAX)
-        return exec_error(exec_op_ctx(oper), CN_ERR_ARGUMENT, EXEC_DETAIL_INT_OVERFLOW, nullptr, 0);
-    state->count++;
-    return CN_OK;
-}
-
-/* The end of an outer row's inner rows: the rows its kind gives once per outer row. */
+/* The end of an outer row's inner rows: emits the rows that the Apply kind gives once per outer row. */
 static cn_status outer_end(exec_op *oper, const struct exec_batch *input, uint32_t outer_row)
 {
-    const struct apply_state *state = apply_of(oper);
-    bool empty_agg = state->count == 0 && state->agg != 0;
+    struct apply_state *state = apply_of(oper);
+    bool empty_agg = !state->any && state->agg != 0;
     if (empty_agg && pairs_out(state->kind)) return emit_row(oper, input, outer_row, nullptr, 0, true);
-    if (empty_agg) CN_TRY(count_one(oper));
+    if (empty_agg) state->any = 1;
+    if (state->mandatory && !state->any)
+        return exec_error(exec_op_ctx(oper), CN_ERR_ENTITY_NOT_FOUND, EXEC_DETAIL_MANDATORY_NO_MATCH, nullptr, 0);
     switch (state->kind) {
-    case PLAN_JOIN_LEFT: return state->count == 0 ? emit_row(oper, input, outer_row, nullptr, 0, false) : CN_OK;
-    case PLAN_JOIN_SEMI: return state->count > 0 ? emit_row(oper, input, outer_row, nullptr, 0, false) : CN_OK;
-    case PLAN_JOIN_ANTI: return state->count == 0 ? emit_row(oper, input, outer_row, nullptr, 0, false) : CN_OK;
-    case PLAN_JOIN_MARK:
-    case PLAN_JOIN_COUNT: return emit_row(oper, input, outer_row, nullptr, 0, false);
+    case PLAN_JOIN_LEFT: return !state->any ? emit_row(oper, input, outer_row, nullptr, 0, false) : CN_OK;
+    case PLAN_JOIN_SEMI: return state->any ? emit_row(oper, input, outer_row, nullptr, 0, false) : CN_OK;
+    case PLAN_JOIN_MARK: return emit_row(oper, input, outer_row, nullptr, 0, false);
     default: return CN_OK;
     }
 }
@@ -219,7 +209,7 @@ static cn_status inner_id(exec_op *oper, uint32_t row, uint64_t *id)
     return CN_OK;
 }
 
-/* Pairs the chunk's outer rows with the inner rows; CN_OK at the chunk's end. */
+/* Pairs the chunk's outer rows with the inner rows; returns CN_OK at the chunk's end. */
 static cn_status merge(exec_op *oper, struct exec_batch *input)
 {
     struct apply_state *state = apply_of(oper);
@@ -234,13 +224,13 @@ static cn_status merge(exec_op *oper, struct exec_batch *input)
         }
         if (id == state->outer - state->first) {
             if (pairs_out(state->kind)) CN_TRY(emit_row(oper, input, outer_row, state->inner.batch, row, true));
-            CN_TRY(count_one(oper));
+            state->any = 1;
             exec_cursor_next(&state->inner);
             continue;
         }
         CN_TRY(outer_end(oper, input, outer_row));
         state->outer++;
-        state->count = 0;
+        state->any = 0;
     }
     return CN_OK;
 }
@@ -264,7 +254,7 @@ static cn_status apply_push(exec_op *oper, struct exec_batch *input)
     return CN_OK;
 }
 
-/* The argument and inner batch slabs; the argument rows' layout from the outer columns they copy. */
+/* Takes the argument and inner batch slabs, and lays out the argument rows from the outer columns they copy. */
 static cn_status slabs_take(exec_op *oper)
 {
     struct apply_state *state = apply_of(oper);
@@ -274,7 +264,7 @@ static cn_status slabs_take(exec_op *oper)
     return exec_batch_init(slab_batch(state, SLAB_ARG), state->defs, n, 0, 0);
 }
 
-/* The kind of a node's first output column, and its column count. */
+/* The kind of the first output column of the node and the number of columns. */
 static cn_status column_kind(struct exec_ctx *ctx, plan_ref node_ref, uint8_t *kind, uint32_t *n_cols)
 {
     struct plan_node node;
@@ -292,8 +282,8 @@ static cn_status column_kind(struct exec_ctx *ctx, plan_ref node_ref, uint8_t *k
     return CN_OK;
 }
 
-/* An inner Aggregate grouped only by outer-row id gives no row for an outer row without input rows, so the merge makes
- * its empty-aggregate row. */
+/* An inner Aggregate grouped only by outer-row id gives no row for an outer row that has no input rows, so the merge
+ * makes its empty-aggregate row. */
 static cn_status agg_find(struct exec_ctx *ctx, plan_ref inner_ref, plan_ref *agg_ref)
 {
     struct plan_node inner;
@@ -316,15 +306,15 @@ static cn_status apply_open(exec_op *oper, struct exec_ctx *ctx)
     CN_TRY(exec_node_get(ctx, oper->node, &node));
     CN_TRY(exec_object_get(ctx, node.params, &params, sizeof params));
     CN_TRY(plan_sem_get(ctx->arena, &sem));
-    if (node.join_kind == PLAN_JOIN_FULL || node.join_kind < PLAN_JOIN_INNER || node.join_kind > PLAN_JOIN_CROSS)
-        return CN_ERR_INTERNAL;
+    if (node.join_kind < PLAN_JOIN_INNER || node.join_kind > PLAN_JOIN_CROSS) return CN_ERR_INTERNAL;
     struct apply_priv *priv = (struct apply_priv *)(void *)oper->priv;
     CN_TRY(exec_op_slab(oper, &priv->state));
     struct apply_state *state = priv->state.ptr;
     memset(state, 0, sizeof *state);
     state->kind = node.join_kind == PLAN_JOIN_CROSS ? PLAN_JOIN_INNER : node.join_kind;
     state->mark_col = params.mark_col;
-    state->pad_unbound = sem.missing == PLAN_MISSING_UNBOUND;
+    state->pad_unbound = sem.missing >= PLAN_MISSING_UNBOUND;
+    state->mandatory = node.null_target == PLAN_NULL_ERROR;
     state->arguments = params.arguments;
     plan_ref outer = 0;
     plan_ref inner = 0;
@@ -350,7 +340,7 @@ static cn_status apply_open(exec_op *oper, struct exec_ctx *ctx)
         plan_ref col = 0;
         CN_TRY(plan_list_get(ctx->arena, params.arguments, k - state->tagged, &col));
         if (col >= state->n_outer) return CN_ERR_INTERNAL;
-        /* a wide outer row keeps its columns past the direct ones in its overflow column, whose defs are not known */
+        /* A wide outer row keeps its columns past the direct ones in its overflow column, whose defs are not known. */
         state->defs[k] = col < EXEC_COLS_MAX - 1 || state->n_outer <= EXEC_COLS_MAX
                              ? outer_defs[col]
                              : (struct exec_col_def){EXEC_COL_CELL, 0, 0};
@@ -359,8 +349,8 @@ static cn_status apply_open(exec_op *oper, struct exec_ctx *ctx)
     return slabs_take(oper);
 }
 
-/* Parked, Apply keeps its state slab, which holds the spools a running sub-plan reads and writes, and gives back its
- * batches: the inner cursor reads its spool again up to its row. */
+/* When parked, Apply keeps its state slab, which holds the spools that a running sub-plan reads and writes, and gives
+ * back its batches; the inner cursor reads its spool again up to its row. */
 static cn_status apply_park(exec_op *oper)
 {
     struct apply_state *state = apply_of(oper);
@@ -403,5 +393,4 @@ static void apply_close(exec_op *oper)
     priv->state = (mem_slab){0};
 }
 
-const exec_vtab exec_apply_vtab = {apply_open,   apply_push,     nullptr,    apply_park,
-                                   apply_unpark, exec_no_shrink, apply_close};
+const exec_vtab exec_apply_vtab = {apply_open, apply_push, nullptr, apply_park, apply_unpark, apply_close};

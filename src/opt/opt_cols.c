@@ -1,6 +1,6 @@
-/* Column remaps of a physical plan. One table names each operator record's column fields (12-plan.md), so a remap
- * that moves a node's input and output columns rewrites them all; the outer-row id of an Apply's inner sub-plan is the
- * first such remap. */
+/* Column remaps of a physical plan. One table names the column fields of each operator's record (12-plan.md), so a
+ * remap that moves the input and output columns of a node rewrites them all. The first such remap is the outer-row id
+ * of an Apply's inner sub-plan. */
 #include "exec.h"
 #include "opt_internal.h"
 
@@ -64,8 +64,9 @@ struct oc_record {
 
 #define OC_F(form, type, field, aux) {form, (uint8_t)offsetof(struct type, field), aux}
 
-/* Every column field of the records the remap knows. A create item's ends and a write item's target read the row
- * the operator builds, whose input part sits at the same positions, so they take the output map. */
+/* Every column field of the records that the remap knows. The ends of a create item and the target of a write item
+ * read the row that the operator builds. The input part of that row is at the same positions, so they take the
+ * output map. */
 static const struct oc_record oc_records[OCR_KINDS] = {
     [OCR_FILTER] = {sizeof(struct plan_filter), 1, {OC_F(OC_IN_EXPR, plan_filter, predicate, 0)}},
     [OCR_PROJECT] = {sizeof(struct plan_project), 1, {OC_F(OC_IN_EXPRS, plan_project, items, 0)}},
@@ -79,11 +80,7 @@ static const struct oc_record oc_records[OCR_KINDS] = {
                        2,
                        {OC_F(OC_IN_EXPRS, plan_aggregate, keys, 0),
                         OC_F(OC_RECORDS, plan_aggregate, functions, OCR_AGG_ITEM)}},
-    [OCR_AGG_ITEM] = {sizeof(struct plan_agg_item),
-                      3,
-                      {OC_F(OC_IN_EXPRS, plan_agg_item, args, 0),
-                       OC_F(OC_RECORDS, plan_agg_item, order_by, OCR_SORT_KEY),
-                       OC_F(OC_IN_EXPR, plan_agg_item, filter, 0)}},
+    [OCR_AGG_ITEM] = {sizeof(struct plan_agg_item), 1, {OC_F(OC_IN_EXPRS, plan_agg_item, args, 0)}},
     [OCR_SCAN] = {sizeof(struct plan_scan),
                   2,
                   {OC_F(OC_OUT, plan_scan, out_col, 0), OC_F(OC_OUT_EXPR, plan_scan, predicate, 0)}},
@@ -139,7 +136,7 @@ static const struct oc_record oc_records[OCR_KINDS] = {
                          OC_F(OC_IN_INTS, plan_tree_field, item_key, 0)}},
 };
 
-/* The record kind of a node's parameters; false for an operator the remap does not know. */
+/* The record kind of a node's parameters; false for an operator that the remap does not know. */
 static bool oc_kind(uint16_t oper, uint8_t *kind)
 {
     switch (oper) {
@@ -193,7 +190,6 @@ static cn_status oc_col(const struct opt_col_map *map, uint32_t *col)
     return CN_OK;
 }
 
-// cppcheck-suppress constParameterCallback ; the opt_col_map signature
 static cn_status oc_move_col(void *ctx, uint64_t col, uint64_t *out)
 {
     const struct opt_col_map *base = ctx;
@@ -232,11 +228,11 @@ static cn_status oc_exprs(struct opt_state *state, const struct opt_col_map *map
     return CN_OK;
 }
 
-/* Copies the records of a list nested in a record; a nested record's own lists go to the next level down. */
+/* Copies the records of a list nested in a record. The lists of a nested record go to the next level down. */
 typedef cn_status oc_level(struct opt_state *state, const struct oc_maps *maps, uint8_t kind, plan_ref *list);
 
-/* A copy of the record at *ref with every column field moved, its record lists through nested; the source is left as
- * it is. */
+/* A copy of the record at *ref with every column field moved, and with its record lists copied through nested. The
+ * source is left as it is. */
 static cn_status oc_record(struct opt_state *state, const struct oc_maps *maps, uint8_t kind, plan_ref *ref,
                            oc_level *nested)
 {
@@ -244,7 +240,7 @@ static cn_status oc_record(struct opt_state *state, const struct oc_maps *maps, 
     if (*ref == 0 || kind == OCR_NONE) return CN_OK;
     alignas(8) uint8_t bytes[256];
     static_assert(sizeof(struct plan_path_search) <= sizeof bytes);
-    CN_TRY(opt_read(state->arena, *ref, bytes, rec->size));
+    CN_TRY(plan_arena_read(state->arena, *ref, bytes, rec->size));
     const struct opt_col_map move = {oc_move_col, (void *)maps->input, nullptr};
     for (uint8_t at = 0; at < rec->n; at++) {
         const struct oc_field *field = &rec->fields[at];
@@ -281,7 +277,7 @@ static cn_status oc_record(struct opt_state *state, const struct oc_maps *maps, 
         }
         memcpy(slot, &value, sizeof value);
     }
-    return opt_new(state->arena, bytes, rec->size, ref);
+    return plan_arena_new(state->arena, bytes, rec->size, ref);
 }
 
 static cn_status oc_list(struct opt_state *state, const struct oc_maps *maps, uint8_t kind, plan_ref *list,
@@ -300,7 +296,7 @@ static cn_status oc_list(struct opt_state *state, const struct oc_maps *maps, ui
     return CN_OK;
 }
 
-/* The records nest two deep at most: an Aggregate's items hold sort keys. */
+/* Records nest at most two deep: the items of an Aggregate hold sort keys. */
 static cn_status oc_leaves(struct opt_state *state, const struct oc_maps *maps, uint8_t kind, plan_ref *list)
 {
     return oc_list(state, maps, kind, list, nullptr);
@@ -311,14 +307,17 @@ static cn_status oc_items(struct opt_state *state, const struct oc_maps *maps, u
     return oc_list(state, maps, kind, list, oc_leaves);
 }
 
-/* A ConstructTree's field lists nest as deep as its object fields, so each level copies the next one down. */
+/* The field lists of a ConstructTree nest as deep as its object fields, so each level copies the next one down. */
 static cn_status oc_tree_level(struct opt_state *state, const struct oc_maps *maps, uint8_t kind, plan_ref *list)
 {
     return oc_list(state, maps, kind, list, oc_tree_level);
 }
 
-cn_status opt_cols_params(struct opt_state *state, const struct plan_node *node, const struct opt_col_map *input,
-                          const struct opt_col_map *output, plan_ref *params, bool *known)
+/* The node's parameters with every input column passed through input and every output
+ * column through output, as a new record; known is false for an operator the remap does not cover, params then the
+ * node's own. */
+static cn_status opt_cols_params(struct opt_state *state, const struct plan_node *node, const struct opt_col_map *input,
+                                 const struct opt_col_map *output, plan_ref *params, bool *known)
 {
     uint8_t kind = OCR_NONE;
     *params = node->params;
@@ -328,7 +327,8 @@ cn_status opt_cols_params(struct opt_state *state, const struct plan_node *node,
     return oc_record(state, &maps, kind, params, node->op == PLAN_OP_CONSTRUCT_TREE ? oc_tree_level : oc_items);
 }
 
-/* Writes the remap collects for a step and applies one at a time, so a step that runs out of frames resumes. */
+/* The writes that the remap collects for a step and applies one at a time, so that a step that runs out of frames can
+ * resume. */
 struct oc_commit {
     plan_ref node;
     plan_ref params;
@@ -339,7 +339,7 @@ static cn_status oc_commit_add(struct opt_state *state, plan_ref node, plan_ref 
 {
     const struct oc_commit commit = {node, params, columns};
     plan_ref ref = 0;
-    CN_TRY(opt_new(state->arena, &commit, sizeof commit, &ref));
+    CN_TRY(plan_arena_new(state->arena, &commit, sizeof commit, &ref));
     CN_TRY(plan_list_append(state->arena, &state->commit, ref));
     state->n_commit++;
     return CN_OK;
@@ -350,7 +350,7 @@ cn_status opt_cols_commit_step(struct opt_state *state)
     plan_ref ref = 0;
     struct oc_commit commit;
     CN_TRY(plan_list_get(state->arena, state->commit, state->committed, &ref));
-    CN_TRY(opt_read(state->arena, ref, &commit, sizeof commit));
+    CN_TRY(plan_arena_read(state->arena, ref, &commit, sizeof commit));
     struct plan_node *pinned = nullptr;
     CN_TRY(plan_node_pin(state->arena, commit.node, &pinned));
     pinned->params = commit.params;
@@ -366,7 +366,6 @@ cn_status opt_cols_commit_step(struct opt_state *state)
 
 /* The outer-row id. */
 
-// cppcheck-suppress constParameterCallback ; the opt_col_map signature
 static cn_status oc_after_id(void *, uint64_t col, uint64_t *out)
 {
     *out = col + 1;
@@ -378,7 +377,7 @@ static cn_status oc_column(struct opt_state *state, uint64_t col, plan_ref *out)
     return opt_expr_make(state->arena, PLAN_EXPR_COLUMN, 0, col, nullptr, 0, out);
 }
 
-/* A new list: item first, then the items of list. */
+/* A new list: item first, followed by the items of list. */
 static cn_status oc_prepend(struct opt_state *state, plan_ref item, plan_ref list, plan_ref *out)
 {
     uint64_t n = 0;
@@ -393,9 +392,9 @@ static cn_status oc_prepend(struct opt_state *state, plan_ref item, plan_ref lis
     return CN_OK;
 }
 
-/* Whether an operator inside a tagged inner sub-plan can carry the id at column 0: one input (the Argument none) and
- * a record the remap knows. An operator that resets per outer row, a second input, an inline sub-plan or a Merge
- * leaves the sub-plan untagged, one outer row per chunk. */
+/* Whether an operator inside a tagged inner sub-plan can carry the id at column 0: it must have one input (none for the
+ * Argument) and a record that the remap knows. An operator that resets per outer row, a second input, an inline
+ * sub-plan or a Merge leaves the sub-plan untagged, with one outer row per chunk. */
 static bool oc_carries(const struct plan_node *node)
 {
     uint8_t kind = 0;
@@ -404,8 +403,9 @@ static bool oc_carries(const struct plan_node *node)
     return node->op == PLAN_OP_ARGUMENT ? node->child_count == 0 : node->child_count == 1;
 }
 
-/* The id as the leading key of a Sort, Distinct or Aggregate record, or the first item of a Project that rebuilds its
- * row. A combining Sort and the Aggregate over it take the record below them, whose keys the AggFanout already led. */
+/* Puts the id as the leading key of a Sort, Distinct or Aggregate record, or as the first item of a Project that
+ * rebuilds its row. A combining Sort and the Aggregate over it take the record below them, whose keys already start
+ * with the id because of the AggFanout. */
 static cn_status oc_lead(struct opt_state *state, const struct plan_node *node, const struct plan_node *below,
                          plan_ref below_params, plan_ref *params)
 {
@@ -413,26 +413,26 @@ static cn_status oc_lead(struct opt_state *state, const struct plan_node *node, 
     switch (node->op) {
     case PLAN_OP_PROJECT: {
         struct plan_project project;
-        CN_TRY(opt_read(state->arena, *params, &project, sizeof project));
+        CN_TRY(plan_arena_read(state->arena, *params, &project, sizeof project));
         if (project.keep_input) return CN_OK;
         CN_TRY(oc_column(state, 0, &column));
         CN_TRY(oc_prepend(state, column, project.items, &project.items));
-        return opt_new(state->arena, &project, sizeof project, params);
+        return plan_arena_new(state->arena, &project, sizeof project, params);
     }
     case PLAN_OP_SORT: {
         struct plan_sort sort;
         struct plan_sort_key key = {0};
         plan_ref key_ref = 0;
-        CN_TRY(opt_read(state->arena, *params, &sort, sizeof sort));
+        CN_TRY(plan_arena_read(state->arena, *params, &sort, sizeof sort));
         CN_TRY(oc_column(state, 0, &key.expr));
-        CN_TRY(opt_new(state->arena, &key, sizeof key, &key_ref));
+        CN_TRY(plan_arena_new(state->arena, &key, sizeof key, &key_ref));
         CN_TRY(oc_prepend(state, key_ref, sort.keys, &sort.keys));
         if (node->flags & PLAN_NODE_SORT_COMBINE) sort.combine = below_params;
-        return opt_new(state->arena, &sort, sizeof sort, params);
+        return plan_arena_new(state->arena, &sort, sizeof sort, params);
     }
     case PLAN_OP_DISTINCT: {
         struct plan_distinct distinct;
-        CN_TRY(opt_read(state->arena, *params, &distinct, sizeof distinct));
+        CN_TRY(plan_arena_read(state->arena, *params, &distinct, sizeof distinct));
         if (distinct.keys == 0) { // the whole row, spelled out once the id leads it
             uint64_t n = 0;
             CN_TRY(plan_list_count(state->arena, node->columns, &n));
@@ -443,21 +443,21 @@ static cn_status oc_lead(struct opt_state *state, const struct plan_node *node, 
         }
         CN_TRY(oc_column(state, 0, &column));
         CN_TRY(oc_prepend(state, column, distinct.keys, &distinct.keys));
-        return opt_new(state->arena, &distinct, sizeof distinct, params);
+        return plan_arena_new(state->arena, &distinct, sizeof distinct, params);
     }
     case PLAN_OP_AGGREGATE:
     case PLAN_OP_AGG_FANOUT: {
         if (node->op == PLAN_OP_AGGREGATE && below->op == PLAN_OP_SORT && (below->flags & PLAN_NODE_SORT_COMBINE)) {
             struct plan_sort sort;
-            CN_TRY(opt_read(state->arena, below_params, &sort, sizeof sort));
+            CN_TRY(plan_arena_read(state->arena, below_params, &sort, sizeof sort));
             *params = sort.combine;
             return CN_OK;
         }
         struct plan_aggregate agg;
-        CN_TRY(opt_read(state->arena, *params, &agg, sizeof agg));
+        CN_TRY(plan_arena_read(state->arena, *params, &agg, sizeof agg));
         CN_TRY(oc_column(state, 0, &column));
         CN_TRY(oc_prepend(state, column, agg.keys, &agg.keys));
-        return opt_new(state->arena, &agg, sizeof agg, params);
+        return plan_arena_new(state->arena, &agg, sizeof agg, params);
     }
     default: return CN_OK;
     }
@@ -479,12 +479,12 @@ cn_status opt_outer_row_tag(struct opt_state *state, plan_ref apply)
         if (node.op == PLAN_OP_ARGUMENT) break;
         CN_TRY(plan_list_get(state->arena, node.children, 0, &ref));
     }
-    // From the Argument up: each node's fields move past the id, its record may lead with it, its columns start
-    // with it.
+    // From the Argument upward: the fields of each node move past the id, its record may start with the id, and its
+    // columns start with it.
     const struct opt_col_map shift = {oc_after_id, nullptr, nullptr};
     const struct plan_column column = {.type = {.tags = 1u << FMT_TAG_INTEGER}, .kind = PLAN_COL_OUTER_ROW};
     plan_ref id = 0, below_params = 0;
-    CN_TRY(opt_new(state->arena, &column, sizeof column, &id));
+    CN_TRY(plan_arena_new(state->arena, &column, sizeof column, &id));
     for (uint64_t at = n; at > 0; at--) {
         plan_ref params = 0, columns = 0;
         bool known = false;
@@ -504,7 +504,7 @@ cn_status opt_outer_row_tag(struct opt_state *state, plan_ref apply)
 
 enum : uint32_t { OC_CHUNK = 500 };
 
-/* n integers in the arena, zero, in chunks of OC_CHUNK. */
+/* n integers in the arena, all zero, in chunks of OC_CHUNK. */
 static cn_status oc_vec_new(struct opt_state *state, uint64_t n, plan_ref *vec)
 {
     *vec = 0;
@@ -527,17 +527,17 @@ static cn_status oc_vec_get(struct opt_state *state, plan_ref vec, uint64_t inde
 {
     plan_ref slot = 0;
     CN_TRY(oc_vec_at(state, vec, index, &slot));
-    return opt_read(state->arena, slot, out, sizeof *out);
+    return plan_arena_read(state->arena, slot, out, sizeof *out);
 }
 
 static cn_status oc_vec_set(struct opt_state *state, plan_ref vec, uint64_t index, uint64_t value)
 {
     plan_ref slot = 0;
     CN_TRY(oc_vec_at(state, vec, index, &slot));
-    return opt_write(state->arena, slot, &value, sizeof value);
+    return plan_arena_write(state->arena, slot, &value, sizeof value);
 }
 
-/* Columns below width read through vec: counted, or moved to their new position. */
+/* The columns below width that are read through vec: either counted, or moved to their new position. */
 struct oc_moved {
     struct opt_state *state;
     plan_ref vec;
@@ -546,7 +546,6 @@ struct oc_moved {
     uint8_t pad[7];
 };
 
-// cppcheck-suppress constParameterCallback ; the opt_col_map signature
 static cn_status oc_moved_col(void *ctx, uint64_t col, uint64_t *out)
 {
     const struct oc_moved *moved = ctx;
@@ -558,16 +557,15 @@ static cn_status oc_moved_col(void *ctx, uint64_t col, uint64_t *out)
     return oc_vec_set(moved->state, moved->vec, col, n + 1);
 }
 
-// cppcheck-suppress constParameterCallback ; the opt_col_map signature
 static cn_status oc_same(void *, uint64_t col, uint64_t *out)
 {
     *out = col;
     return CN_OK;
 }
 
-/* How a node above a reordered Project takes the order: false when it cannot; stop when its own columns keep their
- * order (a Project that rebuilds its row, an Aggregate, the Result). Everything else passes its input through at the
- * same positions, through one input. */
+/* How a node above a reordered Project takes the order. False when it cannot. stop is set when its own columns keep
+ * their order (a Project that rebuilds its row, an Aggregate, the Result). Every other node has one input and passes it
+ * through at the same positions. */
 static cn_status oc_takes(struct opt_state *state, const struct plan_node *node, bool *takes, bool *stop)
 {
     uint8_t kind = 0;
@@ -577,7 +575,7 @@ static cn_status oc_takes(struct opt_state *state, const struct plan_node *node,
     switch (node->op) {
     case PLAN_OP_PROJECT: {
         struct plan_project project;
-        CN_TRY(opt_read(state->arena, node->params, &project, sizeof project));
+        CN_TRY(plan_arena_read(state->arena, node->params, &project, sizeof project));
         *stop = !project.keep_input;
         return CN_OK;
     }
@@ -591,7 +589,7 @@ static cn_status oc_takes(struct opt_state *state, const struct plan_node *node,
     }
 }
 
-/* The new list of a node's columns: the first width in order (old positions), the rest as they are. */
+/* The new list of a node's columns: the first width in order (which gives old positions), and the rest as they are. */
 static cn_status oc_columns(struct opt_state *state, plan_ref columns, plan_ref order, uint64_t width, plan_ref *out)
 {
     uint64_t n = 0;
@@ -620,8 +618,8 @@ static cn_status oc_suffix(void *ctx, uint64_t col, uint64_t *out)
     return CN_OK;
 }
 
-/* An appending Project under ORDER BY often carries its input only for expressions in the sort or the final
- * projection. Drop that prefix when neither reads it. */
+/* An appending Project under ORDER BY often carries its input only for expressions in the sort or the final projection.
+ * Drop that prefix when neither reads it. */
 static cn_status oc_sort_input(struct opt_state *state, const struct opt_rec *rec, struct plan_project project,
                                plan_ref columns, uint64_t width)
 {
@@ -632,7 +630,8 @@ static cn_status oc_sort_input(struct opt_state *state, const struct opt_rec *re
     CN_TRY(opt_rec_get(state, rec->parent, &ref, &mid));
     CN_TRY(opt_node_read(state->arena, mid.node, &sort));
     if ((sort.op != PLAN_OP_SORT && sort.op != PLAN_OP_TOP_K) || sort.child_count != 1 ||
-        sort.flags & (PLAN_NODE_SORT_COMBINE | PLAN_NODE_SORT_UNIQUE) || mid.parent == UINT64_MAX) return CN_OK;
+        sort.flags & (PLAN_NODE_SORT_COMBINE | PLAN_NODE_SORT_UNIQUE) || mid.parent == UINT64_MAX)
+        return CN_OK;
     CN_TRY(plan_list_get(state->arena, sort.children, 0, &child));
     if (child != rec->node) return CN_OK;
     CN_TRY(opt_rec_get(state, mid.parent, &ref, &top));
@@ -640,7 +639,7 @@ static cn_status oc_sort_input(struct opt_state *state, const struct opt_rec *re
     if (above.op != PLAN_OP_PROJECT || above.child_count != 1) return CN_OK;
     CN_TRY(plan_list_get(state->arena, above.children, 0, &child));
     struct plan_project last;
-    CN_TRY(opt_read(state->arena, above.params, &last, sizeof last));
+    CN_TRY(plan_arena_read(state->arena, above.params, &last, sizeof last));
     if (child != mid.node || last.keep_input) return CN_OK;
     uint64_t n = 0;
     CN_TRY(plan_list_count(state->arena, project.items, &n));
@@ -658,15 +657,15 @@ static cn_status oc_sort_input(struct opt_state *state, const struct opt_rec *re
         CN_TRY(plan_list_append(state->arena, &suffix, ref));
     }
     project.keep_input = 0;
-    CN_TRY(opt_new(state->arena, &project, sizeof project, &ref));
+    CN_TRY(plan_arena_new(state->arena, &project, sizeof project, &ref));
     CN_TRY(oc_commit_add(state, rec->node, ref, suffix));
     CN_TRY(oc_commit_add(state, mid.node, order, suffix));
     return oc_commit_add(state, top.node, output, above.columns);
 }
 
-/* A wide Project (its row or a row above it passes the physical columns) puts the columns the operators above it read
- * most first, in that order, and they read them at their new positions. The operators above it run up to the first
- * that rebuilds its row; an outer-row id stays first. */
+/* Applies to a wide Project, when its row or a row above it passes the physical columns. It puts first, in order, the
+ * columns that the operators above it read most, and they read them at their new positions. Those operators run up to
+ * the first one that rebuilds its row. An outer-row id stays first. */
 cn_status opt_cols_order(struct opt_state *state, uint64_t index)
 {
     plan_ref ref = 0, node_ref = 0;
@@ -676,7 +675,7 @@ cn_status opt_cols_order(struct opt_state *state, uint64_t index)
     CN_TRY(opt_rec_get(state, index, &ref, &rec));
     CN_TRY(opt_node_read(state->arena, rec.node, &node));
     if (node.op != PLAN_OP_PROJECT || node.child_count != 1 || node.columns == 0) return CN_OK;
-    CN_TRY(opt_read(state->arena, node.params, &project, sizeof project));
+    CN_TRY(plan_arena_read(state->arena, node.params, &project, sizeof project));
     uint64_t width = 0, widest = 0, n = 0;
     CN_TRY(plan_list_count(state->arena, node.columns, &width));
     if (project.keep_input) return oc_sort_input(state, &rec, project, node.columns, width);
@@ -704,7 +703,7 @@ cn_status opt_cols_order(struct opt_state *state, uint64_t index)
     }
     if (width > widest) widest = width;
     if (widest <= EXEC_COLS_MAX) return CN_OK; // every column physical
-    // References per column from every operator above, up to the one that rebuilds its row.
+    // The references to each column from every operator above, up to the one that rebuilds its row.
     plan_ref counts = 0, order = 0, perm = 0, scratch = 0;
     CN_TRY(oc_vec_new(state, width, &counts));
     struct oc_moved moved = {state, counts, width, true, {0}};
@@ -717,11 +716,11 @@ cn_status opt_cols_order(struct opt_state *state, uint64_t index)
         CN_TRY(oc_takes(state, &above, &takes, &stop));
         CN_TRY(opt_cols_params(state, &above, &counted, stop ? &same : &counted, &scratch, &known));
     }
-    // By count, highest first, ties in column order; an outer-row id keeps column 0.
+    // By count, highest first, with ties in column order. An outer-row id keeps column 0.
     plan_ref first_ref = 0;
     struct plan_column first;
     CN_TRY(plan_list_get(state->arena, node.columns, 0, &first_ref));
-    CN_TRY(opt_read(state->arena, first_ref, &first, sizeof first));
+    CN_TRY(plan_arena_read(state->arena, first_ref, &first, sizeof first));
     uint64_t start = first.kind == PLAN_COL_OUTER_ROW ? 1 : 0, placed = start, below = UINT64_MAX;
     if (start == 1) CN_TRY(plan_list_append(state->arena, &order, 0));
     while (placed < width) {
@@ -753,7 +752,7 @@ cn_status opt_cols_order(struct opt_state *state, uint64_t index)
         same_order = same_order && from == at;
     }
     if (same_order) return CN_OK;
-    // The Project's items and columns in the new order, then every operator above reading them there.
+    // The items and columns of the Project in the new order, then every operator above, which reads them there.
     plan_ref items = 0, columns = 0;
     for (uint64_t at = 0; at < width; at++) {
         uint64_t from = 0;
@@ -763,7 +762,7 @@ cn_status opt_cols_order(struct opt_state *state, uint64_t index)
         CN_TRY(plan_list_append(state->arena, &items, item));
     }
     project.items = items;
-    CN_TRY(opt_new(state->arena, &project, sizeof project, &scratch));
+    CN_TRY(plan_arena_new(state->arena, &project, sizeof project, &scratch));
     CN_TRY(oc_columns(state, node.columns, order, width, &columns));
     CN_TRY(oc_commit_add(state, project_ref, scratch, columns));
     moved = (struct oc_moved){state, perm, width, false, {0}};
@@ -794,8 +793,8 @@ struct oc_props {
     uint16_t unused;
 };
 
-/* The key a PROP of the Scan's element reads; false for another subject, and for a name the database does not hold
- * yet, which keeps its read at run time. */
+/* The key that a PROP of the Scan's element reads. False for another subject, and for a name that the database does not
+ * hold yet, which keeps its read at run time. */
 static cn_status oc_prop_key(const struct oc_props *props, const struct plan_expr *prop, bool *element, uint64_t *key)
 {
     struct plan_arena *arena = props->state->arena;
@@ -804,17 +803,16 @@ static cn_status oc_prop_key(const struct oc_props *props, const struct plan_exp
     *element = false;
     if (prop->child_count != 1) return CN_OK;
     CN_TRY(plan_list_get(arena, prop->children, 0, &child));
-    CN_TRY(opt_read(arena, child, &subject, sizeof subject));
+    CN_TRY(plan_arena_read(arena, child, &subject, sizeof subject));
     if (subject.kind != PLAN_EXPR_COLUMN || subject.arg != props->element) return CN_OK;
     *key = prop->arg;
     if (*key == PLAN_ID_ANY && prop->aux != 0)
         CN_TRY(opt_name_resolves(arena, props->state->txn, prop->aux, element, key));
-    // A name stored as a large value resolves with no id: its read stays at run time too.
+    // A name stored as a large value resolves with no id, so its read also stays at run time.
     *element = *key != PLAN_ID_ANY;
     return CN_OK;
 }
 
-// cppcheck-suppress constParameterCallback ; the opt_col_map signature
 static cn_status oc_prop(void *ctx, const struct plan_expr *prop, bool *hit, uint64_t *col)
 {
     struct oc_props *props = ctx;
@@ -829,7 +827,7 @@ static cn_status oc_prop(void *ctx, const struct plan_expr *prop, bool *hit, uin
         if (got == key) break;
     }
     if (props->collect) {
-        if (at == props->n && props->n < EXEC_SCAN_PROPS_MAX) {
+        if (at == props->n && props->width + props->n < 1 + EXEC_SCAN_PROPS_MAX) {
             CN_TRY(plan_list_append(props->state->arena, &props->keys, key));
             props->n++;
         }
@@ -843,7 +841,6 @@ static cn_status oc_prop(void *ctx, const struct plan_expr *prop, bool *hit, uin
     return CN_OK;
 }
 
-// cppcheck-suppress constParameterCallback ; the opt_col_map signature
 static cn_status oc_prop_col(void *ctx, uint64_t col, uint64_t *out)
 {
     struct oc_props *props = ctx;
@@ -852,8 +849,8 @@ static cn_status oc_prop_col(void *ctx, uint64_t col, uint64_t *out)
     return CN_OK;
 }
 
-/* How an operator above the Scan takes its columns: through when it passes its input through at the same positions
- * and reads only its own row (a write, an Eager or a second input ends the chain), stop when it rebuilds its row. */
+/* How an operator above the Scan takes its columns. through: it passes its input through at the same positions and
+ * reads only its own row (a write, an Eager or a second input ends the chain). stop: it rebuilds its row. */
 static cn_status oc_prop_reader(struct opt_state *state, const struct plan_node *node, bool *through, bool *stop)
 {
     *through = node->child_count == 1 && !opt_writes(node);
@@ -861,7 +858,7 @@ static cn_status oc_prop_reader(struct opt_state *state, const struct plan_node 
     switch (node->op) {
     case PLAN_OP_EXPAND: {
         struct plan_expand expand;
-        CN_TRY(opt_read(state->arena, node->params, &expand, sizeof expand));
+        CN_TRY(plan_arena_read(state->arena, node->params, &expand, sizeof expand));
         *through = *through && (expand.flags & PLAN_PARAM_OPTIONAL) && expand.unique == 0;
         return CN_OK;
     }
@@ -871,7 +868,7 @@ static cn_status oc_prop_reader(struct opt_state *state, const struct plan_node 
     case PLAN_OP_TOP_K: *through = *through && !(node->flags & PLAN_NODE_SORT_COMBINE); return CN_OK;
     case PLAN_OP_PROJECT: {
         struct plan_project project;
-        CN_TRY(opt_read(state->arena, node->params, &project, sizeof project));
+        CN_TRY(plan_arena_read(state->arena, node->params, &project, sizeof project));
         *stop = !project.keep_input;
         return CN_OK;
     }
@@ -883,7 +880,7 @@ static cn_status oc_prop_reader(struct opt_state *state, const struct plan_node 
     }
 }
 
-/* The node's columns with n property columns inserted at width. */
+/* The node's columns, with n property columns inserted at width. */
 static cn_status oc_prop_columns(struct opt_state *state, plan_ref columns, uint64_t width, plan_ref added, uint32_t n,
                                  plan_ref *out)
 {
@@ -900,28 +897,29 @@ static cn_status oc_prop_columns(struct opt_state *state, plan_ref columns, uint
     return CN_OK;
 }
 
-/* The Scan's own record: its keys, their read effects, a slab listing the cursors and two per cursor (its state and
- * block, and the store iterator's). */
+/* The Scan's own record: its keys, their read effects, a slab that lists the cursors, and two slabs per cursor (its
+ * state and block, and those of the store iterator). */
 static cn_status oc_scan_take(struct opt_state *state, plan_ref scan, const struct plan_node *node,
                               const struct oc_props *props, const plan_ref *params_ref)
 {
     struct plan_scan params;
     struct plan_physical physical;
-    CN_TRY(opt_read(state->arena, *params_ref, &params, sizeof params));
+    CN_TRY(plan_arena_read(state->arena, *params_ref, &params, sizeof params));
     params.props = props->keys;
     for (uint32_t i = 0; i < props->n; i++) {
         plan_ref key = 0;
         CN_TRY(plan_list_get(state->arena, props->keys, i, &key));
         CN_TRY(plan_effect_add(state->arena, scan, false, PLAN_EFFECT_PROP_KEY, key));
     }
-    CN_TRY(opt_write(state->arena, *params_ref, &params, sizeof params));
-    CN_TRY(opt_read(state->arena, node->physical, &physical, sizeof physical));
+    CN_TRY(plan_arena_write(state->arena, *params_ref, &params, sizeof params));
+    CN_TRY(plan_arena_read(state->arena, node->physical, &physical, sizeof physical));
     uint32_t base = physical.min_slabs != 0 ? physical.min_slabs : exec_op_decl_get(PLAN_OP_SCAN)->min_slabs;
     physical.min_slabs = (uint16_t)(base + 1 + 2 * props->n);
-    return opt_write(state->arena, node->physical, &physical, sizeof physical);
+    return plan_arena_write(state->arena, node->physical, &physical, sizeof physical);
 }
 
-/* Bounds from the conjuncts of a Filter predicate that compare a property column with a constant or a parameter. */
+/* Bounds from conjuncts of Filter's predicate that compare property column with a constant, a parameter, or a call that
+ * no row changes. */
 static cn_status oc_prop_bounds(struct opt_state *state, plan_ref predicate, const struct oc_props *props,
                                 plan_ref *bounds, uint16_t *early)
 {
@@ -933,18 +931,20 @@ static cn_status oc_prop_bounds(struct opt_state *state, plan_ref predicate, con
         struct plan_expr cmp, side[2];
         plan_ref ref = 0, sides[2] = {0};
         CN_TRY(plan_list_get(state->arena, items, i, &ref));
-        CN_TRY(opt_read(state->arena, ref, &cmp, sizeof cmp));
+        CN_TRY(plan_arena_read(state->arena, ref, &cmp, sizeof cmp));
         const bool prefix = opt_starts_with(state, &cmp);
         if (!prefix && (cmp.kind != PLAN_EXPR_COMPARE || cmp.child_count != 2 || cmp.op == PLAN_CMP_NE)) continue;
         for (uint32_t k = 0; k < 2; k++) {
             CN_TRY(plan_list_get(state->arena, cmp.children, k, &sides[k]));
-            CN_TRY(opt_read(state->arena, sides[k], &side[k], sizeof side[k]));
+            CN_TRY(plan_arena_read(state->arena, sides[k], &side[k], sizeof side[k]));
         }
         const bool flip = side[0].kind != PLAN_EXPR_COLUMN;
         const struct plan_expr *col = &side[flip], *value = &side[!flip];
-        if (col->kind != PLAN_EXPR_COLUMN || col->arg < props->width || col->arg >= props->width + props->n ||
-            (value->kind != PLAN_EXPR_CONST && value->kind != PLAN_EXPR_PARAM))
-            continue;
+        bool fixed = value->kind == PLAN_EXPR_CONST || value->kind == PLAN_EXPR_PARAM;
+        if (col->kind != PLAN_EXPR_COLUMN || col->arg < props->width || col->arg >= props->width + props->n) continue;
+        if (value->kind == PLAN_EXPR_CALL && state->funcs != nullptr)
+            CN_TRY(exec_call_fixed(state->arena, state->funcs, value, &fixed));
+        if (!fixed) continue;
         // x > v read from the right is v < x.
         static const uint8_t flipped[] = {[PLAN_CMP_EQ] = PLAN_CMP_EQ,
                                           [PLAN_CMP_LT] = PLAN_CMP_GT,
@@ -957,7 +957,7 @@ static cn_status oc_prop_bounds(struct opt_state *state, plan_ref predicate, con
         const struct plan_scan_bound bound = {
             .prop = (uint32_t)(col->arg - props->width), .op = flip ? flipped[cmp.op] : cmp.op, .value = sides[!flip]};
         plan_ref object = 0;
-        CN_TRY(opt_new(state->arena, &bound, sizeof bound, &object));
+        CN_TRY(plan_arena_new(state->arena, &bound, sizeof bound, &object));
         CN_TRY(plan_list_append(state->arena, bounds, object));
         matched++;
     }
@@ -975,7 +975,7 @@ cn_status opt_scan_props(struct opt_state *state, uint64_t index)
     scan_ref = rec.node;
     CN_TRY(opt_node_read(state->arena, scan_ref, &node));
     if (node.op != PLAN_OP_SCAN || node.child_count != 0 || node.columns == 0 || node.physical == 0) return CN_OK;
-    CN_TRY(opt_read(state->arena, node.params, &params, sizeof params));
+    CN_TRY(plan_arena_read(state->arena, node.params, &params, sizeof params));
     uint64_t width = 0;
     CN_TRY(plan_list_count(state->arena, node.columns, &width));
     if (params.element != PLAN_ELEMENT_NODE || params.props != 0 || params.out_col + 1 != width) return CN_OK;
@@ -993,20 +993,21 @@ cn_status opt_scan_props(struct opt_state *state, uint64_t index)
         CN_TRY(opt_rec_get(state, rec.parent, &parent_ref, &parent));
         CN_TRY(opt_node_read(state->arena, parent.node, &above));
         CN_TRY(oc_prop_reader(state, &above, &through, &stop));
-        // The eager boundary can carry the predicate's extra columns up to a single DETACH.
+        // The Eager boundary can carry the predicate's extra columns up to a single DETACH.
         if (n == 1 && width == 1 && params.predicate && above.op == PLAN_OP_EAGER) {
             through = eager = true;
-        } else if (eager && above.op != PLAN_OP_DELETE) return CN_OK;
+        } else if (eager && above.op != PLAN_OP_DELETE)
+            return CN_OK;
         if ((n == 1 || eager) && width == 1 && params.predicate && above.op == PLAN_OP_DELETE) {
             struct plan_delete del;
             uint64_t targets;
-            CN_TRY(opt_read(state->arena, above.params, &del, sizeof del));
+            CN_TRY(plan_arena_read(state->arena, above.params, &del, sizeof del));
             CN_TRY(plan_list_count(state->arena, del.targets, &targets));
             if (del.detach && targets == 1) {
                 plan_ref ref;
                 struct plan_expr target;
                 CN_TRY(plan_list_get(state->arena, del.targets, 0, &ref));
-                CN_TRY(opt_read(state->arena, ref, &target, sizeof target));
+                CN_TRY(plan_arena_read(state->arena, ref, &target, sizeof target));
                 through = stop = target.kind == PLAN_EXPR_COLUMN && target.arg == 0;
             }
         }
@@ -1036,43 +1037,48 @@ cn_status opt_scan_props(struct opt_state *state, uint64_t index)
                 plan_ref first = 0, added = 0;
                 struct plan_column element;
                 CN_TRY(plan_list_get(state->arena, node.columns, params.out_col, &first));
-                CN_TRY(opt_read(state->arena, first, &element, sizeof element));
+                CN_TRY(plan_arena_read(state->arena, first, &element, sizeof element));
                 const struct plan_column column = {.type = {.tags = PLAN_TYPE_ANY_TAGS, .flags = PLAN_TYPE_NULLABLE},
                                                    .group = element.group,
                                                    .kind = PLAN_COL_VALUE};
-                CN_TRY(opt_new(state->arena, &column, sizeof column, &added));
+                CN_TRY(plan_arena_new(state->arena, &column, sizeof column, &added));
                 CN_TRY(oc_prop_columns(state, node.columns, width, added, props.n, &columns));
             }
             if (at == 0) {
                 struct plan_scan taken;
                 CN_TRY(oc_scan_take(state, ref, &node, &props, &params_ref));
-                CN_TRY(opt_read(state->arena, params_ref, &taken, sizeof taken));
+                CN_TRY(plan_arena_read(state->arena, params_ref, &taken, sizeof taken));
                 if (taken.predicate != 0) {
                     CN_TRY(oc_prop_bounds(state, taken.predicate, &props, &bounds, &taken.early_bounds));
-                    CN_TRY(opt_write(state->arena, params_ref, &taken, sizeof taken));
+                    CN_TRY(plan_arena_write(state->arena, params_ref, &taken, sizeof taken));
                 }
                 scan_params = params_ref;
                 props.unused = (uint16_t)(1 + props.n);
             }
-            // The Scan's own predicate and the Filters right above it: nothing between reads a value of a leaf passed
-            // over, and every row such a value fails is dropped there.
+            // The Scan's own predicate and the Filters above it: nothing between reads reads a value of a leaf that's
+            // passed over, and all rows for which such a value is read are dropped there. The value reads null, so AND
+            // goes on past the test: no other term may fail.
             filters = filters && at == 1 + filtered && node.op == PLAN_OP_FILTER;
             if (filters) {
                 struct plan_filter filter;
-                CN_TRY(opt_read(state->arena, params_ref, &filter, sizeof filter));
-                CN_TRY(oc_prop_bounds(state, filter.predicate, &props, &bounds, nullptr));
+                plan_ref cols = 0;
+                uint8_t flags = 0;
+                CN_TRY(plan_arena_read(state->arena, params_ref, &filter, sizeof filter));
+                CN_TRY(opt_cond_scan(state, filter.predicate, &cols, &flags));
+                if (!(flags & OPT_EXPR_MAY_FAIL))
+                    CN_TRY(oc_prop_bounds(state, filter.predicate, &props, &bounds, nullptr));
                 filtered++;
             }
             CN_TRY(oc_commit_add(state, ref, params_ref, columns));
         }
         if (pass == 1) {
             struct plan_scan taken;
-            CN_TRY(opt_read(state->arena, scan_params, &taken, sizeof taken));
+            CN_TRY(plan_arena_read(state->arena, scan_params, &taken, sizeof taken));
             taken.prop_bounds = bounds;
             if (n == 2 && (node.op == PLAN_OP_AGGREGATE || node.op == PLAN_OP_HASH_AGG ||
                            node.op == PLAN_OP_AGG_FANOUT || node.op == PLAN_OP_PROJECT))
                 taken.unused = props.unused;
-            CN_TRY(opt_write(state->arena, scan_params, &taken, sizeof taken));
+            CN_TRY(plan_arena_write(state->arena, scan_params, &taken, sizeof taken));
         }
         if (props.n == 0) return CN_OK;
         props.collect = false;

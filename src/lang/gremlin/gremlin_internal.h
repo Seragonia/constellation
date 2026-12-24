@@ -13,7 +13,8 @@ enum gremlin_family : uint8_t {
     GREMLIN_FAMILY_TERMINAL,   /* .toList(), .next(2) */
 };
 
-/* One alternative of a method rule: its keyword token, family, and slot kinds at gremlin_slots[slot_start ...]. */
+/* One alternative of a method rule: its keyword token, its family, and its slot kinds at gremlin_slots[slot_start
+ * ...]. */
 struct gremlin_alt {
     uint16_t keyword;
     uint8_t family;
@@ -23,7 +24,7 @@ struct gremlin_alt {
 
 enum : uint8_t { GREMLIN_SLOT_OPTIONAL = 0x80, GREMLIN_SLOT_KIND = 0x7F };
 
-/* Enum tokens by group; a spelling is a member alone or Class.member, some taking one value (Cardinality.list(1)). */
+/* Enum tokens by group; a spelling is a member alone or Class.member, and some take one value (Cardinality.list(1)). */
 enum gremlin_enum_group : uint8_t {
     GREMLIN_ENUM_T = 1,
     GREMLIN_ENUM_SCOPE,
@@ -114,7 +115,9 @@ enum : uint32_t {
     GREMLIN_LITERAL_NEGATIVE = 2,
     GREMLIN_LITERAL_SIGNED = 4,
     GREMLIN_CALL_NEW = 8,
-    GREMLIN_CALL_SYNTHETIC = 32, /* a step a strategy added: its nested traversals are not filtered again */
+    GREMLIN_CALL_SYNTHETIC = 32,   /* a step a strategy added: its nested traversals are not filtered again */
+    GREMLIN_BRANCH_SEEN = 64,      /* a branch whose steps were looked at for state carried across traversers */
+    GREMLIN_BRANCH_STATEFUL = 128, /* and one that has it */
     GREMLIN_ALT_SHIFT = 16
 };
 
@@ -136,7 +139,7 @@ static inline cn_status gremlin_ast_put(struct plan_arena *arena, plan_ref ref, 
     return CN_OK;
 }
 
-/* The compile state kept in lang_compile_state across turns; only references, never pointers. */
+/* The compile state kept in lang_compile_state across turns; it holds only references, never pointers. */
 enum : uint8_t { GREMLIN_PHASE_PARSE = 0, GREMLIN_PHASE_CHECK, GREMLIN_PHASE_LOWER, GREMLIN_PHASE_DONE };
 struct gremlin_state {
     uint8_t phase;
@@ -157,8 +160,8 @@ struct gremlin_state {
     uint64_t query_pos; /* offset of the current query */
     plan_ref params;    /* the query's parameter names, plan_name records in order of first use */
     struct bind_name_index param_index;
-    uint64_t graph;    /* the statement's bound graph, where scans, expands and writes run; set before each turn */
-    /* The execute's parameter values, set before each turn; null at prepare. */
+    uint64_t graph; /* the statement's bound graph, where scans, expands and writes run; set before each turn */
+    /* The parameter values of the execute, set before each turn; null at prepare. */
     cn_status (*param)(void *param_ctx, uint32_t index, val_ref *out);
     void *param_ctx;
 };
@@ -179,7 +182,8 @@ enum gremlin_parse_mode : uint8_t {
     GREMLIN_MODE_AFTER_CALL,
     GREMLIN_MODE_AFTER
 };
-/* An open container of the parse phase: QUERIES, a CALL's argument list, LIST, SET, PAREN or an ENTRY's value. */
+/* An open container of the parse phase: QUERIES, the argument list of a CALL, LIST, SET, PAREN or the value of an
+ * ENTRY. */
 struct gremlin_frame {
     plan_ref node;
     plan_ref below;
@@ -189,7 +193,7 @@ struct gremlin_frame {
 };
 static_assert(sizeof(struct gremlin_state) <= LANG_FRONTEND_STATE_MAX);
 
-/* What one tree node must be, as the check phase's work item. */
+/* What one tree node must be, as a work item of the check phase. */
 struct gremlin_work {
     plan_ref node;
     plan_ref below;
@@ -207,29 +211,31 @@ enum : uint8_t {
     GREMLIN_WANT_QUERY_END,     /* the current query's strategy checks, after all of its parts */
 };
 
-/* The family bits of a keyword's alternatives, 1 << family; 0 for a word no method has. */
+/* The family bits of a keyword's alternatives, 1 << family; 0 for a word that no method has. */
 uint32_t gremlin_keyword_families(uint16_t keyword);
 /* Reads at most cap - 1 bytes of the text at [offset, offset + len) as a NUL-terminated string. */
 cn_status gremlin_text(struct lang_parser *parser, uint64_t offset, uint64_t len, char *out, uint32_t cap);
 
-/* Each phase: CN_OK when finished, LANG_YIELD when the turn budget is spent, else the statement's error. */
+/* Each phase returns CN_OK when it has finished, LANG_YIELD when the turn budget is spent, and otherwise the
+ * statement's error. */
 cn_status gremlin_parse(struct lang_parser *parser, struct gremlin_state *state);
 /* Queues the statement's queries for the check phase. */
 cn_status gremlin_check_start(struct lang_parser *parser, struct gremlin_state *state);
 cn_status gremlin_check(struct lang_parser *parser, struct gremlin_state *state);
 cn_status gremlin_lower(struct lang_parser *parser, struct binder *binder, struct plan_arena *arena,
                         struct gremlin_state *state);
-/* One turn of the three phases, then state->plan holds the lowered root; the compile step and the tests call it. */
+/* One turn of the three phases, after which state->plan holds the lowered root; the compile step and the tests call
+ * it. */
 cn_status gremlin_step_phases(struct lang_parser *parser, struct binder *binder, struct plan_arena *arena,
                               struct gremlin_state *state);
 
-/* A slot kind's bit in an argument's mask of satisfiable kinds. */
+/* The bit of a slot kind in an argument's mask of satisfiable kinds. */
 static inline uint64_t gremlin_slot_bit(uint8_t kind)
 {
     return UINT64_C(1) << (kind & GREMLIN_SLOT_KIND);
 }
 
-/* Errors with the statement's position: compile phase, the given code, detail and message. */
+/* Sets an error with the statement's position: compile phase, and the given code, detail and message. */
 cn_status gremlin_error(struct lang_parser *parser, cn_status code, uint32_t detail, uint8_t diag, uint64_t pos,
                         const char *message);
 

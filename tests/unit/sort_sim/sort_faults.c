@@ -1,6 +1,6 @@
-/* The sorter's scenario on os_sim: every call of each class fails, short, zero, flipped, lost or misdirected in turn,
- * and every temp limit from one extent up to the scenario's peak. Each run returns the first error, the error stays
- * sticky, and the accounting returns to its start. */
+/* The scenario of the sorter on os_sim: every call of each class fails, or is short, zero, flipped, lost or
+ * misdirected, in turn, and every temp limit is tried from one extent up to the peak of the scenario. Each run returns
+ * the first error, the error stays sticky, and the accounting returns to its start. */
 #include "os_sim.h"
 #include "sort_test.h"
 
@@ -10,7 +10,7 @@ static const uint32_t fault_classes[FAULT_CLASSES] = {OS_SIM_CALL_READ, OS_SIM_C
                                                       OS_SIM_CALL_COMMIT};
 static struct sort_rec fault_in[FAULT_RECS];
 
-/* One run of the scenario: the armed fault, its outcome, the calls each class made, and the extent peak. */
+/* One run of the scenario: the armed fault, its outcome, the calls that each class made, and the extent peak. */
 struct fault_run {
     struct sort_test *test;
     uint32_t klass;
@@ -24,7 +24,7 @@ struct fault_run {
     uint64_t leaked;
 };
 
-/* The records of every run: a function of their index, so each run feeds the same input. */
+/* The records of every run are a function of their index, so each run feeds the same input. */
 static void fault_records_make(void)
 {
     static const struct sort_shape shape = {
@@ -87,7 +87,7 @@ static void fault_body(void *arg, uint32_t, int *failed)
     (void)failed;
 }
 
-/* One run on a fresh simulated OS and temp space; false when the space would not open or the body failed. */
+/* One run on a fresh simulated OS and temp space. False when the space would not open or the body failed. */
 static bool fault_run_once(struct fault_run *run, uint64_t temp_max_bytes)
 {
     static struct sort_test test;

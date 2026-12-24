@@ -1,4 +1,4 @@
-/* UNWIND, CALL (a subquery or a procedure), FOREACH, LOAD CSV and COPY ... FROM. */
+/* UNWIND, CALL (subquery or procedure), FOREACH, LOAD CSV, and COPY ... FROM. */
 #include "cy_bind.h"
 
 #include <stdio.h>
@@ -25,7 +25,7 @@ static cn_status declare_at(struct cy_bind *bind, const struct lang_ast *clause,
     struct lang_ast var;
     CN_TRY(cy_child(bind, clause, index, &ref));
     CN_TRY(cy_ast(bind, ref, &var));
-    return cy_declare(bind, &var, cy_kind_of(type), type, col, nullptr);
+    return cy_declare(bind, &var, cy_kind_of(type), type, col);
 }
 
 /* UNWIND list AS x */
@@ -44,15 +44,16 @@ static cn_status unwind_step(struct cy_bind *bind, struct cy_bind_frame *frame)
     return finish(bind);
 }
 
-/* A plan with no output columns but one row: a unit subquery or FOREACH's body under an Aggregate with no keys. */
+/* A plan with no output columns but one row: a unit subquery or the body of a FOREACH, under an Aggregate with no
+ * keys. */
 static cn_status one_row(struct cy_bind *bind, plan_ref inner, plan_ref *out)
 {
     struct plan_aggregate group = {0};
     return cy_node(bind, PLAN_OP_AGGREGATE, inner, &group, sizeof group, out);
 }
 
-/* CALL (scope) { query }: the variables the scope names must be defined; the subquery reads the row's variables as
- * CALL { } does. */
+/* CALL (scope) { query }: the variables that the scope names must be defined. The subquery reads the variables of the
+ * row as CALL { } does. */
 static cn_status scope_check(struct cy_bind *bind, plan_ref scope)
 {
     struct lang_ast list;
@@ -67,13 +68,13 @@ static cn_status scope_check(struct cy_bind *bind, plan_ref scope)
         CN_TRY(cy_child(bind, &list, i, &ref));
         CN_TRY(cy_ast(bind, ref, &var));
         CN_TRY(cy_lookup(bind, &var, &found_var, &found));
-        if (!found) return cy_undefined(bind, &var, "variable not defined");
+        if (!found) return cy_undefined(bind, &var);
     }
     return CN_OK;
 }
 
-/* CALL { query }: an Apply of the subquery, whose returned columns join the row; OPTIONAL CALL keeps a row the
- * subquery gives nothing for, with nulls. */
+/* CALL { query }: an Apply of the subquery, whose returned columns join the row. OPTIONAL CALL keeps a row for which
+ * the subquery gives nothing, with nulls. */
 static cn_status subquery_step(struct cy_bind *bind, struct cy_bind_frame *frame, plan_ref query)
 {
     if (frame->state == 0) {
@@ -106,7 +107,7 @@ static cn_status subquery_step(struct cy_bind *bind, struct cy_bind_frame *frame
     return finish(bind);
 }
 
-/* An openCypher procedure of this name with any number of arguments, or nullptr. */
+/* An openCypher procedure of this name, with any number of arguments, or nullptr. */
 static const struct func_entry *procedure_named(const struct cy_bind *bind, const uint8_t *text, uint32_t len)
 {
     const struct exec_funcs *funcs = bind->binder->funcs;
@@ -119,8 +120,8 @@ static const struct func_entry *procedure_named(const struct cy_bind *bind, cons
     return nullptr;
 }
 
-/* A call without parentheses takes the parameters named after the procedure's arguments, and only when it is the
- * whole query; *argc becomes their number. */
+/* A call without parentheses takes the parameters named after the procedure's arguments, and only when the call is the
+ * whole query; *argc is set to their number. */
 static cn_status implicit_args(struct cy_bind *bind, struct cy_bind_frame *frame, const struct lang_ast *name,
                                uint64_t *argc)
 {
@@ -146,14 +147,14 @@ static cn_status implicit_args(struct cy_bind *bind, struct cy_bind_frame *frame
     return CN_OK;
 }
 
-/* An argument whose type is known and that no type of the procedure's argument admits. */
+/* An argument whose type is known and is not admitted by any type of the procedure's argument. */
 static cn_status argument_types(struct cy_bind *bind, const struct func_entry *entry, plan_ref types, uint64_t argc,
                                 uint64_t offset)
 {
     for (uint64_t i = 0; entry != nullptr && i < argc; i++) {
         uint64_t tags = 0;
-        uint32_t want = entry->args != nullptr && i < entry->argc_max ? entry->args[i].types
-                                                                       : entry->arg_types[i < 8 ? i : 7];
+        uint32_t want =
+            entry->args != nullptr && i < entry->argc_max ? entry->args[i].types : entry->arg_types[i < 8 ? i : 7];
         CN_TRY(cy_get(bind, types, i, &tags));
         if (want & CY_BIT(FMT_TAG_FLOAT)) want |= CY_BIT(FMT_TAG_INTEGER); // an integer is assignable to a float
         if (want != 0 && tags != CY_ANY && (tags & ~CY_NULL) != 0 && (tags & want) == 0)
@@ -163,7 +164,8 @@ static cn_status argument_types(struct cy_bind *bind, const struct func_entry *e
     return CN_OK;
 }
 
-/* The procedure's registry id, or a recorded ProcedureNotFound; InvalidNumberOfArguments when the name is known. */
+/* The registry id of the procedure, or a recorded ProcedureNotFound; InvalidNumberOfArguments when the name is
+ * known. */
 static cn_status procedure_id(struct cy_bind *bind, const struct lang_ast *name, uint32_t argc, uint32_t *id,
                               const struct func_entry **entry)
 {
@@ -189,8 +191,8 @@ static cn_status procedure_id(struct cy_bind *bind, const struct lang_ast *name,
     return cy_miss(bind, CN_ERR_SEMANTIC, CY_DETAIL_PROCEDURE_NOT_FOUND, name->offset, message);
 }
 
-/* The yielded fields join the row as variables, under their alias when they have one; *fields, *cols and *aliases
- * list each field's name, column and variable name. */
+/* The yielded fields join the row as variables, under their alias when they have one. *fields, *cols and *aliases list
+ * the name, the column and the variable name of each field. */
 static cn_status yield_items(struct cy_bind *bind, const struct lang_ast *proc, uint64_t first, plan_ref *fields,
                              plan_ref *cols, plan_ref *aliases, plan_ref *where)
 {
@@ -219,13 +221,13 @@ static cn_status yield_items(struct cy_bind *bind, const struct lang_ast *proc, 
             CN_TRY(cy_append(bind, aliases, alias));
         }
         CN_TRY(cy_append(bind, cols, bind->ctx.n_cols));
-        CN_TRY(cy_declare(bind, &alias_ast, BIND_KIND_VALUE, (struct cy_type){CY_ANY, 0}, bind->ctx.n_cols++, nullptr));
+        CN_TRY(cy_declare(bind, &alias_ast, BIND_KIND_VALUE, (struct cy_type){CY_ANY, 0}, bind->ctx.n_cols++));
     }
     return CN_OK;
 }
 
-/* Each output of the signature takes the column of the field yielding it, or none; a call that is the whole query
- * without YIELD, or with YIELD *, returns every output under its own name, in *names. */
+/* Each output of the signature takes the column of the field that yields it, or none. A call that is the whole query,
+ * without YIELD or with YIELD *, returns every output under its own name, in *names. */
 static cn_status procedure_yields(struct cy_bind *bind, const struct func_entry *entry, plan_ref fields, plan_ref cols,
                                   bool all, struct plan_procedure_call *call, plan_ref *names)
 {
@@ -254,7 +256,7 @@ static cn_status procedure_yields(struct cy_bind *bind, const struct func_entry 
     return CN_OK;
 }
 
-/* CALL name(arguments) YIELD fields WHERE predicate: the arguments one frame each, then the call. */
+/* CALL name(arguments) YIELD fields WHERE predicate: the arguments, one frame each, then the call. */
 static cn_status procedure_step(struct cy_bind *bind, struct cy_bind_frame *frame, plan_ref proc_ref)
 {
     struct lang_ast proc, child;
@@ -304,14 +306,14 @@ static cn_status procedure_step(struct cy_bind *bind, struct cy_bind_frame *fram
     bool all = (frame->flags & CY_QF_ALONE) && (fields == 0 || (proc.flags & CY_FLAG_STAR));
     CN_TRY(procedure_yields(bind, entry, fields, cols, all, &call, &names));
     if (entry != nullptr && entry->kind == FUNC_PROCEDURE_OPERATOR) {
-        // The core sets the operator and its declared effects; exec reads effects from the node only.
+        // The core sets the operator and its declared effects; exec reads effects only from the node.
         CN_TRY(
             bind_procedure_node(bind->binder, entry, call.func, call.args, call.yields, call.graph, &bind->ctx.plan));
         if (source != 0) CN_TRY(plan_node_child_add(bind->arena, bind->ctx.plan, source));
     } else {
         call.mode = entry != nullptr ? entry->side_effect : 0;
         CN_TRY(cy_node(bind, PLAN_OP_PROCEDURE_CALL, source, &call, sizeof call, &bind->ctx.plan));
-        // Only a procedure that declares writes makes the statement a writing one.
+        // The statement becomes a writing one only when the procedure declares writes.
         if (call.mode == FUNC_FX_WRITES) CN_TRY(cy_effect(bind, bind->ctx.plan, true, PLAN_EFFECT_PROP_KEY));
         if (call.mode == FUNC_FX_READS) { // so an earlier write in the statement is done before it reads
             CN_TRY(cy_effect(bind, bind->ctx.plan, false, PLAN_EFFECT_PROP_KEY));
@@ -322,7 +324,7 @@ static cn_status procedure_step(struct cy_bind *bind, struct cy_bind_frame *fram
         bind->value = (struct cy_val){.aux = names, .col = bind->ctx.n_cols};
         return cy_done(bind);
     }
-    // A call that is the whole query returns what it yields, in YIELD order.
+    // A call that is the whole query returns what it yields, in the order of YIELD.
     if (frame->flags & CY_QF_ALONE) frame->keep[1] = aliases;
     if (where == 0 && frame->keep[1] != 0) {
         bind->value = (struct cy_val){.aux = frame->keep[1]};
@@ -333,7 +335,7 @@ static cn_status procedure_step(struct cy_bind *bind, struct cy_bind_frame *fram
     return cy_push_expr(bind, where, CY_EF_PREDICATE);
 }
 
-/* FOREACH (x IN list | updates): per row, an Apply of the updates over each element, which adds no column. */
+/* FOREACH (x IN list | updates): for each row, an Apply of the updates over each element, which adds no column. */
 static cn_status foreach_step(struct cy_bind *bind, struct cy_bind_frame *frame)
 {
     if (frame->state == 0) return push_child(bind, frame, 1, 0);
@@ -373,7 +375,7 @@ static cn_status load_step(struct cy_bind *bind, struct cy_bind_frame *frame)
     plan_ref headers = 0, source = 0;
     bool with_headers = (frame->node.flags & CY_FLAG_HEADERS) != 0;
     val_ref flag = {.tag = with_headers ? FMT_TAG_TRUE : FMT_TAG_FALSE};
-    struct plan_load record = {.source = frame->keep[0], .format = CY_LOAD_CSV};
+    struct plan_load record = {.source = frame->keep[0]};
     CN_TRY(cy_const(bind, frame->node.offset, &flag, &headers));
     CN_TRY(cy_append(bind, &record.options, headers));
     CN_TRY(cy_append(bind, &record.options, bind->value.expr));
@@ -385,14 +387,14 @@ static cn_status load_step(struct cy_bind *bind, struct cy_bind_frame *frame)
     return finish(bind);
 }
 
-/* COPY ... FROM: the statement's one clause. Each item's source is bound, and each value of an item's map or of
- * OPTIONS is bound on its own, so its constness, type and enumerated value are checked by key; the maps are built
- * here as MAP expressions. CopyFrom is the plan under a Result of the seven counts, which query_finish adds. COPY
- * (query) TO binds the query, then its target and map the same way: FileWrite over the query, under rows_written.
- * COPY GRAPH [name] TO binds the graph's own query, chosen by the format literal. */
+/* COPY ... FROM is the statement's only clause. Each item's source is bound, and each value of an item's map or of
+ * OPTIONS is bound on its own, so its constness, type and enumerated value are checked by key. The maps are built here
+ * as MAP expressions. CopyFrom is the plan, under a Result of the seven counts, which query_finish adds. COPY (query)
+ * TO binds the query, then its target and map in the same way: FileWrite over the query, under rows_written. COPY GRAPH
+ * [name] TO binds the graph's own query, chosen by the format literal. */
 enum : uint8_t { CP_NEXT = 1, CP_SOURCE, CP_PAIR, CP_VALUE, CP_QUERY, CP_TARGET };
-/* An export's frame->index: its format is the literal 'parquet'; for COPY GRAPH, 'graphml' or an RDF format, else
- * CSV. */
+/* The frame->index of an export: whether its format is the literal 'parquet'; for COPY GRAPH, whether it is 'graphml'
+ * or an RDF format, else CSV. */
 enum : uint32_t { EXPORT_COLUMNAR = 1, GRAPH_GRAPHML, GRAPH_RDF };
 enum : uint8_t {
     COPY_IN_NODE = 1,
@@ -425,7 +427,8 @@ struct copy_key {
     const char *const *values; /* the values a string literal may take; nullptr for any */
 };
 
-/* The keys of items (the reader options of io_options a statement sets, then the item's own) and of OPTIONS. */
+/* The keys of items (the reader options of io_options that a statement sets, then the item's own keys) and of
+ * OPTIONS. */
 static const struct copy_key copy_keys[] = {
     {"all_text", COPY_IN_ITEM, COPY_BOOL, false, nullptr},
     {"base_iri", COPY_IN_ITEM, COPY_STRING, false, nullptr},
@@ -508,7 +511,7 @@ static cn_status copy_fail_values(struct cy_bind *bind, const struct copy_name *
     return cy_fail(bind, CN_ERR_SEMANTIC, CY_DETAIL_INVALID_ARGUMENT_TYPE, pos, message);
 }
 
-/* Whether a bound value's type fits a shape; a parameter's type is not known yet and fits. */
+/* Whether the type of a bound value fits a shape. The type of a parameter is not known yet, so it fits. */
 static bool copy_fits(struct cy_type type, uint8_t shape)
 {
     if (!cy_type_known(type)) return true;
@@ -530,7 +533,7 @@ static bool copy_fits(struct cy_type type, uint8_t shape)
     return true;
 }
 
-/* The row of the key for scope, else its first row, so a key of another place is named as such. */
+/* The row of the key for scope, else the key's first row, so that a key that belongs elsewhere is reported as such. */
 static const struct copy_key *copy_find(const struct copy_name *name, uint32_t scope)
 {
     const struct copy_key *named = nullptr;
@@ -542,7 +545,7 @@ static const struct copy_key *copy_find(const struct copy_name *name, uint32_t s
     return named;
 }
 
-/* Whether the map of an item names key word. */
+/* Whether map of item names key word. */
 static cn_status copy_has_key(struct cy_bind *bind, const struct lang_ast *map, const char *word, bool *found)
 {
     uint64_t count = 0;
@@ -560,7 +563,7 @@ static cn_status copy_has_key(struct cy_bind *bind, const struct lang_ast *map, 
     return CN_OK;
 }
 
-/* An item: a relationship when its map names from and to, which then takes one name, its type. */
+/* An item: it is a relationship when its map names from and to, and it then takes one name, its type. */
 static cn_status copy_item_check(struct cy_bind *bind, const struct lang_ast *item, uint8_t *scope)
 {
     plan_ref names_ref = 0, map = 0;
@@ -587,7 +590,7 @@ static cn_status copy_item_check(struct cy_bind *bind, const struct lang_ast *it
     return CN_OK;
 }
 
-/* The map of the cursor's clause: OPTIONS' map, or the map of the item at the cursor. */
+/* The map of the clause at the cursor: the map of OPTIONS, or the map of the item at the cursor. */
 static cn_status copy_map_of(struct cy_bind *bind, const struct cy_bind_frame *frame, plan_ref *map)
 {
     plan_ref child = 0;
@@ -598,7 +601,7 @@ static cn_status copy_map_of(struct cy_bind *bind, const struct cy_bind_frame *f
     return cy_child(bind, &node, frame->vflags == COPY_IN_OPTIONS ? 0 : 2, map);
 }
 
-/* A pair of the walked map: its key's name and table row, and its value's syntax. */
+/* A pair of the map being walked: the name and table row of its key, and the syntax of its value. */
 struct copy_pair {
     struct copy_name name;
     const struct copy_key *entry;
@@ -626,7 +629,7 @@ static cn_status copy_pair_at(struct cy_bind *bind, const struct cy_bind_frame *
     return cy_ast(bind, pair->value_ref, &pair->value);
 }
 
-/* Starts the walk of a map: its MAP expression is built pair by pair, and scope says which keys it takes. */
+/* Starts the walk of a map. Its MAP expression is built pair by pair, and scope says which keys it takes. */
 static cn_status copy_map_start(struct cy_bind *bind, struct cy_bind_frame *frame, plan_ref map, uint8_t scope)
 {
     struct lang_ast node;
@@ -641,7 +644,7 @@ static cn_status copy_map_start(struct cy_bind *bind, struct cy_bind_frame *fram
     return CN_OK;
 }
 
-/* The item at the cursor, with its source and map walked: one plan_copy_item into the items. */
+/* The item at the cursor, once its source and map are walked: adds one plan_copy_item to the items. */
 static cn_status copy_item_done(struct cy_bind *bind, struct cy_bind_frame *frame, plan_ref map, uint8_t scope)
 {
     plan_ref child = 0, names_ref = 0, record_ref = 0;
@@ -671,11 +674,11 @@ static cn_status copy_item_done(struct cy_bind *bind, struct cy_bind_frame *fram
     return CN_OK;
 }
 
-/* The statement's plan: CopyFrom, which writes the target graph and the catalog's names, under the seven counts. */
+/* The statement's plan: CopyFrom, which writes the target graph and the names of the catalog, under the seven
+ * counts. */
 static cn_status copy_finish(struct cy_bind *bind, struct cy_bind_frame *frame)
 {
-    struct plan_copy_from record = {
-        .items = frame->keep[0], .options = frame->keep[1], .graph = bind->graph, .reject = frame->keep[2]};
+    struct plan_copy_from record = {.items = frame->keep[0], .options = frame->keep[1], .reject = frame->keep[2]};
     plan_ref names = 0;
     CN_TRY(cy_node(bind, PLAN_OP_COPY_FROM, 0, &record, sizeof record, &bind->ctx.plan));
     CN_TRY(plan_effect_add(bind->arena, bind->ctx.plan, true, PLAN_EFFECT_GRAPH, bind->graph));
@@ -694,13 +697,23 @@ static bool copy_text_is(const uint8_t *text, uint64_t len, const char *word)
     return len == strlen(word) && memcmp(text, word, len) == 0;
 }
 
-/* The export's plan: a FileWrite over the query, or for Parquet and Arrow IPC, named by a literal, a ParquetWrite over
- * a Sort of the cells a ParquetTranspose cuts from the query, by group, column and row. */
+/* The one column a file write gives. */
+static cn_status rows_written(struct cy_bind *bind)
+{
+    static const char text[] = "rows_written";
+    plan_ref names = 0, name = 0;
+    CN_TRY(cy_name_bytes(bind, (const uint8_t *)text, sizeof text - 1, 0, &name));
+    CN_TRY(cy_append(bind, &names, name));
+    bind->value = (struct cy_val){.aux = names, .col = 1};
+    return cy_done(bind);
+}
+
+/* The export's plan: a FileWrite over the query. For Parquet and Arrow IPC, named by a literal, it is a ParquetWrite
+ * over a Sort, by group, column and row, of the cells that a ParquetTranspose cuts from the query. */
 static cn_status export_finish(struct cy_bind *bind, const struct cy_bind_frame *frame, plan_ref map)
 {
-    static const char rows_written[] = "rows_written";
     struct plan_file_write record = {.target = frame->keep[0], .options = map, .names = frame->keep[2]};
-    plan_ref names = 0, name = 0, input = frame->keep[1];
+    plan_ref input = frame->keep[1];
     uint16_t kind = PLAN_OP_FILE_WRITE;
     if (frame->index == EXPORT_COLUMNAR) {
         struct plan_sort sort = {0};
@@ -716,17 +729,15 @@ static cn_status export_finish(struct cy_bind *bind, const struct cy_bind_frame 
         kind = PLAN_OP_PARQUET_WRITE;
     }
     CN_TRY(cy_node(bind, kind, input, &record, sizeof record, &bind->ctx.plan));
-    CN_TRY(cy_name_bytes(bind, (const uint8_t *)rows_written, sizeof rows_written - 1, 0, &name));
-    CN_TRY(cy_append(bind, &names, name));
-    bind->value = (struct cy_val){.aux = names, .col = 1};
-    return cy_done(bind);
+    return rows_written(bind);
 }
 
-/* COPY GRAPH's query, of its own columns from 0: Scans of the graph, Projects of expressions over them, Unions. */
+/* The query of COPY GRAPH, with its own columns from 0: Scans of the graph, Projects of expressions over them, and
+ * Unions. */
 
 static cn_status graph_call(struct cy_bind *bind, const char *name, plan_ref arg, plan_ref *out)
 {
-    return cy_call(bind, 0, name, &arg, 1, true, out);
+    return cy_call(bind, 0, name, &arg, 1, out);
 }
 
 static cn_status graph_scan(struct cy_bind *bind, uint8_t element, uint64_t graph, plan_ref *out)
@@ -739,8 +750,8 @@ static cn_status graph_scan(struct cy_bind *bind, uint8_t element, uint64_t grap
     return cy_effect(bind, *out, false, PLAN_EFFECT_PROP_KEY);
 }
 
-/* A Project of items, given by 'c' for the input's column 0, 'k' for column 1, 'n' for null, a digit for that
- * integer, or 'x' for the next of exprs. */
+/* A Project of items, each given by a character: 'c' for column 0 of the input, 'k' for column 1, 'n' for null, a digit
+ * for that integer, or 'x' for the next of exprs. */
 static cn_status graph_project(struct cy_bind *bind, plan_ref input, const char *items, const plan_ref *exprs,
                                plan_ref *out)
 {
@@ -764,7 +775,7 @@ static cn_status graph_project(struct cy_bind *bind, plan_ref input, const char 
 /* A Union of the branches in their order, each giving its columns 0 to n_cols - 1. */
 static cn_status graph_union(struct cy_bind *bind, const plan_ref *branches, uint32_t n, uint32_t n_cols, plan_ref *out)
 {
-    struct plan_set_op record = {.by_name = PLAN_UNION_BY_POSITION};
+    struct plan_set_op record = {0};
     for (uint32_t i = 0; i < n; i++) {
         plan_ref columns = 0;
         for (uint32_t col = 0; col < n_cols; col++) CN_TRY(cy_append(bind, &columns, col));
@@ -790,7 +801,8 @@ static cn_status graph_keys(struct cy_bind *bind, uint8_t element, uint64_t grap
     return graph_project(bind, *out, element == PLAN_ELEMENT_NODE ? "1kx" : "2kx", &value, out);
 }
 
-/* The rows plan_file_write describes for graph 1: the keys sorted by domain and name, the nodes, the relationships. */
+/* The rows that plan_file_write describes for graph 1: the keys sorted by domain and name, then the nodes, then the
+ * relationships. */
 static cn_status graph_lpg(struct cy_bind *bind, uint64_t graph, plan_ref *out)
 {
     plan_ref parts[3] = {0}, exprs[4] = {0}, col = 0, ends[2] = {0};
@@ -829,7 +841,7 @@ static cn_status graph_lpg(struct cy_bind *bind, uint64_t graph, plan_ref *out)
     return graph_union(bind, parts, 3, 6, out);
 }
 
-/* The graph's quads: its default graph's, with a null graph, then its named graphs'. */
+/* The graph's quads: those of its default graph, with a null graph, then those of its named graphs. */
 static cn_status graph_rdf(struct cy_bind *bind, uint64_t graph, plan_ref *out)
 {
     plan_ref scans[2] = {0};
@@ -844,16 +856,15 @@ static cn_status graph_rdf(struct cy_bind *bind, uint64_t graph, plan_ref *out)
     return graph_union(bind, scans, 2, 4, out);
 }
 
-/* COPY GRAPH's FileWrite: over the quads for an RDF format, else over the rows of the graph's elements. */
+/* The FileWrite of COPY GRAPH: over the quads for an RDF format, else over the rows of the graph's elements. */
 static cn_status graph_finish(struct cy_bind *bind, const struct cy_bind_frame *frame, plan_ref map)
 {
     static const char *const rdf_names[] = {"subject", "predicate", "object", "graph"};
     static const char *const lpg_names[] = {"kind", "id", "labels", "start", "end", "properties"};
-    static const char rows_written[] = "rows_written";
     const bool rdf = frame->index == GRAPH_RDF;
     struct plan_file_write record = {
         .target = frame->keep[0], .options = map, .relationships = frame->keep[2], .graph = rdf ? 0 : 1};
-    plan_ref input = 0, names = 0, name = 0;
+    plan_ref input = 0, name = 0;
     CN_TRY(rdf ? graph_rdf(bind, frame->keep[1], &input) : graph_lpg(bind, frame->keep[1], &input));
     for (uint32_t i = 0; i < (rdf ? 4u : 6u); i++) {
         const char *word = rdf ? rdf_names[i] : lpg_names[i];
@@ -861,16 +872,13 @@ static cn_status graph_finish(struct cy_bind *bind, const struct cy_bind_frame *
         CN_TRY(cy_append(bind, &record.names, name));
     }
     CN_TRY(cy_node(bind, PLAN_OP_FILE_WRITE, input, &record, sizeof record, &bind->ctx.plan));
-    CN_TRY(cy_name_bytes(bind, (const uint8_t *)rows_written, sizeof rows_written - 1, 0, &name));
-    CN_TRY(cy_append(bind, &names, name));
-    bind->value = (struct cy_val){.aux = names, .col = 1};
-    return cy_done(bind);
+    return rows_written(bind);
 }
 
 static cn_status copy_pair(struct cy_bind *bind, struct cy_bind_frame *frame);
 static cn_status copy_value(struct cy_bind *bind, struct cy_bind_frame *frame);
 
-/* The bound target of COPY ... TO, a constant or a parameter; then its map, walked in scope. */
+/* The bound target of COPY ... TO, which is a constant or a parameter, and then its map, walked in scope. */
 static cn_status copy_target(struct cy_bind *bind, struct cy_bind_frame *frame, uint8_t scope)
 {
     plan_ref child = 0;
@@ -886,7 +894,7 @@ static cn_status copy_target(struct cy_bind *bind, struct cy_bind_frame *frame, 
     return scope == COPY_IN_GRAPH ? graph_finish(bind, frame, 0) : export_finish(bind, frame, 0);
 }
 
-/* COPY (query) TO target [map]: the query in a scope of its own, then the target. */
+/* COPY (query) TO target [map]: the query, in a scope of its own, then the target. */
 static cn_status export_step(struct cy_bind *bind, struct cy_bind_frame *frame)
 {
     plan_ref child = 0;
@@ -894,7 +902,9 @@ static cn_status export_step(struct cy_bind *bind, struct cy_bind_frame *frame)
         CN_TRY(cy_child(bind, &frame->node, 0, &child));
         CN_TRY(cy_place(bind));
         CN_TRY(cy_ctx_save(bind, &frame->keep[0]));
-        CN_TRY(cy_ctx_nested(bind));
+        // COPY is its statement's only clause: the query has no outer row, so it is bound as a statement of its own,
+        // from no input, and plans like one.
+        bind->ctx = (struct cy_ctx){.part = ++bind->next_id, .id = bind->next_id};
         frame->state = CP_QUERY;
         return cy_push(bind, CY_F_QUERY, child, 0);
     }
@@ -911,7 +921,8 @@ static cn_status export_step(struct cy_bind *bind, struct cy_bind_frame *frame)
     return copy_value(bind, frame);
 }
 
-/* COPY GRAPH [name] TO target [map]: the graph named, else the statement's, kept in keep[1]; then the target. */
+/* COPY GRAPH [name] TO target [map]: the named graph, or else the statement's graph, is kept in keep[1]; then comes the
+ * target. */
 static cn_status graph_step(struct cy_bind *bind, struct cy_bind_frame *frame)
 {
     plan_ref child = 0;
@@ -935,7 +946,7 @@ static cn_status graph_step(struct cy_bind *bind, struct cy_bind_frame *frame)
     return copy_value(bind, frame);
 }
 
-/* The next pair of the walked map: its key checked, its value bound. */
+/* The next pair of the map being walked: its key is checked and its value is bound. */
 static cn_status copy_pair(struct cy_bind *bind, struct cy_bind_frame *frame)
 {
     struct copy_pair pair;
@@ -960,7 +971,8 @@ static cn_status copy_pair(struct cy_bind *bind, struct cy_bind_frame *frame)
     return cy_push_expr(bind, pair.value_ref, 0);
 }
 
-/* The value of the pair at the cursor, bound: constant, of its type, and an allowed value when a literal. */
+/* The bound value of the pair at the cursor. It must be constant, have the right type and, when it is a literal, be an
+ * allowed value. */
 static cn_status copy_value(struct cy_bind *bind, struct cy_bind_frame *frame)
 {
     struct copy_pair pair;
@@ -1002,8 +1014,8 @@ static cn_status copy_value(struct cy_bind *bind, struct cy_bind_frame *frame)
             if (graph_format) frame->index = at == 0 ? 0 : at == 1 ? GRAPH_GRAPHML : GRAPH_RDF;
         }
     }
-    // A CSV pair's relationships file is a second target, which may be a host sink.
-    // So is a load's reject target; OPTIONS come after every item, so keep[2] is free.
+    // The relationships file of a CSV pair is a second target, which may be a host sink. So is the reject target of a
+    // load. OPTIONS come after every item, so keep[2] is free.
     if ((frame->vflags == COPY_IN_GRAPH && copy_is(&pair.name, "relationships")) ||
         (frame->vflags == COPY_IN_OPTIONS && copy_is(&pair.name, "reject"))) {
         frame->keep[2] = got.expr;

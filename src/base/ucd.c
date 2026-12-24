@@ -220,7 +220,8 @@ size_t base_ucd_decompose(uint32_t code_point, bool compat, uint32_t out[BASE_UC
         else
             high = mid;
     }
-    const uint32_t *row = low < sizeof ucd_decomposition / sizeof ucd_decomposition[0] ? ucd_decomposition[low] : nullptr;
+    const uint32_t *row =
+        low < sizeof ucd_decomposition / sizeof ucd_decomposition[0] ? ucd_decomposition[low] : nullptr;
     const uint32_t len = row != nullptr && row[0] == code_point ? row[compat ? 4 : 2] : 0;
     if (len == 0) {
         out[0] = code_point;
@@ -234,7 +235,8 @@ uint32_t base_ucd_compose(uint32_t first, uint32_t second)
 {
     if (first - HANGUL_L < 19 && second - HANGUL_V < HANGUL_V_COUNT)
         return HANGUL_S + ((first - HANGUL_L) * HANGUL_V_COUNT + second - HANGUL_V) * HANGUL_T_COUNT;
-    if (first - HANGUL_S < HANGUL_COUNT && (first - HANGUL_S) % HANGUL_T_COUNT == 0 && second - HANGUL_T - 1 < HANGUL_T_COUNT - 1)
+    if (first - HANGUL_S < HANGUL_COUNT && (first - HANGUL_S) % HANGUL_T_COUNT == 0 &&
+        second - HANGUL_T - 1 < HANGUL_T_COUNT - 1)
         return first + second - HANGUL_T;
     size_t low = 0, high = sizeof ucd_composite / sizeof ucd_composite[0];
     while (low < high) {

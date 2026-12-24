@@ -23,7 +23,7 @@ CN_TEST(u_mem_chunk)
         previous = ptr;
     }
     CN_CHECK(mem_test_used(runtime, account) == 1);
-    // A largest allocation takes a slab of its own, after the slab's header.
+    // An allocation of the largest size takes a slab of its own, after the slab's header.
     CN_CHECK(mem_chunk_alloc(&chunk, MEM_CHUNK_ALLOC_MAX, 64, &ptr) == CN_OK);
     CN_CHECK((uintptr_t)ptr % MEM_SLAB_BYTES == MEM_SLAB_BYTES - MEM_CHUNK_ALLOC_MAX);
     memset(ptr, 0x5A, MEM_CHUNK_ALLOC_MAX);
@@ -40,8 +40,8 @@ CN_TEST(u_mem_chunk)
     CN_CHECK(mem_test_used(runtime, account) == 1);
     CN_CHECK(mem_chunk_alloc(&chunk, 16, 16, &ptr) == CN_OK && (uint8_t *)ptr < previous);
     CN_CHECK(mem_test_invariants(runtime));
-    // An allocation and its gap that end the slab exactly leave no byte, so even a zero-size allocation moves
-    // to a new slab instead of naming the next slab's first byte.
+    // An allocation and its gap that end the slab exactly leave no byte, so even a zero-size allocation moves to a new
+    // slab instead of naming the first byte of the next one.
     mem_chunk_reset(&chunk);
     CN_CHECK(mem_chunk_alloc(&chunk, MEM_CHUNK_ALLOC_MAX - 16, 64, &ptr) == CN_OK && chunk.offset == MEM_SLAB_BYTES);
     void *empty = nullptr;
@@ -106,7 +106,7 @@ CN_TEST(u_mem_pool)
     CN_CHECK(mem_pool_init(runtime, account, 1000, 200, &pool) == CN_OK);
     CN_CHECK(pool.object_size == 1000 && pool.stride == 1008 && mem_test_used(runtime, account) == 4);
 #if MEM_ASAN
-    // Free objects are poisoned whole, the slab header too.
+    // Free objects are poisoned completely, including the slab header.
     CN_CHECK(__asan_address_is_poisoned(pool.free_objects) && __asan_address_is_poisoned(pool.slabs));
     CN_CHECK(__asan_address_is_poisoned((uint8_t *)pool.free_objects + 999));
 #endif
@@ -141,7 +141,8 @@ CN_TEST(u_mem_pool)
     CN_CHECK(mem_pool_init(runtime, account, 64, 0, &empty) == CN_OK && mem_pool_get(&empty) == nullptr);
     mem_pool_deinit(&empty);
 
-    // An object smaller than the free-list link: the link's bytes past the object are padding again once taken.
+    // An object smaller than the free-list link: once the object is taken, the bytes of the link past it are padding
+    // again.
     mem_pool small;
     CN_CHECK(mem_pool_init(runtime, account, 5, 4, &small) == CN_OK && small.stride == 16);
     uint8_t *object = mem_pool_get(&small);

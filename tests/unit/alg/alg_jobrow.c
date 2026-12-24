@@ -10,7 +10,7 @@ static bool same_value(const val_ref *lhs, const val_ref *rhs)
 
 static uint8_t row_bytes[8192];
 
-/* A list of n integers, which may pass an inline value's length. */
+/* A list of n integers, which may exceed the length of an inline value. */
 static val_ref long_list(uint8_t *out, uint32_t cap, const uint64_t *ids, uint32_t n)
 {
     static uint8_t items[2048];
@@ -26,7 +26,7 @@ static val_ref long_list(uint8_t *out, uint32_t cap, const uint64_t *ids, uint32
 
 CN_TEST(u_job_row_codec)
 {
-    // 120 ids of 2^40 and more: past an inline value's 1,000 bytes.
+    // 120 ids of 2^40 and more, past an inline value's 1,000 bytes.
     static uint64_t ids[120];
     static uint8_t labels[1400], sources[64];
     for (uint32_t i = 0; i < 120; i++) ids[i] = (1ull << 40) + i;

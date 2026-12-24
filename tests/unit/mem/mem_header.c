@@ -1,4 +1,4 @@
-/* mem.h: chunk and pool sizes and the rank order of the lock table. */
+/* mem.h: chunk and pool sizes, and the rank order of the lock table. */
 #include "cn_test.h"
 #include "mem.h"
 

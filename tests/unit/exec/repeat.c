@@ -50,7 +50,7 @@ static plan_ref below_four(plan_ref child)
 
 static plan_ref fan_out(void)
 {
-    struct plan_set_op params = {.by_name = PLAN_UNION_BY_POSITION};
+    struct plan_set_op params = {0};
     plan_ref node = exec_test_node(&fixture, PLAN_OP_UNION, int_arg(1), &params, sizeof params, 1, int1);
     if (node == 0 || plan_node_child_add(&fixture.arena, node, int_arg(1)) != CN_OK) return 0;
     return node;
@@ -248,7 +248,7 @@ CN_TEST(u_exec_repeat_ops)
     CN_CHECK(ok);
 }
 
-/* A Result over (value, bulk) rows: column 0 out, column 1 the times each row is given. */
+/* A Result over (value, bulk) rows: column 0 is given out, column 1 is the number of times each row is given. */
 static plan_ref bulk_root(uint32_t n_rows, const int64_t *v)
 {
     struct plan_result p = {0};
@@ -268,7 +268,7 @@ static void bulk_rows_body(void *, uint32_t, int *failed)
     /* a bulk of many batches: every copy once, then the next row */
     CN_CHECK(exec_test_rows(&fixture, bulk_root(2, long_run), 16, text, sizeof text, &batches) == CN_OK);
     CN_CHECK(batches > 1 && strlen(text) == 200002 && strcmp(text + 199998, "7;8;") == 0);
-    /* a bulk near 2^63 streams: the first batches come and the statement closes with the rest ungiven */
+    /* a bulk near 2^63 streams: the first batches come, and the statement closes with the rest never given */
     struct exec_stmt stmt;
     cn_status status = exec_stmt_open(&stmt, &fixture.ctx, bulk_root(2, huge), 16);
     size_t len = 0;

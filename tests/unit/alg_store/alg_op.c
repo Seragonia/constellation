@@ -4,13 +4,14 @@
 
 #include "alg.h"
 #include "exec_internal.h"
+#include "refused.h"
 #include "store.h"
 #include "txn_test.h"
 
 #include "cn_test.h"
 
 enum : uint64_t { G = 100 };
-enum : uint32_t { NODES = 6, ROWS_MAX = 16 };
+enum : uint32_t { NODES = 6, ROWS_MAX = 16, TURNS_MAX = 10000 };
 
 struct op_test {
     struct txn_test txn;
@@ -33,7 +34,7 @@ static cn_status op_commit(struct ckpt *ckpt, struct txn *txn, struct sch_wait_d
 /* A body runs in one turn, so it waits for a task on another worker by spinning. */
 static void spin(const struct sch_wait_desc *wait)
 {
-    while (atomic_load_explicit(wait->word, memory_order_acquire) == wait->value) SwitchToThread();
+    while (atomic_load_explicit(wait->word, memory_order_acquire) == wait->value) cn_test_yield();
 }
 
 static struct txn *begin_stmt(struct op_test *test)
@@ -98,7 +99,7 @@ static plan_ref object(struct op_test *test, const void *bytes, uint32_t n)
     return ref;
 }
 
-/* A node whose columns hold the value tags of tags, n of them. */
+/* A node whose columns hold the n value tags of tags. */
 static plan_ref plan_node(struct op_test *test, uint16_t kind, plan_ref child, plan_ref params, const uint8_t *tags,
                           uint32_t n)
 {
@@ -154,12 +155,12 @@ static plan_ref name_list(struct op_test *test, const char *name)
     return constant(test, &list);
 }
 
-/* Values (one row of 7) under Algorithm wcc over labels [label] and types ['R'], yielding both columns, under Result;
- * every row goes to test->found. */
-static cn_status run_wcc(struct op_test *test, const char *label, uint32_t n_workers)
+/* Values (one row of 7), Algorithm name over the labels [label] and the types ['R'] with both columns, under Result;
+ * each row goes to test->found. */
+static cn_status run_algo(struct op_test *test, const char *name, const char *label, uint32_t n_workers)
 {
     const struct func_entry *entry = nullptr;
-    CN_TRY(exec_func_find(test->ctx.funcs, 1, (cn_slice){(const uint8_t *)"algo.wcc", 8}, 2, &entry));
+    CN_TRY(exec_func_find(test->ctx.funcs, 1, (cn_slice){(const uint8_t *)name, strlen(name)}, 2, &entry));
     struct txn *txn = begin_stmt(test);
     if (txn == nullptr) return CN_ERR_INTERNAL;
     plan_ref row = 0, rows = 0, args = 0, yields = 0, columns = 0;
@@ -190,7 +191,8 @@ static cn_status run_wcc(struct op_test *test, const char *label, uint32_t n_wor
     test->n_found = 0;
     static struct exec_stmt stmt;
     cn_status status = exec_stmt_open(&stmt, &test->ctx, root, 16);
-    while (status == CN_OK || status == CN_PENDING || status == CN_WAIT) {
+    for (uint32_t turn = 0; (status == CN_OK || status == CN_PENDING || status == CN_WAIT) && turn < TURNS_MAX;
+         turn++) {
         if (status == CN_WAIT && wait.word != nullptr) spin(&wait);
         status = exec_stmt_turn(&stmt);
         if (status != CN_PENDING) continue;
@@ -220,7 +222,7 @@ static cn_status run_wcc(struct op_test *test, const char *label, uint32_t n_wor
     return end_commit(test, txn) ? CN_OK : CN_ERR_INTERNAL;
 }
 
-/* Components {0, 1, 2}, {3, 4} and {5} of the test's nodes: each row the input's 7, a node and its component. */
+/* Components {0, 1, 2}, {3, 4} and {5} of the test's nodes. Each row holds the input's 7, a node and its component. */
 static bool wcc_rows(const struct op_test *test)
 {
     static const uint32_t root[NODES] = {0, 0, 0, 3, 3, 5};
@@ -229,6 +231,16 @@ static bool wcc_rows(const struct op_test *test)
         const uint64_t *row = test->found[i];
         if (row[0] != 7 || row[1] != test->nodes[i] || row[2] != test->nodes[root[i]]) return false;
     }
+    return true;
+}
+
+/* The nodes of the two chains and the lone one in topological order, from the adjacency. */
+static bool topo_rows(const struct op_test *test)
+{
+    static const uint32_t order[NODES] = {0, 2, 1, 4, 3, 5};
+    if (test->n_found != NODES) return false;
+    for (uint32_t i = 0; i < NODES; i++)
+        if (test->found[i][1] != test->nodes[order[i]] || test->found[i][2] != i) return false;
     return true;
 }
 
@@ -259,7 +271,7 @@ static void op_body(void *arg, uint32_t, int *failed)
     while ((status = store_graph_replace(txn, &wst, &wait, &gsrc, G)) == CN_WAIT) spin(&wait);
     CN_CHECK(status == CN_OK && end_commit(test, txn));
 
-    // Nodes P in a chain of three, a pair and one alone, joined by R; one Q node joined to the chain by S.
+    // Nodes P form a chain of three, a pair and one alone, joined by R. One Q node is joined to the chain by S.
     txn = begin_stmt(test);
     CN_CHECK(txn != nullptr);
     const uint64_t label = name_id(txn, FMT_NAME_LABEL, "P"), other = name_id(txn, FMT_NAME_LABEL, "Q");
@@ -272,16 +284,17 @@ static void op_body(void *arg, uint32_t, int *failed)
     CN_CHECK(rel(txn, test->nodes[4], type, test->nodes[3]) && rel(txn, stray, side, test->nodes[5]));
     CN_CHECK(end_commit(test, txn));
 
-    CN_CHECK(run_wcc(test, "P", 1) == CN_OK && wcc_rows(test));
+    CN_CHECK(run_algo(test, "algo.wcc", "P", 1) == CN_OK && wcc_rows(test));
+    CN_CHECK(run_algo(test, "algo.topological_sort", "P", 1) == CN_OK && topo_rows(test));
     // An unknown name is an argument error, not an empty view.
-    CN_CHECK(run_wcc(test, "Nope", 1) == CN_ERR_ARGUMENT);
+    CN_CHECK(run_algo(test, "algo.wcc", "Nope", 1) == CN_ERR_ARGUMENT);
 
     exec_lobs_close(test->ctx.lobs);
     exec_funcs_close(funcs);
     plan_arena_close(&test->arena);
 }
 
-/* At N = 16 the algorithm still runs once: the same six rows. */
+/* At N = 16 the algorithm still runs once and gives the same six rows. */
 static void single_body(void *arg, uint32_t, int *failed)
 {
     struct op_test *test = arg;
@@ -291,13 +304,43 @@ static void single_body(void *arg, uint32_t, int *failed)
     CN_CHECK(exec_funcs_open(&funcs, test->ctx.run.runtime, test->ctx.run.account) == CN_OK);
     CN_CHECK(alg_register(funcs) == CN_OK);
     test->ctx.funcs = funcs;
-    CN_CHECK(run_wcc(test, "P", 16) == CN_OK && wcc_rows(test));
+    CN_CHECK(run_algo(test, "algo.wcc", "P", 16) == CN_OK && wcc_rows(test));
+    CN_CHECK(run_algo(test, "algo.topological_sort", "P", 16) == CN_OK && topo_rows(test));
     exec_lobs_close(test->ctx.lobs);
     exec_funcs_close(funcs);
     plan_arena_close(&test->arena);
 }
 
-CN_TEST(u_alg_single_instance)
+/* A run ended by a refused page at each of its steps and rows in turn: each row still once. */
+static void refused_body(void *arg, uint32_t, int *failed)
+{
+    struct op_test *test = arg;
+    CN_CHECK(plan_arena_open(&test->arena, &test->ctx.run) == CN_OK);
+    CN_CHECK(exec_lobs_open(&test->ctx.lobs, &test->ctx.run) == CN_OK);
+    struct exec_funcs *funcs = nullptr;
+    CN_CHECK(exec_funcs_open(&funcs, test->ctx.run.runtime, test->ctx.run.account) == CN_OK);
+    CN_CHECK(refused_alg_register(funcs) == CN_OK);
+    test->ctx.funcs = funcs;
+    static const struct {
+        const char *name;
+        bool (*rows)(const struct op_test *);
+    } algos[] = {{"algo.wcc", wcc_rows}, {"algo.topological_sort", topo_rows}};
+    for (uint32_t i = 0; i < 2; i++) {
+        refusal = (struct refusal){0};
+        CN_CHECK(run_algo(test, algos[i].name, "P", 1) == CN_OK && algos[i].rows(test));
+        const uint64_t calls = refusal.calls;
+        CN_CHECK(calls > NODES);
+        for (uint64_t at = 1; at <= calls; at++) {
+            refusal = (struct refusal){.at = at};
+            CN_CHECK(run_algo(test, algos[i].name, "P", 1) == CN_OK && algos[i].rows(test) && refusal.calls > at);
+        }
+    }
+    exec_lobs_close(test->ctx.lobs);
+    exec_funcs_close(funcs);
+    plan_arena_close(&test->arena);
+}
+
+static void op_run(int *failed, buf_test_body *first, buf_test_body *second)
 {
     struct op_test *test = &op_fixture;
     CN_CHECK(txn_test_start_n(&test->txn, 2, 0) == CN_OK);
@@ -312,8 +355,18 @@ CN_TEST(u_alg_single_instance)
     test->ctx = (struct exec_ctx){
         .run = test->txn.b.ctx, .sch = test->txn.b.s.base.sch, .arena = &test->arena, .vals = &test->vals};
     test->ctx.run.cancel = &test->cancel;
-    CN_CHECK(buf_test_run(&test->txn.b.s.base, 1, op_body, test));
-    CN_CHECK(buf_test_run(&test->txn.b.s.base, 1, single_body, test));
+    CN_CHECK(buf_test_run(&test->txn.b.s.base, 1, first, test));
+    CN_CHECK(buf_test_run(&test->txn.b.s.base, 1, second, test));
     store_close(store);
     txn_test_stop(&test->txn);
+}
+
+CN_TEST(u_alg_single_instance)
+{
+    op_run(failed, op_body, single_body);
+}
+
+CN_TEST(u_alg_op_refused)
+{
+    op_run(failed, op_body, refused_body);
 }

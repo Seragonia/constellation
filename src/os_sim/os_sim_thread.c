@@ -1,6 +1,11 @@
-/* Simulated threads: real threads that run one at a time, passing a baton at os calls in an order the seed or a
+/* Simulated threads: real threads that run one at a time and pass a baton at os calls, in an order that the seed or a
  * schedule picks, with waits on simulated time. */
 #include "os_sim_internal.h"
+
+#ifndef _WIN32
+#include <errno.h>
+#include <time.h>
+#endif
 
 struct os_sim_mutex {
     uint32_t owner; /* slot + 1 of the holder, 0 when free */
@@ -10,7 +15,6 @@ struct os_sim_mutex {
 // os_mutex is a byte array, so the state sits at the first 4-aligned byte inside it.
 static_assert(sizeof(struct os_sim_mutex) + 3 <= sizeof(os_mutex));
 
-// cppcheck-suppress constParameterPointer ; the state is written through the result
 static struct os_sim_mutex *os_sim_mutex_of(os_mutex *mutex)
 {
     return (struct os_sim_mutex *)(mutex->bytes + ((4 - (uintptr_t)mutex->bytes % 4) % 4));
@@ -21,29 +25,85 @@ static struct os_sim_thread *os_sim_current(void)
     return &os_sim.threads[os_sim_self - 1];
 }
 
+void os_sim_baton_init(void)
+{
+#ifdef _WIN32
+    InitializeSRWLock(&os_sim.baton_lock);
+    InitializeConditionVariable(&os_sim.baton_turn);
+#else
+    pthread_mutex_init(&os_sim.baton_lock, nullptr);
+    pthread_cond_init(&os_sim.baton_turn, nullptr);
+#endif
+}
+
+static void os_sim_baton_lock(void)
+{
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&os_sim.baton_lock);
+#else
+    pthread_mutex_lock(&os_sim.baton_lock);
+#endif
+}
+
+static void os_sim_baton_unlock(void)
+{
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&os_sim.baton_lock);
+#else
+    pthread_mutex_unlock(&os_sim.baton_lock);
+#endif
+}
+
+/* Waits for a baton change or stall_ms of real time (OS_SIM_FOREVER waits for the change); false when the time
+ * passed. */
+static bool os_sim_baton_wait(uint32_t stall_ms)
+{
+#ifdef _WIN32
+    if (SleepConditionVariableSRW(&os_sim.baton_turn, &os_sim.baton_lock, stall_ms, 0)) return true;
+    CN_ASSERT(GetLastError() == ERROR_TIMEOUT);
+    return false;
+#else
+    if (stall_ms == OS_SIM_FOREVER) return pthread_cond_wait(&os_sim.baton_turn, &os_sim.baton_lock) == 0;
+    struct timespec at;
+    clock_gettime(CLOCK_REALTIME, &at);
+    at.tv_sec += stall_ms / 1000;
+    at.tv_nsec += (long)(stall_ms % 1000) * 1000000;
+    if (at.tv_nsec >= 1000000000) {
+        at.tv_sec++;
+        at.tv_nsec -= 1000000000;
+    }
+    int waited = pthread_cond_timedwait(&os_sim.baton_turn, &os_sim.baton_lock, &at);
+    CN_ASSERT(waited == 0 || waited == ETIMEDOUT);
+    return waited == 0;
+#endif
+}
+
 static void os_sim_await(uint32_t slot)
 {
-    AcquireSRWLockExclusive(&os_sim.baton_lock);
+    os_sim_baton_lock();
     uint64_t seen = atomic_load_explicit(&os_sim.heartbeat, memory_order_relaxed);
-    DWORD stall_ms = os_sim.stall_ms == 0 ? INFINITE : os_sim.stall_ms;
+    uint32_t stall_ms = os_sim.stall_ms == 0 ? OS_SIM_FOREVER : os_sim.stall_ms;
     while (os_sim.running != slot) {
-        if (SleepConditionVariableSRW(&os_sim.baton_turn, &os_sim.baton_lock, stall_ms, 0)) continue;
-        CN_ASSERT(GetLastError() == ERROR_TIMEOUT);
+        if (os_sim_baton_wait(stall_ms)) continue;
         uint64_t now = atomic_load_explicit(&os_sim.heartbeat, memory_order_relaxed);
         if (now == seen)
             os_sim_trap("hang guard, timed in real time and not decided by the seed: the running simulated thread "
                         "made no os call within the stall limit, so every other simulated thread waits");
         seen = now;
     }
-    ReleaseSRWLockExclusive(&os_sim.baton_lock);
+    os_sim_baton_unlock();
 }
 
 static void os_sim_hand(uint32_t slot)
 {
-    AcquireSRWLockExclusive(&os_sim.baton_lock);
+    os_sim_baton_lock();
     os_sim.running = slot;
-    ReleaseSRWLockExclusive(&os_sim.baton_lock);
+    os_sim_baton_unlock();
+#ifdef _WIN32
     WakeAllConditionVariable(&os_sim.baton_turn);
+#else
+    pthread_cond_broadcast(&os_sim.baton_turn);
+#endif
 }
 
 /* Passes the baton to slot and waits until the calling thread gets it back. */
@@ -55,7 +115,7 @@ static void os_sim_switch(uint32_t slot)
     os_sim_await(self);
 }
 
-/* The n-th runnable slot after slot, in slot order, wrapping round to slot itself last. */
+/* The n-th runnable slot after slot, in slot order, wrapping round so that slot itself comes last. */
 static uint32_t os_sim_runnable_after(uint32_t slot, uint32_t n)
 {
     for (uint32_t hop = 1; hop <= OS_SIM_SLOTS; hop++) {
@@ -67,7 +127,7 @@ static uint32_t os_sim_runnable_after(uint32_t slot, uint32_t n)
     return OS_SIM_NONE;
 }
 
-/* The next thread to run once the caller blocks or ends; when all wait, time jumps to the earliest deadline. */
+/* The next thread to run once the caller blocks or ends. When all threads wait, time jumps to the earliest deadline. */
 static uint32_t os_sim_pick(void)
 {
     for (;;) {
@@ -120,7 +180,6 @@ bool os_sim_block(uint8_t wait, const void *key, uint64_t deadline)
     self->wait_seq = ++os_sim.wait_seq;
     self->timed_out = false;
     os_sim_switch(os_sim_pick());
-    // cppcheck-suppress knownConditionTrueFalse ; the thread that wakes this one sets the flag
     return !self->timed_out;
 }
 
@@ -137,7 +196,11 @@ uint32_t os_sim_wake(uint8_t wait, const void *key, bool all)
     return oldest;
 }
 
+#ifdef _WIN32
 static DWORD WINAPI os_sim_thread_main(void *param)
+#else
+static void *os_sim_thread_main(void *param)
+#endif
 {
     struct os_sim_thread *thread = param;
     uint32_t slot = (uint32_t)(thread - os_sim.threads);
@@ -153,20 +216,36 @@ static DWORD WINAPI os_sim_thread_main(void *param)
     return 0;
 }
 
+/* Starts the host thread of thread with a stack of stack_bytes; false when the host refuses. */
+static bool os_sim_host_start(struct os_sim_thread *thread, uint32_t stack_bytes)
+{
+#ifdef _WIN32
+    thread->handle =
+        CreateThread(nullptr, stack_bytes, os_sim_thread_main, thread, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    return thread->handle != nullptr;
+#else
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) return false;
+    bool started = pthread_attr_setstacksize(&attr, stack_bytes) == 0 &&
+                   pthread_create(&thread->handle, &attr, os_sim_thread_main, thread) == 0;
+    pthread_attr_destroy(&attr);
+    return started;
+#endif
+}
+
 cn_status os_thread_start(uint32_t index, void (*entry)(void *), void *arg, uint32_t stack_bytes)
 {
     os_sim_step(OS_SIM_KIND_OTHER, index, true);
     os_sim_no_latch();
     if (index >= OS_SIM_THREADS_MAX) return CN_ERR_ARGUMENT;
     struct os_sim_thread *thread = &os_sim.threads[index + 1];
-    CN_ASSERT(thread->handle == nullptr);
+    CN_ASSERT(!thread->started);
     CN_TRY(os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_THREAD)));
     // The real layer commits the whole stack before the thread runs, so the stack counts against the cap.
     if (os_sim.cap != 0 && os_sim.committed + stack_bytes > os_sim.cap) return CN_ERR_OS_COMMIT;
     *thread = (struct os_sim_thread){.entry = entry, .arg = arg, .stack_bytes = stack_bytes, .state = OS_SIM_RUNNABLE};
-    thread->handle =
-        CreateThread(nullptr, stack_bytes, os_sim_thread_main, thread, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
-    if (thread->handle == nullptr) {
+    thread->started = os_sim_host_start(thread, stack_bytes);
+    if (!thread->started) {
         thread->state = OS_SIM_IDLE;
         return CN_ERR_OS_COMMIT;
     }
@@ -181,12 +260,17 @@ void os_thread_join(uint32_t index)
     os_sim_step(OS_SIM_KIND_OTHER, index, true);
     CN_ASSERT(index < OS_SIM_THREADS_MAX);
     struct os_sim_thread *thread = &os_sim.threads[index + 1];
-    CN_ASSERT(thread->handle != nullptr);
+    CN_ASSERT(thread->started);
     while (thread->state != OS_SIM_DONE) (void)os_sim_block(OS_SIM_WAIT_JOIN, thread, UINT64_MAX);
     // The thread already handed the baton on, so it can end without it.
+#ifdef _WIN32
     DWORD waited = WaitForSingleObject(thread->handle, INFINITE);
     CN_ASSERT(waited == WAIT_OBJECT_0);
     CloseHandle(thread->handle);
+#else
+    int joined = pthread_join(thread->handle, nullptr);
+    CN_ASSERT(joined == 0);
+#endif
     *thread = (struct os_sim_thread){0};
 }
 
@@ -214,7 +298,7 @@ static void os_sim_park(_Atomic uint32_t *addr, uint32_t expected, uint32_t time
     os_sim_step(OS_SIM_KIND_PARK, timeout_ms, true);
     // Only the baton holder runs, so the check and the wait are one atomic step.
     if (atomic_load_explicit(addr, memory_order_acquire) != expected || timeout_ms == 0) return;
-    // A park may return without a wake, as the real one may; callers recheck their word.
+    // A park may return without a wake, as the real one may, so callers recheck their word.
     if (os_sim_random() % 16 == 0) return;
     (void)os_sim_block(OS_SIM_WAIT_PARK, (const void *)addr, os_sim_deadline(timeout_ms));
 }
@@ -228,13 +312,7 @@ void os_park(_Atomic uint32_t *addr, uint32_t expected, uint32_t timeout_ms)
 
 void os_park_latch(_Atomic uint32_t *addr, uint32_t expected)
 {
-    os_sim_park(addr, expected, INFINITE);
-}
-
-void os_unpark_one(_Atomic uint32_t *addr)
-{
-    os_sim_step(OS_SIM_KIND_WAKE, 0, true);
-    (void)os_sim_wake(OS_SIM_WAIT_PARK, (const void *)addr, false);
+    os_sim_park(addr, expected, OS_SIM_FOREVER);
 }
 
 void os_unpark_all(_Atomic uint32_t *addr)
@@ -274,8 +352,8 @@ void os_mutex_unlock(os_mutex *mutex)
     os_sim_step(OS_SIM_KIND_UNCOUNTED, state->rank, true);
     CN_ASSERT(state->owner == os_sim_self);
     os_sim_current()->held_ranks &= ~(1u << state->rank);
-    // The mutex goes to nobody: the next switch point decides whether the woken waiter, the unlocker or a newcomer
-    // gets it.
+    // The mutex goes to nobody. The next switch point decides whether the woken waiter, the unlocker or a newcomer gets
+    // it.
     state->owner = 0;
     (void)os_sim_wake(OS_SIM_WAIT_MUTEX, state, false);
 }
@@ -287,7 +365,7 @@ void os_mutex_deinit(os_mutex *mutex)
 
 void os_rank_enter(enum os_lock_rank rank, bool blocking)
 {
-    // Switch points around latches let another thread run between a latch word and the code it guards.
+    // Switch points around latches let another thread run between a latch word and the code that it guards.
     os_sim_step(OS_SIM_KIND_UNCOUNTED, rank, true);
     struct os_sim_thread *self = os_sim_current();
     CN_ASSERT(rank >= OS_RANK_KEY_GUARD && rank <= OS_RANK_SPACE_MAP_LATCH);

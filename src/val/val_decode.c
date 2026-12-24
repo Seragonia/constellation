@@ -1,4 +1,4 @@
-/* Decoding one value encoding into a val_ref, checking its body as the writer writes it. */
+/* Decodes one value encoding into a val_ref and checks that its body is as the writer writes it. */
 #include "val_internal.h"
 
 static bool slice_read(base_cursor *cur, uint64_t n, cn_slice *out)
@@ -14,7 +14,8 @@ static bool utf8_read(base_cursor *cur, uint64_t n, cn_slice *out)
     return slice_read(cur, n, out) && base_utf8_check(out->ptr, n) == n;
 }
 
-/* Limbs are base 10^9 digits, least significant first; zero has no limbs and sign 0, any other a non-zero top limb. */
+/* Limbs are base 10^9 digits, least significant first. Zero has no limbs and sign 0, and any other value has a non-zero
+ * top limb. */
 static bool decimal_limbs_read(base_cursor *cur, const struct fmt_value_head *head)
 {
     uint64_t bytes = 0;
@@ -26,7 +27,7 @@ static bool decimal_limbs_read(base_cursor *cur, const struct fmt_value_head *he
     return val_rd_u32(limbs + 4 * (head->count - 1)) != 0;
 }
 
-/* After the lexical form: the datatype term id, the language tag, the direction, which needs a language tag. */
+/* After the lexical form: datatype term id; language tag; direction (needs language tag); */
 static bool rdf_literal_read(base_cursor *cur, const struct fmt_value_head *head)
 {
     cn_slice lexical;
@@ -57,7 +58,7 @@ static bool property_read(base_cursor *cur)
     return base_rd_bytes(cur, (owner == FMT_TAG_NODE ? VAL_NODE_BYTES : VAL_REL_BYTES) + 2 * sizeof(uint64_t), &rest);
 }
 
-/* A container's items or a path's steps, which the walker checks one by one. */
+/* The items of a container or the steps of a path, which the walker checks in turn. */
 static bool container_span(base_cursor *cur, const struct fmt_value_head *head)
 {
     uint64_t bytes = 0;
@@ -69,7 +70,7 @@ static bool container_span(base_cursor *cur, const struct fmt_value_head *head)
            !ckd_add(&bytes, bytes, (uint64_t)VAL_NODE_BYTES) && base_rd_bytes(cur, bytes, &body);
 }
 
-/* The variable part of a body after its head; fixed bodies are already read. */
+/* The variable part of a body, after its head. Fixed bodies are already read. */
 static bool body_read(base_cursor *cur, const struct fmt_value_head *head, bool nested, val_ref *out)
 {
     switch (head->tag) {
@@ -91,7 +92,7 @@ static bool body_read(base_cursor *cur, const struct fmt_value_head *head, bool 
     case FMT_TAG_VECTOR: return vector_read(cur, head);
     case FMT_TAG_RDF_LITERAL: return rdf_literal_read(cur, head);
     case FMT_TAG_PROPERTY: return property_read(cur);
-    // Rows hold these at the top only: a large value never nests, and unbound and MERGE_SUM are row or tree values.
+    // Rows hold these only at the top: a large value never nests, and unbound and MERGE_SUM are row or tree values.
     case FMT_TAG_UNBOUND: return !nested;
     case FMT_TAG_LOB_REF:
     case FMT_TAG_MERGE_SUM:
@@ -125,19 +126,7 @@ bool val_value_read(base_cursor *cur, bool nested, val_ref *out)
         *out = (val_ref){0};
         return false;
     }
-    switch (head.tag) {
-    case FMT_TAG_VALUE_MAP:
-    case FMT_TAG_OBJECT_PATH:
-    case FMT_TAG_LIST:
-    case FMT_TAG_SET:
-    case FMT_TAG_MAP:
-    case FMT_TAG_PATH:
-    case FMT_TAG_DECIMAL:
-    case FMT_TAG_VECTOR:
-    case FMT_TAG_RDF_LITERAL:
-    case FMT_TAG_PROPERTY: out->u.s = (cn_slice){cur->p + 1, (uint64_t)(rest.p - cur->p - 1)}; break;
-    default: break;
-    }
+    if (val_body_tag(head.tag)) out->u.s = (cn_slice){cur->p + 1, (uint64_t)(rest.p - cur->p - 1)};
     *cur = rest;
     return true;
 }

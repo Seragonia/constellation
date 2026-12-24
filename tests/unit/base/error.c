@@ -47,4 +47,7 @@ CN_TEST(u_base_error_cut)
     long_message[402] = (char)0xA9;
     (void)base_error_set(&err, CN_ERR_SYNTAX, 0, long_message);
     CN_CHECK(strlen(err.message) == 401);
+    // Nor one that the caller's own format cut in the middle of the message.
+    (void)base_error_set(&err, CN_ERR_SYNTAX, 0, "key '\xC3\xA9\xE2\x82' twice\xFF");
+    CN_CHECK(strcmp(err.message, "key '\xC3\xA9' twice") == 0);
 }

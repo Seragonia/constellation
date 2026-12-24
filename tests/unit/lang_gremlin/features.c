@@ -1,5 +1,6 @@
-/* u_gremlin_feature_syntax: the traversal of every 3.8.3 feature scenario passes the check phase, except those that
- * expect an error the front end raises at compile time, which fail with a message containing the expected text. */
+/* u_gremlin_feature_syntax: the traversal of every 3.8.3 feature scenario passes the check phase, except in the
+ * scenarios that expect an error which the front end raises at compile time. Those fail with a message that contains
+ * the expected text. */
 #include "gremlin_test.h"
 
 struct gremlin_feature {
@@ -10,7 +11,7 @@ struct gremlin_feature {
 
 #include "features.inc"
 
-/* Errors TinkerPop raises while building the traversal, which this front end raises in its check phase. */
+/* Errors that TinkerPop raises while building the traversal, and that this front end raises in its check phase. */
 static const char *const compile_time_errors[] = {
     GREMLIN_MSG_READ_ONLY,
     GREMLIN_MSG_REPEAT_UNDEFINED,

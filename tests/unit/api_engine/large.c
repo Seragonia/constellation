@@ -1,5 +1,5 @@
 /* Large values through the value reader: long lists, maps and nested containers, and the lob of each long string or key
- * they hold. The 2 MiB string is 16 digits repeated, so a wrong offset in any read is caught. */
+ * that they hold. The 2 MiB string is 16 digits repeated, so a wrong offset in any read is caught. */
 #include "engine_test.h"
 #include "os.h"
 
@@ -37,7 +37,7 @@ static bool put_scalar(struct text *out, const cn_value *value)
     return true;
 }
 
-/* Reads the whole lob in pieces: its size is BIG_SIZE and every byte is 'x'. */
+/* Reads the whole lob in pieces. Its size is BIG_SIZE and every byte is 'x'. */
 static bool lob_is_big_x(cn_lob lob)
 {
     uint64_t size = 0;
@@ -54,7 +54,7 @@ static bool lob_is_big_x(cn_lob lob)
     return ok && off == size;
 }
 
-/* Lists as [a,b], maps as {k:a}; a large string item is written as B once its lob checks out. */
+/* Lists as [a,b] and maps as {k:a}. A large string item is written as B once its lob checks out. */
 static bool render(cn_batch batch, uint32_t col, uint32_t row, struct text *out)
 {
     cn_value_reader reader;
@@ -103,7 +103,7 @@ static bool render(cn_batch batch, uint32_t col, uint32_t row, struct text *out)
     return cn_value_reader_close(reader) == CN_OK && event == CN_VE_END && depth == 0;
 }
 
-/* Runs one statement that returns one row and renders its first column; the statement is closed at its end. */
+/* Runs one statement that returns one row and renders its first column. The statement is closed at the end. */
 static bool show(cn_conn conn, const char *text, struct text *out)
 {
     cn_stmt stmt;
@@ -123,7 +123,7 @@ static bool show(cn_conn conn, const char *text, struct text *out)
     return cn_stmt_close(stmt) == CN_OK && ok;
 }
 
-/* A query with one row, read through its batch; query_close releases everything it opened. */
+/* A query with one row, read through its batch. query_close releases everything that it opened. */
 struct query {
     cn_stmt stmt;
     cn_result result;
@@ -146,7 +146,7 @@ static bool query_close(struct query *q)
     return cn_stmt_close(q->stmt) == CN_OK && ok;
 }
 
-/* A database at a fresh path with the Big node. */
+/* A database at a fresh path, with the Big node. */
 static bool open_big(const char *name, char *path, size_t cap, cn_db *database, cn_conn *conn)
 {
     scratch_path(path, cap, name);
@@ -158,10 +158,10 @@ static bool close_big(const char *path, cn_db database, cn_conn conn)
 {
     bool ok = cn_disconnect(conn) == CN_OK && all_closed(database);
     ok = cn_close(database) == CN_OK && ok;
-    return DeleteFileA(path) != 0 && ok;
+    return cn_test_remove(path) != 0 && ok;
 }
 
-/* The 2 MiB string: its size, and every byte at offset o is DIGITS[o % 16], read in pieces. */
+/* The 2 MiB string, read in pieces: checks its size, and that every byte at offset o is DIGITS[o % 16]. */
 static bool lob_is_big(cn_lob lob)
 {
     uint64_t size = 0;
@@ -209,7 +209,7 @@ static bool expect_str(cn_value_reader reader, cn_value_event want, const char *
            memcmp(scalar.u.bytes.ptr, text, len) == 0;
 }
 
-/* A large string scalar whose lob holds the 2 MiB string; the lob is closed again. */
+/* A large string scalar whose lob holds the 2 MiB string. The lob is closed again. */
 static bool expect_big(cn_value_reader reader)
 {
     cn_value scalar = {0};
@@ -221,7 +221,7 @@ static bool expect_big(cn_value_reader reader)
 
 CN_TEST(u_api_engine_nested_large)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     struct text t = {0};
@@ -236,12 +236,12 @@ CN_TEST(u_api_engine_nested_large)
     CN_CHECK(show(conn, "MATCH (b:Big) RETURN size([b.s, b.s][1]) AS n", &t) && strcmp(t.bytes, "2097152") == 0);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path));
+    CN_CHECK(cn_test_remove(path));
 }
 
 CN_TEST(u_api_engine_large_list)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     struct query q;
@@ -258,7 +258,9 @@ CN_TEST(u_api_engine_large_list)
     CN_CHECK(expect(reader, CN_VE_LIST_BEGIN, &scalar) && scalar.type == CN_TYPE_LIST);
     CN_CHECK(expect(reader, CN_VE_LARGE_SCALAR, &scalar) && scalar.type == CN_TYPE_STRING);
     CN_CHECK(cn_value_reader_lob(reader, &lob) == CN_OK);
-    CN_CHECK(cn_value_reader_next(reader, &event, &scalar, nullptr) == CN_ERR_MISUSE);
+    cn_error error;
+    CN_CHECK(cn_value_reader_next(reader, &event, &scalar, &error) == CN_ERR_MISUSE);
+    CN_CHECK(strstr(cn_error_message(&error), "close the large value") != nullptr);
     CN_CHECK(lob_is_big(lob) && cn_lob_close(lob) == CN_OK);
     CN_CHECK(expect_int(reader, 1));
     CN_CHECK(expect_str(reader, CN_VE_SCALAR, "tail"));
@@ -275,7 +277,7 @@ CN_TEST(u_api_engine_large_list)
 
 CN_TEST(u_api_engine_large_map)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     struct query q;
@@ -300,7 +302,7 @@ CN_TEST(u_api_engine_large_map)
 
 CN_TEST(u_api_engine_large_collect)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     struct query q;
@@ -320,7 +322,7 @@ CN_TEST(u_api_engine_large_collect)
 
 CN_TEST(u_api_engine_large_nested)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     struct query q;
@@ -353,7 +355,7 @@ CN_TEST(u_api_engine_large_nested)
 
 CN_TEST(u_api_engine_large_deep)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     struct query q;
@@ -408,7 +410,8 @@ static bool lob_read_all(cn_lob lob, uint8_t *buf, uint64_t n)
     return true;
 }
 
-/* A vector of VEC_DIM float64 elements, element i (from 1) being 1.5 i: the element byte, the dimension, the data. */
+/* A vector of VEC_DIM float64 elements, where element i (from 1) is 1.5 i: the element byte, the dimension, then the
+ * data. */
 static bool lob_vector_ok(cn_lob lob)
 {
     uint8_t body[VEC_BODY];
@@ -425,7 +428,7 @@ static bool lob_vector_ok(cn_lob lob)
     return true;
 }
 
-/* The value of a large scalar of type, its lob opened into lob; the caller closes it. */
+/* The value of a large scalar of type, with its lob opened into lob. The caller closes it. */
 static bool expect_lob(cn_value_reader reader, uint32_t type, cn_lob *lob)
 {
     cn_value scalar = {0};
@@ -433,7 +436,7 @@ static bool expect_lob(cn_value_reader reader, uint32_t type, cn_lob *lob)
            cn_value_reader_lob(reader, lob) == CN_OK;
 }
 
-/* The ints of the list in column col of the batch's row 0, n of them, into ids. */
+/* Reads the n ints of the list in column col of the batch's row 0 into ids. */
 static bool read_ids(cn_batch batch, uint32_t col, uint64_t *ids, uint32_t n)
 {
     cn_value_reader reader;
@@ -448,7 +451,7 @@ static bool read_ids(cn_batch batch, uint32_t col, uint64_t *ids, uint32_t n)
     return cn_value_reader_close(reader) == CN_OK && ok;
 }
 
-/* The path of the chain from its first node: a node, then per step a relationship and the node it reaches. */
+/* The path of the chain from its first node: a node, then for each step a relationship and the node it reaches. */
 static bool expect_chain(cn_value_reader reader, const uint64_t *nodes, const uint64_t *rels)
 {
     cn_value scalar = {0};
@@ -467,7 +470,7 @@ static bool expect_chain(cn_value_reader reader, const uint64_t *nodes, const ui
 
 CN_TEST(u_api_engine_large_path)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     struct query q;
@@ -498,7 +501,7 @@ CN_TEST(u_api_engine_large_path)
 
 CN_TEST(u_api_engine_large_items)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     struct query q;
@@ -511,10 +514,10 @@ CN_TEST(u_api_engine_large_items)
     bool opened = query_open(conn, "RETURN vector([x IN range(1, 3) | toFloat(x) * 1.5]) AS v", &q);
     CN_CHECK(opened);
     if (opened) {
-        CN_CHECK(cn_batch_value(q.batch, 0, 0, &scalar) == CN_OK && scalar.type == CN_TYPE_VECTOR &&
-                 scalar.flags == 0);
+        CN_CHECK(cn_batch_value(q.batch, 0, 0, &scalar) == CN_OK && scalar.type == CN_TYPE_VECTOR && scalar.flags == 0);
         CN_CHECK(scalar.u.vector.element == CN_VEC_F64 && scalar.u.vector.dim == 3 && scalar.u.vector.data != nullptr);
-        if (scalar.u.vector.data != nullptr && scalar.u.vector.dim == 3) memcpy(small, scalar.u.vector.data, sizeof small);
+        if (scalar.u.vector.data != nullptr && scalar.u.vector.dim == 3)
+            memcpy(small, scalar.u.vector.data, sizeof small);
         CN_CHECK(small[0] == 1.5 && small[1] == 3.0 && small[2] == 4.5);
         CN_CHECK(query_close(&q));
     }
@@ -549,7 +552,7 @@ CN_TEST(u_api_engine_large_items)
 
 CN_TEST(u_api_engine_large_skip)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     struct query q;
@@ -567,7 +570,7 @@ CN_TEST(u_api_engine_large_skip)
     CN_CHECK(close_big(path, database, conn));
 }
 
-/* text with each %s replaced by NAME 'k' bytes, NAME being 100,000. */
+/* text with each %s replaced by NAME 'k' bytes, where NAME is 100,000. */
 static char *with_k(const char *format)
 {
     enum : size_t { NAME = 100000 };
@@ -587,7 +590,7 @@ static char *with_k(const char *format)
     return text;
 }
 
-/* The one value of a one-row Gremlin statement, a double; format's %s are 100,000 'k' bytes. */
+/* The one value of a one-row Gremlin statement, a double. Each %s in format is 100,000 'k' bytes. */
 static bool gremlin_float(cn_conn conn, const char *format, double want)
 {
     struct query q;
@@ -604,7 +607,7 @@ static bool gremlin_float(cn_conn conn, const char *format, double want)
 
 CN_TEST(u_api_engine_large_list_literal)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     struct query q;
@@ -614,8 +617,12 @@ CN_TEST(u_api_engine_large_list_literal)
     scratch_path(path, sizeof path, "large_list_literal");
     uint64_t before, peak;
     CN_CHECK(os_process_memory(&before, &peak) == CN_OK);
-    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS, .struct_size = sizeof options,
-                               .memory_limit = api_minimum_memory(1), .threads = 1, .temp_max_bytes = 256ull << 20};
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options,
+                               .busy_timeout_ms = UINT32_MAX,
+                               .memory_limit = api_minimum_memory(1),
+                               .threads = 1,
+                               .temp_max_bytes = 256ull << 20};
     CN_CHECK(options.memory_limit && cn_open(path, strlen(path), &options, &database, nullptr) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     CN_CHECK(cn_prepare_begin(conn, CN_LANG_OPENCYPHER, 0, &builder, nullptr) == CN_OK);
@@ -638,11 +645,12 @@ CN_TEST(u_api_engine_large_list_literal)
             CN_CHECK(cn_result_next(q.result, &q.batch, nullptr) == CN_OK);
             CN_CHECK(cn_batch_value(q.batch, 0, 0, &value) == CN_OK && value.type == CN_TYPE_INT64 &&
                      value.u.i64 == 2000000 && query_close(&q));
-        } else CN_CHECK(cn_stmt_close(q.stmt) == CN_OK);
+        } else
+            CN_CHECK(cn_stmt_close(q.stmt) == CN_OK);
     }
     struct cn_memory_stats stats = {.struct_size = sizeof stats};
     CN_CHECK(cn_memory_stats(database, &stats) == CN_OK);
-    // The executable's static fixtures and earlier tests contribute to the lifetime process peak.
+    // The executable's static fixtures and earlier tests contribute to the peak over the lifetime of the process.
     const bool process_ok = stats.process_peak_bytes <= peak || stats.process_peak_bytes <= before + stats.limit;
     const bool engine_ok = (status == CN_OK || status == CN_ERR_TEMP_FULL) && stats.engine_peak <= stats.limit;
     if (!process_ok || !engine_ok)
@@ -651,15 +659,15 @@ CN_TEST(u_api_engine_large_list_literal)
                (unsigned long long)stats.process_peak_bytes, (unsigned long long)before);
     CN_CHECK(process_ok && engine_ok);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
-    CN_CHECK(cn_close(database) == CN_OK && DeleteFileA(path));
+    CN_CHECK(cn_close(database) == CN_OK && cn_test_remove(path));
 }
 
-/* A 100,000-byte map key and list item written as literals (the CLI prints such values through the reader); Gremlin
- * literals of 100,000 and 2,000 bytes; math() over a 100,000-byte expression and label, and over 20 variables. */
+/* A 100,000-byte map key and list item written as literals (the CLI prints such values through the reader), Gremlin
+ * literals of 100,000 and 2,000 bytes, and math() over a 100,000-byte expression and label, and over 20 variables. */
 CN_TEST(u_api_engine_large_literals)
 {
     enum : size_t { NAME = 100000 };
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     struct query q;
@@ -760,7 +768,7 @@ CN_TEST(u_api_engine_large_literals)
     }
     const char *checks[] = {"g.V().hasLabel('G').fold().order(local).by('p').count(local)",
                             ("g.addV('Tags').property(list,'k',1,'m',7).property(list,'k',2,'m',8).iterate();"
-                            "g.V().hasLabel('Tags').properties('k').values('m').sum()"),
+                             "g.V().hasLabel('Tags').properties('k').values('m').sum()"),
                             "g.V().hasLabel('Tags').property(set,'k',2).values('k').count()",
                             "g.V().hasLabel('Tags').property(single,'k',3).values('k').count()"};
     const int64_t expected[] = {1, 15, 2, 1};
@@ -772,7 +780,7 @@ CN_TEST(u_api_engine_large_literals)
                  scalar.u.i64 == expected[i]);
         CN_CHECK(query_close(&q));
     }
-    // A 2,000-byte literal: past the inline limit, below the size the arena holds.
+    // A 2,000-byte literal: past the inline limit, below the size that the arena holds.
     memcpy(text, "g.inject('", 10);
     memset(text + 10, 'i', 2000);
     memcpy(text + 2010, "')", 3);
@@ -781,7 +789,7 @@ CN_TEST(u_api_engine_large_literals)
     CN_CHECK(cn_batch_value(q.batch, 0, 0, &scalar) == CN_OK && scalar.type == CN_TYPE_STRING &&
              scalar.u.bytes.len == 2000);
     CN_CHECK(query_close(&q));
-    // math() over a 100,000-byte expression naming a 100,000-byte step label, and over 20 variables.
+    // math() over a 100,000-byte expression that names a 100,000-byte step label, and over 20 variables.
     CN_CHECK(exec_text(conn, "CREATE (:M {age: 3})") == CN_OK);
     CN_CHECK(gremlin_float(conn, "g.V().hasLabel('M').as('%s').values('age').math('%s * 2').by('age')", 6.0));
     char *labels = malloc(1024);
@@ -797,7 +805,7 @@ CN_TEST(u_api_engine_large_literals)
     CN_CHECK(close_big(path, database, conn));
 }
 
-/* The one row of a SPARQL statement; format's %s are 100,000 'k' bytes. */
+/* The one row of a SPARQL statement. Each %s in format is 100,000 'k' bytes. */
 static bool sparql_open(cn_conn conn, const char *format, struct query *q)
 {
     uint32_t rows = 0;
@@ -827,12 +835,12 @@ static bool sparql_write(cn_conn conn, const char *text)
     return cn_stmt_close(stmt) == CN_OK && ok;
 }
 
-/* 100,000-byte IRIs written in full, as a prefixed name and relative to BASE, read over quads written before and
- * after a reopen. */
+/* 100,000-byte IRIs written in full, as a prefixed name and relative to BASE, read over quads written before and after
+ * a reopen. */
 CN_TEST(u_api_engine_sparql_long_iris)
 {
     enum : size_t { NAME = 100000, IRI = NAME + 9 };
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     struct query q;
@@ -857,7 +865,7 @@ CN_TEST(u_api_engine_sparql_long_iris)
     CN_CHECK(sparql_write(conn, "INSERT DATA { <http://e/b> <http://p/q> \"y\" }"));
     CN_CHECK(sparql_int(conn, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o FILTER(?p != <http://p/%s>) }", 2));
     CN_CHECK(sparql_int(conn, "SELECT (COUNT(*) AS ?n) WHERE { ?s <http://p/%s> ?o }", 0));
-    // A 2,000-byte string: past the inline limit, below the size the arena holds.
+    // A 2,000-byte string: past the inline limit, below the size that the arena holds.
     char *mid = malloc(2100);
     CN_CHECK(mid != nullptr);
     size_t at = (size_t)snprintf(mid, 2100, "SELECT (STRLEN(\"");
@@ -865,10 +873,11 @@ CN_TEST(u_api_engine_sparql_long_iris)
     (void)snprintf(mid + at + 2000, 2100 - at - 2000, "\") AS ?n) WHERE {}");
     CN_CHECK(sparql_int(conn, mid, 2000));
     free(mid);
-    CN_CHECK(sparql_open(conn,
-                         "PREFIX p: <http://p/> BASE <http://p/a/b> SELECT (STR(p:%s) AS ?i) (STRLEN(STR(<../%s>)) AS ?n) "
-                         "(STR(<../%s/../q>) AS ?q) (STRLEN(\"%s\") AS ?s) WHERE {}",
-                         &q));
+    CN_CHECK(
+        sparql_open(conn,
+                    "PREFIX p: <http://p/> BASE <http://p/a/b> SELECT (STR(p:%s) AS ?i) (STRLEN(STR(<../%s>)) AS ?n) "
+                    "(STR(<../%s/../q>) AS ?q) (STRLEN(\"%s\") AS ?s) WHERE {}",
+                    &q));
     CN_CHECK(cn_batch_value(q.batch, 0, 0, &value) == CN_OK && value.type == CN_TYPE_STRING &&
              (value.flags & CN_VALUE_LARGE) != 0);
     CN_CHECK(cn_lob_open(q.batch, 0, 0, &lob, nullptr) == CN_OK && cn_lob_size(lob, &size) == CN_OK && size == IRI);
@@ -887,13 +896,13 @@ CN_TEST(u_api_engine_sparql_long_iris)
     CN_CHECK(close_big(path, database, conn));
 }
 
-/* Terms of 990, 1,100 and 9,000 bytes, each a predicate and an object: every scan of the quads reads them back, and
- * a pattern naming one finds its quad, before and after a reopen. */
+/* Terms of 990, 1,100 and 9,000 bytes, each used as a predicate and as an object. Every scan of the quads reads them
+ * back, and a pattern that names one finds its quad, before and after a reopen. */
 CN_TEST(u_api_engine_sparql_long_terms)
 {
     static const uint32_t sizes[] = {990, 1100, 9000};
     enum : size_t { TEXT = 20000 };
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     char *text = malloc(TEXT), *name = malloc(9001);
@@ -928,11 +937,11 @@ CN_TEST(u_api_engine_sparql_long_terms)
     CN_CHECK(close_big(path, database, conn));
 }
 
-/* A write naming a 100,000-byte property key and a 100,000-byte parameter, bound by name. */
+/* A write that names a 100,000-byte property key and a 100,000-byte parameter, bound by name. */
 CN_TEST(u_api_engine_long_names_write)
 {
     enum : size_t { NAME = 100000 };
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     cn_stmt stmt;
@@ -956,7 +965,8 @@ CN_TEST(u_api_engine_long_names_write)
     CN_CHECK(cn_bind_value(stmt, param, NAME, &(cn_value){.type = CN_TYPE_INT64, .u.i64 = 5}) == CN_OK);
     cn_result result;
     CN_CHECK(cn_execute(stmt, &result, &error) == CN_OK && cn_result_close(result) == CN_OK);
-    CN_CHECK(query_open(conn, "MATCH (n:X) RETURN count(*) AS c", &q) && cn_batch_value(q.batch, 0, 0, &count) == CN_OK);
+    CN_CHECK(query_open(conn, "MATCH (n:X) RETURN count(*) AS c", &q) &&
+             cn_batch_value(q.batch, 0, 0, &count) == CN_OK);
     CN_CHECK(count.type == CN_TYPE_INT64 && count.u.i64 == 1 && query_close(&q));
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     // A later statement reads the property by its long key, as a column and in a filter.
@@ -979,7 +989,7 @@ CN_TEST(u_api_engine_long_names_write)
  * dropped by that name. */
 CN_TEST(u_api_engine_long_schema_names)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     scratch_path(path, sizeof path, "long_schema_names");
@@ -987,12 +997,14 @@ CN_TEST(u_api_engine_long_schema_names)
     char *index = with_k("CREATE INDEX i%s FOR (n:P) ON (n.a)"), *again = with_k("CREATE INDEX i%s FOR (n:P) ON (n.b)");
     char *unique = with_k("CREATE CONSTRAINT c%s FOR (n:P) REQUIRE n.u IS UNIQUE");
     char *drop_index = with_k("DROP INDEX i%s"), *drop_unique = with_k("DROP CONSTRAINT c%s");
-    CN_CHECK(index != nullptr && again != nullptr && unique != nullptr && drop_index != nullptr && drop_unique != nullptr);
+    CN_CHECK(index != nullptr && again != nullptr && unique != nullptr && drop_index != nullptr &&
+             drop_unique != nullptr);
     CN_CHECK(exec_text(conn, index) == CN_OK && exec_text(conn, unique) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
     CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
     CN_CHECK(exec_text(conn, again) == CN_ERR_SEMANTIC);
-    CN_CHECK(exec_text(conn, "CREATE (:P {u: 1})") == CN_OK && exec_text(conn, "CREATE (:P {u: 1})") == CN_ERR_CONSTRAINT);
+    CN_CHECK(exec_text(conn, "CREATE (:P {u: 1})") == CN_OK &&
+             exec_text(conn, "CREATE (:P {u: 1})") == CN_ERR_CONSTRAINT);
     CN_CHECK(exec_text(conn, drop_unique) == CN_OK && exec_text(conn, "CREATE (:P {u: 1})") == CN_OK);
     CN_CHECK(exec_text(conn, drop_index) == CN_OK && exec_text(conn, drop_index) != CN_OK);
     free(index);
@@ -1001,7 +1013,7 @@ CN_TEST(u_api_engine_long_schema_names)
     free(drop_index);
     free(drop_unique);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }
 
 static bool cypher_int(cn_conn conn, const char *text, int64_t want)
@@ -1013,13 +1025,13 @@ static bool cypher_int(cn_conn conn, const char *text, int64_t want)
     return query_close(&q) && ok;
 }
 
-/* Nodes of 200 and 5,000 labels, one of them written twice: a label added, added again and one removed, the labels
- * counted and matched, before and after a reopen. */
+/* Nodes of 200 and 5,000 labels, one of the labels written twice. One label is added, added again, and one is removed.
+ * The labels are counted and matched, before and after a reopen. */
 CN_TEST(u_api_engine_many_labels)
 {
     static const uint32_t counts[] = {200, 5000};
     enum : size_t { TEXT = 60000 };
-    char path[MAX_PATH], query[256];
+    char path[CN_TEST_PATH], query[256];
     cn_db database;
     cn_conn conn;
     char *text = malloc(TEXT);
@@ -1052,7 +1064,7 @@ CN_TEST(u_api_engine_many_labels)
                             "RETURN count(*)",
                             2));
         CN_CHECK(cypher_int(conn, "MATCH (n {k: 200}) RETURN size(labels(n))", 200));
-        // Label tests that read each node's labels: the node of 5,000 has more than a scan keeps.
+        // Label tests that read the labels of each node, since the node of 5,000 has more than a scan keeps.
         CN_CHECK(cypher_int(conn, "MATCH (n) WHERE n:L7 OR n:Nope RETURN count(*)", 2));
         CN_CHECK(cypher_int(conn, "MATCH (n) WHERE n:L4999 AND NOT n:L3 RETURN count(*)", 1));
         CN_CHECK(cypher_int(conn, "MATCH (n) WHERE NOT n:L4999 RETURN count(*)", 1));
@@ -1062,11 +1074,11 @@ CN_TEST(u_api_engine_many_labels)
     }
     free(text);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }
 
-/* A 50,000-byte key: 'k' repeated, so keys that differ only at their tail or that are prefixes of one another are told
- * apart only past the sorter's key window. */
+/* A 50,000-byte key of 'k' repeated, so keys that differ only at their tail, or that are prefixes of one another, are
+ * told apart only past the sorter's key window. */
 #define LONG_KEY "reduce(s = '', x IN range(1, 5000) | s + 'kkkkkkkkkk')"
 
 static bool list_is(cn_conn conn, const char *text, const char *want)
@@ -1077,7 +1089,7 @@ static bool list_is(cn_conn conn, const char *text, const char *want)
 
 CN_TEST(u_api_engine_sort_long_keys)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     scratch_path(path, sizeof path, "sort_long_keys");
@@ -1119,7 +1131,7 @@ CN_TEST(u_api_engine_sort_long_keys)
                      "RETURN CASE WHEN size(rs) = 60 AND all(j IN range(1, 59) WHERE rs[j - 1] <= rs[j]) "
                      "THEN 1 ELSE 0 END",
                      "1"));
-    // 2,500 rows over several output batches, one in 50 a long row whose key lies between the short keys 5 and 6.
+    // 2,500 rows over several output batches. One in 50 is a long row whose key lies between the short keys 5 and 6.
     CN_CHECK(list_is(conn,
                      "WITH " LONG_KEY " AS big UNWIND range(1, 2500) AS i "
                      "WITH CASE WHEN i % 50 = 0 THEN '5' + big + toString(i % 7) ELSE toString(i % 9) END AS k, "
@@ -1129,16 +1141,16 @@ CN_TEST(u_api_engine_sort_long_keys)
                      "THEN 1 ELSE 0 END",
                      "1"));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }
 
-/* One CREATE of 700 nodes and 699 relationships (1,399 steps), run once and then under three rows, counted before and
- * after a reopen: the operator takes any number of steps. */
+/* One CREATE of 700 nodes and 699 relationships (1,399 steps), run once and then under three rows, and counted before
+ * and after a reopen. The operator takes any number of steps. */
 CN_TEST(u_api_engine_many_writes)
 {
     static const char unwind[] = "UNWIND range(1, 3) AS i ";
     enum : size_t { TEXT = 200000, PREFIX = sizeof unwind - 1 };
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     char *text = malloc(TEXT);
@@ -1165,10 +1177,11 @@ CN_TEST(u_api_engine_many_writes)
     CN_CHECK(cypher_int(conn, "MATCH (:W)-[r:R]->(:W) RETURN count(r)", 2796));
     free(text);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }
 
-/* format's %s is a 512 KiB string of 'x' and %r an 8,193-byte string of 'y'; the statement's one integer, or -1. */
+/* Each %s in format is a 512 KiB string of 'x', and %r is an 8,193-byte string of 'y'. Returns the statement's one
+ * integer, or -1. */
 static int64_t int_over_4g(cn_conn conn, uint32_t lang, const char *format)
 {
     enum : size_t { S = 512u << 10, R = 8193 };
@@ -1214,7 +1227,7 @@ CN_TEST(x_api_engine_string_4g)
 {
     static const int64_t want = (int64_t)(512u << 10) * 8193;
     if (getenv("CN_STRING_4G") == nullptr) return; // its own ctest entry, x_api_engine_string_4g
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     scratch_path(path, sizeof path, "string_4g");
@@ -1223,13 +1236,13 @@ CN_TEST(x_api_engine_string_4g)
     CN_CHECK(int_over_4g(conn, CN_LANG_GREMLIN, "g.inject('%s').replace('x', '%r').length()") == want);
     CN_CHECK(int_over_4g(conn, CN_LANG_SPARQL, "SELECT (STRLEN(REPLACE(\"%s\", \"x\", \"%r\")) AS ?n) {}") == want);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }
 
-/* A satisfied LIMIT ends a read statement's inputs in a read-write transaction too; under a write it does not. */
+/* A satisfied LIMIT ends the inputs of a read statement in a read-write transaction too. Under a write it does not. */
 CN_TEST(u_api_engine_limit_stops)
 {
-    char path[MAX_PATH];
+    char path[CN_TEST_PATH];
     cn_db database;
     cn_conn conn;
     scratch_path(path, sizeof path, "limit_stops");
@@ -1242,5 +1255,5 @@ CN_TEST(u_api_engine_limit_stops)
     CN_CHECK(cn_commit(conn, nullptr, nullptr) == CN_OK);
     CN_CHECK(cypher_int(conn, "MATCH (n:L) RETURN count(n)", 51));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
+    CN_CHECK(cn_test_remove(path) != 0);
 }

@@ -1,10 +1,10 @@
-/* Simulated asynchronous I/O: requests complete when collected, in an order and number the seed picks. */
+/* Simulated asynchronous I/O: requests complete when they are collected, in an order and number that the seed picks. */
 #include "os_sim_internal.h"
 
 enum { OS_SIM_QD_MAX = 32, OS_SIM_COLLECT_BATCH = 64 /* completions one real collect takes from the port */ };
 
-/* What os_sim keeps in a request's os_private while it is in flight. The request is bound to the file itself, not
- * the handle, which its submitter may close and reuse before the request completes. */
+/* What os_sim keeps in the os_private of a request while it is in flight. The request is bound to the file itself and
+ * not to the handle, which its submitter may close and reuse before the request completes. */
 struct os_sim_request {
     os_io *next_refused;
     uint32_t node;
@@ -23,7 +23,7 @@ static struct os_sim_request *os_sim_request_of(os_io *req)
     return (struct os_sim_request *)req->os_private;
 }
 
-// The handler sees the final status; the release store publishes status, done_len and the handler's work. Another
+// The handler sees the final status. The release store publishes status, done_len and the work of the handler. Another
 // thread may run between the two, as on the real OS, where the handler's own signals reach waiters first.
 static void os_sim_finish(os_io *req)
 {
@@ -57,7 +57,7 @@ cn_status os_io_submit(os_io **reqs, uint32_t n)
         struct os_sim_request *sim = os_sim_request_of(req);
         if (os_sim.inflight_count == OS_SIM_INFLIGHT)
             os_sim_trap("more than 256 requests in flight, a test-only bound");
-        // A request past the largest file comes back failed, as the real layer refuses it.
+        // A request past the largest file comes back failed, because the real layer refuses it.
         if (!os_sim_in_range(req->offset, req->len)) {
             req->status = CN_ERR_IO;
             sim->next_refused = os_sim.refused;
@@ -101,7 +101,7 @@ static void os_sim_complete_read(os_io *req, const struct os_sim_request *sim, u
     if (sim->fault == OS_SIM_FLIP && got != 0)
         ((uint8_t *)req->buf)[os_sim_random() % got] ^= (uint8_t)(1u << (os_sim_random() % 8));
     req->done_len = got;
-    // A short read is truncation when it reaches past the end of the file, else an I/O error.
+    // A short read is truncation when it reaches past the end of the file; otherwise it is an I/O error.
     if (got == req->len)
         req->status = CN_OK;
     else
@@ -130,7 +130,7 @@ static void os_sim_complete_write(os_io *req, const struct os_sim_request *sim, 
         os_sim_store_persist(sim->node, target, want);
 }
 
-/* Does one request's transfer, as its fault and its handle's access allow. */
+/* Does the transfer of one request, as its fault and the access of its handle allow. */
 static void os_sim_complete(os_io *req)
 {
     const struct os_sim_request *sim = os_sim_request_of(req);
@@ -168,7 +168,7 @@ uint32_t os_io_collect(os_io **done, uint32_t cap, uint32_t timeout_ms)
             done[n] = req;
         }
         // A wait with a timeout may end before any request in flight completes; the seed decides.
-        bool late = os_sim.inflight_count > 0 && timeout_ms != INFINITE && os_sim_random() % 4 == 0;
+        bool late = os_sim.inflight_count > 0 && timeout_ms != OS_SIM_FOREVER && os_sim_random() % 4 == 0;
         if (n == 0 && os_sim.inflight_count > 0 && !late) {
             uint32_t most = cap < os_sim.inflight_count ? cap : os_sim.inflight_count;
             n = 1 + (uint32_t)(os_sim_random() % most);
@@ -192,7 +192,7 @@ uint32_t os_io_collect(os_io **done, uint32_t cap, uint32_t timeout_ms)
             }
         }
         if (n > 0) {
-            // A wake token queued with completions is taken with them, as from one completion port.
+            // A wake token queued with completions is taken together with them, as from a single completion port.
             if (os_sim.wake_tokens > 0 && n < cap) os_sim.wake_tokens--;
             return n;
         }
@@ -200,6 +200,7 @@ uint32_t os_io_collect(os_io **done, uint32_t cap, uint32_t timeout_ms)
             os_sim.wake_tokens--;
             return 0;
         }
+        if (late) return 0;
         // The real wait may end early with nothing: an alert meant for another reason, or a collector's 50 ms slice.
         if (timeout_ms == 0 || os_sim_random() % 16 == 0) return 0;
         if (!os_sim_block(OS_SIM_WAIT_COLLECT, nullptr, deadline)) return 0;
@@ -224,12 +225,12 @@ void os_sim_crash(uint32_t policy, uint64_t choice)
     os_sim_enter();
     uint32_t kept_policy = policy & ~OS_SIM_CRASH_UNREADABLE;
     CN_ASSERT(kept_policy <= OS_SIM_CRASH_RANDOM);
-    // A write still in flight may have reached the disk; it lands now, as its fault and access allow, and the crash
+    // A write still in flight may have reached the disk. It lands now, as its fault and access allow, and the crash
     // policy decides its fate.
     for (uint32_t i = 0; i < os_sim.inflight_count; i++) {
         os_io *req = os_sim.inflight[i];
         struct os_sim_request *sim = os_sim_request_of(req);
-        // A request still in flight from an earlier crash lands at none after it.
+        // A request still in flight from an earlier crash does not land at any later one.
         bool landed = false;
         if (req->op == OS_IO_WRITE && !sim->dead) {
             sim->write_through = false; // Still in flight: the crash policy decides what lands.
@@ -259,6 +260,7 @@ void os_sim_crash(uint32_t policy, uint64_t choice)
         os_io *req = os_sim.inflight[i];
         const struct os_sim_request *sim = os_sim_request_of(req);
         uint64_t target = sim->fault == OS_SIM_MISDIRECT ? req->offset + req->len : req->offset;
-        if (sim->landed && os_sim.nodes[sim->node].kind == OS_SIM_FILE) os_sim_store_spoil(sim->node, target, req->len);
+        if (sim->landed && os_sim.nodes[sim->node].kind == OS_SIM_FILE)
+            os_sim_store_spoil(sim->node, target, req->len, false);
     }
 }

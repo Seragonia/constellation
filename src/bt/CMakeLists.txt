@@ -21,7 +21,7 @@ if(sim_srcs)
   # tmp is configured after bt, so its sources are listed here.
   file(GLOB tmp_srcs CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/tmp/*.c)
   list(APPEND sim_libs ${tmp_srcs})
-  add_executable(unit_bt_sim ${sim_srcs} ${CMAKE_SOURCE_DIR}/tests/unit/cn_test.c ${BT_SOURCES} ${sim_libs})
+  add_executable(unit_bt_sim ${sim_srcs} ${CN_TEST_MAIN} ${BT_SOURCES} ${sim_libs})
   target_include_directories(unit_bt_sim PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit ${CMAKE_SOURCE_DIR}/tests/unit/buf
                                                  ${CMAKE_SOURCE_DIR}/tests/unit/sm ${CMAKE_SOURCE_DIR}/tests/unit/bt
                                                  ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src/buf

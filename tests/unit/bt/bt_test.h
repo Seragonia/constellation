@@ -1,5 +1,6 @@
-/* Helpers for the fixture tests: the sm fixture with a meta tree, a temp space and a statement account, edits run
- * whole, releases done by bt_meta_release_step, and keys and values that are functions of an id. */
+/* Helpers for the fixture tests. The sm fixture has a meta tree with a sm, a temp space, and a statement account,
+ * the edits are run whole, the releases are done by bt_meta_release_from, and the keys and values are functions of
+ * an id. */
 #ifndef CN_BT_TEST_H
 #define CN_BT_TEST_H
 
@@ -26,7 +27,7 @@ static inline buf_pool *bt_test_pool(struct bt_test *fixture)
     return fixture->s.base.pool;
 }
 
-/* A new database at epoch 1 with an empty meta tree; temp_max_bytes 0 is the largest temp file. */
+/* A new database at epoch 1 with an empty meta tree. A temp_max_bytes of 0 means the largest temp file. */
 static inline cn_status bt_test_start(struct bt_test *fixture, uint32_t n_workers, uint64_t temp_max_bytes)
 {
     CN_TRY(sm_test_start(&fixture->s, n_workers, 0));
@@ -37,11 +38,11 @@ static inline cn_status bt_test_start(struct bt_test *fixture, uint32_t n_worker
     const struct fmt_tree_ref empty = {.leaf_kind = FMT_PAGE_LEAF_SLOTTED};
     bt_meta_init(&fixture->meta, fixture->s.sm, &empty, 0);
     CN_TRY(mem_account_open(fixture->s.base.runtime, BT_TEST_SLABS, BT_TEST_SLABS, &fixture->account));
-    char path[MAX_PATH] = "C:\\fixture.tmp";
+    char path[CN_TEST_PATH] = "C:\\fixture.tmp";
 #ifndef BUF_TEST_SIM
-    GetCurrentDirectoryA(MAX_PATH, path);
+    cn_test_cwd(path, sizeof path);
     size_t len = strlen(path);
-    snprintf(path + len, MAX_PATH - len, "\\bt_%lu.tmp", GetCurrentProcessId());
+    snprintf(path + len, CN_TEST_PATH - len, "/bt_%lu.tmp", cn_test_pid());
 #endif
     CN_TRY(os_file_open(path, OS_READ | OS_WRITE | OS_TEMP | OS_DIRECT, &fixture->temp_file.file, nullptr));
     CN_TRY(tmp_space_open(fixture->s.base.runtime, fixture->account, fixture->s.base.sch, fixture->s.base.pool,
@@ -109,13 +110,14 @@ static inline cn_status bt_test_del(struct bt_test *fixture, bt_tree *tree, cn_s
     return bt_test_end(fixture, edit, bt_del(bt_test_pool(fixture), fixture->s.sm, edit, tree, key, nullptr));
 }
 
-/* A simulated root publication: both root slots then hold epochs up to the one before. */
+/* A simulated root publication: both root slots then hold epochs up to the previous one. */
 static inline void bt_test_publish(struct bt_test *fixture)
 {
     buf_epoch_advance(bt_test_pool(fixture), fixture->s.file.slot);
 }
 
-/* Releases every freed row both root slots allow, with no view, step after step while one changes something. */
+/* Releases every freed row that both root slots allow, with no view, step after step for as long as a step changes
+ * something. */
 static inline cn_status bt_test_release(struct bt_test *fixture)
 {
     uint64_t epoch = buf_epoch(bt_test_pool(fixture), fixture->s.file.slot);
@@ -124,13 +126,13 @@ static inline cn_status bt_test_release(struct bt_test *fixture)
          rows != bt_meta_freed_rows(&fixture->meta) || free_pages != fixture->s.sm->free_pages;) {
         rows = bt_meta_freed_rows(&fixture->meta);
         free_pages = fixture->s.sm->free_pages;
-        CN_TRY(bt_meta_release_step(&fixture->meta, fixture->s.sm, &fixture->s.edit, epoch - 2, nullptr, 0, 64,
-                                    &fixture->wait));
+        CN_TRY(bt_meta_release_from(&fixture->meta, fixture->s.sm, &fixture->s.edit, epoch - 2, nullptr, 0, 64,
+                                    &(struct bt_release_pos){0}, &fixture->wait));
     }
     return CN_OK;
 }
 
-/* KS_FREED rows of meta, and the large values among them. */
+/* The KS_FREED rows of meta, and the large values among them. */
 static inline cn_status bt_test_freed(struct bt_test *fixture, uint64_t *rows, uint64_t *lobs)
 {
     static bt_cursor cur;
@@ -150,7 +152,7 @@ static inline cn_status bt_test_freed(struct bt_test *fixture, uint64_t *rows, u
     return status == CN_EOF || status == CN_OK ? CN_OK : status;
 }
 
-/* Rows of meta under a two-byte tag and an eight-byte owner, or under the tag alone when owner is 0. */
+/* The rows of meta under a two-byte tag and an eight-byte owner, or under only the tag when owner is 0. */
 static inline uint64_t bt_test_rows(struct bt_test *fixture, uint16_t tag, uint64_t owner)
 {
     static bt_cursor cur;
@@ -188,7 +190,7 @@ static inline uint64_t bt_test_rand(uint64_t *state)
     return *state >> 33;
 }
 
-/* Keys that sort like their ids: the id big-endian after a shared prefix of prefix bytes, then pad bytes. */
+/* Keys that sort like their ids: the id in big-endian after a shared prefix of prefix bytes, then pad bytes. */
 static inline cn_slice bt_test_key(uint8_t *buf, uint64_t id, uint32_t prefix, uint32_t pad)
 {
     memset(buf, 'P', prefix);

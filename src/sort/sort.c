@@ -1,4 +1,4 @@
-/* The sorter's public calls, the run area in memory, its resumable sort, and key order. */
+/* The public calls of the sorter, the run area in memory, its resumable sort, and the key order. */
 #include "sort_internal.h"
 
 #include <string.h>
@@ -10,10 +10,13 @@ struct sort_work *sort_work_of(struct sort_state *sst)
     return (struct sort_work *)sst->work_slab.ptr;
 }
 
+/* The step a refused page cut short cannot be taken again: the caller may start over with another sorter, but this one
+ * answers its next call with an error that ends the statement. */
 cn_status sort_fail(struct sort_state *sst, cn_status status)
 {
-    if (sst->error == CN_OK) sst->error = status;
-    return sst->error;
+    if (sst->error != CN_OK) return sst->error;
+    sst->error = status == CN_ERR_NO_FRAME ? CN_ERR_MEMORY_LIMIT : status;
+    return status;
 }
 
 cn_status sort_cancel_check(struct sort_state *sst)
@@ -26,7 +29,7 @@ cn_status sort_cancel_check(struct sort_state *sst)
     return CN_OK;
 }
 
-/* Record header: key_len u16, payload_len u16, seq LEB128. Returns the bytes written. */
+/* Record header: key_len u16, payload_len u16, seq LEB128. Returns the number of bytes written. */
 uint32_t sort_header_put(uint8_t *dst, uint32_t key_len, uint32_t payload_len, uint64_t seq)
 {
     base_wcursor cur = {dst, dst + SORT_HEADER_MAX};
@@ -36,7 +39,7 @@ uint32_t sort_header_put(uint8_t *dst, uint32_t key_len, uint32_t payload_len, u
     return (uint32_t)(cur.p - dst);
 }
 
-/* Stored keys are at most prefix_len bytes, or with long_keys exactly prefix_len + SORT_REF_BYTES: the prefix, then a
+/* Stored keys are at most prefix_len bytes or, with long_keys, exactly prefix_len + SORT_REF_BYTES: the prefix, then a
  * reference to the whole key in the key stream. A combining payload has a bound of its own. */
 bool sort_shape_ok(const struct sort_state *sst, uint32_t key_len, uint32_t payload_len)
 {
@@ -46,7 +49,7 @@ bool sort_shape_ok(const struct sort_state *sst, uint32_t key_len, uint32_t payl
     return key_ok;
 }
 
-bool sort_record_fits(const struct sort_state *sst, uint32_t key_len, uint32_t payload_len, uint64_t seq)
+static bool sort_record_fits(const struct sort_state *sst, uint32_t key_len, uint32_t payload_len, uint64_t seq)
 {
     return sort_shape_ok(sst, key_len, payload_len) &&
            (uint64_t)base_leb128_size(seq) + 4 + key_len + payload_len <= SORT_RECORD_MAX;
@@ -67,7 +70,7 @@ void sort_view(const uint8_t *rec, uint32_t *key_len, uint32_t *payload_len, uin
     *payload = cur.p + key_x;
 }
 
-/* Reads n bytes of the key stream at off; the stream is readable while it is being appended to. */
+/* Reads n bytes of the key stream at off. The stream is readable while it is being appended to. */
 cn_status sort_keys_read(struct sort_state *sst, uint64_t off, uint8_t *dst, uint32_t n)
 {
     struct sort_work *work = sort_work_of(sst);
@@ -87,22 +90,15 @@ cn_status sort_keys_read(struct sort_state *sst, uint64_t off, uint8_t *dst, uin
 
 uint64_t sort_ref_offset(const uint8_t *ref)
 {
-    uint64_t val = 0;
-    for (uint32_t idx = 0; idx < 8; idx++) val |= (uint64_t)ref[idx] << (8 * idx);
-    return val;
+    return base_le64(ref);
 }
 
 uint32_t sort_ref_length(const uint8_t *ref)
 {
-    return (uint32_t)ref[8] | (uint32_t)ref[9] << 8 | (uint32_t)ref[10] << 16 | (uint32_t)ref[11] << 24;
+    return base_le32(ref + 8);
 }
 
-static void sort_ref_point(uint8_t *ref, uint64_t off)
-{
-    for (uint32_t idx = 0; idx < 8; idx++) ref[idx] = (uint8_t)(off >> (8 * idx));
-}
-
-/* The tail of the key at off, past the prefix, from a cache slot; a miss reads it into the slot that does not hold
+/* The tail of the key at off, past the prefix, from a cache slot. A miss reads it into the slot that does not hold
  * keep, the other key of the comparison. nullptr on an error, which is sticky. */
 static const uint8_t *sort_tail_cached(struct sort_state *sst, uint64_t off, uint32_t len, uint64_t keep)
 {
@@ -148,24 +144,24 @@ int sort_tail_order(struct sort_state *sst, const uint8_t *key_a, const uint8_t 
     if (cmp != 0) return cmp < 0 ? -1 : 1;
     if (order == 0) {
         // Both stored keys are in the sorter's own memory. Pointing both at the older copy keeps a group of equal keys
-        // on few copies through every later run, so a merge reads each group's key about once per input.
+        // on few copies through every later run, so a merge reads the key of each group about once per input.
         uint64_t low = off_a < off_b ? off_a : off_b;
-        sort_ref_point((uint8_t *)key_a + prefix, low);
-        sort_ref_point((uint8_t *)key_b + prefix, low);
+        base_put_le64((uint8_t *)key_a + prefix, low);
+        base_put_le64((uint8_t *)key_b + prefix, low);
     }
     return order;
 }
 
-/* Keys compare by memcmp of their common part (at most prefix_len bytes), then the shorter key first, then the whole
- * keys of two long keys, then seq. Equal keys with equal seq trap: the order must be total. */
+/* Keys compare by memcmp of their common part (at most prefix_len bytes), then the shorter key comes first, then two
+ * long keys compare whole, then seq decides. Equal keys with equal seq trap, because the order must be total. */
 int sort_compare(struct sort_state *sst, const uint8_t *key_a, uint32_t a_len, uint64_t a_seq, const uint8_t *key_b,
                  uint32_t b_len, uint64_t b_seq)
 {
     uint32_t prefix = sst->spec.prefix_len;
     if (sst->spec.compare != nullptr) {
         int order = 0;
-        cn_status status = sst->spec.compare(sst->spec.compare_ctx, (cn_slice){key_a, a_len},
-                                            (cn_slice){key_b, b_len}, &order);
+        cn_status status =
+            sst->spec.compare(sst->spec.compare_ctx, (cn_slice){key_a, a_len}, (cn_slice){key_b, b_len}, &order);
         if (status != CN_OK) {
             sort_fail(sst, status);
             return 0;
@@ -205,7 +201,6 @@ uint8_t *sort_entry(struct sort_state *sst, uint32_t idx, uint32_t *offset)
     return entry;
 }
 
-
 uint8_t *sort_record_at(struct sort_state *sst, uint32_t off)
 {
     struct sort_work *work = sort_work_of(sst);
@@ -218,7 +213,7 @@ static int sort_entry_compare(struct sort_state *sst, uint32_t idx, uint32_t jdx
     if (idx == jdx) return 0;
     uint32_t off_i = 0, off_j = 0;
     const uint8_t *ent_i = sort_entry(sst, idx, &off_i), *ent_j = sort_entry(sst, jdx, &off_j);
-    // The prefix as two big-endian words: one compare each, no call.
+    // The prefix as two big-endian words, with one compare each and no call.
     uint64_t wi[2], wj[2];
     memcpy(wi, ent_i, 16);
     memcpy(wj, ent_j, 16);
@@ -245,7 +240,7 @@ static void sort_entry_swap(struct sort_state *sst, uint32_t idx, uint32_t jdx)
     memcpy(ent_b, tmp, SORT_ENTRY_BYTES);
 }
 
-/* One heap sift-down inside [base, base + n). Each sift is at most log2(n) comparisons, a bounded step. */
+/* One heap sift-down inside [base, base + n). Each sift takes at most log2(n) comparisons, a bounded step. */
 static void sort_sift(struct sort_state *sst, uint32_t base, uint32_t root, uint32_t n)
 {
     for (;;) {
@@ -258,8 +253,8 @@ static void sort_sift(struct sort_state *sst, uint32_t base, uint32_t root, uint
     }
 }
 
-/* Runs the explicit-stack introsort for up to SORT_BUDGET comparisons. Returns done when the stack is empty. Frames are
- * partitions with a resumable Hoare scan, or heaps past the depth limit; a range under SORT_INSERT_MAX is insertion
+/* Runs the explicit-stack introsort for up to SORT_BUDGET comparisons, and returns done when the stack is empty. Frames
+ * are partitions with a resumable Hoare scan, or heaps past the depth limit. A range under SORT_INSERT_MAX is insertion
  * sorted in one step. */
 static cn_status sort_frames_step(struct sort_state *sst, struct sort_frame *frames, bool partition, bool *done)
 {
@@ -338,7 +333,7 @@ static cn_status sort_frames_step(struct sort_state *sst, struct sort_frame *fra
             if (partition) return CN_OK;
             continue;
         }
-        /* HEAP: lo is the base, the count is hi - lo + 1 entries (hi was the last index before the frame became a
+        /* HEAP: lo is the base, and the count is hi - lo + 1 entries (hi was the last index before the frame became a
          * heap). */
         uint32_t base = frame->low, n = frame->high - frame->low + 1;
         if (frame->stage == SORT_HEAP_BUILD) {
@@ -364,7 +359,7 @@ static cn_status sort_frames_step(struct sort_state *sst, struct sort_frame *fra
     return CN_OK;
 }
 
-/* Starts sorting the area: frames over every entry. */
+/* Starts sorting the area, with frames over every entry. */
 static void sort_area_begin(struct sort_state *sst)
 {
     struct sort_work *work = sort_work_of(sst);
@@ -386,10 +381,10 @@ static void sort_piece(void *arg, uint32_t i)
     if (sort_frames_step(&local, range->stack, false, &done) == CN_OK) range->top = local.frame_top;
 }
 
-cn_status sort_area_sort_step(struct sort_state *sst, bool *done)
+static cn_status sort_area_sort_step(struct sort_state *sst, bool *done)
 {
     struct sort_work *work = sort_work_of(sst);
-    // Only independent ranges with resident keys. Tail reads and custom comparisons share mutable state.
+    // Only for independent ranges with resident keys. Tail reads and custom comparisons share mutable state.
     bool parallel = sst->ent_n >= 65536 && !work->tails && !sst->spec.compare;
     if (parallel) {
         uint32_t widest = 0;
@@ -420,10 +415,7 @@ cn_status sort_area_sort_step(struct sort_state *sst, bool *done)
         work->frames[widest] = top;
     }
     sst->budget = SORT_BUDGET;
-    bool finished = false;
-    cn_status status = sort_frames_step(sst, work->frames, parallel, &finished);
-    *done = finished;
-    if (status != CN_OK) return sort_fail(sst, status);
+    CN_TRY(sort_frames_step(sst, work->frames, parallel, done));
     return sst->error;
 }
 
@@ -461,8 +453,8 @@ cn_status sort_slab_take(struct sort_state *sst, mem_slab *out)
     return status == CN_OK ? CN_OK : sort_fail(sst, status);
 }
 
-/* The key stream offset of a long key: an equal key appended lately is reused, else the key is appended. Equal keys
- * on one copy compare from the tail cache instead of reading a copy each. */
+/* The key stream offset of a long key: an equal key appended lately is reused, otherwise the key is appended. Equal
+ * keys on one copy compare from the tail cache instead of reading a copy each. */
 static cn_status sort_key_copy(struct sort_state *sst, const uint8_t *key, uint32_t key_len, uint64_t *off)
 {
     struct sort_work *work = sort_work_of(sst);
@@ -494,15 +486,15 @@ static cn_status sort_key_copy(struct sort_state *sst, const uint8_t *key, uint3
  */
 /* Slabs a sorter may hold in its run area: g less the workspace and the output tail, and with long keys the key
  * stream's tail and its cache. */
-uint32_t sort_area_budget(const struct sort_state *sst)
+static uint32_t sort_area_budget(const struct sort_state *sst)
 {
     return sst->spec.slabs - 2 - (sst->spec.long_keys ? 2u : 0u);
 }
 
-/* Places a record in the area: stored, or not when the area is full. A long key goes whole to the key stream first,
- * after the room is known, and the record keeps its prefix and a reference. */
-cn_status sort_area_add(struct sort_state *sst, const uint8_t *key, uint32_t key_len, uint64_t seq,
-                        const uint8_t *payload, uint32_t payload_len, bool *stored)
+/* Places a record in the area: stored, or not stored when the area is full. A long key first goes whole to the key
+ * stream, once the room is known, and the record keeps its prefix and a reference. */
+static cn_status sort_area_add(struct sort_state *sst, const uint8_t *key, uint32_t key_len, uint64_t seq,
+                               const uint8_t *payload, uint32_t payload_len, bool *stored)
 {
     struct sort_work *work = sort_work_of(sst);
     *stored = false;
@@ -512,8 +504,8 @@ cn_status sort_area_add(struct sort_state *sst, const uint8_t *key, uint32_t key
     uint32_t size = header + stored_len + payload_len;
     bool need_rec = sst->rec_slabs == 0 || sst->rec_off + size > MEM_SLAB_BYTES;
     bool need_ent = sst->ent_n % SORT_ENTRIES_PER_SLAB == 0;
-    if ((need_rec && sst->rec_slabs == SORT_RUN_SLABS_MAX) ||
-        (need_ent && sst->ent_slabs == SORT_RUN_SLABS_MAX)) return CN_OK;
+    if ((need_rec && sst->rec_slabs == SORT_RUN_SLABS_MAX) || (need_ent && sst->ent_slabs == SORT_RUN_SLABS_MAX))
+        return CN_OK;
     uint32_t held = sst->rec_slabs + sst->ent_slabs + work->dirs;
     uint32_t budget = sort_area_budget(sst) + sst->spec.share;
     mem_slab got[2];
@@ -529,8 +521,7 @@ cn_status sort_area_add(struct sort_state *sst, const uint8_t *key, uint32_t key
             mem_runtime *rt = sst->ctx->runtime;
             mem_account account = sst->ctx->account;
             cn_status status = CN_ERR_NO_GRANT;
-            if (required < budget + sst->growth)
-                status = mem_slab_get(rt, account, &got[n_got]);
+            if (required < budget + sst->growth) status = mem_slab_get(rt, account, &got[n_got]);
             uint32_t extra = required < budget + sst->growth ? 1 : required + 1 - budget - sst->growth;
             if (status == CN_ERR_NO_GRANT && mem_grant_grow(rt, account, extra)) {
                 sst->growth += extra;
@@ -560,9 +551,8 @@ cn_status sort_area_add(struct sort_state *sst, const uint8_t *key, uint32_t key
         work->tails = true;
         uint64_t off = 0;
         CN_TRY(sort_key_copy(sst, key, key_len, &off));
-        for (uint32_t idx = 0; idx < 8; idx++) stored_key[sst->spec.prefix_len + idx] = (uint8_t)(off >> (8 * idx));
-        for (uint32_t idx = 0; idx < 4; idx++)
-            stored_key[sst->spec.prefix_len + 8 + idx] = (uint8_t)(key_len >> (8 * idx));
+        base_put_le64(stored_key + sst->spec.prefix_len, off);
+        base_put_le32(stored_key + sst->spec.prefix_len + 8, key_len);
     }
     uint8_t *dst = (uint8_t *)sort_slot(&work->rec, sst->rec_slabs - 1)->ptr + sst->rec_off;
     uint32_t written = sort_header_put(dst, stored_len, payload_len, seq);
@@ -582,6 +572,13 @@ cn_status sort_area_add(struct sort_state *sst, const uint8_t *key, uint32_t key
     return CN_OK;
 }
 
+uint32_t sort_share(const struct run_ctx *ctx, uint32_t slabs, uint32_t keep)
+{
+    const uint32_t used = mem_used_of(ctx->runtime, ctx->account) + slabs + keep;
+    const uint32_t granted = mem_grant_of(ctx->runtime, ctx->account);
+    return granted > used ? granted - used : 0;
+}
+
 cn_status sort_open(struct sorter *sst, struct run_ctx *ctx, const struct sort_spec *spec)
 {
     CN_ASSERT(spec->slabs >= (spec->long_keys ? SORT_SLABS_LONG_MIN : SORT_SLABS_MIN));
@@ -596,7 +593,7 @@ cn_status sort_open(struct sorter *sst, struct run_ctx *ctx, const struct sort_s
     memset(state->work_slab.ptr, 0, MEM_SLAB_BYTES);
     state->ctx = ctx;
     state->spec = *spec;
-    /* Merging holds the workspace, the output tail, the inputs, and with long keys the key stream's cache. */
+    /* Merging holds the workspace, the output tail, the inputs and, with long keys, the cache of the key stream. */
     uint32_t fan_slabs = spec->slabs - (spec->long_keys ? 3u : 2u);
     state->fan = fan_slabs < SORT_FAN_MAX ? fan_slabs : SORT_FAN_MAX;
     state->phase = SORT_PH_OPEN;
@@ -608,20 +605,19 @@ cn_status sort_add(struct sorter *sst, const uint8_t *key, uint32_t key_len, uin
                    uint32_t payload_len, bool *stored)
 {
     struct sort_state *state = (struct sort_state *)sst->state;
-    CN_ASSERT(state->phase == SORT_PH_OPEN && state->stage == SORT_ST_IDLE && !state->finishing);
     *stored = false;
-    if (state->error != CN_OK) return state->error;
     CN_TRY(sort_cancel_check(state));
+    CN_ASSERT(state->phase == SORT_PH_OPEN && state->stage == SORT_ST_IDLE && !state->finishing);
     CN_ASSERT(key_len <= state->spec.prefix_len || state->spec.long_keys);
     uint32_t stored_len = key_len <= state->spec.prefix_len ? key_len : state->spec.prefix_len + SORT_REF_BYTES;
     CN_ASSERT(sort_record_fits(state, stored_len, payload_len, seq));
-    /* The whole key and the payload fit one record, so the final output holds both in its slab. */
+    /* The whole key and the payload fit in one record, so the final output holds both in its slab. */
     CN_ASSERT((uint64_t)base_leb128_size(seq) + 4 + key_len + payload_len <= SORT_RECORD_MAX);
     return sort_area_add(state, key, key_len, seq, payload, payload_len, stored);
 }
 
-/* SPILL, at the sorter's first run: the run area it held in RAM and its grant. The execution id is the error record's
- * address, as in the statement's STMT_END. */
+/* The SPILL event, at the sorter's first run: the run area it held in RAM and its grant. The execution id is the
+ * address of the error record, as in the statement's STMT_END. */
 static void sort_spill_event(const struct sort_state *sst)
 {
     const struct run_ctx *ctx = sst->ctx;
@@ -636,7 +632,7 @@ static void sort_spill_event(const struct sort_state *sst)
     base_event_emit(ctx->events, &event);
 }
 
-/* The spill: sorting the area in bounded steps, then writing it as one run in bounded steps. */
+/* The spill: sorts the area in bounded steps, then writes it as one run in bounded steps. */
 cn_status sort_spill_advance(struct sort_state *sst, bool *done)
 {
     struct sort_work *work = sort_work_of(sst);
@@ -650,7 +646,7 @@ cn_status sort_spill_advance(struct sort_state *sst, bool *done)
         CN_TRY(sort_area_sort_step(sst, &sorted));
         if (!sorted) return CN_OK;
         if (sst->finishing && sort_work_of(sst)->lists[sst->cur].runs == 0) {
-            /* No run yet: the sorted area is the output, read from memory. */
+            /* There is no run yet: the sorted area is the output, read from memory. */
             CN_TRY(sort_slab_take(sst, &sst->out_slab));
             sst->mem_final = true;
             sst->mem_pos = 0;
@@ -673,12 +669,8 @@ cn_status sort_spill_advance(struct sort_state *sst, bool *done)
     bool written = false;
     CN_TRY(sort_write_step(sst, &work->out_stream, SORT_WRITE_BATCH, &written));
     if (!written) return CN_OK;
-    CN_TRY(sort_flush_pending(sst, &work->out_stream));
-    CN_TRY(sort_fail(sst, tmp_stream_seal(&work->out_stream)));
     uint8_t desc[SORT_DESC_BYTES];
-    tmp_stream_save(&work->out_stream, desc);
-    memcpy(desc + TMP_SAVED_BYTES, &sst->emitted, 8);
-    sst->out_open = false;
+    CN_TRY(sort_out_end(sst, desc));
     CN_TRY(sort_list_push(sst, sst->cur, desc));
     sort_area_release(sst);
     sst->stage = SORT_ST_IDLE;
@@ -691,13 +683,12 @@ cn_status sort_spill_step(struct sorter *sst, bool *done)
     struct sort_state *state = (struct sort_state *)sst->state;
     CN_ASSERT(state->phase == SORT_PH_OPEN);
     *done = false;
-    if (state->error != CN_OK) return state->error;
     CN_TRY(sort_cancel_check(state));
     CN_ASSERT(state->ent_n > 0 || state->stage != SORT_ST_IDLE);
     return sort_spill_advance(state, done);
 }
 
-/* Writes the next up to max sorted entries as records of the run (or the final output, in memory mode). */
+/* Writes the next sorted entries, up to max, as records of the run (or of the final output, in memory mode). */
 cn_status sort_write_step(struct sort_state *sst, struct tmp_stream *out, uint32_t max_entries, bool *done)
 {
     *done = false;
@@ -722,7 +713,6 @@ cn_status sort_finish_step(struct sorter *sst, bool *ready)
 {
     struct sort_state *state = (struct sort_state *)sst->state;
     *ready = false;
-    if (state->error != CN_OK) return state->error;
     CN_TRY(sort_cancel_check(state));
     if (state->phase == SORT_PH_READY) {
         *ready = true;
@@ -741,21 +731,21 @@ cn_status sort_finish_step(struct sorter *sst, bool *ready)
                 return CN_OK;
             }
         }
-        if (state->phase == SORT_PH_OPEN) {
-            CN_TRY(sort_list_flush(state, state->cur));
-            state->phase = SORT_PH_MERGE;
-        }
+        CN_TRY(sort_list_flush(state, state->cur));
+        state->phase = SORT_PH_MERGE;
     }
     if (state->phase == SORT_PH_MERGE) return sort_merge_step(state, ready);
     return CN_OK;
 }
 
-/* A parked sorter reads its image back, to free the runs it names; without a slab, only the image's own extents go. */
+/* A parked sorter reads its image back to free the runs that it names. Without a slab, only the extents of the image
+ * itself go. */
 static void sort_close_parked(struct sort_state *sst)
 {
     struct tmp_stream image;
     if (sst->work_slab.ptr == nullptr && mem_slab_get(sst->ctx->runtime, sst->ctx->account, &sst->work_slab) != CN_OK) {
-        /* No slab to read the image into: its extents go, and the runs it names stay counted as used (D11). */
+        /* There is no slab to read the image into: its extents go, and the runs that it names stay counted as used
+         * (D11). */
         sst->work_slab = (mem_slab){nullptr};
         struct run_ctx quiet = *sst->ctx;
         quiet.error = nullptr;
@@ -769,10 +759,8 @@ static void sort_close_parked(struct sort_state *sst)
     bool read = tmp_reader_open(&image, &reader) == CN_OK && sort_park_read(sst, &reader) == CN_OK;
     tmp_reader_close(&reader);
     tmp_stream_drop(&image);
-    if (read) {
-        sort_park_inputs_drop(sst);
-    } else {
-        /* A partly read image names nothing reliable: its runs stay counted as used (D11). */
+    if (!read) {
+        /* A partly read image names nothing reliable, so its runs stay counted as used (D11). */
         memset(sort_work_of(sst)->lists, 0, sizeof(sort_work_of(sst)->lists));
         for (uint32_t idx = 0; idx < SORT_FAN_MAX; idx++) sort_work_of(sst)->inputs[idx].parked = false;
     }

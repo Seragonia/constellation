@@ -1,6 +1,6 @@
 /* The Arrow IPC reader: every type group read from a stream and from a file, plain and body-compressed, through a
- * source that reads by position and one that reads in order; a 1,000,000-row stream in 20 batches with a 5 MB string.
- * The cells are rendered as gen_arrow.py writes them, and each row is compared with the rows it wrote. */
+ * source that reads by position and one that reads in order, then a 1,000,000-row stream in 20 batches with a 5 MB
+ * string. The cells are rendered as gen_arrow.py writes them, and each row is compared with the rows it wrote. */
 #include "io_read.h"
 #include "io_test.h"
 #include "val.h"
@@ -9,10 +9,10 @@
 #include <string.h>
 
 enum : uint32_t {
-    ARROW_COLS = 18,       /* the columns gen_arrow.py writes, sequence not counted */
-    FILE_MAX = 1u << 20,   /* the small Arrow files */
-    ROWS_MAX = 1u << 17,   /* the expected rows of the types table */
-    LINE_MAX = 1u << 17,   /* one rendered row */
+    ARROW_COLS = 18,     /* the columns gen_arrow.py writes, sequence not counted */
+    FILE_MAX = 1u << 20, /* the small Arrow files */
+    ROWS_MAX = 1u << 17, /* the expected rows of the types table */
+    LINE_MAX = 1u << 17, /* one rendered row */
     CHUNK = 4096,
     SOURCE_ORDINAL = 3,
     VALUE_DEPTH = 4,
@@ -69,7 +69,7 @@ static struct io_source memory_of(struct memory_source *memory)
                               .ordinal = SOURCE_ORDINAL};
 }
 
-/* A row as text: cells separated by '|', written into a bounded buffer. */
+/* A row as text, with cells separated by '|', written into a bounded buffer. */
 struct line {
     struct val_sink sink; /* first, so val_text's sink is this line */
     char *buf;
@@ -125,7 +125,7 @@ static void line_float_bits(struct line *out, double f)
 
 static bool render(struct io_test *test, struct line *out, const val_ref *v, uint32_t depth);
 
-/* A list's items, or a map's pairs as key=value, in the order the value holds them. */
+/* The items of a list, or the pairs of a map as key=value, in the order that the value holds them. */
 static bool render_items(struct io_test *test, struct line *out, const val_ref *v, uint32_t depth)
 {
     if (depth >= VALUE_DEPTH) return false;
@@ -151,7 +151,7 @@ static bool render_items(struct io_test *test, struct line *out, const val_ref *
     return true;
 }
 
-/* A large value's content, read through the reader, as hex. */
+/* The content of a large value, read through the reader, as hex. */
 static bool render_large(struct io_test *test, struct line *out, const val_ref *v)
 {
     if (val_reader_open(&g_reader, v, &test->base.ctx) != CN_OK) return false;
@@ -193,7 +193,7 @@ static bool render(struct io_test *test, struct line *out, const val_ref *v, uin
     }
 }
 
-/* The rendered cells of one row, columns 1 to cols, into g_line. */
+/* Renders the cells of one row, columns 1 to cols, into g_line. */
 static bool render_row(struct io_test *test, const struct exec_batch *batch, uint32_t row, uint32_t cols)
 {
     struct line out = {.sink = {.write = line_write}, .buf = g_line, .cap = LINE_MAX};
@@ -208,7 +208,7 @@ static bool render_row(struct io_test *test, const struct exec_batch *batch, uin
     return true;
 }
 
-/* The next line of text from *at; false at the end. */
+/* The next line of text from *at. False at the end. */
 static bool next_line(const char *text, uint32_t len, uint32_t *at, const char **line, uint32_t *line_len)
 {
     if (*at >= len) return false;
@@ -239,14 +239,14 @@ static void fixture_close(struct fixture *fix)
     exec_lobs_close(fix->ctx.lobs);
 }
 
-/* The file's rows as the rows file has them, from the reader through src. */
-static bool types_match(struct fixture *fix, uint8_t format, struct io_source *src, uint32_t expect_len)
+/* Whether the reader gives, through src, the file's rows as the rows file has them. */
+static bool rows_match(struct fixture *fix, uint8_t format, struct io_source *src, uint32_t expect_len, uint32_t cols)
 {
     uint32_t at = 0;
     uint64_t row = 0;
     struct io_options options = {0};
     struct io_reader reader;
-    cn_status status = io_reader_open(&reader, &fix->ctx, format, &options, src, nullptr);
+    cn_status status = io_reader_open(&reader, &fix->ctx, format, &options, src);
     bool same = status == CN_OK;
     while (same && (status = io_reader_next(&reader, fix->batch.ptr)) == CN_OK) {
         const struct exec_batch *batch = fix->batch.ptr;
@@ -258,7 +258,7 @@ static bool types_match(struct fixture *fix, uint8_t format, struct io_source *s
                 same = false;
                 break;
             }
-            if (!render_row(fix->test, batch, r, ARROW_COLS) || strlen(g_line) != want_len ||
+            if (!render_row(fix->test, batch, r, cols) || strlen(g_line) != want_len ||
                 memcmp(g_line, want, want_len) != 0) {
                 printf("  row %llu\n    want %.*s\n    got  %s\n", (unsigned long long)row, (int)want_len, want,
                        g_line);
@@ -286,7 +286,7 @@ static bool types_file(struct fixture *fix, const char *name, uint8_t format, bo
     }
     struct memory_source memory = {.bytes = g_file, .len = file_len, .seekable = seekable};
     struct io_source src = memory_of(&memory);
-    bool ok = types_match(fix, format, &src, rows_len);
+    bool ok = rows_match(fix, format, &src, rows_len, ARROW_COLS);
     if (!ok) printf("  %s\n", name);
     return ok;
 }
@@ -337,7 +337,7 @@ static bool refused(struct fixture *fix, uint8_t format, uint32_t len, cn_status
     struct io_source src = memory_of(&memory);
     struct io_options options = {0};
     struct io_reader reader;
-    cn_status status = io_reader_open(&reader, &fix->ctx, format, &options, &src, nullptr);
+    cn_status status = io_reader_open(&reader, &fix->ctx, format, &options, &src);
     while (status == CN_OK) {
         status = io_reader_next(&reader, fix->batch.ptr);
         if (status == CN_OK) exec_batch_unref(fix->ctx.lobs, fix->batch.ptr);
@@ -364,7 +364,7 @@ static void errors_body(void *arg, uint32_t, int *failed)
     struct io_source src = memory_of(&memory);
     struct io_options options = {0};
     struct io_reader reader;
-    CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_ARROW_STREAM, &options, &src, nullptr) == CN_OK);
+    CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_ARROW_STREAM, &options, &src) == CN_OK);
     CN_CHECK(io_reader_next(&reader, fix.batch.ptr) == CN_OK);
     val_ref fixed, instant;
     exec_cell_get(fix.batch.ptr, 2, 0, &instant);
@@ -425,24 +425,33 @@ CN_TEST(u_io_arrow_ipc_errors)
     io_test_stop(&test);
 }
 
-/* The long stream is written here, as the messages Arrow reads: a Flatbuffers writer that places each table before
- * the tables it points to and patches the offsets once every position is known, and the batch bodies appended to a
- * temp stream. Two columns, an int64 and a large_utf8, LONG_BATCHES batches of LONG_ROWS / LONG_BATCHES rows. */
+/* The long stream is written here, as the messages Arrow reads. A Flatbuffers writer places each table before the
+ * tables it points to and patches the offsets once every position is known, and the batch bodies are appended to a temp
+ * stream. It has two columns, an int64 and a large_utf8, in LONG_BATCHES batches of LONG_ROWS / LONG_BATCHES rows. */
 enum : uint32_t {
     LONG_ROWS = 1000000,
     LONG_BATCHES = 20,
     LONG_STRING_ROW = 777777,
     LONG_STRING_BYTES = 5000000,
     FB_BYTES = 1 << 20,
-    FB_LABELS = 1 << 14,
-    FB_PATCHES = 1 << 15,
+    FB_LABELS = 1 << 15,
+    FB_PATCHES = 1 << 17,
     DEEP_DEPTH = 5000,
     FB_SLOTS = 8,
     BODY_CHUNK = 4096,
+    DICTIONARY_ID = 7,
+    TY_NULL = 1,
     TY_INT = 2,
+    TY_UTF8 = 5,
+    TY_TIMESTAMP = 10,
+    TY_INTERVAL = 11,
     TY_LIST = 12,
+    TY_UNION = 14,
+    TY_DURATION = 18,
     TY_LARGE_UTF8 = 20,
+    TY_LARGE_LIST = 21,
     MSG_SCHEMA = 1,
+    MSG_DICTIONARY = 2,
     MSG_BATCH = 3,
 };
 
@@ -511,7 +520,7 @@ static void fb_finish(struct fbw *f)
     }
 }
 
-/* A table: its soffset first, its fields inline, its vtable after them. */
+/* A table: its soffset first, then its fields inline, then its vtable. */
 static struct fb_table tbl_begin(struct fbw *f, uint32_t n_slots)
 {
     fb_pad(f, 4);
@@ -546,7 +555,8 @@ static void tbl_end(struct fbw *f, struct fb_table *t)
     for (uint32_t k = 0; k < 4; k++) f->buf[t->at + k] = (uint8_t)(soffset >> (8 * k));
 }
 
-/* A vector's count; the elements follow, structs of 8-byte fields aligned to 8. Its position is the label's. */
+/* The count of a vector. The elements follow it, with structs of 8-byte fields aligned to 8. Its position is the
+ * label's. */
 static void vec_count(struct fbw *f, uint32_t label, uint32_t n, bool align8)
 {
     fb_pad(f, 4);
@@ -556,7 +566,7 @@ static void vec_count(struct fbw *f, uint32_t label, uint32_t n, bool align8)
     fb_put(f, n, 4);
 }
 
-/* A string: its length and bytes, a label at its length. */
+/* A string: its length and its bytes, with the label at its length. */
 static void str_put(struct fbw *f, uint32_t label, const char *text)
 {
     fb_pad(f, 4);
@@ -566,13 +576,24 @@ static void str_put(struct fbw *f, uint32_t label, const char *text)
     fb_put(f, 0, 1);
 }
 
-/* The schema message: an int64 "a" and a large_utf8 "b", not nullable. */
-static void long_schema_meta(struct fbw *f)
+/* A field of a schema: a type, its unit or an integer's bits, and n_kids times the field kid, a later one. */
+struct field {
+    uint8_t type;
+    uint8_t unit;
+    bool dictionary;
+    uint8_t n_kids;
+    uint32_t kid;
+};
+
+/* The schema message of n fields, the first n_top its columns, named "a" to "z" over and over; columns past the n
+ * fields name the last again. */
+static void schema_meta(struct fbw *f, const struct field *fields, uint32_t n_top, uint32_t n)
 {
+    static uint32_t at[DEEP_DEPTH + 1];
+    CN_ASSERT(n <= DEEP_DEPTH + 1);
     fb_reset(f);
-    const uint32_t root = fb_label(f), msg_label = fb_label(f), schema_label = fb_label(f);
-    const uint32_t fields_label = fb_label(f), field_a = fb_label(f), field_b = fb_label(f);
-    const uint32_t name_a = fb_label(f), name_b = fb_label(f), type_a = fb_label(f), type_b = fb_label(f);
+    const uint32_t root = fb_label(f), schema_label = fb_label(f), tops = fb_label(f);
+    const uint32_t encoding = fb_label(f), index = fb_label(f);
     fb_ref(f, root);
     struct fb_table m = tbl_begin(f, 4);
     f->label_at[root] = m.at;
@@ -582,64 +603,85 @@ static void long_schema_meta(struct fbw *f)
     tbl_end(f, &m);
     struct fb_table s = tbl_begin(f, 2);
     f->label_at[schema_label] = s.at;
-    tbl_ref(f, &s, 1, fields_label);
+    tbl_ref(f, &s, 1, tops);
     tbl_end(f, &s);
-    vec_count(f, fields_label, 2, false);
-    fb_ref(f, field_a);
-    fb_ref(f, field_b);
-    struct fb_table fa = tbl_begin(f, 4);
-    f->label_at[field_a] = fa.at;
-    tbl_ref(f, &fa, 0, name_a);
-    tbl_scalar(f, &fa, 2, TY_INT, 1);
-    tbl_ref(f, &fa, 3, type_a);
-    tbl_end(f, &fa);
-    struct fb_table fb = tbl_begin(f, 4);
-    f->label_at[field_b] = fb.at;
-    tbl_ref(f, &fb, 0, name_b);
-    tbl_scalar(f, &fb, 2, TY_LARGE_UTF8, 1);
-    tbl_ref(f, &fb, 3, type_b);
-    tbl_end(f, &fb);
-    str_put(f, name_a, "a");
-    str_put(f, name_b, "b");
-    struct fb_table ta = tbl_begin(f, 2);
-    f->label_at[type_a] = ta.at;
-    tbl_scalar(f, &ta, 0, 64, 4);
-    tbl_scalar(f, &ta, 1, 1, 1);
-    tbl_end(f, &ta);
-    struct fb_table tb = tbl_begin(f, 0);
-    f->label_at[type_b] = tb.at;
-    tbl_end(f, &tb);
-    (void)msg_label;
+    for (uint32_t i = 0; i < n; i++) at[i] = fb_label(f);
+    vec_count(f, tops, n_top, false);
+    for (uint32_t i = 0; i < n_top; i++) fb_ref(f, at[i < n ? i : n - 1]);
+    for (uint32_t i = 0; i < n; i++) {
+        const struct field *c = &fields[i];
+        const uint32_t name = fb_label(f), type = fb_label(f), kids = fb_label(f);
+        struct fb_table t = tbl_begin(f, 6);
+        f->label_at[at[i]] = t.at;
+        tbl_ref(f, &t, 0, name);
+        tbl_scalar(f, &t, 2, c->type, 1);
+        tbl_ref(f, &t, 3, type);
+        if (c->dictionary) tbl_ref(f, &t, 4, encoding);
+        if (c->n_kids > 0) tbl_ref(f, &t, 5, kids);
+        tbl_end(f, &t);
+        if (c->n_kids > 0) vec_count(f, kids, c->n_kids, false);
+        for (uint32_t k = 0; k < c->n_kids; k++) fb_ref(f, at[c->kid]);
+        str_put(f, name, (const char[2]){(char)('a' + i % 26)});
+        struct fb_table y = tbl_begin(f, 2);
+        f->label_at[type] = y.at;
+        if (c->type == TY_INT) {
+            tbl_scalar(f, &y, 0, c->unit, 4);
+            tbl_scalar(f, &y, 1, 1, 1);
+        } else if (c->unit != 0) {
+            tbl_scalar(f, &y, 0, c->unit, 2);
+        }
+        tbl_end(f, &y);
+    }
+    struct fb_table e = tbl_begin(f, 2);
+    f->label_at[encoding] = e.at;
+    tbl_scalar(f, &e, 0, DICTIONARY_ID, 8);
+    tbl_ref(f, &e, 1, index);
+    tbl_end(f, &e);
+    struct fb_table x = tbl_begin(f, 2);
+    f->label_at[index] = x.at;
+    tbl_scalar(f, &x, 0, 32, 4);
+    tbl_scalar(f, &x, 1, 1, 1);
+    tbl_end(f, &x);
     fb_finish(f);
     while (f->len % 8 != 0) fb_put(f, 0, 1);
 }
 
-/* The record batch message of rows rows: nodes and buffers as the layout gives them. */
-static void long_batch_meta(struct fbw *f, uint64_t rows, const uint64_t buf[5][2], uint64_t body_len)
+/* The record batch message, or with MSG_DICTIONARY the dictionary batch message, of rows rows: every node has rows
+ * entries but the last, which has last. */
+static void batch_meta(struct fbw *f, uint8_t msg, uint64_t rows, uint32_t n_nodes, uint64_t last,
+                       const uint64_t (*buf)[2], uint32_t n_bufs, uint64_t body_len)
 {
     fb_reset(f);
     const uint32_t root = fb_label(f), rb_label = fb_label(f), nodes = fb_label(f), buffers = fb_label(f);
+    const uint32_t dictionary = fb_label(f);
     fb_ref(f, root);
     struct fb_table m = tbl_begin(f, 4);
     f->label_at[root] = m.at;
     tbl_scalar(f, &m, 0, 4, 2);
-    tbl_scalar(f, &m, 1, MSG_BATCH, 1);
-    tbl_ref(f, &m, 2, rb_label);
+    tbl_scalar(f, &m, 1, msg, 1);
+    tbl_ref(f, &m, 2, msg == MSG_DICTIONARY ? dictionary : rb_label);
     tbl_scalar(f, &m, 3, body_len, 8);
     tbl_end(f, &m);
+    if (msg == MSG_DICTIONARY) {
+        struct fb_table d = tbl_begin(f, 2);
+        f->label_at[dictionary] = d.at;
+        tbl_scalar(f, &d, 0, DICTIONARY_ID, 8);
+        tbl_ref(f, &d, 1, rb_label);
+        tbl_end(f, &d);
+    }
     struct fb_table r = tbl_begin(f, 5);
     f->label_at[rb_label] = r.at;
     tbl_scalar(f, &r, 0, rows, 8);
     tbl_ref(f, &r, 1, nodes);
     tbl_ref(f, &r, 2, buffers);
     tbl_end(f, &r);
-    vec_count(f, nodes, 2, true);
-    for (uint32_t n = 0; n < 2; n++) {
-        fb_put(f, rows, 8);
+    vec_count(f, nodes, n_nodes, true);
+    for (uint32_t n = 0; n < n_nodes; n++) {
+        fb_put(f, n + 1 == n_nodes ? last : rows, 8);
         fb_put(f, 0, 8);
     }
-    vec_count(f, buffers, 5, true);
-    for (uint32_t b = 0; b < 5; b++) {
+    vec_count(f, buffers, n_bufs, true);
+    for (uint32_t b = 0; b < n_bufs; b++) {
         fb_put(f, buf[b][0], 8);
         fb_put(f, buf[b][1], 8);
     }
@@ -656,7 +698,7 @@ static cn_status message_put(struct tmp_stream *s, const uint8_t *meta, uint32_t
     return tmp_stream_append(s, (cn_slice){meta, meta_len});
 }
 
-/* Body bytes, batched into g_body: each put goes out when the chunk is full. */
+/* Body bytes, batched into g_body, which goes out each time the chunk is full. */
 static cn_status body_put(struct tmp_stream *s, const uint8_t *bytes, uint32_t n)
 {
     while (n > 0) {
@@ -696,7 +738,8 @@ static cn_status row_text_put(struct tmp_stream *s, uint64_t row)
 {
     if (row == LONG_STRING_ROW) {
         for (uint64_t done = 0; done < LONG_STRING_BYTES;) {
-            const uint32_t k = LONG_STRING_BYTES - done < BODY_CHUNK ? (uint32_t)(LONG_STRING_BYTES - done) : BODY_CHUNK;
+            const uint32_t k =
+                LONG_STRING_BYTES - done < BODY_CHUNK ? (uint32_t)(LONG_STRING_BYTES - done) : BODY_CHUNK;
             for (uint32_t j = 0; j < k; j++) g_text_chunk[j] = (uint8_t)('a' + (done + j) % 26);
             CN_TRY(body_put(s, g_text_chunk, k));
             done += k;
@@ -708,11 +751,19 @@ static cn_status row_text_put(struct tmp_stream *s, uint64_t row)
     return body_put(s, (const uint8_t *)text, (uint32_t)n);
 }
 
-/* The whole stream into s, sealed: the schema, the batches, the end marker. */
+static cn_status stream_end(struct tmp_stream *s)
+{
+    static const uint8_t eos[8] = {0xFF, 0xFF, 0xFF, 0xFF};
+    CN_TRY(tmp_stream_append(s, (cn_slice){eos, 8}));
+    return tmp_stream_seal(s);
+}
+
+/* Writes the whole stream into s and seals it: the schema, the batches and the end marker. */
 static cn_status long_stream_build(struct run_ctx *ctx, struct tmp_stream *s)
 {
     CN_TRY(tmp_stream_create(ctx, TMP_REWINDABLE, s));
-    long_schema_meta(&g_fb);
+    static const struct field columns[] = {{.type = TY_INT, .unit = 64}, {.type = TY_LARGE_UTF8}};
+    schema_meta(&g_fb, columns, 2, 2);
     CN_TRY(message_put(s, g_fb.buf, g_fb.len));
     const uint64_t per = LONG_ROWS / LONG_BATCHES;
     for (uint64_t b = 0; b < LONG_BATCHES; b++) {
@@ -720,10 +771,9 @@ static cn_status long_stream_build(struct run_ctx *ctx, struct tmp_stream *s)
         uint64_t data_len = 0;
         for (uint64_t r = 0; r < per; r++) data_len += row_text_len(first + r);
         const uint64_t ints = per * 8, offsets = (per + 1) * 8;
-        const uint64_t buf[5][2] = {
-            {0, 0}, {0, ints}, {ints, 0}, {ints, offsets}, {ints + offsets, data_len}};
+        const uint64_t buf[5][2] = {{0, 0}, {0, ints}, {ints, 0}, {ints, offsets}, {ints + offsets, data_len}};
         const uint64_t body_len = ints + offsets + (data_len + 7) / 8 * 8;
-        long_batch_meta(&g_fb, per, buf, body_len);
+        batch_meta(&g_fb, MSG_BATCH, per, 2, per, buf, 5, body_len);
         CN_TRY(message_put(s, g_fb.buf, g_fb.len));
         g_body_len = 0;
         for (uint64_t r = 0; r < per; r++) {
@@ -744,9 +794,7 @@ static cn_status long_stream_build(struct run_ctx *ctx, struct tmp_stream *s)
         for (uint64_t k = 0; k < pad; k++) CN_TRY(body_put(s, (const uint8_t[1]){0}, 1));
         CN_TRY(body_flush(s));
     }
-    const uint8_t eos[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0};
-    CN_TRY(tmp_stream_append(s, (cn_slice){eos, 8}));
-    return tmp_stream_seal(s);
+    return stream_end(s);
 }
 
 static cn_status stream_read_at(void *ctx, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
@@ -760,7 +808,8 @@ static cn_status stream_size(void *ctx, uint64_t *bytes)
     return CN_OK;
 }
 
-/* The long stream's row i: its id is i, its text "r" and i, and the row LONG_STRING_ROW a 5 MB text of 26 letters. */
+/* Row i of the long stream: its id is i and its text is "r" and i, except that the row LONG_STRING_ROW has a 5 MB text
+ * of 26 letters. */
 static bool long_row(struct io_test *test, const struct exec_batch *batch, uint32_t row, uint64_t want)
 {
     val_ref id = {0}, text = {0};
@@ -770,7 +819,8 @@ static bool long_row(struct io_test *test, const struct exec_batch *batch, uint3
     if (want != LONG_STRING_ROW) {
         char expect[32];
         int n = snprintf(expect, sizeof expect, "r%llu", (unsigned long long)want);
-        return text.tag == FMT_TAG_STRING && text.u.s.len == (uint64_t)n && memcmp(text.u.s.ptr, expect, (size_t)n) == 0;
+        return text.tag == FMT_TAG_STRING && text.u.s.len == (uint64_t)n &&
+               memcmp(text.u.s.ptr, expect, (size_t)n) == 0;
     }
     if (text.tag != FMT_TAG_LOB_REF || val_reader_open(&g_reader, &text, &test->base.ctx) != CN_OK) return false;
     uint64_t done = 0;
@@ -797,7 +847,7 @@ static void long_body(void *arg, uint32_t, int *failed)
     struct io_reader reader;
     uint32_t base = tmp_test_slabs(&test->base), peak = 0;
     uint64_t row = 0;
-    cn_status status = io_reader_open(&reader, &fix.ctx, IO_FMT_ARROW_STREAM, &options, &src, nullptr);
+    cn_status status = io_reader_open(&reader, &fix.ctx, IO_FMT_ARROW_STREAM, &options, &src);
     bool same = status == CN_OK;
     while (same && (status = io_reader_next(&reader, fix.batch.ptr)) == CN_OK) {
         const struct exec_batch *batch = fix.batch.ptr;
@@ -823,101 +873,22 @@ CN_TEST(u_io_arrow_ipc_long)
     io_test_stop(&test);
 }
 
-/* A column of list nested DEEP_DEPTH times over an int64: one field per level, each list's child the next field. */
-static void deep_schema_meta(struct fbw *f)
-{
-    fb_reset(f);
-    const uint32_t root = fb_label(f), schema_label = fb_label(f), fields_label = fb_label(f);
-    const uint32_t name = fb_label(f), list_type = fb_label(f), int_type = fb_label(f);
-    fb_ref(f, root);
-    struct fb_table m = tbl_begin(f, 4);
-    f->label_at[root] = m.at;
-    tbl_scalar(f, &m, 0, 4, 2);
-    tbl_scalar(f, &m, 1, MSG_SCHEMA, 1);
-    tbl_ref(f, &m, 2, schema_label);
-    tbl_end(f, &m);
-    struct fb_table s = tbl_begin(f, 2);
-    f->label_at[schema_label] = s.at;
-    tbl_ref(f, &s, 1, fields_label);
-    tbl_end(f, &s);
-    vec_count(f, fields_label, 1, false);
-    uint32_t field = fb_label(f);
-    fb_ref(f, field);
-    for (uint32_t level = 0; level < DEEP_DEPTH; level++) {
-        const uint32_t child = fb_label(f), kids = fb_label(f);
-        struct fb_table t = tbl_begin(f, 6);
-        f->label_at[field] = t.at;
-        tbl_ref(f, &t, 0, name);
-        tbl_scalar(f, &t, 2, TY_LIST, 1);
-        tbl_ref(f, &t, 3, list_type);
-        tbl_ref(f, &t, 5, kids);
-        tbl_end(f, &t);
-        vec_count(f, kids, 1, false);
-        fb_ref(f, child);
-        field = child;
-    }
-    struct fb_table leaf = tbl_begin(f, 4);
-    f->label_at[field] = leaf.at;
-    tbl_ref(f, &leaf, 0, name);
-    tbl_scalar(f, &leaf, 2, TY_INT, 1);
-    tbl_ref(f, &leaf, 3, int_type);
-    tbl_end(f, &leaf);
-    str_put(f, name, "v");
-    struct fb_table lt = tbl_begin(f, 0);
-    f->label_at[list_type] = lt.at;
-    tbl_end(f, &lt);
-    struct fb_table it = tbl_begin(f, 2);
-    f->label_at[int_type] = it.at;
-    tbl_scalar(f, &it, 0, 64, 4);
-    tbl_scalar(f, &it, 1, 1, 1);
-    tbl_end(f, &it);
-    fb_finish(f);
-    while (f->len % 8 != 0) fb_put(f, 0, 1);
-}
-
-/* The record batch of one row: a node per level and two buffers each. Buffer 2i is the level's validity (absent), buffer
- * 2i + 1 its offsets, or the int64's values at the last level. */
-static void deep_batch_meta(struct fbw *f, uint64_t body_len)
-{
-    fb_reset(f);
-    const uint32_t root = fb_label(f), rb_label = fb_label(f), nodes = fb_label(f), buffers = fb_label(f);
-    fb_ref(f, root);
-    struct fb_table m = tbl_begin(f, 4);
-    f->label_at[root] = m.at;
-    tbl_scalar(f, &m, 0, 4, 2);
-    tbl_scalar(f, &m, 1, MSG_BATCH, 1);
-    tbl_ref(f, &m, 2, rb_label);
-    tbl_scalar(f, &m, 3, body_len, 8);
-    tbl_end(f, &m);
-    struct fb_table r = tbl_begin(f, 5);
-    f->label_at[rb_label] = r.at;
-    tbl_scalar(f, &r, 0, 1, 8);
-    tbl_ref(f, &r, 1, nodes);
-    tbl_ref(f, &r, 2, buffers);
-    tbl_end(f, &r);
-    const uint32_t n_nodes = DEEP_DEPTH + 1, n_bufs = 2 * n_nodes;
-    vec_count(f, nodes, n_nodes, true);
-    for (uint32_t n = 0; n < n_nodes; n++) {
-        fb_put(f, 1, 8);
-        fb_put(f, 0, 8);
-    }
-    vec_count(f, buffers, n_bufs, true);
-    for (uint32_t b = 0; b < n_bufs; b++) {
-        const bool data = (b & 1) != 0;
-        fb_put(f, data ? 8 * (uint64_t)(b / 2) : 0, 8);
-        fb_put(f, data ? 8 : 0, 8);
-    }
-    fb_finish(f);
-    while (f->len % 8 != 0) fb_put(f, 0, 1);
-}
-
-/* The stream of the deep column: schema, one batch whose offsets are [0, 1] at every level and whose leaf is 7. */
+/* A column of lists nested DEEP_DEPTH deep, with one row: offsets [0, 1] at every level and leaf 7. */
 static cn_status deep_stream_build(struct run_ctx *ctx, struct tmp_stream *s)
 {
+    static struct field fields[DEEP_DEPTH + 1];
+    static uint64_t bufs[2 * (DEEP_DEPTH + 1)][2];
+    for (uint32_t i = 0; i <= DEEP_DEPTH; i++) {
+        fields[i] = i < DEEP_DEPTH ? (struct field){.type = TY_LIST, .n_kids = 1, .kid = i + 1}
+                                   : (struct field){.type = TY_INT, .unit = 64};
+        bufs[2 * i + 1][0] = 8 * (uint64_t)i;
+        bufs[2 * i + 1][1] = 8;
+    }
     CN_TRY(tmp_stream_create(ctx, TMP_REWINDABLE, s));
-    deep_schema_meta(&g_fb);
+    schema_meta(&g_fb, fields, 1, DEEP_DEPTH + 1);
     CN_TRY(message_put(s, g_fb.buf, g_fb.len));
-    deep_batch_meta(&g_fb, 8 * (uint64_t)DEEP_DEPTH + 8);
+    batch_meta(&g_fb, MSG_BATCH, 1, DEEP_DEPTH + 1, 1, (const uint64_t (*)[2])bufs, 2 * (DEEP_DEPTH + 1),
+               8 * (uint64_t)(DEEP_DEPTH + 1));
     CN_TRY(message_put(s, g_fb.buf, g_fb.len));
     g_body_len = 0;
     const uint8_t offsets[8] = {0, 0, 0, 0, 1, 0, 0, 0};
@@ -925,9 +896,7 @@ static cn_status deep_stream_build(struct run_ctx *ctx, struct tmp_stream *s)
     const uint8_t seven[8] = {7, 0, 0, 0, 0, 0, 0, 0};
     CN_TRY(body_put(s, seven, 8));
     CN_TRY(body_flush(s));
-    const uint8_t eos[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0};
-    CN_TRY(tmp_stream_append(s, (cn_slice){eos, 8}));
-    return tmp_stream_seal(s);
+    return stream_end(s);
 }
 
 static void deep_body(void *arg, uint32_t, int *failed)
@@ -941,7 +910,7 @@ static void deep_body(void *arg, uint32_t, int *failed)
     struct io_options options = {0};
     struct io_reader reader;
     uint64_t rows = 0;
-    cn_status status = io_reader_open(&reader, &fix.ctx, IO_FMT_ARROW_STREAM, &options, &src, nullptr);
+    cn_status status = io_reader_open(&reader, &fix.ctx, IO_FMT_ARROW_STREAM, &options, &src);
     bool same = status == CN_OK;
     while (same && (status = io_reader_next(&reader, fix.batch.ptr)) == CN_OK) {
         const struct exec_batch *batch = fix.batch.ptr;
@@ -962,5 +931,173 @@ CN_TEST(u_io_arrow_ipc_deep)
     static struct io_test test;
     CN_CHECK(io_test_start(&test, 0) == CN_OK);
     CN_CHECK(buf_test_run(&test.base.base, 1, deep_body, &test));
+    io_test_stop(&test);
+}
+
+/* One message and its body into s. */
+static cn_status batch_put(struct tmp_stream *s, uint8_t msg, uint64_t rows, uint32_t n_nodes, uint64_t last,
+                           const uint64_t (*buf)[2], uint32_t n_bufs, cn_slice body)
+{
+    batch_meta(&g_fb, msg, rows, n_nodes, last, buf, n_bufs, body.len);
+    CN_TRY(message_put(s, g_fb.buf, g_fb.len));
+    return tmp_stream_append(s, body);
+}
+
+/* Two columns that name one dictionary, as writers do for columns of the same categories, in two batches. */
+static cn_status shared_stream_build(struct run_ctx *ctx, struct tmp_stream *s)
+{
+    static const struct field columns[] = {{.type = TY_UTF8, .dictionary = true},
+                                           {.type = TY_UTF8, .dictionary = true}};
+    static const uint64_t values[3][2] = {{0, 0}, {0, 12}, {16, 3}};
+    static const uint8_t words[24] = {0, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 'x', 'y', 'z'};
+    static const uint64_t indexes[4][2] = {{0, 0}, {0, 8}, {8, 0}, {8, 8}};
+    static const uint8_t forward[16] = {0, 0, 0, 0, 1, 0, 0, 0, 1}, back[16] = {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    CN_TRY(tmp_stream_create(ctx, TMP_REWINDABLE, s));
+    schema_meta(&g_fb, columns, 2, 2);
+    CN_TRY(message_put(s, g_fb.buf, g_fb.len));
+    CN_TRY(batch_put(s, MSG_DICTIONARY, 2, 1, 2, values, 3, (cn_slice){words, sizeof words}));
+    CN_TRY(batch_put(s, MSG_BATCH, 2, 2, 2, indexes, 4, (cn_slice){forward, sizeof forward}));
+    CN_TRY(batch_put(s, MSG_BATCH, 2, 2, 2, indexes, 4, (cn_slice){back, sizeof back}));
+    return stream_end(s);
+}
+
+/* A timestamp, a duration and an interval of nanoseconds, all of the smallest int64. */
+static cn_status smallest_stream_build(struct run_ctx *ctx, struct tmp_stream *s)
+{
+    static const struct field columns[] = {
+        {.type = TY_TIMESTAMP, .unit = 3}, {.type = TY_DURATION, .unit = 3}, {.type = TY_INTERVAL, .unit = 2}};
+    static const uint64_t bufs[6][2] = {{0, 0}, {0, 8}, {8, 0}, {8, 8}, {16, 0}, {16, 16}};
+    static const uint8_t values[32] = {[7] = 0x80, [15] = 0x80, [31] = 0x80};
+    CN_TRY(tmp_stream_create(ctx, TMP_REWINDABLE, s));
+    schema_meta(&g_fb, columns, 3, 3);
+    CN_TRY(message_put(s, g_fb.buf, g_fb.len));
+    CN_TRY(batch_put(s, MSG_BATCH, 1, 3, 1, bufs, 6, (cn_slice){values, sizeof values}));
+    return stream_end(s);
+}
+
+/* One row, a list of 2^40 nulls, which takes no bytes of the file. */
+static cn_status nulls_stream_build(struct run_ctx *ctx, struct tmp_stream *s)
+{
+    static const struct field columns[] = {{.type = TY_LARGE_LIST, .n_kids = 1, .kid = 1}, {.type = TY_NULL}};
+    static const uint64_t bufs[2][2] = {{0, 0}, {0, 16}};
+    static const uint8_t offsets[16] = {[13] = 1};
+    CN_TRY(tmp_stream_create(ctx, TMP_REWINDABLE, s));
+    schema_meta(&g_fb, columns, 1, 2);
+    CN_TRY(message_put(s, g_fb.buf, g_fb.len));
+    CN_TRY(batch_put(s, MSG_BATCH, 1, 2, 1ull << 40, bufs, 2, (cn_slice){offsets, sizeof offsets}));
+    return stream_end(s);
+}
+
+/* Unions 60 deep, each naming one child field twice: 2^60 fields when followed. */
+static cn_status repeated_stream_build(struct run_ctx *ctx, struct tmp_stream *s)
+{
+    static struct field fields[61];
+    for (uint32_t i = 0; i < 60; i++) fields[i] = (struct field){.type = TY_UNION, .n_kids = 2, .kid = i + 1};
+    fields[60] = (struct field){.type = TY_INT, .unit = 64};
+    CN_TRY(tmp_stream_create(ctx, TMP_REWINDABLE, s));
+    schema_meta(&g_fb, fields, 1, 61);
+    CN_TRY(message_put(s, g_fb.buf, g_fb.len));
+    return stream_end(s);
+}
+
+/* A schema of n columns and no batch. */
+static cn_status columns_stream_build(struct run_ctx *ctx, struct tmp_stream *s, uint32_t n)
+{
+    static const struct field column = {.type = TY_INT, .unit = 64};
+    CN_TRY(tmp_stream_create(ctx, TMP_REWINDABLE, s));
+    schema_meta(&g_fb, &column, n, 1);
+    CN_TRY(message_put(s, g_fb.buf, g_fb.len));
+    return stream_end(s);
+}
+
+/* A source of a stream that raises the cancel flag at its first read past the start: the batch's buffers. */
+struct cancelling {
+    struct tmp_stream *stream;
+    struct io_test *test;
+};
+
+static cn_status cancelling_read_at(void *ctx, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
+{
+    const struct cancelling *c = ctx;
+    if (off > 0) atomic_store(&c->test->cancel, 1);
+    return tmp_stream_read_at(c->stream, off, dst, cap, n);
+}
+
+static cn_status cancelling_size(void *ctx, uint64_t *bytes)
+{
+    *bytes = ((const struct cancelling *)ctx)->stream->length;
+    return CN_OK;
+}
+
+static bool instant_is(const uint8_t *seconds, const uint8_t *nanos, int64_t want_seconds, uint32_t want_nanos)
+{
+    int64_t s = 0;
+    uint32_t n = 0;
+    memcpy(&s, seconds, 8);
+    memcpy(&n, nanos, 4);
+    return s == want_seconds && n == want_nanos;
+}
+
+static void edges_body(void *arg, uint32_t, int *failed)
+{
+    struct io_test *test = arg;
+    static struct tmp_stream stream;
+    struct fixture fix;
+    fixture_open(&fix, test);
+    struct io_options options = {0};
+    struct io_reader reader;
+    struct io_source src = {.read_at = stream_read_at, .size = stream_size, .ctx = &stream, .ordinal = SOURCE_ORDINAL};
+
+    static const char shared[] = "x78|x797a\nx797a|x78\nx797a|x78\nx78|x797a\n";
+    memcpy(g_rows, shared, sizeof shared);
+    CN_CHECK(shared_stream_build(&test->base.ctx, &stream) == CN_OK);
+    CN_CHECK(rows_match(&fix, IO_FMT_ARROW_STREAM, &src, sizeof shared - 1, 2));
+    tmp_stream_drop(&stream);
+
+    CN_CHECK(smallest_stream_build(&test->base.ctx, &stream) == CN_OK);
+    CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_ARROW_STREAM, &options, &src) == CN_OK);
+    CN_CHECK(io_reader_next(&reader, fix.batch.ptr) == CN_OK);
+    val_ref stamp, duration, interval;
+    exec_cell_get(fix.batch.ptr, 1, 0, &stamp);
+    exec_cell_get(fix.batch.ptr, 2, 0, &duration);
+    exec_cell_get(fix.batch.ptr, 3, 0, &interval);
+    CN_CHECK(stamp.tag == FMT_TAG_LOCAL_DATETIME && instant_is(stamp.u.raw, stamp.u.raw + 8, -9223372037, 145224192));
+    CN_CHECK(duration.tag == FMT_TAG_DURATION && interval.tag == FMT_TAG_DURATION);
+    CN_CHECK(instant_is(duration.u.raw + 16, duration.u.raw + 24, -9223372037, 145224192));
+    CN_CHECK(memcmp(duration.u.raw, interval.u.raw, 28) == 0);
+    exec_batch_unref(fix.ctx.lobs, fix.batch.ptr);
+    CN_CHECK(io_reader_next(&reader, fix.batch.ptr) == CN_EOF);
+    io_reader_close(&reader);
+    tmp_stream_drop(&stream);
+
+    CN_CHECK(nulls_stream_build(&test->base.ctx, &stream) == CN_OK);
+    struct cancelling cancelling = {&stream, test};
+    struct io_source stopped = {
+        .read_at = cancelling_read_at, .size = cancelling_size, .ctx = &cancelling, .ordinal = SOURCE_ORDINAL};
+    CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_ARROW_STREAM, &options, &stopped) == CN_ERR_CANCELLED);
+    io_reader_close(&reader);
+    atomic_store(&test->cancel, 0);
+    tmp_stream_drop(&stream);
+
+    CN_CHECK(repeated_stream_build(&test->base.ctx, &stream) == CN_OK);
+    CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_ARROW_STREAM, &options, &src) == CN_ERR_IMPORT_CORRUPT);
+    CN_CHECK(strstr(test->base.error.message, "repeats its fields") != nullptr);
+    io_reader_close(&reader);
+    tmp_stream_drop(&stream);
+
+    CN_CHECK(columns_stream_build(&test->base.ctx, &stream, 65535) == CN_OK);
+    CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_ARROW_STREAM, &options, &src) == CN_ERR_IMPORT_LIMIT);
+    CN_CHECK(strstr(test->base.error.message, "more than 65,534 columns") != nullptr);
+    io_reader_close(&reader);
+    tmp_stream_drop(&stream);
+    fixture_close(&fix);
+    CN_CHECK(tmp_test_balanced(&test->base, 0));
+}
+
+CN_TEST(u_io_arrow_ipc_edges)
+{
+    static struct io_test test;
+    CN_CHECK(io_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, edges_body, &test));
     io_test_stop(&test);
 }

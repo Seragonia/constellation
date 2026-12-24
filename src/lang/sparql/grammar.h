@@ -327,9 +327,7 @@ extern const struct sparql_entry sparql_entries[];
 extern const struct sparql_rule sparql_rules[];
 extern const uint16_t sparql_rhs[];
 extern const struct lang_keyword sparql_keywords[];
-extern const uint32_t sparql_keyword_count;
 extern const struct lang_punct sparql_puncts[];
-extern const uint32_t sparql_punct_count;
 extern const struct lang_production sparql_grammar[];
 /* The text of a terminal for messages: its spelling, or the scanner token's name. */
 const char *sparql_terminal_name(uint16_t kind);
