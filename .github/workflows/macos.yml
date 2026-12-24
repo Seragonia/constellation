@@ -1,0 +1,43 @@
+name: macOS
+
+# Apart from ci.yml, so a run that finds no free Mac starts again alone.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build and test (${{ matrix.os }}, release)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - run: python -m pip install pytest pyarrow==20.0.0 numpy==2.4.4 pandas==3.0.1
+      - name: Test inputs
+        run: python build/inputs.py
+      - name: Toolchain
+        # Homebrew's LLVM: Apple Clang lacks C23 #embed.
+        run: |
+          brew install llvm ninja
+          echo "CC=$(brew --prefix llvm)/bin/clang" >> "$GITHUB_ENV"
+      - name: Build
+        run: sh build.sh release
+      - name: Test
+        # These three move gigabytes through temp files, more than a hosted machine has room and time for.
+        run: ctest --test-dir out/release --output-on-failure -E "^(x_cli_formats|u_cli_os_calls|x_api_engine_string_4g)$"

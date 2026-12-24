@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, ubuntu-24.04, macos-15]
+        os: [windows-2022, ubuntu-24.04]
         preset: [release]
         include:
           - os: windows-2022
@@ -63,18 +63,12 @@ jobs:
           sudo apt-get install -y clang-23 clang-tidy-23 ninja-build locales
           sudo locale-gen de_DE.UTF-8
           echo "CC=clang-23" >> "$GITHUB_ENV"
-      - name: Toolchain (macOS)
-        if: runner.os == 'macOS'
-        # Homebrew's LLVM: Apple Clang lacks C23 #embed.
-        run: |
-          brew install llvm ninja
-          echo "CC=$(brew --prefix llvm)/bin/clang" >> "$GITHUB_ENV"
       - name: Build (Windows)
         if: runner.os == 'Windows'
         shell: cmd
         run: build.cmd ${{ matrix.preset }}
-      - name: Build (Linux, macOS)
-        if: runner.os != 'Windows'
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
         run: sh build.sh ${{ matrix.preset }}
       - name: clang-tidy of the POSIX OS layer
         if: runner.os == 'Linux'
@@ -86,8 +80,8 @@ jobs:
         run: >-
           tools\cmake\cmake-4.5.1-windows-x86_64\bin\ctest.exe --test-dir out\${{ matrix.preset }}
           --output-on-failure -E "^(x_cli_formats|u_cli_os_calls|x_api_engine_string_4g)$"
-      - name: Test (Linux, macOS)
-        if: runner.os != 'Windows'
+      - name: Test (Linux)
+        if: runner.os == 'Linux'
         run: ctest --test-dir out/${{ matrix.preset }} --output-on-failure -E "^(x_cli_formats|u_cli_os_calls|x_api_engine_string_4g)$"
 
   conformance:
