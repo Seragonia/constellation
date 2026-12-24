@@ -134,7 +134,8 @@ struct ckpt {
     bool hold;
 };
 
-/* The slot transfer size of the file: max(4,096, physical sector). CN_ERR_UNSUPPORTED_DEVICE above 65,536. */
+/* The slot transfer size of the file: the physical sector, at least 4,096 and at most
+ * 65,536 bytes. CN_ERR_SECTOR_SIZE for a logical sector above a page. */
 [[nodiscard]] cn_status ckpt_slot_bytes(os_file *file, uint32_t *out);
 /* Encodes root into buf, zero-padded to slot_bytes, writes it to slot and syncs. CN_ERR_INTERNAL, before any write, for
  * a root its decoder would refuse. */

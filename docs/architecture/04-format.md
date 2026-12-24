@@ -13,7 +13,7 @@ Offsets are always in bytes, and do not depend on `PS`.
 
 | Bytes | Content |
 |---|---|
-| 0 – 65,535 | Slot A: the 4,096-byte root record, zero-padded to the slot transfer size `max(4,096, sector)`; the rest zero |
+| 0 – 65,535 | Slot A: the 4,096-byte root record, zero-padded to the slot transfer size; the rest zero |
 | 65,536 – 262,143 | Zero, never used |
 | 262,144 – 327,679 | Slot B, as slot A |
 | 327,680 – 524,287 | Zero, never used |
@@ -22,7 +22,7 @@ Offsets are always in bytes, and do not depend on `PS`.
 
 From creation until the default graph's first checkpoint writes the roots, each slot holds the creation record instead of a root: the 64-byte prologue of the root record with `magic` `43 4E 53 54 4E 45 57 00` ("CNSTNEW"), the current `format_major` and `format_minor`, the new file's `db_id`, `page_size` 4,096, no feature bit and its `prologue_crc`; the rest of the slot is zero. It is written to slot A and synced before the file grows, then to slot B. A file whose slots hold no valid root is restarted as a new database only when a slot holds a valid creation record or the file is all zero and no longer than one slot transfer (08-log-recovery.md).
 
-Both root records can be found and checked without knowing `PS`. A slot is always read and written as one transfer of `max(4,096, sector)` bytes, where `sector` is the physical sector size of 02-os.md; a device with a sector above 65,536 bytes is refused with `CN_ERR_UNSUPPORTED_DEVICE`. `log_blocks` is a creation option (`cn_open_options.log_bytes`, default 8 MiB, minimum 262,144 bytes, maximum 1 GiB, rounded down to a multiple of `PS`). A page id is a byte offset divided by `PS`; ids below `(524,288 + log_blocks × PS) / PS` are never allocated. A new database with the default log is 9.2 MiB.
+Both root records can be found and checked without knowing `PS`. A slot is always read and written as one transfer of the physical sector size of 02-os.md, at least 4,096 and at most 65,536 bytes. `log_blocks` is a creation option (`cn_open_options.log_bytes`, default 8 MiB, minimum 262,144 bytes, maximum 1 GiB, rounded down to a multiple of `PS`). A page id is a byte offset divided by `PS`; ids below `(524,288 + log_blocks × PS) / PS` are never allocated. A new database with the default log is 9.2 MiB.
 
 ### Temp file
 

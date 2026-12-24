@@ -16,7 +16,6 @@ public final class ConstellationException extends RuntimeException {
     public static final int ERR_NOT_LOCAL = 104;
     public static final int ERR_FS_UNVERIFIED = 105;
     public static final int ERR_SECTOR_SIZE = 106;
-    public static final int ERR_UNSUPPORTED_DEVICE = 107;
     public static final int ERR_FORMAT_VERSION = 108;
     public static final int ERR_FORMAT_FEATURE = 109;
     public static final int ERR_CORRUPT_ROOT = 110;

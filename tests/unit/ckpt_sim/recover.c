@@ -39,46 +39,29 @@ CN_TEST(u_recover_version_refuse)
     ck_stop(tst);
 }
 
-/* Worker: the slots of a new database, written whole at the device's slot size. */
-static void sector_file_body(void *arg, uint32_t, int *failed)
-{
-    struct ck_test *tst = arg;
-    uint32_t slot_bytes = 0;
-    struct fmt_root root = {.prologue = {.magic = FMT_ROOT_MAGIC, .page_size = FMT_PAGE_SIZE},
-                            .generation = 1,
-                            .epoch = 1,
-                            .file_pages = FMT_LOG_RUN_OFFSET / FMT_PAGE_SIZE + CK_LOG_BYTES / FMT_PAGE_SIZE,
-                            .log_epoch = 1,
-                            .log_start_page = FMT_LOG_RUN_OFFSET / FMT_PAGE_SIZE,
-                            .log_blocks = CK_LOG_BYTES / FMT_PAGE_SIZE,
-                            .sm_height = 1,
-                            .txn_id_bound = 1,
-                            .writer_version = "constellation 0.1"};
-    memcpy(root.prologue.db_id, ck_db_id, sizeof ck_db_id);
-    CN_CHECK(ckpt_slot_bytes(tst->file, &slot_bytes) == CN_OK && slot_bytes == 8192);
-    CN_CHECK(os_file_resize(tst->file, root.file_pages * FMT_PAGE_SIZE) == CN_OK);
-    for (uint8_t slot = 0; slot < 2; slot++)
-        CN_CHECK(ckpt_root_write(tst->base.sch, tst->file, slot, &root, tst->base.scratch, slot_bytes) == CN_OK);
-}
-
-CN_TEST(u_recover_sector_8k)
+/* A physical sector above a page only makes the slot transfers longer, up to the slot's span. A logical one, the unit
+ * of every transfer, is refused before any write. */
+CN_TEST(u_recover_large_sector)
 {
     struct ck_test *tst = &ck_test;
-    CN_CHECK(ck_start(tst, 3, "D:\\ck.db"));
-    CN_CHECK(os_sim_volume_add('D', &(struct os_sim_volume){.logical_sector = 512, .physical_sector = 8192}) == CN_OK);
-    CN_CHECK(ck_attach(tst, true) == CN_OK && buf_test_run(&tst->base, 1, create_body, tst));
-    CN_CHECK(tst->status == CN_ERR_SECTOR_SIZE);
-    // A file of 4,096-byte pages on that device: both slots are read as 8,192 bytes, then the open is refused.
-    CN_CHECK(buf_test_run(&tst->base, 1, sector_file_body, tst));
-    uint64_t writes = ck_writes();
-    CN_CHECK(ck_recover(tst, 0) == CN_ERR_SECTOR_SIZE && ck_writes() == writes);
-    CN_CHECK(ck_recover(tst, CKPT_OPEN_READ_ONLY) == CN_ERR_SECTOR_SIZE && ck_writes() == writes);
-    ck_stop(tst);
+    static const struct {
+        uint32_t logical, physical, slot;
+    } disks[] = {{512, 8192, 8192}, {4096, 16384, 16384}, {512, 131072, 65536}};
+    for (uint32_t i = 0; i < sizeof disks / sizeof disks[0]; i++) {
+        uint32_t slot_bytes = 0;
+        CN_CHECK(ck_start(tst, 3, "D:\\ck.db"));
+        CN_CHECK(os_sim_volume_add('D', &(struct os_sim_volume){.logical_sector = disks[i].logical,
+                                                                .physical_sector = disks[i].physical}) == CN_OK);
+        CN_CHECK(ck_create(tst) && ckpt_slot_bytes(tst->file, &slot_bytes) == CN_OK && slot_bytes == disks[i].slot);
+        CN_CHECK(ck_recover(tst, 0) == CN_OK && ck_recover(tst, CKPT_OPEN_READ_ONLY) == CN_OK);
+        ck_stop(tst);
+    }
     CN_CHECK(ck_start(tst, 3, "E:\\ck.db"));
-    CN_CHECK(os_sim_volume_add('E', &(struct os_sim_volume){.logical_sector = 512, .physical_sector = 131072}) ==
-             CN_OK);
-    CN_CHECK(ck_attach(tst, true) == CN_OK && buf_test_run(&tst->base, 1, create_body, tst));
-    CN_CHECK(tst->status == CN_ERR_UNSUPPORTED_DEVICE);
+    CN_CHECK(os_sim_volume_add('E', &(struct os_sim_volume){.logical_sector = 8192, .physical_sector = 8192}) == CN_OK);
+    CN_CHECK(ck_attach(tst, true) == CN_OK);
+    uint64_t writes = ck_writes();
+    CN_CHECK(buf_test_run(&tst->base, 1, create_body, tst) && tst->status == CN_ERR_SECTOR_SIZE);
+    CN_CHECK(ck_writes() == writes);
     ck_stop(tst);
 }
 

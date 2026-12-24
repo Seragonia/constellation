@@ -99,7 +99,7 @@ static inline void create_body(void *arg, uint32_t, int *failed)
     struct ckpt_create_opts opt_copy = opts;
     memcpy(opt_copy.db_id, ck_db_id, sizeof opt_copy.db_id);
     tst->status = ckpt_create(&tst->deps, &opt_copy, &tst->err);
-    CN_CHECK(tst->status == CN_OK || tst->status == CN_ERR_UNSUPPORTED_DEVICE || tst->status == CN_ERR_SECTOR_SIZE);
+    CN_CHECK(tst->status == CN_OK || tst->status == CN_ERR_SECTOR_SIZE);
 }
 
 static inline void recover_body(void *arg, uint32_t, int *)

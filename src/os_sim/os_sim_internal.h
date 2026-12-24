@@ -81,8 +81,7 @@ struct os_file {
     bool readable, writable, deny_read, deny_write;
     bool direct, overlapped, write_through;
     bool renamable; /* opened with delete access: created by os_dir_create_file, or a temp file */
-    bool temp;
-    bool dead; /* opened before a crash */
+    bool dead;      /* opened before a crash */
 };
 
 struct os_dir {

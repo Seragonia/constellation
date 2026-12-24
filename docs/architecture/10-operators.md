@@ -961,7 +961,7 @@ This file is the spill design. Every row of the operator table names its path, a
 - `u_tmp_pages`: pages of 1 to 16, dirty, written or in flight, leave the pool when freed, and a stream reusing their extent reads back its bytes; a count of 0 or 17 or a first page inside an extent returns `CN_ASSERT`.
 - `u_tmp_concurrent`: 8 tasks on 4 workers take and free hundreds of extents each, so trunks spill and load under the others, beside streams of both modes and temp pages. No extent is held twice, and all come back.
 - `u_tmp_space_open`: 8 KiB logical sectors are refused, and 4 KiB ones taken whatever the physical sector. A failed geometry query and a pool with no free slot leave no slab held.
-- `u_api_sim_large_sector` (`unit_api_sim`): on a disk with 16 KiB physical sectors, an in-memory database loads and sorts 20,000 nodes, and a database file is refused with `CN_ERR_SECTOR_SIZE`.
+- `u_api_sim_large_sector` (`unit_api_sim`): on a disk with 16 KiB physical sectors, an in-memory database and a database file load and sort 20,000 nodes, and the file passes the full check after a crash.
 - `u_tmp_trunk_schedules`: 40 os_sim seeds of two tasks that take and free extents across trunk spills and loads, beside a stream. No extent is held twice.
 - `u_tmp_trunk_reuse_schedules`: 200 os_sim seeds of two tasks that take two extents and give two back at a trunk boundary, so each round loads and spills a trunk. No request is reused before its collector has stored `done`, and every extent comes back.
 - `f_tmp_index_wrap`: stream ids pass 2^32. A stream whose id shares the low 32 bits of a dropped stream's id refuses that stream's index page left at the same place.

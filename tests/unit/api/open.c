@@ -164,7 +164,6 @@ CN_TEST(u_api_runtime_life)
                                   CN_ERR_NOT_LOCAL,
                                   CN_ERR_FS_UNVERIFIED,
                                   CN_ERR_SECTOR_SIZE,
-                                  CN_ERR_UNSUPPORTED_DEVICE,
                                   CN_ERR_FORMAT_VERSION,
                                   CN_ERR_FORMAT_FEATURE,
                                   CN_ERR_CORRUPT_LOG,

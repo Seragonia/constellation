@@ -79,7 +79,7 @@ uint64_t ckpt_fixed_bytes(uint64_t arena_bytes);
 [[nodiscard]] cn_status ckpt_probe(struct sch *sch, os_file *file, uint8_t db_id[16], bool *restart);
 /* A new file of the root slots and the log run holding the default graph, both slots at generation 2 and synced.
  * CN_ERR_ARGUMENT for a log size outside its limits, the I/O errors, CN_ERR_DISK_FULL (also before any write when the
- * log run leaves no page under max_file_bytes), CN_ERR_UNSUPPORTED_DEVICE. */
+ * log run leaves no page under max_file_bytes), CN_ERR_SECTOR_SIZE. */
 [[nodiscard]] cn_status ckpt_create(const struct ckpt_deps *deps, const struct ckpt_create_opts *opts,
                                     struct base_error *err);
 /* R1 to R11. On CN_OK *out is the open database. On any error nothing is left open, and nothing was written but pages

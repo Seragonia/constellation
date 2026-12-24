@@ -45,7 +45,7 @@ cn_status os_file_sync(os_file *file); /* documented durable call; blocks the ca
 /* Only for an overwrite-safe file, after the fixed log run has been synced. Close the returned handle if it is distinct
  * from file. A failed reopen returns file and keeps the ordinary sync. */
 os_file *os_file_log_writer(os_file *file);
-/* The physical sector of a temp file is its logical one: no crash keeps it, so no write of it has to be whole. */
+/* Transfers go by the logical sector. The physical one is what the disk says it writes whole. */
 cn_status os_file_io_geometry(os_file *file, uint32_t *logical_sector, uint32_t *physical_sector, bool *direct);
 /* Only true when overwriting an allocated block will never require new space. */
 cn_status os_file_overwrite_ok(os_file *file, bool *safe);

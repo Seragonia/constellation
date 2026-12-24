@@ -34,13 +34,6 @@ struct os_open_request os_file_request(uint32_t flags)
     return req;
 }
 
-/* The bytes a write reaches the disk in as one. No crash keeps a temp file, so a write torn inside a physical sector
- * costs it nothing, and only the logical sector, the unit of a transfer, binds it. */
-static uint32_t os_file_sector(const FILE_STORAGE_INFO *storage, bool temp)
-{
-    return temp ? storage->LogicalBytesPerSector : storage->PhysicalBytesPerSectorForAtomicity;
-}
-
 cn_status os_file_adopt(os_file *file, HANDLE handle, uint32_t flags, bool direct, os_file **out)
 {
     *out = nullptr;
@@ -56,8 +49,7 @@ cn_status os_file_adopt(os_file *file, HANDLE handle, uint32_t flags, bool direc
             os_pool_give(&os_state.file_pool, file);
             return CN_ERR_IO;
         }
-        uint32_t sector = os_file_sector(&storage, (flags & OS_TEMP) != 0);
-        align = sector > OS_ALIGN_MIN ? sector : OS_ALIGN_MIN;
+        align = storage.LogicalBytesPerSector > OS_ALIGN_MIN ? storage.LogicalBytesPerSector : OS_ALIGN_MIN;
     }
     *file = (struct os_file){
         .handle = handle, .align = align, .direct = direct, .overlapped = overlapped, .temp = (flags & OS_TEMP) != 0};
@@ -226,7 +218,7 @@ cn_status os_file_io_geometry(os_file *file, uint32_t *logical_sector, uint32_t 
     if (!GetFileInformationByHandleEx(file->handle, FileStorageInfo, &storage, sizeof(storage)))
         return os_io_status(GetLastError());
     *logical_sector = storage.LogicalBytesPerSector;
-    *physical_sector = os_file_sector(&storage, file->temp);
+    *physical_sector = storage.PhysicalBytesPerSectorForAtomicity;
     *direct = file->direct;
     return CN_OK;
 }

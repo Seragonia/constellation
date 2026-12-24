@@ -31,7 +31,6 @@ typedef uint32_t cn_status;
 #define CN_ERR_NOT_LOCAL          104u
 #define CN_ERR_FS_UNVERIFIED      105u
 #define CN_ERR_SECTOR_SIZE        106u
-#define CN_ERR_UNSUPPORTED_DEVICE 107u
 #define CN_ERR_FORMAT_VERSION     108u
 #define CN_ERR_FORMAT_FEATURE     109u
 #define CN_ERR_CORRUPT_ROOT       110u

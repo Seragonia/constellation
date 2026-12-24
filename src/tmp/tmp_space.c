@@ -12,7 +12,7 @@ cn_status tmp_space_open(mem_runtime *runtime, mem_account account, struct sch *
     bool direct = false;
     CN_TRY(os_file_io_geometry(file, &logical_sector, &physical_sector, &direct));
     // Trunks and temp pages move one page at a time.
-    if (logical_sector > FMT_PAGE_SIZE || physical_sector > FMT_PAGE_SIZE) return CN_ERR_SECTOR_SIZE;
+    if (logical_sector > FMT_PAGE_SIZE) return CN_ERR_SECTOR_SIZE;
     mem_slab slab = {0};
     CN_TRY(mem_slab_get(runtime, account, &slab));
     struct tmp_space *space = slab.ptr;

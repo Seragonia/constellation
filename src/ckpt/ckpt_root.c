@@ -12,8 +12,9 @@ cn_status ckpt_slot_bytes(os_file *file, uint32_t *out)
     uint32_t logical = 0, physical = 0;
     bool direct = false;
     CN_TRY(os_file_io_geometry(file, &logical, &physical, &direct));
-    if (physical > FMT_SLOT_SPAN) return CN_ERR_UNSUPPORTED_DEVICE;
-    *out = physical > FMT_ROOT_BYTES ? physical : FMT_ROOT_BYTES;
+    // Frames and log blocks move one page at a time (02-os.md rule 2).
+    if (logical > FMT_PAGE_SIZE) return CN_ERR_SECTOR_SIZE;
+    *out = physical < FMT_ROOT_BYTES ? FMT_ROOT_BYTES : physical < FMT_SLOT_SPAN ? physical : FMT_SLOT_SPAN;
     return CN_OK;
 }
 
@@ -101,8 +102,6 @@ static cn_status create_layout(const struct ckpt_deps *deps, const struct ckpt_c
         return base_error_set(err, CN_ERR_ARGUMENT, 0, "log_bytes outside 262,144 bytes to 1 GiB");
     uint32_t slot_bytes = 0;
     CN_TRY(ckpt_slot_bytes(deps->file, &slot_bytes));
-    if (slot_bytes > FMT_PAGE_SIZE)
-        return base_error_set(err, CN_ERR_SECTOR_SIZE, 0, "the device's sector is larger than a page");
     uint64_t file_pages = FMT_LOG_RUN_OFFSET / FMT_PAGE_SIZE + log_blocks;
     // The space map needs pages past the log run: a limit at the run's end could only fail after growing the file.
     if (file_pages >= sm_max_pages(deps->max_file_bytes)) {
@@ -171,9 +170,6 @@ cn_status ckpt_slots_read(struct ckpt *ckp, bool read_write, struct ckpt_slots *
         if (prologue_ok[slot] && prologue[slot].feature_ro_compat != 0 && read_write)
             return base_error_set(err, CN_ERR_FORMAT_FEATURE, 0, "the file needs a newer writer");
     }
-    // Frames move one page at a time, which a larger sector cannot write whole (02-os.md rule 2).
-    if (ckp->slot_bytes > FMT_PAGE_SIZE)
-        return base_error_set(err, CN_ERR_SECTOR_SIZE, 0, "the device's sector is larger than the database's page");
     if (prologue_ok[0] && prologue_ok[1] && !fmt_prologues_agree(&prologue[0], &prologue[1]))
         return base_error_set(err, CN_ERR_CORRUPT_ROOT, 0, "the root slots name different databases");
     struct fmt_root *roots = ckp->slot_root;
