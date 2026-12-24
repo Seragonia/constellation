@@ -171,13 +171,6 @@ struct os_sim_state {
     struct os_counters counters;
     uint32_t schedule_len, schedule_pos;
     uint8_t schedule[OS_SIM_SCHEDULE_MAX];
-#ifdef _WIN32
-    SRWLOCK baton_lock;
-    CONDITION_VARIABLE baton_turn;
-#else
-    pthread_mutex_t baton_lock;
-    pthread_cond_t baton_turn;
-#endif
     struct os_sim_thread threads[OS_SIM_SLOTS];
     struct os_sim_volume_state volumes[OS_SIM_VOLUMES];
     struct os_sim_node nodes[OS_SIM_NODES];
@@ -217,8 +210,6 @@ cn_status os_sim_error(struct base_error *error, cn_status code, const char *utf
 void os_sim_preempt(void);
 /* Traps when the calling thread holds a latch, because it must not wait for I/O or park. */
 void os_sim_no_latch(void);
-/* Readies the baton's lock and condition on a zeroed state. */
-void os_sim_baton_init(void);
 /* Blocks the calling thread until os_sim_wake or the deadline; false on timeout. */
 bool os_sim_block(uint8_t wait, const void *key, uint64_t deadline);
 /* Makes the oldest thread waiting on (wait, key) runnable, or all of them. Returns the oldest, or OS_SIM_NONE. */

@@ -46,7 +46,6 @@ void os_sim_reset(uint64_t seed)
         for (uint32_t i = 1; i < OS_SIM_SLOTS; i++) CN_ASSERT(!os_sim.threads[i].started);
     os_sim_mem_reset();
     memset(&os_sim, 0, sizeof(os_sim));
-    os_sim_baton_init();
     os_sim_store_reset();
     os_sim.rng = seed;
     os_sim.pid = 1000 + (uint32_t)(os_sim_mix(seed) % 60000);

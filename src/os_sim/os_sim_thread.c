@@ -25,32 +25,31 @@ static struct os_sim_thread *os_sim_current(void)
     return &os_sim.threads[os_sim_self - 1];
 }
 
-void os_sim_baton_init(void)
-{
+// Outside os_sim, which a reset clears: a condition made again at the same address without a destroy is undefined, and
+// macOS can then lose a wake.
 #ifdef _WIN32
-    InitializeSRWLock(&os_sim.baton_lock);
-    InitializeConditionVariable(&os_sim.baton_turn);
+static SRWLOCK baton_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE baton_turn = CONDITION_VARIABLE_INIT;
 #else
-    pthread_mutex_init(&os_sim.baton_lock, nullptr);
-    pthread_cond_init(&os_sim.baton_turn, nullptr);
+static pthread_mutex_t baton_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t baton_turn = PTHREAD_COND_INITIALIZER;
 #endif
-}
 
 static void os_sim_baton_lock(void)
 {
 #ifdef _WIN32
-    AcquireSRWLockExclusive(&os_sim.baton_lock);
+    AcquireSRWLockExclusive(&baton_lock);
 #else
-    pthread_mutex_lock(&os_sim.baton_lock);
+    pthread_mutex_lock(&baton_lock);
 #endif
 }
 
 static void os_sim_baton_unlock(void)
 {
 #ifdef _WIN32
-    ReleaseSRWLockExclusive(&os_sim.baton_lock);
+    ReleaseSRWLockExclusive(&baton_lock);
 #else
-    pthread_mutex_unlock(&os_sim.baton_lock);
+    pthread_mutex_unlock(&baton_lock);
 #endif
 }
 
@@ -59,11 +58,11 @@ static void os_sim_baton_unlock(void)
 static bool os_sim_baton_wait(uint32_t stall_ms)
 {
 #ifdef _WIN32
-    if (SleepConditionVariableSRW(&os_sim.baton_turn, &os_sim.baton_lock, stall_ms, 0)) return true;
+    if (SleepConditionVariableSRW(&baton_turn, &baton_lock, stall_ms, 0)) return true;
     CN_ASSERT(GetLastError() == ERROR_TIMEOUT);
     return false;
 #else
-    if (stall_ms == OS_SIM_FOREVER) return pthread_cond_wait(&os_sim.baton_turn, &os_sim.baton_lock) == 0;
+    if (stall_ms == OS_SIM_FOREVER) return pthread_cond_wait(&baton_turn, &baton_lock) == 0;
     struct timespec at;
     clock_gettime(CLOCK_REALTIME, &at);
     at.tv_sec += stall_ms / 1000;
@@ -72,7 +71,7 @@ static bool os_sim_baton_wait(uint32_t stall_ms)
         at.tv_sec++;
         at.tv_nsec -= 1000000000;
     }
-    int waited = pthread_cond_timedwait(&os_sim.baton_turn, &os_sim.baton_lock, &at);
+    int waited = pthread_cond_timedwait(&baton_turn, &baton_lock, &at);
     CN_ASSERT(waited == 0 || waited == ETIMEDOUT);
     return waited == 0;
 #endif
@@ -100,9 +99,9 @@ static void os_sim_hand(uint32_t slot)
     os_sim.running = slot;
     os_sim_baton_unlock();
 #ifdef _WIN32
-    WakeAllConditionVariable(&os_sim.baton_turn);
+    WakeAllConditionVariable(&baton_turn);
 #else
-    pthread_cond_broadcast(&os_sim.baton_turn);
+    pthread_cond_broadcast(&baton_turn);
 #endif
 }
 
