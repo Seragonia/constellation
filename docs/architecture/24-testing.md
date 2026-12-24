@@ -27,7 +27,7 @@ A test never depends on how busy the machine is: a ctest `TIMEOUT` is a hang net
 
 A C test reaches the OS through the portable helpers of `tests/unit/cn_test.h` (threads, events, child processes, files, directories, a directory that refuses writes) and waits for an event without a limit. What only one OS has stays under `#ifdef` beside the case it serves.
 
-`.github/workflows/ci.yml` runs the suite in release on Windows x64, Linux x64 and macOS ARM64 and under ASan and UBSan on Windows. `build/inputs.py` fetches the published test suites it reads.
+`.github/workflows/ci.yml` runs the suite in release on Windows x64 and Linux x64 and under ASan and UBSan on Windows, and `macos.yml` in release on macOS ARM64 and x64. `build/inputs.py` fetches the published test suites it reads.
 
 ## Shared tools
 
