@@ -104,6 +104,26 @@ CN_TEST(u_api_engine_gremlin_call)
     CN_CHECK(cn_test_remove(path) != 0);
 }
 
+/* The first cell of a batch, a string too large to stay inline. */
+static cn_status large_text(cn_batch batch, char *out, size_t cap)
+{
+    cn_lob lob;
+    uint64_t size = 0, at = 0;
+    cn_status status = cn_lob_open(batch, 0, 0, &lob, nullptr);
+    if (status != CN_OK) return status;
+    status = cn_lob_size(lob, &size);
+    if (status == CN_OK && size >= cap) status = CN_ERR_ARGUMENT;
+    while (status == CN_OK && at < size) {
+        uint32_t n = 0;
+        status = cn_lob_read(lob, at, out + at, (uint32_t)(size - at), &n, nullptr);
+        if (status == CN_OK && n == 0) status = CN_ERR_INTERNAL;
+        at += n;
+    }
+    out[at] = 0;
+    if (cn_lob_close(lob) != CN_OK && status == CN_OK) status = CN_ERR_INTERNAL;
+    return status;
+}
+
 /* Writes the GraphQL response of text to out, or returns the first failing status. The variable name is bound to value
  * when it is given. */
 static cn_status graphql_bound(cn_conn conn, const char *text, const char *name, const cn_value *value, char *out,
@@ -124,7 +144,9 @@ static cn_status graphql_bound(cn_conn conn, const char *text, const char *name,
         if (status == CN_OK && columns != 0) status = cn_result_next(result, &batch, nullptr);
         if (status == CN_OK && columns != 0) {
             status = cn_batch_value(batch, 0, 0, &cell);
-            if (status == CN_OK && cell.type == CN_TYPE_STRING && cell.u.bytes.len < cap) {
+            if (status == CN_OK && cell.type == CN_TYPE_STRING && (cell.flags & CN_VALUE_LARGE)) {
+                status = large_text(batch, out, cap);
+            } else if (status == CN_OK && cell.type == CN_TYPE_STRING && cell.u.bytes.len < cap) {
                 memcpy(out, cell.u.bytes.ptr, cell.u.bytes.len);
                 out[cell.u.bytes.len] = 0;
             }
@@ -205,6 +227,99 @@ CN_TEST(u_api_engine_graphql_nested_values)
     CN_CHECK(graphql_text(conn, "{ __type(name: \"P\") { fields { type { kind ofType { kind ofType { kind } } } } } }",
                           got, sizeof got) == CN_OK);
     CN_CHECK(strstr(got, "{\"kind\":\"LIST\",\"ofType\":{\"kind\":\"LIST\",\"ofType\":{\"kind\":\"NON_NULL\"}}}") !=
+             nullptr);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
+    CN_CHECK(cn_test_remove(path) != 0);
+}
+
+/* Two people who know the same person each show that person and the related items below. */
+CN_TEST(u_api_engine_graphql_shared_item)
+{
+    static char got[2048];
+    char path[CN_TEST_PATH];
+    cn_db database;
+    cn_conn conn;
+    scratch_path(path, sizeof path, "graphql_shared");
+    CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(graphql_text(conn,
+                          "type P @node(label: \"P\") { name: String "
+                          "knows: [P!]! @relationship(type: \"KNOWS\", direction: OUT) "
+                          "likes: [P!]! @relationship(type: \"LIKES\", direction: OUT) }",
+                          got, sizeof got) == CN_OK);
+    CN_CHECK(exec_text(conn, "CREATE (a:P {name: 'Ann'}), (d:P {name: 'Dan'}), (b:P {name: 'Bob'}), "
+                             "(c:P {name: 'Cid'}), (a)-[:KNOWS]->(b), (d)-[:KNOWS]->(b), (b)-[:LIKES]->(c)") == CN_OK);
+    CN_CHECK(graphql_text(conn, "{ p(where: {name: {in: [\"Ann\", \"Dan\"]}}) { name knows { likes { name } } } }", got,
+                          sizeof got) == CN_OK);
+    CN_CHECK(strcmp(got, "{\"data\":{\"p\":[{\"name\":\"Ann\",\"knows\":[{\"likes\":[{\"name\":\"Cid\"}]}]},"
+                         "{\"name\":\"Dan\",\"knows\":[{\"likes\":[{\"name\":\"Cid\"}]}]}]}}") == 0);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
+    CN_CHECK(cn_test_remove(path) != 0);
+}
+
+/* The introspection query that GraphiQL and graphql-js send, whole, and the lists whose items have no name of their own
+ * in the schema: enum values, input fields and arguments, with and without the deprecated ones. */
+CN_TEST(u_api_engine_graphql_introspection_query)
+{
+    static const char query[] =
+        "query IntrospectionQuery { __schema { description queryType { name kind } mutationType { name kind } "
+        "subscriptionType { name kind } types { ...FullType } directives { name description isRepeatable locations "
+        "args(includeDeprecated: true) { ...InputValue } } } } "
+        "fragment FullType on __Type { kind name description specifiedByURL isOneOf fields(includeDeprecated: true) { "
+        "name description args(includeDeprecated: true) { ...InputValue } type { ...TypeRef } isDeprecated "
+        "deprecationReason } inputFields(includeDeprecated: true) { ...InputValue } interfaces { ...TypeRef } "
+        "enumValues(includeDeprecated: true) { name description isDeprecated deprecationReason } "
+        "possibleTypes { ...TypeRef } } "
+        "fragment InputValue on __InputValue { name description type { ...TypeRef } defaultValue isDeprecated "
+        "deprecationReason } "
+        "fragment TypeRef on __Type { kind name ofType { kind name ofType { kind name ofType { kind name ofType { "
+        "kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name } "
+        "} } } } } } } } }";
+    static const struct {
+        const char *text, *want;
+    } cases[] = {
+        {"{ __type(name: \"P\") { interfaces { name } possibleTypes { name } enumValues { name } } }",
+         "{\"data\":{\"__type\":{\"interfaces\":[],\"possibleTypes\":null,\"enumValues\":null}}}"},
+        {"{ __type(name: \"C\") { enumValues { name } } }",
+         "{\"data\":{\"__type\":{\"enumValues\":[{\"name\":\"RED\"}]}}}"},
+        {"{ __type(name: \"C\") { enumValues(includeDeprecated: true) { name deprecationReason } } }",
+         "{\"data\":{\"__type\":{\"enumValues\":[{\"name\":\"RED\",\"deprecationReason\":null},"
+         "{\"name\":\"OLD\",\"deprecationReason\":\"use RED\"}]}}}"},
+        {"{ __type(name: \"P_Where\") { inputFields { name } } }",
+         "{\"data\":{\"__type\":{\"inputFields\":[{\"name\":\"and\"},{\"name\":\"or\"},{\"name\":\"not\"},"
+         "{\"name\":\"name\"},{\"name\":\"c\"},{\"name\":\"knows\"}]}}}"},
+        {"{ __type(name: \"Query\") { fields { name args { name type { name kind } } } } }",
+         "{\"data\":{\"__type\":{\"fields\":[{\"name\":\"p\",\"args\":[{\"name\":\"where\",\"type\":{\"name\":"
+         "\"P_Where\",\"kind\":\"INPUT_OBJECT\"}},{\"name\":\"orderBy\",\"type\":{\"name\":null,\"kind\":\"LIST\"}},"
+         "{\"name\":\"first\",\"type\":{\"name\":\"Int\",\"kind\":\"SCALAR\"}},{\"name\":\"after\",\"type\":{"
+         "\"name\":\"String\",\"kind\":\"SCALAR\"}}]},{\"name\":\"pById\",\"args\":[{\"name\":\"id\",\"type\":{"
+         "\"name\":null,\"kind\":\"NON_NULL\"}}]}]}}}"},
+    };
+    static char got[1 << 18];
+    char path[CN_TEST_PATH];
+    cn_db database;
+    cn_conn conn;
+    scratch_path(path, sizeof path, "graphql_introspection");
+    CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(graphql_text(conn,
+                          "enum C { RED OLD @deprecated(reason: \"use RED\") } type P @node(label: \"P\") { name: "
+                          "String c: C knows: [P!]! @relationship(type: \"KNOWS\", direction: OUT) }",
+                          got, sizeof got) == CN_OK);
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        CN_CHECK(graphql_text(conn, cases[i].text, got, sizeof got) == CN_OK);
+        CN_CHECK(strcmp(got, cases[i].want) == 0);
+    }
+    CN_CHECK(graphql_text(conn, query, got, sizeof got) == CN_OK);
+    CN_CHECK(strncmp(got, "{\"data\":{\"__schema\":{\"description\":null,\"queryType\":{\"name\":\"Query\",", 63) == 0);
+    CN_CHECK(strstr(got, "{\"kind\":\"INPUT_OBJECT\",\"name\":\"P_Where\",\"description\":null,\"specifiedByURL\":null,"
+                         "\"isOneOf\":false,\"fields\":null,\"inputFields\":[{\"name\":\"and\",\"description\":null,"
+                         "\"type\":{\"kind\":\"LIST\",\"name\":null,\"ofType\":{\"kind\":\"NON_NULL\",\"name\":null,"
+                         "\"ofType\":{\"kind\":\"INPUT_OBJECT\",\"name\":\"P_Where\",\"ofType\":null}}},"
+                         "\"defaultValue\":null,\"isDeprecated\":false,\"deprecationReason\":null}") != nullptr);
+    CN_CHECK(strstr(got, "{\"name\":\"deprecated\",\"description\":null,\"isRepeatable\":false,\"locations\":["
+                         "\"FIELD_DEFINITION\",\"ARGUMENT_DEFINITION\",\"INPUT_FIELD_DEFINITION\",\"ENUM_VALUE\"],"
+                         "\"args\":[{\"name\":\"reason\",") != nullptr);
+    // Fields that follow each other with the same type.
+    CN_CHECK(strstr(got, "{\"name\":\"ne\",\"description\":null,\"type\":{\"kind\":\"SCALAR\",\"name\":\"Int\"") !=
              nullptr);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
     CN_CHECK(cn_test_remove(path) != 0);

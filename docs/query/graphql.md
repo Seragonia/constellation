@@ -117,6 +117,6 @@ The mutations of one request are one transaction. `connect` and `disconnect` ins
 ## Limits
 
 - `Int` is 32-bit, as GraphQL defines it. Use the scalar `Long` for a 64-bit integer. It is written as a string.
-- Introspection answers `__schema` and `__type`, except the field `inputFields` of a generated input type, which fails with error 901. Tools that send the full introspection query are affected.
+- Introspection answers `__schema` and `__type`, including the full query that GraphiQL and graphql-js send. A schema must be stored first.
 - Subscriptions are refused.
 - Full-text search, vector search and graph algorithms are not available.

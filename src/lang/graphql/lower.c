@@ -2657,7 +2657,8 @@ static cn_status intro_open(struct gql_lower *lower, plan_ref frame_ref, struct 
     child->list = (flags & PLAN_TREE_FIELD_LIST) != 0;
     CN_TRY(column_expr(arena, child->abs_start + child->elem_col + gql_intro_present(child->intro), &value));
     if (applies != 0) {
-        // A list that a kind of type does not have is null there, not empty.
+        // A list that a kind of type does not have is null there, not empty. The parent's id is never null.
+        CN_TRY(column_expr(arena, frame->abs_start + frame->elem_col, &value));
         CN_TRY(unbound_unless(arena, applies, &value));
         flags |= PLAN_TREE_FIELD_NULL_ON_UNBOUND;
     }

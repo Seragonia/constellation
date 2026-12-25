@@ -345,8 +345,8 @@ cn_status gql_same_arguments(struct gql_names *names, struct gql_parser *query, 
 /* Introspection: the schema described as constant tables, one per object kind, built one type per step on first use.
  * Rows: SCHEMA (description, queryType, mutationType, subscriptionType); TYPE (id, kind, name, description, ofType,
  * specifiedByURL, interfaces, possibleTypes, isOneOf); FIELD (owner, id, name, description, type, isDeprecated,
- * deprecationReason); INPUT (owner, name, description, type, defaultValue, isDeprecated, deprecationReason); ENUM
- * (owner, name, description, isDeprecated, deprecationReason); DIRECTIVE (id, name, description, locations,
+ * deprecationReason); INPUT (owner, name, description, type, defaultValue, isDeprecated, deprecationReason, id); ENUM
+ * (owner, name, description, isDeprecated, deprecationReason, id); DIRECTIVE (id, name, description, locations,
  * isRepeatable), whose arguments are the INPUT rows that it owns. */
 enum gql_intro_kind : uint8_t {
     GQL_IN_SCHEMA = 1,

@@ -148,6 +148,35 @@ static void deep_object(int *failed)
     CN_CHECK(runs(tree(in, 1, &item), 16, want));
 }
 
+/* The same nested items follow each other under two parents: rows (1, 7, 8), (1, 7, 9) and (2, 7, 9), with 40 objects
+ * between the outer and the inner list, more than a slab of open objects holds. */
+static void repeated_items(int *failed)
+{
+    static const int64_t ids[9] = {1, 7, 8, 1, 7, 9, 2, 7, 9};
+    plan_ref cells[9];
+    for (uint32_t i = 0; i < 9; i++) cells[i] = exec_test_int(&fixture, ids[i]);
+    plan_ref in = exec_test_values(&fixture, 3, 3, cells, any4);
+    plan_ref item = field("v", exec_test_col(&fixture, 2), 0, 0, 0, 0);
+    item = field("i", exec_test_col(&fixture, 2), PLAN_TREE_FIELD_LIST, exec_test_list(&fixture, 1, &item),
+                 key_of(1, (uint32_t[]){2}), 0);
+    for (uint32_t i = 0; i < 40; i++)
+        item = field("p", exec_test_col(&fixture, 1), 0, exec_test_list(&fixture, 1, &item), key_of(1, (uint32_t[]){1}),
+                     0);
+    plan_ref root = field("a", exec_test_col(&fixture, 0), PLAN_TREE_FIELD_LIST, exec_test_list(&fixture, 1, &item),
+                          key_of(1, (uint32_t[]){0}), 0);
+    static const char *const lists[] = {"{\"i\":[{\"v\":8},{\"v\":9}]}", "{\"i\":[{\"v\":9}]}"};
+    size_t len = (size_t)snprintf(want, sizeof want, "{\"data\":{\"a\":[");
+    for (uint32_t k = 0; k < 2; k++) {
+        len += (size_t)snprintf(want + len, sizeof want - len, "%s{", k == 0 ? "" : ",");
+        for (uint32_t i = 0; i < 39; i++) len += (size_t)snprintf(want + len, sizeof want - len, "\"p\":{");
+        len += (size_t)snprintf(want + len, sizeof want - len, "\"p\":%s", lists[k]);
+        memset(want + len, '}', 40);
+        len += 40;
+    }
+    snprintf(want + len, sizeof want - len, "]}}");
+    CN_CHECK(runs(tree(in, 1, &root), 16, want));
+}
+
 static void parallel_relationships(int *failed)
 {
     /* Person 1 knows person 2 twice (two relationships) and person 3 once. */
@@ -311,6 +340,18 @@ static void empty_list(int *failed)
     plan_ref root = tree(in, 1, &p);
     CN_CHECK(root != 0);
     if (!*failed) CN_CHECK(runs(root, 40, "{\"data\":{\"p\":[]}};"));
+    // NULL_ON_UNBOUND: null where the value is unbound, [] where it is not; a list with items passes over its entry.
+    static const uint8_t flags = PLAN_TREE_FIELD_LIST | PLAN_TREE_FIELD_NULL_ON_UNBOUND;
+    plan_ref row[2] = {exec_test_int(&fixture, 1), cells[0]};
+    in = exec_test_values(&fixture, 1, 2, row, any2);
+    plan_ref one = exec_test_int(&fixture, 1), none = key_of(1, (uint32_t[]){1}), some = key_of(1, (uint32_t[]){0});
+    plan_ref items = exec_test_list(&fixture, 1, children);
+    plan_ref lists[5] = {field("a", unbound_value(), flags, items, none, 0), field("b", one, flags, items, none, 0),
+                         field("c", one, flags, items, some, 0), field("d", one, flags, items, none, 0),
+                         field("e", unbound_value(), flags, items, none, 0)};
+    root = tree(in, 5, lists);
+    CN_CHECK(root != 0);
+    if (!*failed) CN_CHECK(runs(root, 40, "{\"data\":{\"a\":null,\"b\":[],\"c\":[{\"i\":1}],\"d\":[],\"e\":null}};"));
 }
 
 static void many_items(int *failed)
@@ -375,6 +416,7 @@ static void tree_body(void *, uint32_t, int *failed)
     uint32_t slabs = tmp_test_slabs(&fixture.base);
     flat_and_order(failed);
     deep_object(failed);
+    repeated_items(failed);
     parallel_relationships(failed);
     null_propagation(failed);
     escaping_and_floats(failed);

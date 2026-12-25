@@ -865,20 +865,20 @@ static const struct lower_case intro_cases[] = {
      "ofType { name } } } } }",
      "0ConstructTree 1Apply 2Values 2Apply 3Filter 4Values 3Apply 4Filter 5Apply 6Argument 6Values 4Apply 5Filter "
      "6Apply 7Argument 7Values 5Filter 6Apply 7Argument 7Values",
-     "__typename! __type@0(__typename! name@2 fields*^@19(name!@20 type!@32(kind!@33 ofType@50(name@52))))"},
+     "__typename! __type@0(__typename! name@2 fields*^@0(name!@20 type!@32(kind!@33 ofType@50(name@52))))"},
     {"{ __type(name: \"Person\") { interfaces { name } possibleTypes { name } enumValues { name } inputFields { name } "
      "ofType { name } } }",
      "0ConstructTree 1Apply 2Values 2Apply 3Filter 4Values 3Union 4Filter 5Apply 6Argument 6Values 4Filter 5Apply "
      "6Argument 6Values 4Filter 5Apply 6Argument 6Values 4Filter 5Apply 6Argument 6Values 4Filter 5Apply 6Argument "
      "6Values",
-     "__type@0(interfaces*^@18(name@20) possibleTypes*^@36(name@38) enumValues*^@55(name!@55) "
-     "inputFields*^@69(name!@69) "
-     "ofType@84(name@86))"},
+     "__type@0(interfaces*^@0(name@20) possibleTypes*^@0(name@38) enumValues*^@0(name!@55) "
+     "inputFields*^@0(name!@70) "
+     "ofType@86(name@88))"},
     {"query { __schema { types { ...T } directives { name locations args { name } } } } "
      "fragment T on __Type { name kind }",
      "0ConstructTree 1Apply 2Values 2Apply 3Values 3Union 4Filter 5Apply 6Argument 6Values 4Apply 5Apply 6Argument "
      "6Values 5Filter 6Apply 7Argument 7Values",
-     "__schema!@1(types*!@8(name@10 kind!@9) directives*!@21(name!@22 locations*!@24 args*!@32(name!@32)))"},
+     "__schema!@1(types*!@8(name@10 kind!@9) directives*!@21(name!@22 locations*!@24 args*!@38(name!@32)))"},
 };
 
 /* Whether a row of the table holds a string constant that spells text in column col. */

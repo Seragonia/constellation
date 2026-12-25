@@ -786,8 +786,8 @@ struct plan_result {
 /* ConstructTree: fields is a list of plan_tree_field, and a field with children is an object or a list of objects.
  * condition is a plan_expr (0 for none), and the field is kept when it is true. item_key is a list of input column
  * numbers, the identity of one item of an object or list field. Consecutive rows whose item_key columns hold the
- * same values are one item, and a row whose item_key columns are all null or unbound has none. It is 0 for a scalar
- * field. */
+ * same values, for the field and for every object around it, are one item, and a row whose item_key columns are all
+ * null or unbound has none. It is 0 for a scalar field. */
 struct plan_tree_field {
     plan_ref name;
     plan_ref value;

@@ -130,7 +130,7 @@ static const struct gql_intro_field directive_fields[] = {
 };
 static const struct gql_intro_field *const kind_fields[] = {nullptr,      schema_fields, type_fields,     field_fields,
                                                             input_fields, enum_fields,   directive_fields};
-static const uint8_t kind_widths[] = {0, 4, 9, 7, 7, 5, 5};
+static const uint8_t kind_widths[] = {0, 4, 9, 7, 8, 6, 5};
 static const char *const kind_names[] = {"",           "__Schema", "__Type", "__Field", "__InputValue", "__EnumValue",
                                          "__Directive"};
 
@@ -141,8 +141,8 @@ uint32_t gql_intro_width(uint8_t kind)
 
 uint32_t gql_intro_present(uint8_t kind)
 {
-    // SCHEMA: queryType; TYPE and DIRECTIVE: id; FIELD: id; INPUT and ENUM: name.
-    static const uint8_t present[] = {0, 1, 0, 1, 1, 1, 0};
+    // SCHEMA: queryType; every other kind: its id. The column is the item key of ConstructTree, which takes no string.
+    static const uint8_t present[] = {0, 1, 0, 1, 7, 5, 0};
     return present[kind];
 }
 
@@ -430,6 +430,7 @@ static cn_status input_row(struct gql_lower *lower, uint64_t owner, const struct
     CN_TRY(cell_id(arena, &row, type));
     CN_TRY(default_value != nullptr ? cell_text(&lower->names, &row, default_value) : cell_nulls(arena, &row, 1));
     CN_TRY(cell_deprecation(lower, &row, deprecation));
+    CN_TRY(cell_id(arena, &row, ++lower->intro.next_id));
     return row_add(lower, GQL_IN_INPUT, row);
 }
 
@@ -448,6 +449,7 @@ static cn_status enum_row(struct gql_lower *lower, uint64_t owner, const struct 
     CN_TRY(cell_text(&lower->names, &row, name));
     CN_TRY(cell_description(lower, &row, description));
     CN_TRY(cell_deprecation(lower, &row, deprecation));
+    CN_TRY(cell_id(arena, &row, ++lower->intro.next_id));
     return row_add(lower, GQL_IN_ENUM, row);
 }
 

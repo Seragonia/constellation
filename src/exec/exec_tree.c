@@ -416,18 +416,25 @@ static bool key_equal(const val_ref *a, const val_ref *b)
     return memcmp(a->u.raw, b->u.raw, a->tag == FMT_TAG_NODE ? 16 : 40) == 0;
 }
 
-static cn_status owns(struct exec_ctx *ctx, struct tree_state *st, const struct exec_batch *batch, uint32_t row,
-                      bool *yes)
+/* The number of open frames, from the root, whose items the row belongs to. Every frame is compared, because the
+ * same item can follow itself under another parent. */
+static cn_status owned_depth(struct exec_ctx *ctx, struct tree_state *st, const struct exec_batch *batch, uint32_t row,
+                             uint32_t *depth)
 {
-    struct tree_frame *f = top_frame(st);
-    struct plan_tree_field fld;
-    val_ref key[TREE_KEY_MAX] = {0};
-    uint8_t n = 0;
-    bool present = false;
-    CN_TRY(exec_object_get(ctx, f->field, &fld, sizeof fld));
-    CN_TRY(row_key(ctx, st, &fld, batch, row, key, &n, &present));
-    *yes = present && n == f->n_key;
-    for (uint8_t i = 0; *yes && i < n; i++) *yes = key_equal(&key[i], &f->key[i]);
+    const struct tree_page *page = &st->first;
+    for (*depth = 1; *depth < st->depth; ++*depth) {
+        if (*depth % TREE_LEVELS == 0) page = page->above;
+        const struct tree_frame *f = &page->frames[*depth % TREE_LEVELS];
+        struct plan_tree_field fld;
+        val_ref key[TREE_KEY_MAX] = {0};
+        uint8_t n = 0;
+        bool present = false;
+        CN_TRY(exec_object_get(ctx, f->field, &fld, sizeof fld));
+        CN_TRY(row_key(ctx, st, &fld, batch, row, key, &n, &present));
+        if (!present || n != f->n_key) return CN_OK;
+        for (uint8_t i = 0; i < n; i++)
+            if (!key_equal(&key[i], &f->key[i])) return CN_OK;
+    }
     return CN_OK;
 }
 
@@ -500,6 +507,22 @@ static cn_status scalar_entry(struct exec_ctx *ctx, struct tree_state *st, struc
     return put_char(&f->scalars, ENTRY_END);
 }
 
+/* A NULL_ON_UNBOUND list without items: null or [], as its value on the parent's row says. The entry waits among the
+ * scalars until the field's turn, when no row of the parent may be left to read. */
+static cn_status empty_entry(struct exec_ctx *ctx, struct tree_frame *f, const struct plan_tree_field *fld,
+                             const struct exec_batch *batch, uint32_t row)
+{
+    bool kept = false;
+    val_ref value = {0};
+    CN_TRY(field_kept(ctx, fld, &kept));
+    if (!kept) return put_char(&f->scalars, ENTRY_END);
+    CN_TRY(eval_expr(ctx, fld->value, batch, row, &value));
+    CN_TRY(put_char(&f->scalars, ','));
+    CN_TRY(put_name_string(ctx, &f->scalars, fld->name));
+    CN_TRY(put_text(&f->scalars, value.tag == FMT_TAG_UNBOUND ? ":null" : ":[]"));
+    return put_char(&f->scalars, ENTRY_END);
+}
+
 static cn_status frame_start(struct exec_ctx *ctx, struct tree_state *st, const struct exec_batch *batch, uint32_t row)
 {
     struct tree_frame *f = top_frame(st);
@@ -508,7 +531,10 @@ static cn_status frame_start(struct exec_ctx *ctx, struct tree_state *st, const 
         plan_ref ref = 0;
         struct plan_tree_field fld;
         CN_TRY(field_at(ctx, f, i, &ref, &fld));
-        if (!is_object(&fld)) CN_TRY(scalar_entry(ctx, st, f, &fld, batch, row));
+        if (!is_object(&fld))
+            CN_TRY(scalar_entry(ctx, st, f, &fld, batch, row));
+        else if ((fld.flags & PLAN_TREE_FIELD_NULL_ON_UNBOUND) != 0)
+            CN_TRY(empty_entry(ctx, f, &fld, batch, row));
     }
     CN_TRY(val_builder_finish(&f->scalars, &f->scalar_text));
     val_builder_keep(&f->scalars, &f->scalar_text, f->text);
@@ -527,7 +553,8 @@ static cn_status scalar_chunk(struct exec_ctx *ctx, struct tree_frame *f)
     return CN_OK;
 }
 
-static cn_status scalar_flush(struct exec_ctx *ctx, struct tree_frame *f)
+/* Takes the next entry of the scalars, and writes it when write is set. */
+static cn_status entry_take(struct exec_ctx *ctx, struct tree_frame *f, bool write)
 {
     bool first = true, content = false, drop = f->members == 0;
     for (;;) {
@@ -543,15 +570,21 @@ static cn_status scalar_flush(struct exec_ctx *ctx, struct tree_frame *f)
             content = true;
             if (drop) from++;
         }
-        if (from < end) CN_TRY(put(&f->out, f->chunk + from, end - from));
+        if (write && from < end) CN_TRY(put(&f->out, f->chunk + from, end - from));
         if (end < f->chunk_len) {
             f->chunk_pos = end + 1;
             break;
         }
         f->chunk_pos = f->chunk_len;
     }
-    if (content) f->members++;
+    if (write && content) f->members++;
     return CN_OK;
+}
+
+/* Passes over the entry of a list that has items or that is left out. */
+static cn_status entry_skip(struct exec_ctx *ctx, struct tree_frame *f, const struct plan_tree_field *fld)
+{
+    return (fld->flags & PLAN_TREE_FIELD_NULL_ON_UNBOUND) != 0 ? entry_take(ctx, f, false) : CN_OK;
 }
 
 static cn_status member_open(struct exec_ctx *ctx, struct tree_frame *f, const struct plan_tree_field *fld)
@@ -598,6 +631,7 @@ static cn_status member_empty(struct exec_ctx *ctx, struct tree_state *st, struc
                               const struct plan_tree_field *fld)
 {
     if ((fld->flags & PLAN_TREE_FIELD_PER_ROW) != 0) return CN_OK;
+    if ((fld->flags & PLAN_TREE_FIELD_NULL_ON_UNBOUND) != 0) return entry_take(ctx, f, true);
     bool list = (fld->flags & PLAN_TREE_FIELD_LIST) != 0;
     if (!list && (fld->flags & PLAN_TREE_FIELD_NON_NULL) != 0) {
         CN_TRY(error_add(ctx, st, msg_null, fld->name));
@@ -607,8 +641,7 @@ static cn_status member_empty(struct exec_ctx *ctx, struct tree_state *st, struc
     f->members++;
     CN_TRY(put_name_string(ctx, &f->out, fld->name));
     CN_TRY(put_char(&f->out, ':'));
-    if (!list || (fld->flags & PLAN_TREE_FIELD_NULL_ON_UNBOUND) != 0) return put_text(&f->out, "null");
-    return put_text(&f->out, "[]");
+    return put_text(&f->out, list ? "[]" : "null");
 }
 
 static cn_status frame_finish(struct exec_ctx *ctx, struct tree_state *st, struct tree_frame *f)
@@ -627,11 +660,11 @@ static cn_status frame_finish(struct exec_ctx *ctx, struct tree_state *st, struc
         struct plan_tree_field fld;
         CN_TRY(field_at(ctx, f, f->pos, &ref, &fld));
         if (!is_object(&fld)) {
-            CN_TRY(scalar_flush(ctx, f));
+            CN_TRY(entry_take(ctx, f, true));
         } else {
             bool kept = false;
             CN_TRY(field_kept(ctx, &fld, &kept));
-            if (kept) CN_TRY(member_empty(ctx, st, f, &fld));
+            CN_TRY(kept ? member_empty(ctx, st, f, &fld) : entry_skip(ctx, f, &fld));
         }
         f->pos++;
     }
@@ -677,7 +710,7 @@ static cn_status walk(struct exec_ctx *ctx, struct tree_state *st, const struct 
         struct plan_tree_field fld;
         CN_TRY(field_at(ctx, f, f->pos, &ref, &fld));
         if (!is_object(&fld)) {
-            CN_TRY(scalar_flush(ctx, f));
+            CN_TRY(entry_take(ctx, f, true));
             f->pos++;
             continue;
         }
@@ -703,6 +736,7 @@ static cn_status walk(struct exec_ctx *ctx, struct tree_state *st, const struct 
         } else {
             bool kept = false;
             CN_TRY(field_kept(ctx, &fld, &kept));
+            if (!kept || present) CN_TRY(entry_skip(ctx, f, &fld));
             if (!kept) {
                 if (!present) {
                     f->pos++;
@@ -729,12 +763,9 @@ static cn_status walk(struct exec_ctx *ctx, struct tree_state *st, const struct 
 
 static cn_status consume(struct exec_ctx *ctx, struct tree_state *st, const struct exec_batch *batch, uint32_t row)
 {
-    for (;;) {
-        bool yes = true;
-        if (st->depth > 1) CN_TRY(owns(ctx, st, batch, row, &yes));
-        if (yes || st->depth == 1) break;
-        CN_TRY(frame_close(ctx, st));
-    }
+    uint32_t depth = 0;
+    CN_TRY(owned_depth(ctx, st, batch, row, &depth));
+    while (st->depth > depth) CN_TRY(frame_close(ctx, st));
     return walk(ctx, st, batch, row);
 }
 
