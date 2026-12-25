@@ -2,9 +2,13 @@
 
 ## Results
 
-Constellation completed the synthetic load, 37 reads and 14 writes at each cap. At 1 GiB all 37 reads came within 1.5× of the faster reference. At 32 MiB, 27 of 29 comparable reads met that threshold. The two misses are `distinct_high_card_name` and `join_same_age_pairs`, which take 5 ms and 385 ms when run alone at that cap. `join_triangles` took 2.8 s at 32 MiB, where neither reference completed it. Two queries return different amounts of data to the client at both caps.
+Constellation completed the synthetic load, 37 reads and 14 writes at each limit. At 1 GiB all 37 reads came within 1.5× of the faster reference, and 35 were faster than both. At 32 MiB, 27 of the 29 reads that a reference completed came within 1.5×. The two misses are `distinct_high_card_name` and `join_same_age_pairs`. `join_triangles` took 2.2 s at 32 MiB, where neither reference completed it.
 
-At 1 GiB, indexed import took 0.765 s for 1,201,000 rows. A 1,000,000-person load of 12 million rows took 6.0 s, against 4.6 s for Kuzu and 2.9 s for DuckDB. Single-row writes with autocommit took 0.66 to 1.34 ms. The transaction that updated 100,000 rows took 16.4 ms. Deleting 10% of the nodes took 242 ms in a transaction and 382 ms with autocommit.
+The largest gap in the synthetic tables is bulk updates. Updating 100,000 rows in a transaction took 16.3 ms at 1 GiB, against 5.0 ms for DuckDB, and 171 ms at 32 MiB, against 3.1 ms.
+
+At 1 GiB, indexed import took 0.488 s for 1,201,000 rows. LDBC SNB BI SF1 took 65 s to load, against 6.2 s for DuckDB and 37.5 s for Kuzu, and Graph500-22 took 104 s, against 1.2 s for DuckDB, which builds no adjacency. Only Constellation imported either at 32 MiB. On the full SF1 graph DuckDB answered seven of the eight queries faster at 1 GiB, by 1.2× to 8.2×. On Graph500 Constellation was 3.0× faster on the distance and 5.1× faster on the weak components.
+
+With a memory limit of 100 MiB, Constellation loaded and queried a graph of 100 million nodes and 900 million relationships.
 
 ## Machine and build
 
@@ -26,171 +30,161 @@ Each query is written in the language of the engine: openCypher for Constellatio
 
 ## Synthetic method
 
-Windows x64, optimized build, four configured workers. Constellation used its API memory limit, DuckDB 2.0.1 its memory limit and Kuzu 0.11.3 its buffer setting. A Windows Job Object limited the private commit of each process to the tier. Peak working sets include shared and mapped pages and can exceed this cap. The peaks of Constellation's engine for load, reads and writes were 136.19, 88.44 and 168.81 MiB at 1 GiB and 27.56, 29.31 and 27.75 MiB at 32 MiB.
+Windows x64, optimized build, four configured workers. Constellation used its API memory limit, DuckDB 2.0.1 its memory limit and Kuzu 0.11.3 its buffer setting. A Windows Job Object limited the private commit of each process to the tier. Peak working sets include shared and mapped pages and can exceed this cap. The peaks of Constellation's engine for load, reads and writes were 90.75, 138.06 and 102.63 MiB at 1 GiB and 27.50, 29.75 and 29.56 MiB at 32 MiB.
 
 All engines used the same CSV data with 100,000 persons, 1,000 companies, 1,000,000 KNOWS edges and 100,000 WORKS_AT edges. The engines ran one after another. OS file caches stayed warm. Times are milliseconds per execution unless marked otherwise. API queries reuse prepared statements. The times of the reference shells include parsing. One warm-up preceded three measured passes on short cases, or one on long cases. Each reference used the same start prefix as Constellation. Restart is the median of three CLI processes, including open, first primary-key lookup, output and exit.
 
-The ratio divides Constellation's elapsed time by the faster available reference time. FAIL denotes a failed or incomplete run. A dash omits a ratio, and n/a means no equivalent operation. At 32 MiB both reference imports failed. Their subsequent tests used copies of databases loaded at 1 GiB. DuckDB completed 37 and 28 reads at the two limits, Kuzu 36 and 22. Kuzu has no engine-ID comparison here. The checks compare returned row counts and numeric sums, except for the unordered LIMIT where only the row count is defined. The reference shells count the results of `sort_all_rows` and `distinct_high_card_name` while Constellation returns all rows. Independent breadth-first search verified the shortest-path sums of 518 on 100 pairs and 342 on 66 pairs, and the all-shortest counts of 85 on 20 pairs in both runs.
+The ratio divides Constellation's elapsed time by the faster available reference time. FAIL denotes a failed or incomplete run. A dash omits a ratio, and n/a means no equivalent operation. At 32 MiB both reference imports failed. Their subsequent tests used copies of databases loaded at 1 GiB. DuckDB completed 37 and 28 reads at the two limits, Kuzu 36 and 21. Kuzu has no engine-ID comparison here. The checks compare returned row counts and numeric sums, except for the unordered LIMIT where only the row count is defined. The reference shells count the results of `sort_all_rows` and `distinct_high_card_name` while Constellation returns all rows, so the tables give no ratio for them. Independent breadth-first search verified the shortest-path sum of 518 on 100 pairs and the all-shortest count of 85 on 20 pairs in both runs.
 
-Transaction groups exclude the API commit. A simulation over the CSV files gives 80,069 persons, 621,978 KNOWS edges and 78,869 WORKS_AT edges after all writes. Constellation matched at both caps and DuckDB matched at 1 GiB. Kuzu reported 629,101 KNOWS edges at 1 GiB. At 32 MiB DuckDB reported 101,197 persons, 999,938 KNOWS edges and 99,997 WORKS_AT edges. Kuzu reported 79,069 persons, zero KNOWS edges and 78,869 WORKS_AT edges. Where the counts differ, the write times do not measure the same work.
+Transaction groups exclude the API commit. A simulation over the CSV files gives 80,069 persons, 621,978 KNOWS edges and 78,869 WORKS_AT edges after all writes. Constellation matched at both caps and DuckDB matched at 1 GiB. Kuzu reported 629,093 KNOWS edges at 1 GiB. At 32 MiB DuckDB reported 101,197 persons, 999,938 KNOWS edges and 89,930 WORKS_AT edges, and Kuzu did not complete the writes. Where the counts differ, the write times do not measure the same work.
 
 ## 1024 MiB
 
 | Measure | Constellation | DuckDB | Kuzu | C / fastest reference |
 |---|---:|---:|---:|---:|
-| Load with indexes (s) | 0.765 | 0.381 | 0.6848 | 2.008 |
-| Load rows/s including indexes | 1.57e+06 | 3.152e+06 | 1.754e+06 | — |
-| File after load (MiB) | 30.3 | 13.76 | 34.9 | — |
-| Process peak at load (MiB) | 133.7 | 118.1 | 139.6 | — |
-| Read process peak (MiB) | 86.68 | 245.7 | 123.4 | — |
-| Restart and indexed lookup (ms) | 36.7 | 41.27 | 37.46 | — |
-| Write process peak (MiB) | 167.1 | unmeasured | unmeasured | — |
-| Node inserts/s txn | 4754 | 2230 | 4408 | — |
-| Node inserts/s auto | 325.2 | 356 | 617.9 | — |
-| After writes, standalone KNOWS count | 621978 | 621978 | 629101 | — |
-| point_by_engine_id | 0.08875 | 0.2466 | n/a | 0.3599 |
-| point_by_id_property | 0.096 | 0.2442 | 0.242 | 0.3967 |
-| point_by_name_unindexed | 0.3347 | 1.191 | 4.498 | 0.281 |
-| filter_points_1pct | 0.202 | 0.5779 | 0.6 | 0.3495 |
-| filter_points_50pct | 0.199 | 0.5889 | 0.85 | 0.3379 |
-| filter_city_equal | 0.249 | 0.6101 | 3.66 | 0.4081 |
-| filter_bio_prefix | 0.602 | 3.344 | 8.48 | 0.18 |
-| filter_active_flag | 0.204 | 0.607 | 0.56 | 0.3643 |
-| filter_join_date_range | 0.257 | 0.6709 | 1 | 0.3831 |
-| filter_conjunction_of_three | 0.413 | 0.8299 | 3.85 | 0.4977 |
-| filter_return_100_rows | 0.165 | 0.6669 | 0.62 | 0.2661 |
-| agg_count_all | 0.068 | 0.3769 | 0.38 | 0.1804 |
-| agg_int_sum_avg_min_max | 0.252 | 0.7272 | 2.86 | 0.3465 |
-| agg_float_sum_avg_min_max | 0.26 | 0.7899 | 1.37 | 0.3292 |
-| agg_count_distinct_city | 0.373 | 0.711 | 5.21 | 0.5246 |
-| agg_group_city | 0.618 | 1.197 | 5.86 | 0.5163 |
-| agg_group_age_city | 4.122 | 4.263 | 5.75 | 0.9669 |
-| agg_group_having | 0.632 | 1.194 | 5.86 | 0.5293 |
-| agg_global_filtered | 0.472 | 0.8581 | 1.72 | 0.5501 |
-| sort_top10_int | 0.366 | 0.9029 | 1.06 | 0.4054 |
-| sort_top10_string | 0.407 | 2.018 | 5.15 | 0.2017 |
-| sort_top100_two_keys | 0.803 | 1.113 | 0.97 | 0.8278 |
-| sort_all_rows | 2.54 | 3.162 | 29.46 | 0.8033 |
-| distinct_low_card_city | 0.361 | 0.7532 | 10.92 | 0.4793 |
-| distinct_high_card_name | 4.825 | 3.723 | 20.2 | 1.296 |
-| join_works_at_company_filter | 0.363 | 0.8831 | 0.7 | 0.5186 |
-| join_same_city_neighbour | 0.452 | 8.829 | 52.76 | 0.05119 |
-| join_friends_of_friends_all | 0.277 | 29.12 | 10.3 | 0.02689 |
-| join_triangles | 54.62 | 71.3 | 1801 | 0.7661 |
-| optional_knows_active | 0.503 | 3.416 | 30.93 | 0.1472 |
-| join_same_age_pairs | 384.7 | 423.4 | 1.46e+04 | 0.9087 |
-| hop1_count | 0.1016 | 0.2813 | 0.849 | 0.3614 |
-| hop2_count_distinct | 0.2282 | 0.8071 | 3.57 | 0.2827 |
-| var_length_1_3 | 2.585 | 17.72 | 2.142 | 1.207 |
-| var_length_1_3_filter_nodes | 0.8873 | 20.77 | 59.39 | 0.04272 |
-| shortest_path | 1.192 | 222.8 | 12.47 | 0.09561 |
-| all_shortest_paths | 1.204 | 274.1 | 21.27 | 0.05659 |
-| write_create_node_txn | 0.2948 | 0.4484 | 0.2268 | 1.3 |
-| write_create_node_auto | 0.8205 | 2.809 | 1.618 | 0.5071 |
-| write_create_rel_txn | 0.2086 | 0.7178 | 0.4827 | 0.4322 |
-| write_create_rel_auto | 0.7155 | 2.74 | 10.76 | 0.2611 |
-| write_update_node_txn | 0.1799 | 0.4599 | 0.3355 | 0.5362 |
-| write_update_node_auto | 0.6585 | 2.572 | 6.718 | 0.256 |
-| write_delete_rel_txn | 0.205 | 0.4438 | 1.133 | 0.4619 |
-| write_delete_rel_auto | 1.337 | 1.776 | 2.671 | 0.7528 |
-| write_delete_node_txn | 0.5184 | 2.157 | 0.6002 | 0.8637 |
-| write_delete_node_auto | 1.186 | 12.09 | 3.018 | 0.393 |
-| write_bulk_update_txn | 16.43 | 7.189 | 98.95 | 2.285 |
-| write_bulk_update_auto | 44.24 | 6.884 | 103.7 | 6.426 |
-| write_bulk_delete_10pct_txn | 242.3 | 313.8 | 1654 | 0.7721 |
-| write_bulk_delete_10pct_auto | 381.7 | 149.3 | 1564 | 2.557 |
+| Load with indexes (s) | 0.4882 | 0.346 | 0.5291 | 1.411 |
+| Load rows/s including indexes | 2.46e+06 | 3.471e+06 | 2.27e+06 | — |
+| File after load (MiB) | 36.19 | 13.76 | 34.9 | — |
+| Process peak at load (MiB) | 87.26 | 118.7 | 123.2 | — |
+| Read process peak (MiB) | 135.5 | 246.9 | 122.2 | — |
+| Restart and indexed lookup (ms) | 24.73 | 42.07 | 36.86 | — |
+| Write process peak (MiB) | 100 | unmeasured | unmeasured | — |
+| Node inserts/s txn | 4924 | 2778 | 3635 | — |
+| Node inserts/s auto | 668.4 | 554.3 | 579.7 | — |
+| After writes, standalone KNOWS count | 621978 | 621978 | 629093 | — |
+| point_by_engine_id | 0.1049 | 0.2442 | n/a | 0.4295 |
+| point_by_id_property | 0.1034 | 0.2571 | 0.2605 | 0.4023 |
+| point_by_name_unindexed | 0.3755 | 1.284 | 4.699 | 0.2924 |
+| filter_points_1pct | 0.243 | 0.5829 | 0.52 | 0.4673 |
+| filter_points_50pct | 0.196 | 0.6189 | 0.87 | 0.3167 |
+| filter_city_equal | 0.267 | 0.608 | 3.67 | 0.4392 |
+| filter_bio_prefix | 0.718 | 3.342 | 8.27 | 0.2148 |
+| filter_active_flag | 0.236 | 0.6001 | 0.52 | 0.4538 |
+| filter_join_date_range | 0.246 | 0.6549 | 1.05 | 0.3756 |
+| filter_conjunction_of_three | 0.48 | 0.8061 | 3.71 | 0.5955 |
+| filter_return_100_rows | 0.182 | 0.6731 | 0.61 | 0.2984 |
+| agg_count_all | 0.092 | 0.3841 | 0.4 | 0.2395 |
+| agg_int_sum_avg_min_max | 0.237 | 0.757 | 2.76 | 0.3131 |
+| agg_float_sum_avg_min_max | 0.32 | 0.7839 | 1.22 | 0.4082 |
+| agg_count_distinct_city | 0.407 | 0.736 | 4.34 | 0.553 |
+| agg_group_city | 0.693 | 1.226 | 6.3 | 0.5653 |
+| agg_group_age_city | 4.456 | 4.185 | 5.19 | 1.065 |
+| agg_group_having | 0.654 | 1.284 | 5.93 | 0.5093 |
+| agg_global_filtered | 0.443 | 0.8719 | 1.72 | 0.5081 |
+| sort_top10_int | 0.395 | 0.87 | 0.91 | 0.454 |
+| sort_top10_string | 0.466 | 2.153 | 4.9 | 0.2165 |
+| sort_top100_two_keys | 0.803 | 1.155 | 1.02 | 0.7873 |
+| sort_all_rows | 2.566 | 3.229 | 27.39 | — |
+| distinct_low_card_city | 0.66 | 0.7482 | 8.18 | 0.8822 |
+| distinct_high_card_name | 4.914 | 3.888 | 14.59 | — |
+| join_works_at_company_filter | 0.54 | 0.8721 | 0.67 | 0.806 |
+| join_same_city_neighbour | 0.496 | 9.017 | 51.31 | 0.05501 |
+| join_friends_of_friends_all | 0.336 | 30.46 | 10 | 0.0336 |
+| join_triangles | 53.44 | 72.14 | 1420 | 0.7407 |
+| optional_knows_active | 0.544 | 3.525 | 31.32 | 0.1543 |
+| join_same_age_pairs | 395.1 | 414.8 | 1.044e+04 | 0.9527 |
+| hop1_count | 0.1344 | 0.2819 | 0.7688 | 0.4768 |
+| hop2_count_distinct | 0.2207 | 0.7919 | 3.225 | 0.2786 |
+| var_length_1_3 | 2.019 | 17.76 | 2.176 | 0.9277 |
+| var_length_1_3_filter_nodes | 0.7484 | 22.89 | 45.9 | 0.03269 |
+| shortest_path | 1.009 | 188.7 | 12.29 | 0.08212 |
+| all_shortest_paths | 1.012 | 200.7 | 28.92 | 0.035 |
+| write_create_node_txn | 0.2031 | 0.36 | 0.2751 | 0.7382 |
+| write_create_node_auto | 1.496 | 1.804 | 1.725 | 0.8673 |
+| write_create_rel_txn | 0.1272 | 0.5613 | 0.5828 | 0.2266 |
+| write_create_rel_auto | 1.515 | 1.738 | 1.859 | 0.8716 |
+| write_update_node_txn | 0.1278 | 0.3606 | 0.3638 | 0.3546 |
+| write_update_node_auto | 1.673 | 1.595 | 1.638 | 1.049 |
+| write_delete_rel_txn | 0.1254 | 0.4558 | 1.084 | 0.2751 |
+| write_delete_rel_auto | 1.459 | 1.834 | 2.484 | 0.7956 |
+| write_delete_node_txn | 0.4887 | 2.12 | 0.5173 | 0.9447 |
+| write_delete_node_auto | 1.83 | 5.756 | 1.918 | 0.9541 |
+| write_bulk_update_txn | 16.28 | 5.008 | 94.49 | 3.251 |
+| write_bulk_update_auto | 19.76 | 4.889 | 105 | 4.04 |
+| write_bulk_delete_10pct_txn | 155.4 | 304.7 | 1293 | 0.5099 |
+| write_bulk_delete_10pct_auto | 137.1 | 133.2 | 1226 | 1.029 |
 
 ## 32 MiB
 
 | Measure | Constellation | DuckDB | Kuzu | C / fastest reference |
 |---|---:|---:|---:|---:|
-| Load with indexes (s) | 6.969 | FAIL | FAIL | — |
-| Load rows/s including indexes | 1.723e+05 | FAIL | FAIL | — |
-| File after load (MiB) | 30.3 | FAIL | FAIL | — |
-| Process peak at load (MiB) | 24.83 | 48.45 | 36.39 | — |
-| Read process peak (MiB) | 27.44 | 48.43 | 40.04 | — |
-| Restart and indexed lookup (ms) | 27.46 | 42.04 | 45.18 | — |
-| Write process peak (MiB) | 25.78 | unmeasured | unmeasured | — |
-| Node inserts/s txn | 4516 | 2491 | FAIL | — |
-| Node inserts/s auto | 120.5 | 170.3 | 264.4 | — |
-| After writes, standalone KNOWS count | 621978 | 999938 | 0 | — |
-| point_by_engine_id | 0.08351 | 0.2618 | n/a | 0.319 |
-| point_by_id_property | 0.09275 | 0.2607 | 0.247 | 0.3755 |
-| point_by_name_unindexed | 0.3317 | 1.283 | 4.618 | 0.2585 |
-| filter_points_1pct | 0.205 | 0.6049 | 0.54 | 0.3796 |
-| filter_points_50pct | 0.172 | 0.613 | 0.84 | 0.2806 |
-| filter_city_equal | 0.288 | 0.6032 | FAIL | 0.4775 |
-| filter_bio_prefix | 0.713 | 3.456 | 8.74 | 0.2063 |
-| filter_active_flag | 0.222 | 0.5839 | 0.57 | 0.3895 |
-| filter_join_date_range | 0.289 | 0.6871 | 1 | 0.4206 |
-| filter_conjunction_of_three | 0.456 | 0.803 | 3.78 | 0.5679 |
-| filter_return_100_rows | 0.153 | 0.809 | 0.69 | 0.2217 |
-| agg_count_all | 0.088 | 0.459 | 0.47 | 0.1917 |
-| agg_int_sum_avg_min_max | 0.247 | 0.8001 | 2.83 | 0.3087 |
-| agg_float_sum_avg_min_max | 0.275 | 0.809 | FAIL | 0.3399 |
-| agg_count_distinct_city | 0.34 | 0.8061 | FAIL | 0.4218 |
-| agg_group_city | 0.875 | 1.191 | 5.79 | 0.7347 |
-| agg_group_age_city | 4.424 | 4.34 | 5.37 | 1.019 |
-| agg_group_having | 0.945 | 1.303 | 6.14 | 0.7252 |
-| agg_global_filtered | 0.416 | 0.9089 | 1.82 | 0.4577 |
-| sort_top10_int | 0.366 | 1.006 | 0.99 | 0.3697 |
-| sort_top10_string | 0.396 | 2.284 | 6.11 | 0.1734 |
-| sort_top100_two_keys | 0.803 | 1.178 | 0.99 | 0.8111 |
-| sort_all_rows | 2.519 | 3.236 | FAIL | 0.7784 |
-| distinct_low_card_city | 0.388 | 0.874 | 8.24 | 0.4439 |
-| distinct_high_card_name | 220.5 | 3.709 | FAIL | 59.46 |
-| join_works_at_company_filter | 0.373 | 0.8869 | 0.63 | 0.5921 |
-| join_same_city_neighbour | 0.478 | FAIL | FAIL | — |
-| join_friends_of_friends_all | 10.94 | FAIL | 10.28 | 1.064 |
-| join_triangles | 2844 | FAIL | FAIL | — |  |
-| optional_knows_active | 0.595 | FAIL | FAIL | — |
-| join_same_age_pairs | 2499 | 435 | 1.528e+04 | 5.746 |
-| hop1_count | 0.1096 | 0.3225 | FAIL | 0.3399 |
-| hop2_count_distinct | 0.1877 | FAIL | FAIL | — |
-| var_length_1_3 | 2.452 | FAIL | FAIL | — |
-| var_length_1_3_filter_nodes | 0.8559 | FAIL | FAIL | — |
-| shortest_path | 1.302 | FAIL | FAIL | — |
-| all_shortest_paths | 1.228 | FAIL | FAIL | — |
-| write_create_node_txn | 0.2995 | 0.4014 | FAIL | 0.7461 |
-| write_create_node_auto | 0.412 | 5.871 | 3.781 | 0.109 |
-| write_create_rel_txn | 0.2074 | 0.6105 | FAIL | 0.3397 |
-| write_create_rel_auto | 0.403 | 5.035 | FAIL | 0.08004 |
-| write_update_node_txn | 0.189 | 0.3754 | 0.3295 | 0.5736 |
-| write_update_node_auto | 0.4755 | 4.765 | 4.04 | 0.1177 |
-| write_delete_rel_txn | 0.2163 | 0.4739 | FAIL | 0.4564 |
-| write_delete_rel_auto | 1.055 | 5.112 | 7.462 | 0.2064 |
-| write_delete_node_txn | 0.5332 | FAIL | 0.3295 | 1.618 |
-| write_delete_node_auto | 5.311 | FAIL | 4.179 | 1.271 |
-| write_bulk_update_txn | 796.5 | 5.137 | FAIL | 155.1 |
-| write_bulk_update_auto | 1007 | 8.996 | FAIL | 111.9 |
-| write_bulk_delete_10pct_txn | 952.6 | FAIL | 128.3 | 7.425 |
-| write_bulk_delete_10pct_auto | 682.9 | FAIL | 142.4 | 4.796 |
+| Load with indexes (s) | 2.092 | FAIL | FAIL | — |
+| Load rows/s including indexes | 5.742e+05 | FAIL | FAIL | — |
+| File after load (MiB) | 34.3 | FAIL | FAIL | — |
+| Process peak at load (MiB) | 23.89 | 48.16 | 35.74 | — |
+| Read process peak (MiB) | 27 | 48.05 | 40.13 | — |
+| Restart and indexed lookup (ms) | 21.72 | 39.63 | FAIL | — |
+| Write process peak (MiB) | 26.77 | unmeasured | unmeasured | — |
+| Node inserts/s txn | 4864 | 2496 | FAIL | — |
+| Node inserts/s auto | 618.7 | 550.4 | 678.1 | — |
+| After writes, standalone KNOWS count | 621978 | 999938 | FAIL | — |
+| point_by_engine_id | 0.1075 | 0.3109 | n/a | 0.3457 |
+| point_by_id_property | 0.1133 | 0.2365 | 0.253 | 0.479 |
+| point_by_name_unindexed | 0.3833 | 1.183 | FAIL | 0.3239 |
+| filter_points_1pct | 0.238 | 0.5898 | 0.47 | 0.5064 |
+| filter_points_50pct | 0.242 | 0.5951 | 0.78 | 0.4067 |
+| filter_city_equal | 0.289 | 0.6008 | 3.83 | 0.481 |
+| filter_bio_prefix | 0.694 | 3.367 | 8.36 | 0.2061 |
+| filter_active_flag | 0.22 | 0.6139 | 0.52 | 0.4231 |
+| filter_join_date_range | 0.26 | 1.033 | 1.02 | 0.2549 |
+| filter_conjunction_of_three | 0.49 | 0.85 | 3.68 | 0.5765 |
+| filter_return_100_rows | 0.176 | 0.7961 | FAIL | 0.2211 |
+| agg_count_all | 0.142 | 0.3879 | 0.4 | 0.3661 |
+| agg_int_sum_avg_min_max | 0.247 | 0.7491 | 2.87 | 0.3297 |
+| agg_float_sum_avg_min_max | 0.282 | 0.7901 | 1.26 | 0.3569 |
+| agg_count_distinct_city | 0.566 | 0.7639 | 4.84 | 0.7409 |
+| agg_group_city | 0.941 | 1.313 | 5.82 | 0.7167 |
+| agg_group_age_city | 4.694 | 4.083 | 5.32 | 1.15 |
+| agg_group_having | 0.98 | 1.308 | FAIL | 0.7491 |
+| agg_global_filtered | 0.535 | 0.901 | 1.87 | 0.5938 |
+| sort_top10_int | 0.521 | 0.8531 | 1.18 | 0.6107 |
+| sort_top10_string | 0.665 | 2.126 | 5.05 | 0.3128 |
+| sort_top100_two_keys | 0.861 | 1.199 | FAIL | 0.7181 |
+| sort_all_rows | 2.576 | 3.167 | FAIL | — |
+| distinct_low_card_city | 0.388 | 0.756 | 8.07 | 0.5132 |
+| distinct_high_card_name | 129.4 | 4.04 | FAIL | — |
+| join_works_at_company_filter | 0.569 | 1.279 | 0.67 | 0.8493 |
+| join_same_city_neighbour | 0.497 | FAIL | FAIL | — |
+| join_friends_of_friends_all | 11.18 | FAIL | 12.2 | 0.9162 |
+| join_triangles | 2231 | FAIL | FAIL | — |
+| optional_knows_active | 0.607 | FAIL | FAIL | — |
+| join_same_age_pairs | 2438 | 438.1 | 1.043e+04 | 5.565 |
+| hop1_count | 0.1267 | 0.2907 | FAIL | 0.4359 |
+| hop2_count_distinct | 0.2263 | FAIL | FAIL | — |
+| var_length_1_3 | 2.92 | FAIL | FAIL | — |
+| var_length_1_3_filter_nodes | 1.446 | FAIL | FAIL | — |
+| shortest_path | 1.169 | FAIL | FAIL | — |
+| all_shortest_paths | 1.053 | FAIL | FAIL | — |
+| write_create_node_txn | 0.2056 | 0.4007 | FAIL | 0.5131 |
+| write_create_node_auto | 1.616 | 1.817 | 1.475 | 1.096 |
+| write_create_rel_txn | 0.1363 | 0.5346 | FAIL | 0.255 |
+| write_create_rel_auto | 1.472 | 1.89 | FAIL | 0.779 |
+| write_update_node_txn | 0.1093 | 0.3427 | FAIL | 0.3188 |
+| write_update_node_auto | 1.349 | 1.48 | FAIL | 0.9117 |
+| write_delete_rel_txn | 0.1306 | 0.4346 | FAIL | 0.3005 |
+| write_delete_rel_auto | 1.861 | 1.705 | FAIL | 1.091 |
+| write_delete_node_txn | 0.5164 | FAIL | FAIL | — |
+| write_delete_node_auto | 7.09 | FAIL | FAIL | — |
+| write_bulk_update_txn | 170.7 | 3.111 | FAIL | 54.87 |
+| write_bulk_update_auto | 216.8 | 5.512 | FAIL | 39.33 |
+| write_bulk_delete_10pct_txn | 455.9 | FAIL | FAIL | — |
+| write_bulk_delete_10pct_auto | 345 | FAIL | FAIL | — |
 
 ## Remaining costs
 
 ### Writes
 
-An autocommit writes its log blocks through a separate write-through handle into space the log has already reserved, so a commit waits for one device write and no file flush. Bulk updates and deletes rebuild the affected trees in the statement. At 32 MiB the rebuilt trees do not fit in memory, and the bulk rows take 0.7 to 1 s.
-
-### Import
-
-At 1,000,000 persons, building the relationship indexes took 1.28 s and parsing the node file took 1.16 s.
+A commit writes its log blocks into space the log has already reserved and then flushes the file once, so a single-row autocommit takes about as long as one flush of the disk. Bulk updates and deletes rebuild the affected trees in the statement. At 32 MiB the rebuilt trees do not fit in memory, and the bulk rows take 0.17 to 0.46 s.
 
 ### Strings and sorting
 
 Dictionary codes are local to a block, so grouping or comparing strings across blocks needs the values themselves. `sort_all_rows` and `distinct_high_card_name` deliver 100,000 rows to the client in Constellation, while the reference shells count the result.
 
-### Joins and scans
-
-Building and checking the adjacency sets took 18.1% of the samples of friends of friends, 29.3% of optional active neighbours and 23.5% of same-city neighbours. Scans align separate node and property streams.
-
 ## Data set method
 
-The tables of LDBC SNB BI SF1, its Person subset and Graph500-22 were measured with an earlier build than the synthetic tables.
+Times include opening a fresh CLI process, executing one query, writing the answer and exiting. Queries are in milliseconds and ran once. Failed loads at 32 MiB are followed by a separate attempt to open the corresponding 1 GiB database under the 32 MiB cap. A dash means no valid comparison or no complete database. A failed process or a reported error is a failure even if it created a partial file. All successful answers were checked against the result column.
 
-Times include opening a fresh CLI process, executing one query, writing the answer and exiting. Queries are in milliseconds. Failed loads at 32 MiB are followed by a separate attempt to open the corresponding 1 GiB database under the 32 MiB cap. A dash means no valid comparison or no complete database. A failed process or a reported error is a failure even if it created a partial file. All successful answers were checked against the result column.
-
-For full SF1 and Graph500, both caps opened the databases loaded at 1 GiB, and each engine also attempted the 32 MiB imports. Each process ran under the same Windows private commit limit as the synthetic tests. DuckDB used a buffer target of at most 512 MiB. Kuzu used at most 384 MiB with four workers, except for full SF1, where it used one worker and at most 512 MiB.
+Each process ran under the same Windows private commit limit as the synthetic tests. DuckDB used a buffer target of at most 512 MiB. Kuzu used at most 512 MiB with one worker for the two SF1 data sets, and at most 384 MiB with four workers for Graph500.
 
 ## LDBC SNB BI SF1
 
@@ -200,31 +194,31 @@ The data set has 31 tables with 2,997,352 nodes and 17,196,776 relationships. Pr
 
 | Measure | Result | Constellation | DuckDB | Kuzu | C / fastest reference |
 |---|---:|---:|---:|---:|---:|
-| Load (s) |  | 306.3 | 7.029 | 44.5 | 43.57 |
-| Database (MiB) |  | 666.7 | 539 | 1750 | — |
-| Persons | 10,295 | 28.67 | 49.92 | 96.55 | 0.5743 |
-| Pre-2012 posts and total length | 553,416 / 14,024,864 | 972.8 | 65.56 | 218.5 | 14.84 |
-| Comments ≥40 and total length | 581,136 / 53,128,691 | 215.9 | 47.12 | 106.7 | 4.583 |
-| KNOWS edges | 173,014 | 1192 | 47.03 | 96.49 | 25.34 |
-| Directed two-hop paths | 7,622,269 | 1208 | 77.55 | 91.5 | 15.57 |
-| Transitive triangles | 295,684 | 6484 | 131.2 | 210.4 | 49.43 |
-| Same-gender neighbours | 86,278 | 1247 | 54.86 | 85.6 | 22.72 |
-| Comments replying to posts | 950,418 | 1376 | 49.62 | 133.6 | 27.73 |
+| Load (s) |  | 64.97 | 6.228 | 37.48 | 10.43 |
+| Database (MiB) |  | 666.7 | 540.5 | 1750 | — |
+| Persons | 10,295 | 27.69 | 44.15 | 71.78 | 0.6272 |
+| Pre-2012 posts and total length | 553,416 / 14,024,864 | 337.8 | 60.21 | 178.5 | 5.611 |
+| Comments ≥40 and total length | 581,136 / 53,128,691 | 52.78 | 43.96 | 91.16 | 1.201 |
+| KNOWS edges | 173,014 | 181.3 | 43.03 | 70.11 | 4.213 |
+| Directed two-hop paths | 7,622,269 | 185 | 71.38 | 73.55 | 2.591 |
+| Transitive triangles | 295,684 | 1011 | 123.6 | 218.5 | 8.181 |
+| Same-gender neighbours | 86,278 | 194.7 | 47.67 | 80.37 | 4.085 |
+| Comments replying to posts | 950,418 | 182.5 | 39.86 | 113.7 | 4.578 |
 
 ### 32 MiB
 
 | Measure | Result | Constellation | DuckDB | Kuzu | C / fastest reference |
 |---|---:|---:|---:|---:|---:|
-| Load (s) |  | 509.4 | FAIL | FAIL | — |
+| Load (s) |  | 351.5 | FAIL | FAIL | — |
 | Database (MiB) |  | 666.7 | — | — | — |
-| Persons | 10,295 | 26.34 | 50.15 | FAIL | 0.5253 |
-| Pre-2012 posts and total length | 553,416 / 14,024,864 | 1004 | FAIL | FAIL | — |
-| Comments ≥40 and total length | 581,136 / 53,128,691 | 299.3 | 48.21 | FAIL | 6.209 |
-| KNOWS edges | 173,014 | 1325 | 45.07 | FAIL | 29.39 |
-| Directed two-hop paths | 7,622,269 | 1374 | FAIL | FAIL | — |
-| Transitive triangles | 295,684 | 8260 | FAIL | FAIL | — |
-| Same-gender neighbours | 86,278 | 1306 | FAIL | FAIL | — |
-| Comments replying to posts | 950,418 | 5544 | 44.83 | FAIL | 123.7 |
+| Persons | 10,295 | 23.67 | 44.51 | FAIL | 0.5319 |
+| Pre-2012 posts and total length | 553,416 / 14,024,864 | 580.1 | FAIL | FAIL | — |
+| Comments ≥40 and total length | 581,136 / 53,128,691 | 48.97 | 43.73 | FAIL | 1.12 |
+| KNOWS edges | 173,014 | 182.4 | 41.25 | FAIL | 4.421 |
+| Directed two-hop paths | 7,622,269 | 191.7 | FAIL | FAIL | — |
+| Transitive triangles | 295,684 | 3450 | FAIL | FAIL | — |
+| Same-gender neighbours | 86,278 | 192.7 | FAIL | FAIL | — |
+| Comments replying to posts | 950,418 | 77.74 | 41.38 | FAIL | 1.879 |
 
 ## SF1 Person and Person_knows_Person
 
@@ -234,25 +228,25 @@ Both tables are complete, with 10,295 people and 173,014 directed edges.
 
 | Measure | Result | Constellation | DuckDB | Kuzu | C / fastest reference |
 |---|---:|---:|---:|---:|---:|
-| Load (s) |  | 1.369 | 0.1799 | 0.4191 | 7.612 |
-| Database (MiB) |  | 18.67 | 5.262 | 25.68 | — |
-| Persons | 10,295 | 27.09 | 42.01 | 31.18 | 0.869 |
-| KNOWS edges | 173,014 | 53.63 | 44.48 | 36.04 | 1.488 |
-| Directed two-hop paths | 7,622,269 | 71.16 | 66.39 | 31.33 | 2.271 |
-| Transitive triangles | 295,684 | 2823 | 115.3 | 161.1 | 24.49 |
-| Same-gender neighbours | 86,278 | 62.43 | 45.05 | 46.55 | 1.386 |
+| Load (s) |  | 0.3249 | 0.1942 | 0.4452 | 1.673 |
+| Database (MiB) |  | 19.83 | 5.262 | 25.68 | — |
+| Persons | 10,295 | 34.15 | 44.98 | 48.68 | 0.7593 |
+| KNOWS edges | 173,014 | 37.14 | 39.25 | 40.03 | 0.9463 |
+| Directed two-hop paths | 7,622,269 | 38.08 | 64.95 | 39.11 | 0.9737 |
+| Transitive triangles | 295,684 | 240.3 | 116.6 | 165.7 | 2.061 |
+| Same-gender neighbours | 86,278 | 42.47 | 47.82 | 53.76 | 0.8882 |
 
 ### 32 MiB
 
 | Measure | Result | Constellation | DuckDB | Kuzu | C / fastest reference |
 |---|---:|---:|---:|---:|---:|
-| Load (s) |  | 1.513 | FAIL | FAIL | — |
+| Load (s) |  | 0.4417 | FAIL | FAIL | — |
 | Database (MiB) |  | 18.67 | — | — | — |
-| Persons | 10,295 | 25.39 | 46.17 | 47.25 | 0.55 |
-| KNOWS edges | 173,014 | 51.26 | 41.98 | 31.45 | 1.63 |
-| Directed two-hop paths | 7,622,269 | 136.8 | FAIL | FAIL | — |
-| Transitive triangles | 295,684 | 2788 | FAIL | 162.9 | 17.12 |
-| Same-gender neighbours | 86,278 | 59.76 | 44.65 | 42.14 | 1.418 |
+| Persons | 10,295 | 26.92 | 44.6 | 34.62 | 0.7776 |
+| KNOWS edges | 173,014 | 34.89 | 39.76 | 32.31 | 1.08 |
+| Directed two-hop paths | 7,622,269 | 33.05 | FAIL | 32.23 | 1.025 |
+| Transitive triangles | 295,684 | 265.5 | FAIL | 161.9 | 1.639 |
+| Same-gender neighbours | 86,278 | 82.21 | 44.76 | 41.2 | 1.996 |
 
 ## Graph500-22
 
@@ -262,37 +256,44 @@ The input is the original Parquet files with 2,396,657 vertices and 64,155,735 d
 
 | Measure | Result | Constellation | DuckDB | Kuzu | C / fastest reference |
 |---|---:|---:|---:|---:|---:|
-| Load (s) |  | 268.4 | 0.8884 | FAIL | 302.1 |
+| Load (s) |  | 103.8 | 1.185 | FAIL | 87.56 |
 | Database (MiB) |  | 523.1 | 175.3 | — | — |
-| Two hops from 0 | 10,976 | 1830 | 105.1 | — | 17.42 |
-| Distance from 0 to 4,194,303 | 3 | 2130 | 483.5 | — | 4.406 |
-| Weak components | 734 | 4.689e+04 | 2.669e+04 | — | 1.757 |
+| Two hops from 0 | 10,976 | 80.57 | 66.67 | — | 1.208 |
+| Distance from 0 to 4,194,303 | 3 | 207.1 | 621.9 | — | 0.333 |
+| Weak components | 734 | 4822 | 2.473e+04 | — | 0.195 |
 
 ### 32 MiB
 
 | Measure | Result | Constellation | DuckDB | Kuzu | C / fastest reference |
 |---|---:|---:|---:|---:|---:|
-| Load (s) |  | 254.5 | FAIL | FAIL | — |
+| Load (s) |  | 151.4 | FAIL | FAIL | — |
 | Database (MiB) |  | 523.1 | — | — | — |
-| Two hops from 0 | 10,976 | 1827 | FAIL | — | — |
-| Distance from 0 to 4,194,303 | 3 | 2365 | FAIL | — | — |
-| Weak components | 734 | 4.41e+04 | FAIL | — | — |
+| Two hops from 0 | 10,976 | 63.12 | FAIL | — | — |
+| Distance from 0 to 4,194,303 | 3 | 163.5 | FAIL | — | — |
+| Weak components | 734 | 3509 | FAIL | — | — |
 
-## Costs of the data sets
+DuckDB stored two columns of edges and built no adjacency. Constellation resolved 128 million endpoints, sorted the adjacency streams and built both directions and the type tree. Kuzu exhausted its buffer pool at 1 GiB. Neither reference imported the graph at 32 MiB.
 
-### SF1
+## 100 million nodes and 900 million relationships
 
-The loader stages and sorts several copies of the keys, properties and relationship orders. Scan took 934 ms for posts, where it compares variable-length ISO strings, and 180 ms for comments.
+Constellation alone, with a memory limit of 100 MiB. Measured with an earlier build than the other tables, on a machine that ran other work at the same time. Query times leave out the start of the process. The answers matched values computed from the formulas of the generator.
 
-The full graph has 17.2 million relationships, of which 173,014 are `KNOWS`. Finding them took most of the time of the two-hop, edge-count and same-gender queries: the first Expand of the two-hop query took 1,144 ms at 1 GiB, and the next one 10 ms. At 32 MiB the replies took 5.54 s, including 2.98 s of I/O wait in Expand.
+| Measure | Time | Process peak (MiB) |
+|---|---:|---:|
+| Load | 4 h 35 min 42 s | 99.2 |
+| Count of nodes or relationships | 3 ms | 15 |
+| Lookup by engine id | 7 ms | 14.9 |
+| Lookup by a property with no index | 6.7 s | 98.7 |
+| One hop | 12 ms | 16.5 |
+| Two hops | 14 ms | 16.5 |
+| GROUP BY city with a filter on age | 5.2 s | 88.4 |
+| ORDER BY points with LIMIT 10 | 3.7 s | 91.4 |
+| Shortest path | 3.4 s | 98.6 |
+| Update of 1.67 million nodes | 409 s | 93.1 |
 
-For triangles, the intersection took 1.99 s, and two ExpandInto operators took another 2.61 s to match the relationship identities.
+The database takes 10.76 GiB, and the load used up to 74.8 GiB of temporary files. The process was killed during the update. The database then opened with every committed row and nothing of the killed update.
 
-### Graph500
-
-DuckDB stored two columns of edges and built no adjacency. Constellation resolved 128 million endpoints, sorted the adjacency streams and built both directions and the type tree. The 32 MiB import used about 4.6 GiB of temporary file space. Kuzu exhausted its buffer pool at 1 GiB. Neither reference imported the graph at 32 MiB.
-
-Two hops spent 514 ms scanning 2,396,657 vertices for the start and 1,053 ms expanding, including 865 ms waiting for I/O. Distance used 528 ms in its first scan and 1,451 ms in PathSearch, including 1,132 ms waiting for I/O. No index was declared on the external id. Weak components spent 47.0 s in the algorithm, with 182 ms of I/O wait.
+A graph of a tenth of that size, 10 million nodes and 90 million relationships, loaded in 230 s at 100 MiB and in 234 s at 1 GiB.
 
 ## Unsupported statements
 
