@@ -56,7 +56,7 @@ tiger | 0.06
 | `vector.similarity_function` | `cosine`, `l2` (or `euclidean`), `ip` | `cosine` |
 | `vector.approximate` | `true`, `false` | `false` |
 
-An approximate index takes `l2` or `ip`. For cosine distance, scale your vectors to length 1 and use `l2`: the order is the same.
+`l2` and `euclidean` are the same function, which `db.indexes()` shows as `l2`. An approximate index takes `l2` or `ip`. For cosine distance, scale your vectors to length 1 and use `l2`: the order is the same.
 
 ## Continue in the graph
 

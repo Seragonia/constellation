@@ -722,6 +722,57 @@ CN_TEST(u_api_engine_search_refusals)
     CN_CHECK(cn_test_remove(path));
 }
 
+/* The settings that db.indexes prints create the same index: each analyzer, and each metric with and without the
+ * approximate index, is created, dropped and created again from its printed settings. */
+CN_TEST(u_api_engine_search_list_options)
+{
+    static const struct {
+        const char *create;  /* up to the settings */
+        const char *given;   /* the settings of the first CREATE */
+        const char *printed; /* the settings in db.indexes, as Cypher */
+    } cases[] = {
+        {"FULLTEXT INDEX i FOR (n:D) ON EACH [n.t]", "`fulltext.tokenchars`: '-_', `fulltext.separators`: 'x'",
+         "`fulltext.analyzer`: 'unicode61', `fulltext.case_sensitive`: false, `fulltext.remove_diacritics`: 1, "
+         "`fulltext.separators`: 'x', `fulltext.tokenchars`: '-_'"},
+        {"FULLTEXT INDEX i FOR (n:D) ON EACH [n.t]", "`fulltext.analyzer`: 'porter', `fulltext.remove_diacritics`: 2",
+         "`fulltext.analyzer`: 'porter', `fulltext.case_sensitive`: false, `fulltext.remove_diacritics`: 2, "
+         "`fulltext.separators`: '', `fulltext.tokenchars`: ''"},
+        {"FULLTEXT INDEX i FOR (n:D) ON EACH [n.t]", "`fulltext.analyzer`: 'trigram', `fulltext.case_sensitive`: true",
+         "`fulltext.analyzer`: 'trigram', `fulltext.case_sensitive`: true, `fulltext.remove_diacritics`: 0, "
+         "`fulltext.separators`: '', `fulltext.tokenchars`: ''"},
+        {"VECTOR INDEX i FOR (n:D) ON n.v", "`vector.dimensions`: 3",
+         "`vector.approximate`: false, `vector.dimensions`: 3, `vector.similarity_function`: 'cosine'"},
+        {"VECTOR INDEX i FOR (n:D) ON n.v", "`vector.dimensions`: 3, `vector.similarity_function`: 'l2'",
+         "`vector.approximate`: false, `vector.dimensions`: 3, `vector.similarity_function`: 'l2'"},
+        {"VECTOR INDEX i FOR (n:D) ON n.v",
+         "`vector.dimensions`: 3, `vector.similarity_function`: 'euclidean', `vector.approximate`: true",
+         "`vector.approximate`: true, `vector.dimensions`: 3, `vector.similarity_function`: 'l2'"},
+        {"VECTOR INDEX i FOR (n:D) ON n.v",
+         "`vector.dimensions`: 3, `vector.similarity_function`: 'ip', `vector.approximate`: true",
+         "`vector.approximate`: true, `vector.dimensions`: 3, `vector.similarity_function`: 'ip'"},
+    };
+    char path[CN_TEST_PATH], text[1024];
+    cn_db database;
+    cn_conn conn;
+    scratch_path(path, sizeof path, "search_list_options");
+    CN_CHECK(db_open_at(path, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        const char *settings[] = {cases[i].given, cases[i].printed};
+        for (size_t round = 0; round < 2; round++) {
+            snprintf(text, sizeof text, "CREATE %s OPTIONS {indexConfig: {%s}}", cases[i].create, settings[round]);
+            CN_CHECK(exec_text(conn, text) == CN_OK);
+            snprintf(text, sizeof text, "CALL db.indexes() YIELD options RETURN options = {indexConfig: {%s}}",
+                     cases[i].printed);
+            CN_CHECK(rows_are(conn, text, "true;"));
+            CN_CHECK(exec_text(conn, "DROP INDEX i") == CN_OK);
+        }
+    }
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK);
+    CN_CHECK(cn_test_remove(path));
+}
+
 /* db.indexes: every kind with its element, names and settings. */
 CN_TEST(u_api_engine_search_list)
 {

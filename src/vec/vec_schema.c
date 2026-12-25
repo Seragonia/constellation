@@ -80,10 +80,10 @@ static cn_status config_entries(const struct cat_index *index, struct val_builde
     if (index->index_kind == CAT_INDEX_VEC) {
         struct vec_spec spec;
         CN_TRY(vec_spec_decode(index->spec, &spec));
+        const val_ref approximate = {.tag = spec.flags & VEC_SPEC_APPROX ? FMT_TAG_TRUE : FMT_TAG_FALSE};
         const val_ref dims = {.tag = FMT_TAG_INTEGER, .u.i = spec.dims};
-        const val_ref metric = text_value(spec.metric == VEC_COSINE ? "cosine"
-                                          : spec.metric == VEC_L2SQ ? "euclidean"
-                                                                    : "ip");
+        const val_ref metric = text_value(spec.metric == VEC_COSINE ? "cosine" : spec.metric == VEC_L2SQ ? "l2" : "ip");
+        CN_TRY(map_entry(builder, "vector.approximate", &approximate));
         CN_TRY(map_entry(builder, "vector.dimensions", &dims));
         return map_entry(builder, "vector.similarity_function", &metric);
     }
