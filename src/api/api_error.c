@@ -15,7 +15,7 @@ uint32_t cn_abi_version(void)
 
 const char *cn_version_string(void)
 {
-    return "constellation 0.1.0";
+    return "constellation 0.1.1";
 }
 
 uint32_t cn_error_code(const cn_error *err)

@@ -63,7 +63,7 @@ constellation :memory: "RETURN 1 + 1 AS two"
 ```
 
 ```text
-constellation 0.1.0
+constellation 0.1.1
 two
 2
 ```

@@ -36,7 +36,7 @@ Ada  | Alan
 
 - **Several machines write to the same data.** One process at a time can write to a Constellation file. Use a database server.
 - **Heavy reports over large tables, or frequent large imports.** An analytical database such as DuckDB is faster there. The [benchmarks](bench/comparison.md) show by how much.
-- **You need years of production use behind the database.** Constellation is at version 0.1.0.
+- **You need years of production use behind the database.** Constellation is at version 0.1.1.
 
 ## License
 
