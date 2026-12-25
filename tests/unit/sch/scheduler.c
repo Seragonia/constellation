@@ -338,7 +338,8 @@ static enum sch_turn_result drifting_turn(void *state, struct sch_wait_desc *, c
 /* A 10-ticket background owner next to a 1,000-ticket one: every forced pick runs its pass further ahead. */
 struct runaway_run {
     _Atomic uint32_t done;
-    uint32_t turns;
+    bool ran[2];
+    uint32_t turns; /* once both owners ran, since the first may run alone until the second is spawned */
     uint32_t background_turns;
     uint32_t since[2]; /* turns since the foreground (0) and the background (1) owner last ran */
     uint32_t longest_wait[2];
@@ -346,6 +347,8 @@ struct runaway_run {
 
 static enum sch_turn_result runaway_turn(struct runaway_run *run, uint32_t self, cn_status *status)
 {
+    run->ran[self] = true;
+    if (!run->ran[1 - self]) return SCH_AGAIN;
     if (run->turns == RUNAWAY_TURNS) {
         atomic_fetch_add_explicit(&run->done, 1, memory_order_release);
         *status = CN_OK;
