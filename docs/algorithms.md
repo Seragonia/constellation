@@ -33,7 +33,7 @@ All algorithms take the same arguments, all optional, in this order.
 | `types` | A list of relationship types | All relationships |
 | `sources` | A list of nodes to start from | Depends on the algorithm |
 | `options` | A map of the options of the algorithm | |
-| `weight` | The name of a relationship property | No weight |
+| `weight` | The name of a relationship property that holds a number | No weight |
 | `seed` | An integer, for the algorithms with random choices | |
 | `dir` | `'OUT'`, `'IN'` or `'BOTH'` | Depends on the algorithm |
 
@@ -73,6 +73,8 @@ A    | 0.0
 B    | 4.0
 C    | 5.0
 ```
+
+`sssp`, `apsp`, `closeness`, `harmonic`, `betweenness`, `pagerank` and `msf` use the weight, and `max_flow` and `min_cut` take it as the capacity. `louvain`, `leiden` and `random_walk` refuse one with error 404. The others give the same result with or without it.
 
 ## Paths and reachability
 

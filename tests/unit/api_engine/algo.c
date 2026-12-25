@@ -66,6 +66,13 @@ CN_TEST(u_api_engine_algo_refusals)
                      "property 'nope'"));
     CN_CHECK(refused(conn, "CALL algo.wcc(null, null, null, null, null, null, 'SIDEWAYS') YIELD node RETURN *",
                      "'SIDEWAYS'"));
+    // Each algorithm that takes no weight says so under its own name, also where two share their code.
+    CN_CHECK(
+        refused(conn, "CALL algo.leiden(null, null, null, null, 'w') YIELD node RETURN *", "leiden takes no weight"));
+    CN_CHECK(
+        refused(conn, "CALL algo.louvain(null, null, null, null, 'w') YIELD node RETURN *", "louvain takes no weight"));
+    CN_CHECK(refused(conn, "MATCH (s:N {id: 0}) CALL algo.random_walk(null, null, [s], null, 'w') YIELD node RETURN *",
+                     "random_walk takes no weight"));
     CN_CHECK(refused(conn, "CALL algo.estimate('nope', {}) YIELD fits RETURN fits", "algorithm 'nope'"));
     CN_CHECK(refused(conn, "CALL algo.submit('nope', {}) YIELD job RETURN job", "algorithm 'nope'"));
     CN_CHECK(refused(conn, "CALL algo.submit('wcc', {bogus: 1}) YIELD job RETURN job", "argument 'bogus'"));

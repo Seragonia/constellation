@@ -64,7 +64,7 @@ static cn_status louvain_plan(struct alg_run *run, struct alg_estimate *out)
 {
     struct alg_core *core = alg_core_of(run);
     CN_TRY(alg_opts_check(core, nullptr, 0));
-    if (core->args.weight_prop != 0) return alg_fail(core, CN_ERR_ARGUMENT, "louvain takes no weight");
+    if (core->args.weight_prop != 0) return alg_fail(core, CN_ERR_ARGUMENT, "%s takes no weight", core->desc->name);
     out->state_bytes = 72 * core->est_nodes + 32 * core->est_rels;
     out->temp_bytes = 48 * core->est_rels;
     out->page_reads_per_pass = 2 * core->est_rels;
