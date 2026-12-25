@@ -17,7 +17,7 @@ An embedded graph database written in C, for property graphs and RDF. It runs op
 - Graph algorithms called from queries, such as `CALL algo.pagerank(...)`: BFS, shortest paths, connected components, PageRank, Louvain, Leiden, betweenness, max flow and more.
 - A C API in `include/constellation.h`, and Python and Java bindings.
 
-Windows x64 is the supported platform. The same tests run on Linux x64 and macOS ARM64 in CI.
+Windows x64 is the supported platform. The same tests run on Linux x64 and macOS (ARM64 and Intel) in CI.
 
 ## Build
 
@@ -43,7 +43,7 @@ out/release/src/cli/constellation --memory-scope engine --memory 64m :memory: "R
 
 macOS cannot cap the memory of a process, so the shell runs there with `--memory-scope engine` only.
 
-`python build/inputs.py` fetches the published test suites that some of the tests read.
+`python build/inputs.py` fetches the published test suites that some of the tests read. `python tools/docs_check.py out/release` runs the examples of the documentation.
 
 The Python binding needs Python 3.11. The package is built in `out/<preset>/bindings/python`.
 
@@ -109,6 +109,7 @@ with cn.open(memory_limit=64 << 20) as db, db.connect() as conn:
 
 ## Documentation
 
+- [User documentation](https://seragonia.github.io/constellation/): installation, guides, query languages and examples.
 - [Architecture](docs/architecture/00-overview.md): one file per subsystem, from storage to the query languages.
 - [C API](docs/architecture/20-c-api.md) and [bindings](docs/architecture/21-bindings.md).
 - [Benchmarks](docs/bench/comparison.md).

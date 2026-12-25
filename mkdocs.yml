@@ -1,0 +1,124 @@
+site_name: Constellation
+site_description: An embedded graph database in C for property graphs and RDF, with openCypher, GQL, Gremlin, SPARQL and GraphQL.
+site_url: https://seragonia.github.io/constellation/
+repo_url: https://github.com/Seragonia/constellation
+repo_name: Seragonia/constellation
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  font: false
+  icon:
+    logo: material/graph-outline
+  features:
+    - content.action.edit
+    - content.code.copy
+    - content.tabs.link
+    - navigation.footer
+    - navigation.indexes
+    - navigation.sections
+    - navigation.top
+    - search.highlight
+    - search.suggest
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/weather-night
+        name: Dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/weather-sunny
+        name: Light mode
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+
+validation:
+  links:
+    anchors: warn
+    unrecognized_links: warn
+
+nav:
+  - Home: index.md
+  - Get started:
+      - Installation: installation.md
+      - Quick start: quick-start.md
+      - Data model: data-model.md
+  - Guides:
+      - Shell: guides/shell.md
+      - Python: guides/python.md
+      - Java: guides/java.md
+      - C: guides/c.md
+  - Querying:
+      - query/index.md
+      - openCypher: query/opencypher.md
+      - GQL: query/gql.md
+      - Gremlin: query/gremlin.md
+      - SPARQL: query/sparql.md
+      - GraphQL: query/graphql.md
+      - Functions: query/functions.md
+  - Working with data:
+      - Import: import.md
+      - Export: export.md
+      - RDF: rdf.md
+      - Indexes and constraints: indexes.md
+      - Full-text search: full-text-search.md
+      - Vector search: vector-search.md
+      - Graph algorithms: algorithms.md
+  - Running it:
+      - Transactions: transactions.md
+      - Durability and backup: durability.md
+      - Memory, temp files and threads: memory.md
+      - Restricting access: access.md
+  - Examples:
+      - Knowledge graph for an AI assistant: examples/ai-assistant.md
+      - Fraud detection: examples/fraud.md
+      - Dependency impact: examples/dependency-impact.md
+  - Limits: limits.md
+  - Errors: errors.md
+  - Benchmarks: bench/comparison.md
+  - Internals:
+      - Overview: architecture/00-overview.md
+      - Memory: architecture/01-memory.md
+      - Operating system layer: architecture/02-os.md
+      - Buffer pool: architecture/03-buffer.md
+      - File format: architecture/04-format.md
+      - Trees: architecture/05-tree.md
+      - Data model: architecture/06-model.md
+      - Transactions: architecture/07-mvcc.md
+      - Log and recovery: architecture/08-log-recovery.md
+      - Scheduler: architecture/09-scheduler.md
+      - Operators: architecture/10-operators.md
+      - Values: architecture/11-values-api.md
+      - Plans: architecture/12-plan.md
+      - Parser and binder: architecture/13-parser-binder.md
+      - Optimizer: architecture/14-optimizer.md
+      - openCypher conformance: architecture/15-opencypher.md
+      - Other languages: architecture/16-languages.md
+      - Algorithms: architecture/17-algorithms.md
+      - Search: architecture/18-search.md
+      - Import and export: architecture/19-import-export.md
+      - C API: architecture/20-c-api.md
+      - Bindings: architecture/21-bindings.md
+      - Shell: architecture/22-cli.md
+      - Security: architecture/23-security.md
+      - Testing: architecture/24-testing.md
+      - Benchmarks: architecture/25-benchmarks.md
+      - Reused code: architecture/26-reuse.md
+      - Conventions: architecture/conventions.md
+      - Decisions: architecture/decisions.md
+      - Registry: architecture/registry.md
