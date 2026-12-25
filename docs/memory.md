@@ -12,19 +12,19 @@ The limit is set when the database opens and does not change. The default is a q
 
 === "Python"
 
-    ```python title="limit.py"
+    ```python
     db = cn.open("people.db", memory_limit=512 << 20)
     ```
 
 === "Java"
 
-    ```java title="limit.java"
+    ```java
     Database db = Database.open("people.db", new Database.Options().memoryLimit(512L << 20));
     ```
 
 === "C"
 
-    ```c title="limit.c"
+    ```c
     cn_open_options options = {.struct_size = sizeof options, .memory_limit = 512u << 20};
     ```
 

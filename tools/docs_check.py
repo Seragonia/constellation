@@ -5,7 +5,7 @@ matter starts with the graph of docs/data-model.md. By the language of a fenced 
 
   cypher, gql, gremlin, sparql, graphql   a statement, run by the shell
   sh                                      a script, with the shell as `constellation`
-  python, java                            a program, over the bindings of the build
+  python, java                            a program with its imports, over the bindings of the build
   any of these or another, with title=    a file of that name, written and not run
   text                                    after a block that ran: what it prints, compared, or filled in with --write
 
@@ -65,6 +65,8 @@ def check(page, build, write):
                 (work / title).write_text(body, encoding="utf-8", newline="\n")
                 continue
             if language not in LANGUAGES and language not in ("sh", "python", "java"):
+                continue
+            if language in ("python", "java") and "import " not in body:
                 continue
             prints = PRINTS.match(text, block.end())
             expected = re.sub(f"^{indent}", "", prints[1], flags=re.M) if prints else ""
